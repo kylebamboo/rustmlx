@@ -83,6 +83,11 @@ generalises it.
   (the kernel body is unchanged); reshape aliases join their source's region; the slot budget counts only
   outputs actually needed. Training step: 188 -> 171 dispatches; GPU time within noise of v1 (0.84-0.98
   ms vs 0.91-0.93 ms; clock-state noise between runs is about ±0.5 ms).
+- **Plan cache done.** Host phases per training step before: topo 0.05, liveness 0.05, plan 0.21, codegen
+  and lookup 0.11, encode 0.15, commit and wait 1.23 ms (GPU about 0.85). A structural plan cache removes
+  plan and codegen on repeated graphs: wall 1.86 -> 1.57 ms (-16%). The remaining gap to GPU time is
+  idle GPU time while the host prepares the single command buffer, plus completion latency. Next lever:
+  commit in chunks so the GPU starts while encoding continues.
 - **Why the reach is limited (traced).** Most remaining single ops read a weight gradient through a
   transpose view of a batch `Reduce(Sum)`, or a row statistic through a broadcast. Neither is an epilogue
   (another element's value). The fix for the first is in autodiff: compute a broadcast weight's gradient

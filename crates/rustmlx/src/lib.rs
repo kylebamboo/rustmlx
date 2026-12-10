@@ -26,7 +26,7 @@ pub mod safetensors;
 pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
-pub use eval::{EvalOptions, eval, eval_with, graph_stats};
+pub use eval::{plan_cache_stats, EvalOptions, eval, eval_with, graph_stats};
 pub use kernels::metal::{Error, Result};
 pub use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 
@@ -49,6 +49,7 @@ pub fn fusion_cache_stats() -> Result<kernels::GeneratedStats> {
 /// context-global and otherwise unbounded (patterns are few in practice).
 pub fn clear_kernel_cache() -> Result<()> {
     context()?.clear_generated();
+    eval::clear_plan_cache();
     Ok(())
 }
 

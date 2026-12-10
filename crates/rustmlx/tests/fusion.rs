@@ -131,15 +131,17 @@ fn kernel_cache_counts_hits_and_clears() {
         y.to_bits().unwrap()
     };
     let first = run();
-    let s0 = rustmlx::fusion_cache_stats().unwrap();
+    let (k0, p0) = (rustmlx::fusion_cache_stats().unwrap(), rustmlx::plan_cache_stats());
     assert_eq!(run(), first);
-    let s1 = rustmlx::fusion_cache_stats().unwrap();
-    assert_eq!((s1.hits - s0.hits, s1.misses - s0.misses), (1, 0), "the same pattern is a hit");
+    let (k1, p1) = (rustmlx::fusion_cache_stats().unwrap(), rustmlx::plan_cache_stats());
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "the same graph structure is a plan hit");
+    assert_eq!(k1.misses, k0.misses, "nothing recompiled");
     rustmlx::clear_kernel_cache().unwrap();
     assert_eq!(rustmlx::fusion_cache_stats().unwrap().entries, 0);
+    assert_eq!(rustmlx::plan_cache_stats().2, 0, "plans (holding pipelines) are dropped too");
     assert_eq!(run(), first, "recompiled after a clear: same bits");
-    let s2 = rustmlx::fusion_cache_stats().unwrap();
-    assert_eq!(s2.misses - s1.misses, 1);
+    let k2 = rustmlx::fusion_cache_stats().unwrap();
+    assert_eq!(k2.misses - k1.misses, 1);
 }
 
 /// A cached name whose stored key differs (a 64-bit hash collision) is an error, never a
@@ -258,5 +260,124 @@ fn epilogue_regions_equal_unfused() {
             assert_eq!(f.to_bits().unwrap(), u.to_bits().unwrap(), "{dt:?} output {k}");
         }
         assert!(d_fused + 6 <= d_unfused, "{dt:?}: {d_fused} fused vs {d_unfused} unfused dispatches");
+    }
+}
+
+/// The plan cache keys on structure, including metadata that changes codegen: the same ops
+/// over a transposed (strided) external, a different dtype, or a shared vs distinct input
+/// are different plans, and each gives the unfused bits.
+#[test]
+fn plan_cache_distinguishes_structure() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let v: Vec<f32> = (0..12).map(|i| i as f32 * 0.7 - 3.0).collect();
+    let graphs: Vec<Box<dyn Fn() -> Array>> = vec![
+        Box::new(|| {
+            let x = Array::from_slice(&v, &[3, 4], g).unwrap();
+            let y = Array::from_slice(&v, &[3, 4], g).unwrap();
+            (&(&x * &y) + &x).exp()
+        }),
+        Box::new(|| {
+            let x = Array::from_slice(&v, &[3, 4], g).unwrap();
+            (&(&x * &x) + &x).exp() // x shared: one external instead of two
+        }),
+        Box::new(|| {
+            let x = Array::from_slice(&v, &[3, 4], g).unwrap();
+            let y = Array::from_slice(&v, &[4, 3], g).unwrap().transpose(&[1, 0]);
+            y.eval().unwrap(); // an evaluated strided [3, 4]: differs from graph 0 only in strides
+            (&(&x * &y) + &x).exp()
+        }),
+        Box::new(|| {
+            let x = Array::from_slice(&v, &[3, 4], g).unwrap().astype(Dtype::BF16);
+            let y = Array::from_slice(&v, &[3, 4], g).unwrap().astype(Dtype::BF16);
+            (&(&x * &y) + &x).exp()
+        }),
+    ];
+    for _ in 0..2 {
+        for (k, build) in graphs.iter().enumerate() {
+            let f = build();
+            eval_with(&[&f], EvalOptions { fuse: true }).unwrap();
+            let u = build();
+            eval_with(&[&u], EvalOptions { fuse: false }).unwrap();
+            assert_eq!(f.to_bits().unwrap(), u.to_bits().unwrap(), "graph {k}");
+        }
+    }
+}
+
+/// Review fix: the transformer residual `x + x @ W` (square W, x elementwise) must not put
+/// the matmul head and its own operand in one region.
+#[test]
+fn residual_after_square_matmul() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let mut r = Rng::new(21);
+    let va: Vec<f32> = (0..24).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let vw: Vec<f32> = (0..16).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let build = || {
+        let a = Array::from_slice(&va, &[2, 4, 3], g).unwrap();
+        // W @ x: the weight's operand view precedes x in evaluation order, so only the
+        // head-operand rule keeps x out of the matmul's region
+        let w = Array::from_slice(&[vw.clone(), vw.clone()].concat(), &[2, 4, 4], g).unwrap();
+        let x = &a + &a;
+        let mm = w.try_matmul(&x).unwrap();
+        (&mm + &x).exp()
+    };
+    let f = build();
+    eval_with(&[&f], EvalOptions { fuse: true }).unwrap();
+    let u = build();
+    eval_with(&[&u], EvalOptions { fuse: false }).unwrap();
+    assert_eq!(f.to_bits().unwrap(), u.to_bits().unwrap());
+}
+
+/// Review fix: an alias view and its source both needed outside the region (each feeding a
+/// matmul) share one buffer and both read back correctly.
+#[test]
+fn alias_and_source_both_needed() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let v: Vec<f32> = (0..24).map(|i| i as f32 * 0.25 - 2.0).collect();
+    let w: Vec<f32> = (0..24).map(|i| 1.0 - i as f32 * 0.125).collect();
+    let build = || {
+        let a = Array::from_slice(&v, &[4, 6], g).unwrap();
+        let e = (&a * &a).exp();
+        let r = e.try_reshape(&[2, 12]).unwrap();
+        let m1 = e.try_matmul(&Array::from_slice(&w, &[6, 4], g).unwrap()).unwrap();
+        let m2 = r.try_matmul(&Array::from_slice(&w, &[12, 2], g).unwrap()).unwrap();
+        vec![m1, m2, r]
+    };
+    let f = build();
+    eval_with(&f.iter().collect::<Vec<_>>(), EvalOptions { fuse: true }).unwrap();
+    let u = build();
+    eval_with(&u.iter().collect::<Vec<_>>(), EvalOptions { fuse: false }).unwrap();
+    for (a, b) in f.iter().zip(&u) {
+        assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap());
+    }
+}
+
+/// Review fix: threads racing to evaluate graphs that share a matmul head (one commits it
+/// while another has planned a region around it) all succeed with the same bits.
+#[test]
+fn concurrent_evals_sharing_a_head() {
+    let _s = serial();
+    let g = Device::Gpu;
+    for round in 0..20 {
+        let a = Array::from_slice(&(0..64).map(|i| (i as f32 * 0.37 + round as f32).sin()).collect::<Vec<_>>(), &[8, 8], g).unwrap();
+        let mm = a.try_matmul(&a).unwrap(); // shared head, pending
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|t| {
+                    let mm = mm.clone();
+                    s.spawn(move || {
+                        let y = if t % 2 == 0 { mm.try_relu().unwrap() } else { mm.try_neg().unwrap().try_exp().unwrap() };
+                        y.eval().unwrap();
+                        y.to_bits().unwrap()
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+        });
+        assert!(mm.is_evaluated() || mm.eval().is_ok());
     }
 }

@@ -218,17 +218,23 @@ fn valid(
     }
     let first = members[0];
     let ids: std::collections::HashSet<*const crate::array::Node> = members.iter().map(|&m| order[m].ptr_id()).collect();
-    let mut externals: Vec<*const crate::array::Node> = vec![];
+    // externals as codegen binds them: one buffer per (node, consumer shape); a head's own
+    // inputs are bound through its head slots instead
+    let mut externals: Vec<(*const crate::array::Node, &[usize])> = vec![];
     for &m in members {
         for i in inputs_of[m].iter().flatten() {
             if ids.contains(&i.ptr_id()) {
+                if heads[m] {
+                    return false; // a head cannot read a value computed in its own dispatch
+                }
                 continue;
             }
             if pos.get(&i.ptr_id()).is_some_and(|&p| p >= first) {
                 return false; // computed after the region would run
             }
-            if !externals.contains(&i.ptr_id()) {
-                externals.push(i.ptr_id());
+            let e = (i.ptr_id(), order[m].shape());
+            if !heads[m] && !externals.contains(&e) {
+                externals.push(e);
             }
         }
     }
@@ -257,6 +263,8 @@ pub(crate) struct Generated {
     pub name: String,
     pub source: Option<(Vec<u8>, String)>,
     pub externals: Vec<Array>,
+    /// Where each external comes from: (member, input index) of its first use.
+    pub ext_refs: Vec<(usize, usize)>,
     pub ext_class: Vec<usize>,
     pub classes: Vec<Vec<usize>>,
     pub head: Option<(usize, HeadKind)>,
@@ -266,6 +274,7 @@ pub(crate) struct Generated {
 /// generated-kernel cache (and reports hash collisions as errors).
 pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &[u8]) -> Result<bool>) -> Result<Generated> {
     let mut externals: Vec<Array> = vec![];
+    let mut ext_refs: Vec<(usize, usize)> = vec![];
     let mut ext_class: Vec<usize> = vec![];
     // members share an element count; shapes may differ through alias views, so externals
     // are indexed in their consumer's shape ("class")
@@ -285,7 +294,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
         }
         let view = prim == Prim::View;
         let mut srcs = vec![];
-        for i in inputs {
+        for (n_in, i) in inputs.iter().enumerate() {
             let s = match ids.get(&i.ptr_id()) {
                 Some(&j) => Src::Member(j),
                 None if view => return Err(crate::Error::Internal("alias view of a non-member".into())),
@@ -301,6 +310,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
                         Some(k) => k,
                         None => {
                             externals.push(i.clone());
+                            ext_refs.push((j, n_in));
                             ext_class.push(c);
                             externals.len() - 1
                         }
@@ -347,7 +357,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
         return Err(crate::Error::Internal("fused region exceeds the buffer slots".into()));
     }
     if cached(&name, &key)? {
-        return Ok(Generated { name, source: None, externals, ext_class, classes, head });
+        return Ok(Generated { name, source: None, externals, ext_refs, ext_class, classes, head });
     }
     let bits = |dt: Dtype| if dt.size() == 2 { "ushort" } else { "uint" };
     let rx = |dt: Dtype| match dt {
@@ -467,11 +477,12 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
             let _ = writeln!(s, "    {call};\n}}");
         }
     }
-    Ok(Generated { name, source: Some((key, s)), externals, ext_class, classes, head })
+    Ok(Generated { name, source: Some((key, s)), externals, ext_refs, ext_class, classes, head })
 }
 
-/// Compact structural code of a fusible primitive (for the kernel key).
-fn prim_code(p: Prim) -> [u8; 2] {
+/// Compact structural code of a primitive: exact for every primitive fusion can use;
+/// one shared code for the rest (planning treats them as opaque).
+pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
     match p {
         Prim::Binary(op) => [1, op as u8],
         Prim::Unary(op) => [2, op as u8],

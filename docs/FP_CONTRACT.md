@@ -246,6 +246,11 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
 - **Alias views.** A view that addresses element i exactly where its source does (both row-major
   contiguous at offset 0, same size) joins its source's region as a bit move. Any other view (transpose,
   broadcast, slice) stays a region boundary.
+- **A head never reads a member of its own region** (its operands must exist before its kernel runs).
+- **Plan cache.** Region plans are cached by a structural key: per node, its primitive, dtype, device,
+  shape, strides, offset and keep flag; per input, its position or an external's identity and metadata.
+  A hit reuses the plan, write masks, layouts and pipelines, and the full key is compared on every hit. It
+  changes only host cost, never a kernel or a bit.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
