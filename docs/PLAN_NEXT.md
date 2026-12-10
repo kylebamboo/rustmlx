@@ -1,0 +1,171 @@
+# Plan: operators, fusion, autodiff, KV quantisation, paged attention
+
+Status: draft for discussion. It sits between the current state (decode at 50 tok/s short /
+28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6.
+
+## Ground rules (all five areas)
+- **T2 by construction.** Every new op has a `reference` twin. Every fused or derived kernel is
+  defined as an existing graph, op for op, with each intermediate rounded to its dtype as the
+  graph would store it. No split-K, no atomics, no unordered accumulation, no Metal math library.
+- **Evidence per op:**
+  - GPU == CPU == independent oracle, on random and adversarial inputs: NaN/inf, the 2^-126
+    flush boundary, signed zeros;
+  - exhaustive 2^32 or 2^16 sweeps where a single-input op allows it;
+  - a mutation check showing each test catches a non-equivalent change.
+- **New semantics are written into `docs/FP_CONTRACT.md` before code.** For example: comparisons
+  flush operands by bit manipulation first, and `relu(x) = x > 0 ? x : +0`.
+- **Model variants that change numerics** (KV quantisation) are opt-in and documented as different
+  models. They are exact GPU == CPU for that definition and come with a quality measurement.
+
+## Dependency graph
+```
+            ┌──────────────────────────────┐
+            │ A. operators (foundation)    │
+            └──┬─────────────┬─────────────┘
+               │             │
+   ┌───────────▼──┐   ┌──────▼───────────┐     ┌────────────────────┐
+   │ B. fusion    │   │ C. autodiff      │     │ D. KV quantisation │
+   │ (compile)    │──▶│ (VJP, training)  │     │ (needs A: rint on  │
+   └──────────────┘   └──────────────────┘     │  GPU, min/max)     │
+                                               └─────────┬──────────┘
+                                                         │
+                                               ┌─────────▼──────────┐
+                                               │ E. paged attention │
+                                               │ (+ batching API)   │
+                                               └────────────────────┘
+```
+B helps C (training graphs are long chains of small elementwise ops) but does not block it.
+
+## A. Operators
+
+Each op ships with contract text, reference, kernel, tests and a mutation check.
+
+| Tier | Ops | Why | Exactness notes |
+|---|---|---|---|
+| A1 | `neg`, `abs`, `maximum`/`minimum`, comparisons (`eq lt le gt ge ne`), `where`, `relu`, `clamp` | autodiff (masks, relu backward), sampling, numerics | compare after bit-flush (FP_CONTRACT rules); `neg`/`abs` are sign-bit operations, specified for NaN and -0; `max(NaN, x)` = NaN |
+| A1 | reductions over an axis set (+ `keepdims`), `sum_to_shape` | broadcast backward, losses | fixed tree per output, defined over the flattened reduced axes in row-major order |
+| A1 | `scatter_add` (rows) | `take_rows` backward (embedding gradient) | duplicate indices accumulate in index order, serially per output row; no atomics |
+| A2 | owned `log` (f32), `log_softmax`, `logsumexp`, `cross_entropy` | training loss, perplexity | `log` is owned like `exp`: correctly rounded or exactly specified, exhaustively tested over 2^32; composites are defined graphs |
+| A2 | `sqrt`, `rsqrt` elementwise | norms, Adam | hardware is correctly rounded (exhaustive, measured); expose as ops |
+| A2 | `sigmoid`, `tanh`, `gelu` (tanh and erf forms) | Gemma/GPT models, activations | defined compositions of owned `exp`/`log` ops, or owned kernels with their own exhaustive tests; `erf` needs an owned implementation |
+| A3 | counter-based RNG (Philox-4x32 on GPU), `uniform`, `normal`, `categorical`, `top_k`, `top_p` | sampling identical on GPU and CPU; dropout | integer-only RNG is exact; `top_k` / `argsort` are selections with a defined tie order (lower index first) |
+| A3 | `cumsum` (defined sequential or fixed-tree order), `sort`/`argsort`, `pad`, `gather`/`scatter` (general) | top-p sampling, misc. | order fixed by contract |
+| A3 | RoPE scaling (llama3, yarn, linear) | Llama 3.x, long-context Qwen | owned f64 host tables (as today) |
+
+Exit test A: a sampling loop (temperature, top-k, top-p, seeded) generates identical tokens on GPU
+and CPU; an fpcheck-style exhaustive sweep for `log`.
+
+## B. Fusion (`compile`)
+
+The current hand-fused kernels (attention, `swiglu`, `qmatvec`) are proofs of the rule. B
+generalises it.
+- **API:** `compile(f)` traces `f(&[Array]) -> Result<Vec<Array>>` with placeholder inputs,
+  caches the traced graph by (input shapes, dtypes, devices), and replays it with fused kernels.
+  No hidden global state: the compiled function owns its cache.
+- **Codegen:** one table declares, per primitive, its `reference::ops` sequence and its MSL
+  spelling. The generator emits a fused kernel for maximal elementwise/broadcast/cast regions
+  with a single output (later multi-output). Each intermediate goes through
+  `T::store`/`T::load` for its dtype exactly as the graph would store it. The pipeline cache is
+  bounded and keyed by the region's canonical form.
+- **Order of targets** (by measured value):
+  1. decode's ~13 small dispatches per layer: q/k-norm + RoPE, residual add + RMSNorm, and
+     the logits epilogue (worth roughly 5 ms of a 20 ms token);
+  2. training elementwise chains (optimizer updates, activations and their backward);
+  3. reduction prologue and epilogue (norms);
+  4. matmul epilogues (bias, residual).
+- **Evidence:** a property test generates random graphs of fusible ops (shapes, broadcasts,
+  dtypes, adversarial values) and asserts compiled == uncompiled bits on both streams, plus
+  dispatch-count reduction and wall time.
+
+## C. Autodiff (reverse mode)
+- **API:** `vjp(f, primals, cotangents)`, `grad(f)`, `value_and_grad(f)` as function transforms
+  over the lazy graph, MLX-style. Gradients are graphs too, so they are exact GPU == CPU by
+  construction, and higher-order gradients follow.
+- **Accumulation order is part of the contract.** When a value feeds several consumers, its
+  cotangent is the sum of their contributions in a fixed order: consumers in reverse topological
+  order of the forward trace, left to right. Training is then deterministic run to run and
+  identical on GPU and CPU.
+- **Rules per primitive:**
+
+  | Primitive | VJP |
+  |---|---|
+  | `Binary` | standard |
+  | `Exp` | `g*y` |
+  | `View` (transpose, reshape) | inverse view |
+  | `View` (broadcast) | `sum_to_shape` (A1) |
+  | `View` (slice) | `write_slice` into zeros |
+  | `Cast` | cast back |
+  | `Reduce` sum/mean | broadcast |
+  | `Reduce` max | `where`(argmax) |
+  | `Softmax` | `y*(g - sum(g*y))` |
+  | `RmsNorm`, `LayerNorm` | defined graphs |
+  | `Matmul` | `g @ Bᵀ`, `Aᵀ @ g` |
+  | `Concat` | slices |
+  | `TakeRows` | `scatter_add` (A1) |
+  | `Rope` | rope with `-sin` (exact: same products) |
+  | `Attention` | the unfused graph's VJP first; fused backward kernels later, defined as that graph |
+  | `SwiGlu` | defined graph |
+  | `Dequantize`/`QMatmul` | gradient w.r.t. x only (frozen quantised weights: LoRA/QLoRA) |
+  | `WriteSlice` | split the cotangent |
+- **Optimizers:** SGD, AdamW as defined graphs (fused by B later).
+- **Evidence:**
+  - every rule checked against central finite differences in f64 on the host (a tolerance test
+    marked T3, the only tolerance-based tests in the suite);
+  - analytic hand gradients on small cases;
+  - GPU == CPU bits for every gradient.
+- **Exit test C:** train the synthetic Qwen3-style model for 50 AdamW steps. The loss decreases,
+  and every parameter's bits after training are identical on GPU and CPU and across runs.
+  Deterministic training is a distinguishing property worth demonstrating.
+
+## D. KV-cache quantisation (opt-in model variant)
+- **Definition:** on write, each (token, KV head) row of `head_dim` is quantised in groups (32 or
+  64; 8-bit, later 4-bit) with MLX's affine scheme, computed on the GPU with the same ops as
+  `reference::quant::quantize`: exact min/max selection, then `div`, `rint`, clamp. Attention is
+  defined as attention over the dequantised cache, `R(fma(s, q, b))`, so it stays exact
+  GPU == CPU. It is a different model numerically from the bf16 cache.
+- **Kernels:** `attn_scores`/`attn_pv` read packed K/V plus scales and dequantise in registers.
+  Expected effect: attention is bandwidth-bound (328 GB/s of 344 at 8k), so 8-bit should roughly
+  halve its time and 4-bit more.
+- **API:** `KvCache::quantized(bits, group)`; the default stays bf16.
+- **Quality gate:**
+  - logit KL divergence against the bf16 cache over a prompt set;
+  - greedy-agreement rate;
+  - perplexity on a held-out text.
+
+  Reported, not hidden. 8-bit is expected to be near-neutral; 4-bit (or keys at 8 / values at 4)
+  needs evidence.
+
+## E. Paged attention (and the batching it serves)
+- **Needed when** serving several sequences (batched decode) or reusing long shared prefixes.
+  Single-sequence chat does not need it.
+- **Design:**
+  - a KV pool of fixed blocks (`[blocks, Hkv, B=256, D]`), a per-sequence block table (u32), and
+    refcounted blocks shared by prefixes;
+  - copy-on-write when a shared partial block is appended to;
+  - attention kernels take the block table and read keys in the same j order, so values and order
+    are unchanged and the result stays exact.
+- **Open design point:** the pool is shared mutable state across sequences, beyond what
+  `write_slice` donation covers (one unshared buffer). It likely needs an explicit `KvPool`
+  resource outside the array graph, whose writes are ordered by `eval`. Design and review this
+  before any code.
+- **Exit test E:** N sequences of different lengths, batched, produce logits bit-identical to
+  running each alone. A shared-prefix fork gives identical results to two independent runs.
+
+## Proposed order and rough size
+1. **A1 + A2 log** (about 1 week): unblocks C and D.
+2. **B v1** for the decode patterns (about 1 week), with a measured win.
+3. **C** (2–3 weeks): rules, finite-difference checks, the deterministic training demo.
+4. **D** (about 1 week + quality study).
+5. **A3** sampling/RNG (about 1 week), in parallel with C.
+6. **E** with a batching API (2+ weeks), after a design review.
+
+Still outstanding from earlier: NFC in the tokenizer (small), prefill speed (an 8k prompt takes
+about 145 s), fpcheck baselines on other chips.
+
+## Decisions needed
+1. **Order.** Training (C) first, or inference features (D, A3 sampling, E) first?
+2. **`log`.** Correctly rounded (a harder proof, but the most portable statement) or an exactly
+   specified implementation (simpler; bits defined by our algorithm, as `exp` is)?
+3. **Training scope.** Full fine-tuning in bf16/f32, or LoRA on frozen quantised weights first
+   (needs only the x-gradient through `QMatmul`)?
+4. **Batching API.** Is multi-sequence serving a goal at all? It decides whether E is needed.
