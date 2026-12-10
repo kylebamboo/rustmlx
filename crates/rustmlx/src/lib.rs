@@ -18,6 +18,7 @@ mod array;
 mod eval;
 mod filemap;
 mod fuse;
+pub mod gguf;
 pub mod grad;
 pub mod json;
 pub mod nn;

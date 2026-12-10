@@ -129,6 +129,7 @@ impl Config {
 pub struct Weights {
     files: Vec<SafeTensors>,
     index: HashMap<String, usize>,
+    arrays: HashMap<String, Array>,
 }
 
 impl Weights {
@@ -181,20 +182,28 @@ impl Weights {
             }
             files.push(st);
         }
-        Ok(Weights { files, index })
+        Ok(Weights { files, index, arrays: HashMap::new() })
+    }
+
+    /// Weights given as arrays by name (e.g. a GGUF file's tensors under Hugging Face names).
+    pub fn from_arrays(arrays: HashMap<String, Array>) -> Weights {
+        Weights { files: vec![], index: HashMap::new(), arrays }
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.index.contains_key(name)
+        self.index.contains_key(name) || self.arrays.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> Result<Array> {
+        if let Some(a) = self.arrays.get(name) {
+            return Ok(a.clone());
+        }
         let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing tensor {name:?}")))?;
         self.files[f].get(name)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().map(String::as_str)
+        self.index.keys().chain(self.arrays.keys()).map(String::as_str)
     }
 }
 
