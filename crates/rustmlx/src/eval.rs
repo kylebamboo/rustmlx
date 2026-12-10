@@ -249,6 +249,24 @@ fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference
     })
 }
 
+/// qmatmul: x view [batch.., M, K] (batch collapsible) and wq [N, words].
+fn qmatmul_params(x: &Array, wq: &Array) -> Result<MatmulParams> {
+    let nd = x.ndim();
+    let nb = nd - 2;
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("qmatmul dim beyond 2^32-1".into()));
+    Ok(MatmulParams {
+        a_rs: x.strides()[nd - 2] as i64,
+        a_cs: x.strides()[nd - 1] as i64,
+        a_bs: collapse_batch(&x.shape()[..nb], &x.strides()[..nb]).ok_or_else(|| Error::Internal("qmatmul batch".into()))? as i64,
+        a_off: x.offset() as i64,
+        m: to_u32(x.shape()[nd - 2])?,
+        n: to_u32(wq.shape()[0])?,
+        k: to_u32(x.shape()[nd - 1])?,
+        batch: to_u32(x.shape()[..nb].iter().product())?,
+        ..MatmulParams::default()
+    })
+}
+
 /// Matmul operand strides from the two input views (batch dims collapse to one stride).
 fn matmul_params(a: &Array, b: &Array) -> Result<MatmulParams> {
     let (an, bn) = (a.ndim(), b.ndim());
@@ -466,6 +484,34 @@ fn encode_gpu(
             let rows = (p.b * p.h * p.tq) as usize;
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
+        Prim::Dequantize { group, bits } => {
+            let k = shape[1] as u32;
+            enc.set_pipeline(&*ctx.pipeline(&format!("dequantize_{}", node.dtype().name()))?);
+            for j in 0..3 {
+                enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(3, out.buffer(), 0);
+            enc.set_value(4, shape[0] as u32);
+            enc.set_value(5, k);
+            enc.set_value(6, group);
+            enc.set_value(7, bits);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::QMatmul { group, bits } => {
+            let p = qmatmul_params(&inputs[0], &inputs[1])?;
+            let t = MatmulParams::TILE;
+            enc.set_pipeline(&*ctx.pipeline(&format!("qmatmul_{}", node.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for j in 1..4 {
+                enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(4, out.buffer(), 0);
+            enc.set_bytes(5, &p.to_bytes());
+            enc.set_value(6, group);
+            enc.set_value(7, bits);
+            let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
+            enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+        }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
             let t = MatmulParams::TILE;
@@ -627,6 +673,37 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 y.extend(o.into_iter().map(|x| odt.store(x)));
             }
             y
+        }
+        Prim::Dequantize { group, bits } | Prim::QMatmul { group, bits } => {
+            let qi = if matches!(prim, Prim::Dequantize { .. }) { 0 } else { 1 };
+            let raw = |j: usize| -> Result<Vec<u32>> {
+                let a = &inputs[j];
+                let b = ins[j].read_bits(a.dtype())?;
+                check(a.shape(), a.strides(), a.offset(), b.len())?;
+                Ok(b[a.offset()..a.offset() + a.size()].to_vec())
+            };
+            let (wq, sc, bi) = (raw(qi)?, raw(qi + 1)?, raw(qi + 2)?);
+            let (nrows, k) = (inputs[qi].shape()[0], inputs[qi + 1].shape()[1] * group as usize);
+            let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_at(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
+            if qi == 0 {
+                w.into_iter().map(|v| odt.store(v)).collect()
+            } else {
+                let x = &inputs[0];
+                let p = qmatmul_params(x, &inputs[1])?;
+                let xb = ins[0].read_bits(x.dtype())?;
+                check(x.shape(), x.strides(), x.offset(), xb.len())?;
+                let mut y = Vec::with_capacity(n);
+                for bz in 0..p.batch as usize {
+                    for i in 0..p.m as usize {
+                        for j in 0..nrows {
+                            let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
+                            y.push(odt.store(reference::linalg::dot_chain(k, xa, |kk| w[j * k + kk])));
+                        }
+                    }
+                }
+                y
+            }
         }
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);

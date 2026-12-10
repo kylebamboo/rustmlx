@@ -158,6 +158,24 @@ including every intermediate rounding R = store-then-load in the dtype:
   causal, KV-cache offsets, sliding windows, GQA/MQA, Tk crossing 256-key blocks, D up to 256, fully masked
   rows and inputs at odd offsets. Dropping the rounding of p is detected.
 
+## Quantised matmul (`reference::quant` ↔ `quant.metal`)
+
+- **Format (MLX-compatible):** W [N, K] is quantised along K in groups of 32/64/128 at 4 or 8 bits, packed
+  little-endian into u32 words (value j of a word at bits `[j·bits, (j+1)·bits)`), giving `wq` [N, K·bits/32].
+  `scales` and `biases` are [N, K/group] in the model dtype.
+- **Dequantisation:** `w[n,k] = R(fma(scale, q, bias))`, a single FMA rounded to the dtype as a stored
+  dequantised weight would be. `q` converts to f32 exactly.
+- `quantized_matmul(x, w)` is *defined* as `matmul(x, dequantize(w).T)`. The fused kernel is the tiled matmul
+  with B tiles dequantised on the fly, so it equals the unfused graph bit for bit. This gives MLX *format*
+  compatibility, not MLX bit compatibility.
+- `rustmlx::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
+  (2^bits - 1) (1 for a constant group), both rounded to the dtype; then `q = clamp(rint((w - bias) / scale))`
+  using the rounded parameters. Round-trip error is at most half a step.
+- Evidence: `rustmlx/tests/quant.rs`. In 3 dtypes × {4, 8} bits × {32, 64, 128} groups × decode and prefill
+  shapes, dequantize equals the reference oracle and fused equals unfused on both streams, plus batched
+  inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
+  dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
+
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an

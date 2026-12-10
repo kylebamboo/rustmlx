@@ -46,6 +46,10 @@ pub(crate) enum Prim {
     Rope { traditional: bool },
     /// Fused attention; inputs [q [B,H,Tq,D], k [B,Hkv,Tk,D], v [B,Hkv,Tk,D]], row-major.
     Attention { scale_bits: u32, mask: reference::attention::Mask },
+    /// Dequantise; inputs [wq U32 [N, K*bits/32], scales [N, K/G], biases [N, K/G]] -> [N, K].
+    Dequantize { group: u32, bits: u32 },
+    /// x [.., M, K] @ dequantize(w).T; inputs [x view (batch collapsible), wq, scales, biases].
+    QMatmul { group: u32, bits: u32 },
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -700,6 +704,77 @@ impl Array {
     /// As [`Array::try_attention`].
     pub fn attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {
         or_panic(Array::try_attention(q, k, v, scale, mask))
+    }
+
+    fn check_quant(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<(usize, usize)> {
+        let n = wq.shape().first().copied().unwrap_or(0);
+        let k = scales.shape().get(1).copied().unwrap_or(0) * group;
+        reference::quant::check(k, group, bits).map_err(invalid)?;
+        let ok = wq.dtype() == Dtype::U32
+            && wq.shape() == [n, reference::quant::words_per_row(k, bits)]
+            && scales.dtype().is_float()
+            && scales.ndim() == 2
+            && scales.shape()[0] == n
+            && biases.shape() == scales.shape()
+            && biases.dtype() == scales.dtype()
+            && wq.device() == scales.device()
+            && biases.device() == scales.device();
+        if !ok {
+            return Err(invalid(format!(
+                "quantised weight: wq {:?} {:?}, scales {:?} {:?}, biases {:?} {:?} do not form an MLX-format [N, K] matrix (group {group}, bits {bits})",
+                wq.shape(),
+                wq.dtype(),
+                scales.shape(),
+                scales.dtype(),
+                biases.shape(),
+                biases.dtype()
+            )));
+        }
+        Ok((n, k))
+    }
+
+    /// Dequantise an MLX-format affine-quantised matrix to [N, K] in the scales' dtype:
+    /// `w = R(fma(scale, q, bias))` (see `reference::quant`).
+    pub fn try_dequantize(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<Array> {
+        let (n, k) = Array::check_quant(wq, scales, biases, group, bits)?;
+        let ins = vec![wq.contiguous(), scales.contiguous(), biases.contiguous()];
+        Array::op(Prim::Dequantize { group: group as u32, bits }, scales.dtype(), vec![n, k], scales.device(), ins)
+    }
+
+    /// # Panics
+    /// As [`Array::try_dequantize`].
+    pub fn dequantize(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Array {
+        or_panic(Array::try_dequantize(wq, scales, biases, group, bits))
+    }
+
+    /// `self [..., M, K] @ dequantize(w).T -> [..., M, N]`, bit-identical to the unfused
+    /// `matmul(self, dequantize(w).t())`; dequantises tiles on the fly.
+    pub fn try_quantized_matmul(&self, wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<Array> {
+        self.require_float("quantized_matmul")?;
+        let (n, k) = Array::check_quant(wq, scales, biases, group, bits)?;
+        let nd = self.ndim();
+        if nd < 2 || self.shape()[nd - 1] != k || self.dtype() != scales.dtype() || self.device() != scales.device() {
+            return Err(invalid(format!(
+                "quantized_matmul: x {:?} {:?} on {:?} vs weight [N={n}, K={k}] {:?} on {:?}",
+                self.shape(),
+                self.dtype(),
+                self.device(),
+                scales.dtype(),
+                scales.device()
+            )));
+        }
+        let nb = nd - 2;
+        let x = if collapse_batch(&self.shape()[..nb], &self.strides()[..nb]).is_some() { self.clone() } else { self.contiguous() };
+        let mut shape = self.shape().to_vec();
+        shape[nd - 1] = n;
+        let ins = vec![x, wq.contiguous(), scales.contiguous(), biases.contiguous()];
+        Array::op(Prim::QMatmul { group: group as u32, bits }, self.dtype(), shape, self.device(), ins)
+    }
+
+    /// # Panics
+    /// As [`Array::try_quantized_matmul`].
+    pub fn quantized_matmul(&self, wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Array {
+        or_panic(self.try_quantized_matmul(wq, scales, biases, group, bits))
     }
 
     // ---- evaluation ---------------------------------------------------------------------------

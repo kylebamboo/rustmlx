@@ -17,6 +17,7 @@ pub mod linalg;
 pub mod math;
 pub mod norm;
 pub mod ops;
+pub mod quant;
 pub mod reduce;
 pub mod rng;
 pub mod rope;
