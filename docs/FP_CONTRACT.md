@@ -81,6 +81,29 @@ and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`)
 - The tree shape is part of the op's specification (see `reference/src/reduce.rs`). Fixed 256-thread threadgroups,
   32-lane xor butterflies, no atomics, no dependence on device-reported sizes.
 - The pipeline cache rejects any device whose `threadExecutionWidth` is not 32.
+- One tree serves every op (`reference::reduce::tree`, `rx_tg_*`): sum, mean, max and argmax, plus the
+  sums inside softmax and the norms.
+- **mean** = tree-sum / n. The division is a single rounding, and n is converted to f32 with RNE on the host.
+- **max / argmax are selections.** Values are flushed *by bit manipulation* before any comparison, so the
+  result never depends on whether the hardware flushes compare operands. NaN propagates (max returns the
+  canonical NaN; argmax returns the first NaN's index). Ties, including +0 vs -0, go to +0 (max) or to
+  the lowest index (argmax). Both combines are commutative and associative. Empty rows: max = -inf, mean =
+  NaN, and argmax is rejected. argmax returns `u32` indices.
+
+## Softmax and norms (`reference::norm` ↔ `norm.metal`)
+
+All of these work on the last axis, one threadgroup per row, with every product and sum written out as a
+separate primitive (contraction is off):
+
+- **softmax:** m = max (as above), e_i = exp_f32(x_i - m), s = tree-sum(e), y_i = e_i / s. The kernel
+  recomputes e_i in the final pass instead of storing it; same inputs and same ops give the same bits. A row
+  whose max is ±inf or NaN becomes NaN.
+- **RMSNorm:** r = rsqrt(tree-sum(x_i * x_i) / n + eps); y_i = (x_i * r) * w_i.
+- **LayerNorm (two-pass):** mu = tree-sum(x) / n; var = tree-sum((x_i - mu)^2) / n;
+  y_i = ((x_i - mu) * rsqrt(var + eps)) * w_i + b_i.
+- Evidence: `rustmlx/tests/norms.rs`, which runs every op in f32, f16 and bf16 over row lengths around the
+  256/32 tree boundaries, with NaN, ±0, subnormals, ±inf and ties. A mutation check (reordering one
+  multiply in GPU RMSNorm) makes the GPU and CPU streams differ, so the test does detect order changes.
 
 ## Not promised
 

@@ -13,13 +13,15 @@ pub enum Dtype {
     F32,
     F16,
     BF16,
+    /// Indices (argmax output). Not a float type: float ops reject it.
+    U32,
 }
 
 impl Dtype {
     /// Bytes per element.
     pub const fn size(self) -> usize {
         match self {
-            Dtype::F32 => 4,
+            Dtype::F32 | Dtype::U32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
         }
     }
@@ -30,7 +32,13 @@ impl Dtype {
             Dtype::F32 => "f32",
             Dtype::F16 => "f16",
             Dtype::BF16 => "bf16",
+            Dtype::U32 => "u32",
         }
+    }
+
+    /// f32, f16 or bf16.
+    pub const fn is_float(self) -> bool {
+        !matches!(self, Dtype::U32)
     }
 
     /// Exact widening of stored bits (low 16 bits for f16/bf16) to an f32 value.
@@ -41,6 +49,7 @@ impl Dtype {
             Dtype::F32 => f32::from_bits(bits),
             Dtype::F16 => f16_to_f32(bits as u16),
             Dtype::BF16 => f32::from_bits((bits & 0xffff) << 16),
+            Dtype::U32 => bits as f32, // display only: exact below 2^24
         }
     }
 
@@ -50,15 +59,17 @@ impl Dtype {
             Dtype::F32 => canon(x).to_bits(),
             Dtype::F16 => f32_to_f16(x) as u32,
             Dtype::BF16 => f32_to_bf16(x) as u32,
+            Dtype::U32 => x as u32, // saturating; never used by kernels
         }
     }
 
-    /// The canonical NaN bit pattern of this dtype.
-    pub const fn canonical_nan(self) -> u32 {
+    /// The canonical NaN bit pattern (`None` for integer dtypes).
+    pub const fn canonical_nan(self) -> Option<u32> {
         match self {
-            Dtype::F32 => CANONICAL_NAN_F32,
-            Dtype::F16 => crate::fp::CANONICAL_NAN_F16 as u32,
-            Dtype::BF16 => crate::fp::CANONICAL_NAN_BF16 as u32,
+            Dtype::F32 => Some(CANONICAL_NAN_F32),
+            Dtype::F16 => Some(crate::fp::CANONICAL_NAN_F16 as u32),
+            Dtype::BF16 => Some(crate::fp::CANONICAL_NAN_BF16 as u32),
+            Dtype::U32 => None,
         }
     }
 }
@@ -74,7 +85,7 @@ mod tests {
                 let x = dt.load(b);
                 let back = dt.store(x);
                 if x.is_nan() {
-                    assert_eq!(back, dt.canonical_nan());
+                    assert_eq!(Some(back), dt.canonical_nan());
                 } else {
                     assert_eq!(back, b, "{dt:?} {b:#06x}");
                 }

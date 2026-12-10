@@ -27,7 +27,7 @@ fn widen(dt: Dtype, h: u16) -> f32 {
     match dt {
         Dtype::F16 => f16_to_f32(h),
         Dtype::BF16 => reference::fp::bf16_to_f32(h),
-        Dtype::F32 => unreachable!(),
+        Dtype::F32 | Dtype::U32 => unreachable!(),
     }
 }
 
@@ -36,6 +36,7 @@ fn narrow(dt: Dtype, x: f32) -> u32 {
         Dtype::F16 => f32_to_f16(x) as u32,
         Dtype::BF16 => f32_to_bf16(x) as u32,
         Dtype::F32 => reference::fp::canon(x).to_bits(),
+        Dtype::U32 => unreachable!(),
     }
 }
 
@@ -48,7 +49,7 @@ fn exhaustive_half_to_f32_and_back() {
         assert_eq!(widened, want, "{dt:?} -> f32");
 
         let back = on_both(|d| Array::from_bits16(&x, &[x.len()], dt, d).unwrap().astype(Dtype::F32).astype(dt));
-        let want: Vec<u32> = x.iter().map(|&h| if widen(dt, h).is_nan() { dt.canonical_nan() } else { h as u32 }).collect();
+        let want: Vec<u32> = x.iter().map(|&h| if widen(dt, h).is_nan() { dt.canonical_nan().unwrap() } else { h as u32 }).collect();
         assert_eq!(back, want, "{dt:?} -> f32 -> {dt:?} must be the identity (NaN canonical)");
     }
 }

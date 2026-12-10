@@ -12,6 +12,7 @@ pub mod dtype;
 pub mod elementwise;
 pub mod fp;
 pub mod math;
+pub mod norm;
 pub mod ops;
 pub mod reduce;
 pub mod rng;

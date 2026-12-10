@@ -170,8 +170,28 @@ handle!(/// `id<MTLComputePipelineState>`
     ComputePipeline);
 handle!(/// `id<MTLCommandBuffer>`. Not `Send`/`Sync` (Metal: not thread-safe).
     CommandBuffer);
-handle!(/// `id<MTLComputeCommandEncoder>`. Not `Send`/`Sync` (Metal: not thread-safe).
-    ComputeEncoder);
+/// `id<MTLComputeCommandEncoder>`. Not `Send`/`Sync` (Metal: not thread-safe).
+///
+/// RAII: Metal aborts the process (`failed assertion 'Command encoder released without
+/// endEncoding'`) if an encoder is released while still open, so `Drop` ends it if the
+/// owner did not. `end_encoding` is idempotent.
+#[derive(Debug)]
+pub struct ComputeEncoder {
+    id: Id,
+    ended: core::cell::Cell<bool>,
+}
+
+impl ComputeEncoder {
+    pub(crate) fn as_ptr(&self) -> id {
+        self.id.as_ptr()
+    }
+}
+
+impl Drop for ComputeEncoder {
+    fn drop(&mut self) {
+        self.end_encoding();
+    }
+}
 handle!(/// `MTLCompileOptions`
     CompileOptions);
 
@@ -516,7 +536,7 @@ impl CommandBuffer {
     pub fn compute_encoder(&self) -> Result<ComputeEncoder> {
         // SAFETY: live MTLCommandBuffer; returns an autoreleased encoder or nil (retained).
         unsafe { Id::retain(msg!(id; self.as_ptr(), "computeCommandEncoder")) }
-            .map(ComputeEncoder)
+            .map(|id| ComputeEncoder { id, ended: core::cell::Cell::new(false) })
             .ok_or(Error::ObjectCreation("computeCommandEncoder"))
     }
 
@@ -617,8 +637,12 @@ impl ComputeEncoder {
         };
     }
 
+    /// End encoding. Idempotent (a second `endEncoding` would itself be a Metal error).
     pub fn end_encoding(&self) {
-        // SAFETY: live encoder; no arguments.
+        if self.ended.replace(true) {
+            return;
+        }
+        // SAFETY: live encoder that has not been ended yet; no arguments.
         unsafe { msg!((); self.as_ptr(), "endEncoding") };
     }
 }
@@ -684,5 +708,29 @@ impl Drop for HostMem {
             unsafe { std::alloc::dealloc(self.ptr, layout) };
             HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Permanent regression guard: dropping an open encoder must not abort the process
+    /// (Metal asserts in -[_MTLCommandEncoder dealloc] without endEncoding).
+    #[test]
+    fn dropping_an_open_encoder_is_safe_and_end_is_idempotent() {
+        let dev = Device::system_default().unwrap();
+        let q = dev.new_command_queue().unwrap();
+        {
+            let cb = q.command_buffer().unwrap();
+            let enc = cb.compute_encoder().unwrap();
+            drop(enc); // never ended explicitly
+        }
+        let cb = q.command_buffer().unwrap();
+        let enc = cb.compute_encoder().unwrap();
+        enc.end_encoding();
+        enc.end_encoding(); // no-op
+        drop(enc);
+        cb.commit_and_wait().unwrap();
     }
 }

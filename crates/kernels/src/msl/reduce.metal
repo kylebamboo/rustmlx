@@ -49,3 +49,129 @@ template <typename T>
 RX_INSTANTIATE("sum_rows_f32", sum_rows, RxF32)
 RX_INSTANTIATE("sum_rows_f16", sum_rows, RxF16)
 RX_INSTANTIATE("sum_rows_bf16", sum_rows, RxBF16)
+
+// ---- selections (max / argmax): twin of reference::reduce::{max_combine, argmax_combine} ----
+
+// Explicit FTZ by bits, so comparisons never depend on whether the hardware flushes
+// subnormal operands of a compare.
+static inline float rx_flush(float x) {
+    uint b = as_type<uint>(x);
+    return (b & 0x7f800000u) == 0u ? as_type<float>(b & 0x80000000u) : x;
+}
+
+static inline float rx_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return as_type<float>(CANONICAL_NAN_F32);
+    if (a > b) return a;
+    if (b > a) return b;
+    return (as_type<uint>(a) & 0x80000000u) ? b : a; // tie (incl. +0/-0): non-negative
+}
+
+static inline float rx_butterfly_max(float v) {
+    v = rx_max(v, simd_shuffle_xor(v, 16));
+    v = rx_max(v, simd_shuffle_xor(v, 8));
+    v = rx_max(v, simd_shuffle_xor(v, 4));
+    v = rx_max(v, simd_shuffle_xor(v, 2));
+    v = rx_max(v, simd_shuffle_xor(v, 1));
+    return v;
+}
+
+static inline float rx_tg_max(float acc, threadgroup float* partial, uint lane, uint sg) {
+    float v = rx_butterfly_max(acc);
+    if (lane == 0) partial[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w = lane < (RX_TG / RX_SIMD) ? partial[lane] : -INFINITY;
+    w = rx_butterfly_max(w);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return w;
+}
+
+// (v, i) <- argmax_combine((v, i), (v2, i2))
+static inline void rx_argmax_combine(thread float& v, thread uint& i, float v2, uint i2) {
+    bool an = isnan(v), bn = isnan(v2);
+    bool b_lower = i2 < i;
+    bool take_b;
+    if (an && bn) take_b = b_lower;
+    else if (an) take_b = false;
+    else if (bn) take_b = true;
+    else if (v > v2) take_b = false;
+    else if (v2 > v) take_b = true;
+    else take_b = b_lower;
+    if (take_b) { v = v2; i = i2; }
+}
+
+static inline void rx_butterfly_argmax(thread float& v, thread uint& i) {
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float v2 = simd_shuffle_xor(v, off);
+        uint i2 = simd_shuffle_xor(i, off);
+        rx_argmax_combine(v, i, v2, i2);
+    }
+}
+
+template <typename T>
+[[kernel]] void max_rows(device const typename T::bits* x [[buffer(0)]],
+                         device typename T::bits*       y [[buffer(1)]],
+                         constant uint&                 n [[buffer(2)]],
+                         constant uint&             x_off [[buffer(3)]],
+                         uint row  [[threadgroup_position_in_grid]],
+                         uint t    [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    float acc = -INFINITY;
+    for (uint i = t; i < n; i += RX_TG) acc = rx_max(acc, rx_flush(T::load(xr[i])));
+    float w = rx_tg_max(acc, partial, lane, sg);
+    if (t == 0) y[row] = T::store(w);
+}
+
+template <typename T>
+[[kernel]] void argmax_rows(device const typename T::bits* x [[buffer(0)]],
+                            device uint*                   y [[buffer(1)]],
+                            constant uint&                 n [[buffer(2)]],
+                            constant uint&             x_off [[buffer(3)]],
+                            uint row  [[threadgroup_position_in_grid]],
+                            uint t    [[thread_position_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float pv[RX_TG / RX_SIMD];
+    threadgroup uint pi[RX_TG / RX_SIMD];
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    float v = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint i = t; i < n; i += RX_TG) rx_argmax_combine(v, idx, rx_flush(T::load(xr[i])), i);
+    rx_butterfly_argmax(v, idx);
+    if (lane == 0) { pv[sg] = v; pi[sg] = idx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w = lane < (RX_TG / RX_SIMD) ? pv[lane] : -INFINITY;
+    uint wi = lane < (RX_TG / RX_SIMD) ? pi[lane] : 0xffffffffu;
+    rx_butterfly_argmax(w, wi);
+    if (t == 0) y[row] = wi;
+}
+
+// mean = tree sum / nf (nf = n as f32, converted on the host with RNE); one rounding each.
+template <typename T>
+[[kernel]] void mean_rows(device const typename T::bits* x [[buffer(0)]],
+                          device typename T::bits*       y [[buffer(1)]],
+                          constant uint&                 n [[buffer(2)]],
+                          constant uint&             x_off [[buffer(3)]],
+                          constant float&               nf [[buffer(4)]],
+                          uint row  [[threadgroup_position_in_grid]],
+                          uint t    [[thread_position_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    float acc = 0.0f;
+    for (uint i = t; i < n; i += RX_TG) acc = acc + T::load(xr[i]);
+    float w = rx_tg_sum(acc, partial, lane, sg);
+    if (t == 0) y[row] = T::store(w / nf);
+}
+
+#define RX_INST_REDUCE(TN, T)                                   \
+    RX_INSTANTIATE("max_rows_" #TN, max_rows, T)                \
+    RX_INSTANTIATE("argmax_rows_" #TN, argmax_rows, T)          \
+    RX_INSTANTIATE("mean_rows_" #TN, mean_rows, T)
+
+RX_INST_REDUCE(f32, RxF32)
+RX_INST_REDUCE(f16, RxF16)
+RX_INST_REDUCE(bf16, RxBF16)

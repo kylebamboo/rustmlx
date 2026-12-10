@@ -10,11 +10,12 @@
 //!   so a failed eval leaves the graph pending (and re-evaluable).
 //! - Inputs (and therefore their buffers) stay alive until that point; only then can
 //!   their storage return to the pool.
-//! - Error paths always end the open encoder (GpuBatch's Drop).
+//! - Error paths drop the open batch; `metal::ComputeEncoder`'s Drop ends the encoder and the
+//!   uncommitted command buffer is discarded.
 //! - One autorelease pool per eval.
 
 use crate::alloc::Storage;
-use crate::array::{Array, Device, Node, Prim, State};
+use crate::array::{Array, Device, Node, Prim, ReduceOp, State};
 use crate::layout::*;
 use kernels::metal::{CommandBuffer, ComputeEncoder, Error, MTLSize, Result, autorelease_pool};
 use kernels::{Layout1, Layout2, MAX_DIMS, THREADGROUP};
@@ -86,15 +87,6 @@ impl GpuBatch {
     }
 }
 
-impl Drop for GpuBatch {
-    /// Error paths: Metal aborts the process if an encoder is released without
-    /// `endEncoding`, so always end it. The uncommitted command buffer is then discarded.
-    fn drop(&mut self) {
-        if let Some((_, enc)) = self.cb.take() {
-            enc.end_encoding();
-        }
-    }
-}
 
 fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
     a.storage()
@@ -272,17 +264,43 @@ fn encode_gpu(
             enc.set_bytes(2, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
-        Prim::SumLastAxis => {
+        Prim::Reduce(_) | Prim::Softmax | Prim::RmsNorm { .. } | Prim::LayerNorm { .. } => {
+            // Row kernels: one threadgroup per row of the row-major input. Buffers:
+            // 0 x, 1 y, 2 n, 3 x_off, then op-specific parameters.
             let a = &inputs[0];
-            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("sum of a 0-d array".into()))?;
-            let row = u32::try_from(row).map_err(|_| Error::Unsupported("row longer than 2^32-1".into()))?;
-            let off = u32::try_from(a.offset()).map_err(|_| Error::Unsupported("offset beyond 2^32-1".into()))?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("sum_rows_{}", a.dtype().name()))?);
+            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+            let rows = if matches!(prim, Prim::Reduce(_)) { n } else { n / row.max(1) };
+            let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
+            let nf = row as f32; // RNE; the reference uses the same conversion
+            let kernel = match prim {
+                Prim::Reduce(ReduceOp::Sum) => "sum_rows",
+                Prim::Reduce(ReduceOp::Mean) => "mean_rows",
+                Prim::Reduce(ReduceOp::Max) => "max_rows",
+                Prim::Reduce(ReduceOp::Argmax) => "argmax_rows",
+                Prim::Softmax => "softmax_rows",
+                Prim::RmsNorm { .. } => "rms_norm_rows",
+                _ => "layer_norm_rows",
+            };
+            enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", a.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, out.buffer(), 0);
-            enc.set_value(2, row);
-            enc.set_value(3, off);
-            enc.dispatch_threadgroups(MTLSize::x(n), MTLSize::x(THREADGROUP));
+            enc.set_value(2, u32_of(row, "row length")?);
+            enc.set_value(3, u32_of(a.offset(), "offset")?);
+            match prim {
+                Prim::Reduce(ReduceOp::Mean) => enc.set_value(4, nf),
+                Prim::RmsNorm { eps_bits } | Prim::LayerNorm { eps_bits } => {
+                    enc.set_buffer(4, ins[1].buffer(), 0);
+                    enc.set_value(5, u32_of(inputs[1].offset(), "offset")?);
+                    enc.set_value(6, nf);
+                    enc.set_value(7, f32::from_bits(eps_bits));
+                    if matches!(prim, Prim::LayerNorm { .. }) {
+                        enc.set_buffer(8, ins[2].buffer(), 0);
+                        enc.set_value(9, u32_of(inputs[2].offset(), "offset")?);
+                    }
+                }
+                _ => {}
+            }
+            enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
@@ -329,13 +347,47 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 _ => (0..n).map(|i| odt.store(a.dtype().load(src(i)))).collect(), // Cast
             }
         }
-        Prim::SumLastAxis => {
+        Prim::Reduce(_) | Prim::Softmax | Prim::RmsNorm { .. } | Prim::LayerNorm { .. } => {
+            use reference::{norm, reduce};
             let a = &inputs[0];
-            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("sum of a 0-d array".into()))?;
+            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+            let rows = if matches!(prim, Prim::Reduce(_)) { n } else { n / row.max(1) };
             let xa = ins[0].read_bits(a.dtype())?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
-            let vals: Vec<f32> = xa[a.offset()..a.offset() + n * row].iter().map(|&b| a.dtype().load(b)).collect();
-            (0..n).map(|r| odt.store(reference::reduce::sum_row_f32(&vals[r * row..(r + 1) * row]))).collect()
+            let vals: Vec<f32> = xa[a.offset()..a.offset() + rows * row].iter().map(|&b| a.dtype().load(b)).collect();
+            // per-row parameter vectors (weight, bias), loaded exactly
+            let param = |k: usize| -> Result<Vec<f32>> {
+                let p = &inputs[k];
+                let bits = ins[k].read_bits(p.dtype())?;
+                check(p.shape(), p.strides(), p.offset(), bits.len())?;
+                Ok(bits[p.offset()..p.offset() + row].iter().map(|&b| p.dtype().load(b)).collect())
+            };
+            let rows_of = |r: usize| &vals[r * row..(r + 1) * row];
+            match prim {
+                Prim::Reduce(ReduceOp::Argmax) => (0..rows).map(|r| reduce::argmax_row_f32(rows_of(r))).collect(),
+                Prim::Reduce(op) => (0..rows)
+                    .map(|r| {
+                        let x = rows_of(r);
+                        odt.store(match op {
+                            ReduceOp::Sum => reduce::sum_row_f32(x),
+                            ReduceOp::Mean => reduce::mean_row_f32(x),
+                            _ => reduce::max_row_f32(x),
+                        })
+                    })
+                    .collect(),
+                Prim::Softmax => (0..rows).flat_map(|r| norm::softmax_row(rows_of(r))).map(|v| odt.store(v)).collect(),
+                Prim::RmsNorm { eps_bits } => {
+                    let w = param(1)?;
+                    let eps = f32::from_bits(eps_bits);
+                    (0..rows).flat_map(|r| norm::rms_norm_row(rows_of(r), &w, eps)).map(|v| odt.store(v)).collect()
+                }
+                Prim::LayerNorm { eps_bits } => {
+                    let (w, b) = (param(1)?, param(2)?);
+                    let eps = f32::from_bits(eps_bits);
+                    (0..rows).flat_map(|r| norm::layer_norm_row(rows_of(r), &w, &b, eps)).map(|v| odt.store(v)).collect()
+                }
+                _ => return Err(Error::Internal("unreachable row op".into())),
+            }
         }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
@@ -347,7 +399,8 @@ mod tests {
     use super::*;
 
     /// Review finding: an error between opening the encoder and flushing used to drop the
-    /// encoder without `endEncoding`, which makes Metal abort the process.
+    /// encoder without `endEncoding`, which makes Metal abort the process. Now guaranteed
+    /// by `metal::ComputeEncoder`'s Drop; this keeps the eval-level path covered.
     #[test]
     fn dropping_an_open_batch_does_not_abort() {
         let ctx = crate::context().unwrap();

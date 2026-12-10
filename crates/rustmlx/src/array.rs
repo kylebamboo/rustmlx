@@ -29,10 +29,24 @@ pub(crate) enum Prim {
     Copy,
     /// Convert the input to the node's dtype (exact widen, RNE narrow).
     Cast,
-    /// Sum over the last axis of a row-major input (fixed reduction tree).
-    SumLastAxis,
+    /// Reduce the last axis of a row-major input (fixed reduction tree).
+    Reduce(ReduceOp),
+    /// Softmax over the last axis of a row-major input.
+    Softmax,
+    /// RMSNorm over the last axis; inputs [x, weight].
+    RmsNorm { eps_bits: u32 },
+    /// LayerNorm over the last axis; inputs [x, weight, bias].
+    LayerNorm { eps_bits: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReduceOp {
+    Sum,
+    Mean,
+    Max,
+    Argmax,
 }
 
 pub(crate) enum State {
@@ -103,7 +117,7 @@ fn invalid(msg: String) -> Error {
 
 /// Operator sugar (`&a + &b`, `.sum(-1)`, ...) cannot return `Result`; on invalid input it
 /// panics with the error from the corresponding `try_*` method, like std's operators do.
-fn or_panic(r: Result<Array>) -> Array {
+fn or_panic<T>(r: Result<T>) -> T {
     r.unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -268,9 +282,15 @@ impl Array {
     }
 
     /// Convert to `dtype` (exact widening; round-to-nearest-even narrowing; canonical NaN).
+    /// # Panics
+    /// On integer dtypes (only `argmax` produces them; read them with `to_bits`).
     pub fn astype(&self, dtype: Dtype) -> Array {
         if dtype == self.dtype() {
             return self.clone();
+        }
+        or_panic(self.require_float("astype"));
+        if !dtype.is_float() {
+            or_panic::<()>(Err(Error::Unsupported(format!("astype to {dtype:?}"))));
         }
         or_panic(Array::op(Prim::Cast, dtype, self.shape().to_vec(), self.device(), vec![self.clone()]))
     }
@@ -285,6 +305,7 @@ impl Array {
                 other.device()
             )));
         }
+        self.require_float(&format!("{op:?}"))?;
         if self.dtype() != other.dtype() {
             return Err(invalid(format!(
                 "{op:?} inputs are {:?} and {:?}; convert one with .astype(dtype)",
@@ -303,11 +324,20 @@ impl Array {
     }
 
     pub fn exp(&self) -> Array {
+        or_panic(self.require_float("exp"));
         or_panic(Array::op(Prim::Unary(UnaryOp::Exp), self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()]))
     }
 
-    /// Sum over `axis` (negative counts from the end) with the fixed reduction tree.
-    pub fn try_sum(&self, axis: isize) -> Result<Array> {
+    fn require_float(&self, what: &str) -> Result<()> {
+        if self.dtype().is_float() {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(format!("{what} on a {:?} array", self.dtype())))
+        }
+    }
+
+    /// Normalise `axis` and return (axis, view with that axis moved last and made row-major).
+    fn axis_last(&self, axis: isize) -> Result<(usize, Array)> {
         let n = self.ndim() as isize;
         let ax = if axis < 0 { axis + n } else { axis };
         if !(0..n).contains(&ax) {
@@ -321,15 +351,133 @@ impl Array {
             perm.push(ax);
             self.try_transpose(&perm)?
         };
-        let src = moved.contiguous();
+        Ok((ax, moved.contiguous()))
+    }
+
+    fn try_reduce(&self, axis: isize, op: ReduceOp) -> Result<Array> {
+        self.require_float(&format!("{op:?}"))?;
+        let (_, src) = self.axis_last(axis)?;
+        let len = src.shape()[src.ndim() - 1];
+        if op == ReduceOp::Argmax && len == 0 {
+            return Err(invalid("argmax over an empty axis".into()));
+        }
         let out_shape = src.shape()[..src.ndim() - 1].to_vec();
-        Array::op(Prim::SumLastAxis, src.dtype(), out_shape, src.device(), vec![src])
+        let dtype = if op == ReduceOp::Argmax { Dtype::U32 } else { src.dtype() };
+        Array::op(Prim::Reduce(op), dtype, out_shape, src.device(), vec![src])
+    }
+
+    /// Sum over `axis` (negative counts from the end) with the fixed reduction tree.
+    pub fn try_sum(&self, axis: isize) -> Result<Array> {
+        self.try_reduce(axis, ReduceOp::Sum)
+    }
+
+    /// Mean over `axis`: fixed-tree sum, then one division by n (rounded once).
+    pub fn try_mean(&self, axis: isize) -> Result<Array> {
+        self.try_reduce(axis, ReduceOp::Mean)
+    }
+
+    /// Max over `axis`. NaN propagates; +0 beats -0; subnormals compare as zero (FTZ).
+    pub fn try_max(&self, axis: isize) -> Result<Array> {
+        self.try_reduce(axis, ReduceOp::Max)
+    }
+
+    /// Index (u32) of the first maximum along `axis` (the first NaN, if any).
+    pub fn try_argmax(&self, axis: isize) -> Result<Array> {
+        self.try_reduce(axis, ReduceOp::Argmax)
     }
 
     /// # Panics
-    /// If `axis` is out of range (including any axis of a 0-d array).
+    /// If `axis` is out of range (including any axis of a 0-d array) or the dtype is not float.
     pub fn sum(&self, axis: isize) -> Array {
         or_panic(self.try_sum(axis))
+    }
+
+    /// # Panics
+    /// As [`Array::sum`].
+    pub fn mean(&self, axis: isize) -> Array {
+        or_panic(self.try_mean(axis))
+    }
+
+    /// # Panics
+    /// As [`Array::sum`].
+    pub fn max(&self, axis: isize) -> Array {
+        or_panic(self.try_max(axis))
+    }
+
+    /// # Panics
+    /// As [`Array::sum`], or if the axis is empty.
+    pub fn argmax(&self, axis: isize) -> Array {
+        or_panic(self.try_argmax(axis))
+    }
+
+    /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
+    pub fn try_softmax(&self, axis: isize) -> Result<Array> {
+        self.require_float("softmax")?;
+        let (ax, src) = self.axis_last(axis)?;
+        let y = Array::op(Prim::Softmax, src.dtype(), src.shape().to_vec(), src.device(), vec![src])?;
+        if ax + 1 == self.ndim() {
+            return Ok(y);
+        }
+        // move the last axis back to position `ax`
+        let mut perm: Vec<usize> = (0..self.ndim() - 1).collect();
+        perm.insert(ax, self.ndim() - 1);
+        y.try_transpose(&perm)
+    }
+
+    /// # Panics
+    /// As [`Array::sum`].
+    pub fn softmax(&self, axis: isize) -> Array {
+        or_panic(self.try_softmax(axis))
+    }
+
+    fn check_param(&self, p: &Array, what: &str) -> Result<Array> {
+        let n = self.shape().last().copied().unwrap_or(0);
+        if p.shape() != [n] || p.dtype() != self.dtype() || p.device() != self.device() {
+            return Err(invalid(format!(
+                "{what} must be [{n}] {:?} on {:?}, got {:?} {:?} on {:?}",
+                self.dtype(),
+                self.device(),
+                p.shape(),
+                p.dtype(),
+                p.device()
+            )));
+        }
+        Ok(p.contiguous())
+    }
+
+    /// RMSNorm over the last axis: `(x * rsqrt(mean(x^2) + eps)) * weight`.
+    pub fn try_rms_norm(&self, weight: &Array, eps: f32) -> Result<Array> {
+        self.require_float("rms_norm")?;
+        if self.ndim() == 0 {
+            return Err(invalid("rms_norm of a 0-d array".into()));
+        }
+        let w = self.check_param(weight, "rms_norm weight")?;
+        let x = self.contiguous();
+        Array::op(Prim::RmsNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w])
+    }
+
+    /// LayerNorm over the last axis (two-pass variance): `((x - mu) * rsqrt(var + eps)) * w + b`.
+    pub fn try_layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
+        self.require_float("layer_norm")?;
+        if self.ndim() == 0 {
+            return Err(invalid("layer_norm of a 0-d array".into()));
+        }
+        let w = self.check_param(weight, "layer_norm weight")?;
+        let b = self.check_param(bias, "layer_norm bias")?;
+        let x = self.contiguous();
+        Array::op(Prim::LayerNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w, b])
+    }
+
+    /// # Panics
+    /// If `weight` is not `[last_dim]` with the same dtype and device, or `self` is 0-d.
+    pub fn rms_norm(&self, weight: &Array, eps: f32) -> Array {
+        or_panic(self.try_rms_norm(weight, eps))
+    }
+
+    /// # Panics
+    /// As [`Array::rms_norm`], for both `weight` and `bias`.
+    pub fn layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Array {
+        or_panic(self.try_layer_norm(weight, bias, eps))
     }
 
     // ---- evaluation ---------------------------------------------------------------------------
