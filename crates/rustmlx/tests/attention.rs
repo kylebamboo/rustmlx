@@ -70,6 +70,26 @@ fn fused_equals_unfused_across_shapes_masks_and_dtypes() {
     }
 }
 
+/// Few query rows (Tq <= 4) use the three-stage decode schedule: same bits as the graph.
+#[test]
+fn decode_schedule_equals_unfused() {
+    let c = |b, h, hkv, tq, tk, d, mask| Case { b, h, hkv, tq, tk, d, mask };
+    let causal = |offset, window| AttnMask::Causal { offset, window };
+    let cases = [
+        c(1, 8, 2, 1, 1, 64, causal(0, 0)),       // a single key
+        c(2, 8, 2, 1, 37, 128, causal(36, 0)),    // batch 2, GQA, Tk not a multiple of 32
+        c(1, 4, 4, 2, 17, 256, causal(15, 5)),    // d = 256, sliding window
+        c(1, 2, 1, 4, 40, 32, causal(36, 7)),     // Tq = 4 (largest decode case)
+        c(1, 4, 1, 3, 1100, 96, AttnMask::None), // several 32-key load steps + tail
+        c(1, 2, 2, 1, 64, 8, causal(2, 0)),       // most keys masked (offset < Tk - 1)
+    ];
+    for (n, cs) in cases.iter().enumerate() {
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            run(cs, dt, 200 + n as u64);
+        }
+    }
+}
+
 #[test]
 fn fully_masked_rows_are_nan_and_offsets_work() {
     // offset 50 with window 4 over only 10 keys: every key is outside the window -> NaN rows

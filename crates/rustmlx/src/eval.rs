@@ -178,7 +178,7 @@ fn run(order: Vec<Array>) -> Result<()> {
                     batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
                 }
                 if let Some(open) = &batch.open {
-                    batch.dispatches += encode_gpu(ctx, open.encoder()?, prim, &node, &inputs, &ins, &out)?;
+                    batch.dispatches += encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
                 }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
@@ -225,6 +225,12 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     batch.dispatches = 0;
     Ok(())
 }
+
+/// Query rows per head up to which attention uses the three-stage decode schedule (wide
+/// parallelism over keys) instead of one threadgroup per query row. Bit-identical.
+const ATTN_DECODE_MAX_TQ: usize = 4;
+
+
 
 /// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
 const QMV_PRODUCERS: usize = 4;
@@ -334,13 +340,13 @@ fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<String> {
 }
 
 fn encode_gpu(
-    ctx: &kernels::Context,
-    enc: &ComputeEncoder,
+    (ctx, enc): (&kernels::Context, &ComputeEncoder),
     prim: Prim,
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let n = node.size();
     let shape = node.shape();
@@ -492,6 +498,38 @@ fn encode_gpu(
             enc.set_value(10, u(c.offset())?);
             enc.set_value(11, u(sn.offset())?);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::Attention { scale_bits, mask } if inputs[0].shape()[2] <= ATTN_DECODE_MAX_TQ => {
+            // decode schedule: scores -> softmax -> P @ V through a [rows, Tk] scratch buffer
+            // (bit-identical to the fused kernel; see attention.metal)
+            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+            let dt = node.dtype().name();
+            let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
+            let tk = p.tk as usize;
+            let s_bytes = rows.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+            let sc = Arc::new(Storage::alloc(s_bytes)?);
+            let (qb, kb, vb) = (inputs[0].offset() * node.dtype().size(), inputs[1].offset() * node.dtype().size(), inputs[2].offset() * node.dtype().size());
+            let pbytes = p.to_bytes();
+            if tk > 0 {
+                enc.set_pipeline(&*ctx.pipeline(&format!("attn_scores_{dt}"))?);
+                enc.set_buffer(0, ins[0].buffer(), qb);
+                enc.set_buffer(1, ins[1].buffer(), kb);
+                enc.set_buffer(2, sc.buffer(), 0);
+                enc.set_bytes(3, &pbytes);
+                enc.dispatch_threads(MTLSize::new(tk, rows, 1), MTLSize::x(THREADGROUP));
+                enc.set_pipeline(&*ctx.pipeline(&format!("attn_softmax_{dt}"))?);
+                enc.set_buffer(0, sc.buffer(), 0);
+                enc.set_bytes(1, &pbytes);
+                enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
+                dispatches += 2;
+            }
+            enc.set_pipeline(&*ctx.pipeline(&format!("attn_pv_{dt}"))?);
+            enc.set_buffer(0, sc.buffer(), 0);
+            enc.set_buffer(1, ins[2].buffer(), vb);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_bytes(3, &pbytes);
+            enc.dispatch_threads(MTLSize::new(p.d as usize, rows, 1), MTLSize::new(p.d as usize, 1, 1));
+            scratch.push(sc);
         }
         Prim::Attention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;

@@ -150,6 +150,30 @@ in-place KV cache (concatenation copies grow with context), and a closer look at
   - Inputs keep the existing zero-copy upload path (`newBufferWithBytesNoCopy`).
 - `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
 
+## Later: native MLA (Multi-head Latent Attention)
+Only when a concrete MLA checkpoint is wanted (DeepSeek-V2/V3/R1 and converted models; Qwen
+and Llama use GQA). MLA is an architecture, not a new primitive. It trains a low-rank
+bottleneck so the cache holds per token only
+- a content latent `c_kv = W_DKV h` (e.g. 512), and
+- a small decoupled RoPE key (e.g. 64),
+
+so 576 scalars per token per layer. Compare about 2048 for GQA with 8 KV heads and 32768 for full
+MHA with 128 heads of 128. Keys and values come from up-projections:
+`k_c = W_UK c_kv`, `v_c = W_UV c_kv`. RoPE does not commute with the compression, so each key is
+split into a content part from the latent (not rotated) and a positional slice that gets RoPE and is
+cached separately. A score is the sum of the two contributions.
+- Loader: a config-gated branch reading the down/up projections (`kv_a`/`kv_b` or equivalent) and the
+  decoupled-RoPE weights instead of `k_proj`/`v_proj`.
+- Cache: latent plus RoPE key instead of per-head K/V. It can be quantised too (orthogonal to MLA, as
+  is GQA).
+- Attention, two options. (a) Reconstruct K/V by up-projection, then use the existing kernels.
+  (b) Absorb `W_UK` into the query projection, so scores are taken directly against the latent and
+  full K is never built. (b) is the usual practical form.
+- Exactness: only linear layers, the owned RoPE tables and attention, so no new FP rules. The
+  contract must fix the order of operations (the reconstructed or the absorbed form; they differ
+  numerically, so a model is defined by one of them). GPU == CPU bit for bit on the same latent
+  cache.
+
 ## Later / optional: parallelism
 
 None of this needs async runtimes (no Tokio) or external crates.
