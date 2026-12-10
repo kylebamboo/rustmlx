@@ -305,8 +305,13 @@ impl Array {
         }
         let mut shape = self.shape().to_vec();
         shape[ax] = stop - start;
-        // an empty slice keeps offset 0-relative to avoid pointing past the storage
-        let offset = if stop == start { self.offset() } else { (self.offset() as isize + start as isize * self.strides()[ax]) as usize };
+        // A view with no elements (empty range, or any other 0-length dim) keeps the source
+        // offset, so it never points past its storage (empty arrays get minimal storage).
+        let offset = if shape.contains(&0) {
+            self.offset()
+        } else {
+            (self.offset() as isize + start as isize * self.strides()[ax]) as usize
+        };
         self.view(shape, self.strides().to_vec(), offset, self.device())
     }
 

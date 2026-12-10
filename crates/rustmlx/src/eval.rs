@@ -70,7 +70,9 @@ const BATCH_MAX_DISPATCHES: usize = 4096;
 
 /// The open GPU batch. Owns everything the encoded work touches until it completes.
 struct GpuBatch {
-    cb: Option<(CommandBuffer, ComputeEncoder)>,
+    /// (encoder, command buffer): fields drop in declaration order, so on error paths the
+    /// encoder is ended (its Drop) before the command buffer is released.
+    cb: Option<(ComputeEncoder, CommandBuffer)>,
     /// Nodes computed in this batch, committed to Ready after completion.
     nodes: Vec<Array>,
     /// Input storages bound by encoded dispatches. Held until completion so the pool can
@@ -109,13 +111,22 @@ fn run(order: Vec<Array>) -> Result<()> {
         };
 
         if prim == Prim::View {
-            let s = storage_of(&inputs[0], &resolved)?;
-            resolved.insert(node.ptr_id(), s);
-            // Views don't compute; commit immediately if the source is already final.
-            if inputs[0].storage().is_some() {
-                commit(&node, &mut resolved)?;
-            } else {
-                batch.nodes.push(node);
+            // Read the source's state ONCE: if it is Ready, share that (final) storage and
+            // commit now; otherwise use this eval's pending storage and commit after the
+            // batch completes. Two separate reads raced with concurrent evals (review).
+            match inputs[0].storage() {
+                Some(ready) => {
+                    resolved.insert(node.ptr_id(), ready);
+                    commit(&node, &mut resolved)?;
+                }
+                None => {
+                    let pending = resolved
+                        .get(&inputs[0].ptr_id())
+                        .cloned()
+                        .ok_or_else(|| Error::Internal("view source used before it was evaluated".into()))?;
+                    resolved.insert(node.ptr_id(), pending);
+                    batch.nodes.push(node);
+                }
             }
             continue;
         }
@@ -128,16 +139,15 @@ fn run(order: Vec<Array>) -> Result<()> {
                 if batch.cb.is_none() {
                     let cb = ctx.queue.command_buffer()?;
                     let enc = cb.compute_encoder()?;
-                    batch.cb = Some((cb, enc));
+                    batch.cb = Some((enc, cb));
                 }
-                if let Some((_, enc)) = &batch.cb {
-                    encode_gpu(ctx, enc, prim, &node, &inputs, &ins, &out)?;
+                if let Some((enc, _)) = &batch.cb {
+                    batch.dispatches += encode_gpu(ctx, enc, prim, &node, &inputs, &ins, &out)?;
                 }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
                 batch.nodes.push(node);
                 batch.bytes += out_bytes;
-                batch.dispatches += 1;
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -167,7 +177,7 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
 }
 
 fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
-    if let Some((cb, enc)) = batch.cb.take() {
+    if let Some((enc, cb)) = batch.cb.take() {
         enc.end_encoding();
         cb.commit_and_wait()?;
     }
@@ -246,12 +256,13 @@ fn encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
-) -> Result<()> {
+) -> Result<usize> {
     let n = node.size();
     let shape = node.shape();
     if n == 0 {
-        return Ok(());
+        return Ok(0);
     }
+    let mut dispatches = 1;
     match prim {
         Prim::Binary(op) => {
             let (a, b) = (&inputs[0], &inputs[1]);
@@ -329,6 +340,7 @@ fn encode_gpu(
             let bits = node.dtype().size() * 8;
             enc.set_pipeline(&*ctx.pipeline(&format!("copy_into_b{bits}"))?);
             let mut start = 0usize;
+            dispatches = 0;
             for (a, s) in inputs.iter().zip(ins) {
                 let len = a.size();
                 if len > 0 {
@@ -345,6 +357,7 @@ fn encode_gpu(
                     enc.set_buffer(1, out.buffer(), 0);
                     enc.set_bytes(2, &layout.to_bytes());
                     enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
+                    dispatches += 1;
                 }
                 start += a.shape()[axis];
             }
@@ -396,7 +409,7 @@ fn encode_gpu(
         }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
-    Ok(())
+    Ok(dispatches)
 }
 
 /// CPU stream: the reference implementation, applied with the same index decomposition
@@ -565,7 +578,7 @@ mod tests {
         let mut batch = GpuBatch::new();
         let cb = ctx.queue.command_buffer().unwrap();
         let enc = cb.compute_encoder().unwrap();
-        batch.cb = Some((cb, enc));
+        batch.cb = Some((enc, cb));
         drop(batch); // simulated `?` early return
     }
 }

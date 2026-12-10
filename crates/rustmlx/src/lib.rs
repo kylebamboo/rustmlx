@@ -40,9 +40,11 @@ pub fn rope_tables(offset: u32, t: usize, dims: usize, base: f64, scale: f64, de
     if dims == 0 || !dims.is_multiple_of(2) {
         return Err(Error::InvalidArgument(format!("rope dims must be even and > 0, got {dims}")));
     }
-    let last = (offset as f64 + t as f64) * scale;
-    if base.is_nan() || base <= 1.0 || !last.is_finite() || last > reference::rope::SIN_COS_MAX_ARG {
-        return Err(Error::InvalidArgument(format!("rope base {base} / positions up to {last} out of range")));
+    // largest |angle| is |(offset + t - 1) * scale| * inv_freq_0 (= 1)
+    let last = if t == 0 { 0.0 } else { (offset as f64 + (t - 1) as f64) * scale };
+    let ok = base.is_finite() && base > 1.0 && scale.is_finite() && last.abs() <= reference::rope::SIN_COS_MAX_ARG;
+    if !ok {
+        return Err(Error::InvalidArgument(format!("rope base {base}, scale {scale}: |angle| up to {} out of range", last.abs())));
     }
     let (c, s) = reference::rope::tables(offset, t, dims, base, scale);
     Ok((Array::from_slice(&c, &[t, dims / 2], device)?, Array::from_slice(&s, &[t, dims / 2], device)?))

@@ -47,7 +47,6 @@ on GPU and CPU (`tests/indexing.rs`); RoPE (`rope`, `rope_tables`): tables from 
 rotation bit-exact in both layouts. Next: Phase 3 (attention, quantised matmul). Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
 transpose, broadcast and reshape views, and zero-copy host input. Its single-command-buffer `eval`
 matches the CPU stream bit for bit.
-Known Phase-1 limits: f32 only; `eval` keeps the evaluated graph's intermediates alive until it returns.
 
 ```
 make check          # clippy (all rules denied) + policy + full test suite; the pre-commit hook (`make hooks`)
