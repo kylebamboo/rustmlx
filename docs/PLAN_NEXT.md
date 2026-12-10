@@ -75,6 +75,13 @@ generalises it.
   GPU time each, so overhead dominates (2.2 ms wall, 1.4 ms GPU). v1 therefore fuses elementwise regions
   at eval time into generated kernels with multiple outputs: e.g. one parameter's AdamW update writes
   p, m and v from one dispatch.
+- **v1 done.** Eval-time elementwise-region fusion: generated multi-output kernels, structural cache
+  keys, writes only the outputs needed outside a region. Training step (median of 20): 369 -> 188
+  dispatches, GPU 1.62 -> 0.91 ms (-44%), wall 2.37 -> 1.74 ms (-27%). Decode unchanged (~50 tok/s), as
+  measured beforehand.
+- **Next candidates**, measured on the training graph: epilogues after matmul and norms;
+  `log_softmax` + `cross_entropy`; reductions that are immediately broadcast into elementwise ops;
+  host-side planning cost (about 0.8 ms per step).
 - **Order of targets** (by measured value):
   1. decode's ~13 small dispatches per layer: q/k-norm + RoPE, residual add + RMSNorm, and
      the logits epilogue (worth roughly 5 ms of a 20 ms token);

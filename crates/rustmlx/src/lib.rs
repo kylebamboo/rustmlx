@@ -16,6 +16,7 @@
 pub mod alloc;
 mod array;
 mod eval;
+mod fuse;
 pub mod grad;
 pub mod json;
 pub mod nn;
@@ -25,7 +26,7 @@ pub mod safetensors;
 pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
-pub use eval::{eval, graph_stats};
+pub use eval::{EvalOptions, eval, eval_with, graph_stats};
 pub use kernels::metal::{Error, Result};
 pub use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 

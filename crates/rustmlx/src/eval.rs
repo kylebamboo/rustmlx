@@ -28,11 +28,31 @@ type Resolved = HashMap<*const Node, Arc<Storage>>;
 
 /// Evaluate every array in `roots` (and everything they depend on).
 pub fn eval(roots: &[&Array]) -> Result<()> {
+    eval_with(roots, EvalOptions::default())
+}
+
+/// How [`eval_with`] schedules work. Never changes results: fused and unfused evaluation
+/// are bit-identical by construction (docs/FP_CONTRACT.md).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EvalOptions {
+    /// Fuse connected elementwise regions into generated kernels (one dispatch per region).
+    pub fuse: bool,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        EvalOptions { fuse: true }
+    }
+}
+
+/// [`eval`] with explicit scheduling options.
+pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
     let order = topo_order(roots);
     if order.is_empty() {
         return Ok(());
     }
-    autorelease_pool(|| run(order))
+    let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
+    autorelease_pool(|| run(order, &roots, opts))
 }
 
 /// Unevaluated nodes reachable from `roots`, counted per primitive kind (diagnostics, e.g.
@@ -166,19 +186,62 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
-fn run(order: Vec<Array>) -> Result<()> {
+fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<()> {
     let ctx = crate::context()?;
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::new();
     let mut batch = GpuBatch::new();
 
+    // Fusion plan: regions run as one generated dispatch at their first member. All new
+    // kernels of this eval compile together (one library).
+    let plan = if opts.fuse { crate::fuse::plan(&order) } else { crate::fuse::Plan { region_of: vec![None; order.len()], regions: vec![] } };
+    let mut regions: Vec<Option<ReadyRegion>> = vec![];
+    let mut sources = vec![];
+    if !plan.regions.is_empty() {
+        // a member is written iff consumed outside its region in this eval, or a root
+        let pos: HashMap<*const Node, usize> = order.iter().enumerate().map(|(i, a)| (a.ptr_id(), i)).collect();
+        let mut outside: HashSet<*const Node> = roots.clone();
+        for (i, a) in order.iter().enumerate() {
+            if let Some((_, inputs)) = a.pending() {
+                for inp in inputs {
+                    let same = |p: usize| plan.region_of[p].is_some() && plan.region_of[p] == plan.region_of[i];
+                    if !pos.get(&inp.ptr_id()).is_some_and(|&p| same(p)) {
+                        outside.insert(inp.ptr_id());
+                    }
+                }
+            }
+        }
+        for r in &plan.regions {
+            let members: Vec<Array> = r.members.iter().map(|&m| order[m].clone()).collect();
+            let write: Vec<bool> = members.iter().map(|m| outside.contains(&m.ptr_id())).collect();
+            let (name, src, externals) = crate::fuse::codegen(&members, &write, |n| !ctx.has_pipeline(n))?;
+            if let Some(src) = src {
+                sources.push((name.clone(), src));
+            }
+            regions.push(Some((name, members, write, externals)));
+        }
+    }
+    if !sources.is_empty() {
+        ctx.compile_generated(&sources)?;
+    }
+
     // Consume `order` so each node is held only by its consumers (and the batch) once
     // processed; that is what lets mid-eval flushes free intermediates.
-    for node in order {
+    for (idx, node) in order.into_iter().enumerate() {
         let (prim, inputs) = match &*node.0.state() {
             State::Pending { prim, inputs } => (*prim, inputs.clone()),
             State::Ready(_) => continue,
         };
+        if let Some(r) = plan.region_of[idx] {
+            if let Some((name, members, write, externals)) = regions[r].take() {
+                run_region(ctx, &mut batch, &mut resolved, &name, &members, &write, &externals)?;
+                if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
+                    flush(&mut batch, &mut resolved)?;
+                }
+            }
+            let _ = (prim, inputs);
+            continue; // computed by its region
+        }
 
         if prim == Prim::View {
             // Read the source's state ONCE: if it is Ready, share that (final) storage and
@@ -247,6 +310,52 @@ fn run(order: Vec<Array>) -> Result<()> {
         }
     }
     flush(&mut batch, &mut resolved)
+}
+
+/// A region ready to run: (kernel name, members, which members are written, externals).
+type ReadyRegion = (String, Vec<Array>, Vec<bool>, Vec<Array>);
+
+/// One fused region: every member's output from one generated dispatch.
+fn run_region(
+    ctx: &kernels::Context,
+    batch: &mut GpuBatch,
+    resolved: &mut Resolved,
+    name: &str,
+    members: &[Array],
+    write: &[bool],
+    externals: &[Array],
+) -> Result<()> {
+    let ins = externals.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
+    let shape = members[0].shape().to_vec();
+    let n = members[0].size();
+    let written: Vec<&Array> = members.iter().zip(write).filter(|(_, w)| **w).map(|(m, _)| m).collect();
+    let outs = written.iter().map(|m| Storage::alloc(m.size() * m.dtype().size()).map(Arc::new)).collect::<Result<Vec<_>>>()?;
+    if batch.open.is_none() {
+        let cb = ctx.queue.command_buffer()?;
+        let enc = cb.compute_encoder()?;
+        batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
+    }
+    if let Some(open) = &batch.open {
+        let enc = open.encoder()?;
+        enc.set_pipeline(&*ctx.pipeline(name)?);
+        for (k, st) in ins.iter().enumerate() {
+            enc.set_buffer(k, st.buffer(), 0);
+        }
+        for (j, st) in outs.iter().enumerate() {
+            enc.set_buffer(ins.len() + j, st.buffer(), 0);
+        }
+        enc.set_bytes(ins.len() + outs.len(), &crate::fuse::layout(&shape, externals)?);
+        enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+    }
+    batch.dispatches += 1;
+    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for (m, out) in written.into_iter().zip(outs) {
+        batch.bytes += m.size() * m.dtype().size();
+        resolved.insert(m.ptr_id(), out);
+        batch.nodes.push(m.clone());
+    }
+    batch.keep_alive.extend(ins);
+    Ok(())
 }
 
 fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {

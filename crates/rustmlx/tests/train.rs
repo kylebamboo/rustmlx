@@ -106,34 +106,29 @@ fn profile_training_step() {
     let mut params = init(d);
     let (inp, tgt) = batch(d);
     let mut opt = AdamW::new(&params, 1e-2, 0.01).unwrap();
-    for step in 0..4 {
-        let t0 = std::time::Instant::now();
+    let fuse = std::env::var("RX_FUSE").map_or(true, |v| v != "0");
+    let (mut walls, mut gpus, mut disp) = (vec![], vec![], 0);
+    for step in 0..24 {
         let (l, g) = value_and_grad(|_| loss(&params, &inp, &tgt), &params).unwrap();
         let newp = opt.step(&params, &g).unwrap();
         let mut all: Vec<&Array> = newp.iter().collect();
         all.push(&l);
         all.extend(opt.state());
-        let built = t0.elapsed();
         if step == 3 {
             let stats = rustmlx::graph_stats(&all);
-            let total: usize = stats.iter().map(|s| s.1).sum();
-            println!("graph: {total} nodes");
-            for (k, n) in stats.iter().take(14) {
-                println!("  {k:<22} {n}");
-            }
+            println!("graph: {} nodes; top: {:?}", stats.iter().map(|s| s.1).sum::<usize>(), &stats[..6.min(stats.len())]);
         }
         let (d0, g0) = (rustmlx::alloc::dispatches(), rustmlx::alloc::gpu_seconds());
         let t1 = std::time::Instant::now();
-        rustmlx::eval(&all).unwrap();
-        let ev = t1.elapsed();
-        if step == 3 {
-            println!(
-                "step: build {built:.2?}, eval {ev:.2?} wall, {:.2} ms GPU, {} dispatches ({:.1} us/dispatch wall)",
-                (rustmlx::alloc::gpu_seconds() - g0) * 1e3,
-                rustmlx::alloc::dispatches() - d0,
-                ev.as_secs_f64() * 1e6 / (rustmlx::alloc::dispatches() - d0) as f64
-            );
+        rustmlx::eval_with(&all, rustmlx::EvalOptions { fuse }).unwrap();
+        if step >= 4 {
+            walls.push(t1.elapsed().as_secs_f64() * 1e3);
+            gpus.push((rustmlx::alloc::gpu_seconds() - g0) * 1e3);
+            disp = rustmlx::alloc::dispatches() - d0;
         }
         params = newp;
     }
+    walls.sort_by(f64::total_cmp);
+    gpus.sort_by(f64::total_cmp);
+    println!("fuse={fuse}: median step eval {:.2} ms wall, {:.2} ms GPU, {disp} dispatches", walls[walls.len() / 2], gpus[gpus.len() / 2]);
 }

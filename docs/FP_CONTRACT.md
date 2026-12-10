@@ -224,6 +224,22 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   stay in order. `sum_to_shape(target)` (the broadcast VJP) is `sum_axes` over every broadcast axis
   at once.
 
+## Fusion (`EvalOptions { fuse }`, on by default)
+- **Regions.** `eval` fuses connected elementwise regions (binary, unary, cast, copy, compare, where of one
+  shape, joined by same-shape edges) into generated kernels, one dispatch per region.
+- **Exact by construction.** Each member is computed as its own kernel would be: its operands are the
+  stored bits of their producers (external loads, or a member's bits kept in a register), loaded with the
+  producer's dtype, then one op and one store with the member's dtype. There is no reassociation, no
+  contraction across ops, and no change to any reduction.
+- **Only needed outputs are written.** A member's output is written only if something outside the region
+  consumes it in this eval, or it is a root. Unwritten members stay unevaluated and recompute identically
+  if evaluated later.
+- **Regions never form across a non-fusible dependency:** every external input precedes the region's
+  first member.
+- **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
+  casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
+  the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
+
 ## Autodiff (`rustmlx::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
   on both streams by construction, and differentiable again.

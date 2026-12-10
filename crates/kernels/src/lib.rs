@@ -210,6 +210,39 @@ impl Context {
         Ok(Context { device, queue, library, max_buffer_length, pipelines: Mutex::new(HashMap::new()) })
     }
 
+    /// Whether a pipeline named `name` is cached (e.g. a generated kernel compiled earlier).
+    pub fn has_pipeline(&self, name: &str) -> bool {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+    }
+
+    /// Compile generated kernels `(name, source)` that are not cached yet, all in one library
+    /// (the full kernel source, so generated code can use every helper, plus each
+    /// generated source), and cache their pipelines under `name`. Bit-exact options.
+    pub fn compile_generated(&self, kernels: &[(String, String)]) -> Result<()> {
+        let missing: Vec<&(String, String)> = {
+            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::HashSet::new();
+            kernels.iter().filter(|(n, _)| !map.contains_key(n) && seen.insert(n.clone())).collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut src = full_source();
+        for (_, k) in &missing {
+            src.push('\n');
+            src.push_str(k);
+        }
+        let lib = self.device.new_library_with_source(&src, &CompileOptions::bit_exact()?)?;
+        for (name, _) in missing {
+            let p = Arc::new(self.device.new_compute_pipeline(&lib.function(name)?)?);
+            if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < THREADGROUP {
+                return Err(Error::Unsupported(format!("{name}: generated pipeline violates the dispatch contract")));
+            }
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), p);
+        }
+        Ok(())
+    }
+
     /// Compile an ad-hoc source with explicit options (used by probes).
     pub fn library_from(&self, src: &str, opts: &CompileOptions) -> Result<Library> {
         self.device.new_library_with_source(src, opts)
