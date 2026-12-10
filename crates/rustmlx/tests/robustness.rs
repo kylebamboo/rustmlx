@@ -203,6 +203,11 @@ fn fp_contract_verifies_on_this_machine() {
     let info = rustmlx::device_info().unwrap();
     assert_eq!(info.max_buffer_length, r.max_buffer_length);
     assert!(info.max_buffer_length > 0);
+    // the idle-pool cap is reported, and is the machine default unless set
+    let ram = info.physical_memory.expect("hw.memsize is readable on macOS");
+    assert!(ram > 1 << 30);
+    assert_eq!(r.max_cached_bytes, info.max_cached_bytes);
+    assert!(info.max_cached_bytes <= rustmlx::alloc::DEFAULT_MAX_CACHED_BYTES);
     // a zero-copy wrap larger than any buffer is refused before Metal is asked
     match kernels::metal::HostMem::zeroed(info.max_buffer_length + (1 << 20)) {
         Ok(mem) => {

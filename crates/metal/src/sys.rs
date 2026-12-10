@@ -32,6 +32,15 @@ pub fn vm_page_size() -> Option<usize> {
     }
 }
 
+/// Physical memory in bytes (`hw.memsize`). `None` if unavailable.
+pub fn physical_memory() -> Option<u64> {
+    let mut v: u64 = 0;
+    let mut len = size_of::<u64>();
+    // SAFETY: `v` is valid for `len` writable bytes; no new value is set.
+    let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut v).cast(), &mut len, core::ptr::null_mut(), 0) };
+    (r == 0 && len == size_of::<u64>() && v > 0).then_some(v)
+}
+
 /// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)`. The caller owns the
 /// returned mapping and must release it with [`unmap`] using the same `len`.
 pub(crate) fn map_private(file: &std::fs::File, len: usize) -> Result<*mut u8> {

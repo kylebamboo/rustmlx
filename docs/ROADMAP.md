@@ -288,7 +288,7 @@ Remaining, in order:
   bf16 tiles), and an MMA path behind T1 if ever.
 - **Host time at 8k** (done): the 1 GiB idle-pool cap made per-layer intermediates (the gate/up
   output alone is 318 MB) be reallocated every layer, costing about 0.7 s. The default cap is now
-  4 GiB (decided as a memory-footprint trade-off): an 8k prefill went from 10.95 to 10.27 s wall,
+  `min(4 GiB, RAM / 16)` (a memory-footprint trade-off): an 8k prefill went from 10.95 to 10.27 s wall,
   with the same GPU time and logits hash. It is adjustable with `alloc::set_max_cached_bytes`.
 - **Attention at 8k** (3.3 s, 33%): the window's left side could be skipped too. Better P @ V
   parallelism (N = D = 128 gives only 2 column tiles) is another lever.
@@ -312,8 +312,10 @@ Remaining, in order:
 - Reverse-mode VJP (training only; inference doesn't need it).
 
 ### Phase 6: performance (ongoing)
-- Allocator: size-class free list with an idle cap (4 GiB by default, `alloc::set_max_cached_bytes`
-  to change it; lowering it trims the pool at once), list and byte count under one lock (done). The
+- Allocator: size-class free list with an idle cap (by default `min(4 GiB, RAM / 16)` from
+  `hw.memsize`, so 3 GiB on 48 GB and 4 GiB from 64 GB up; reported by `device_info()` and
+  `verify_fp_contract()`; `alloc::set_max_cached_bytes` overrides it, and lowering it trims the pool
+  at once), list and byte count under one lock (done). The
   cap was 1 GiB; at an 8k prefill, per-layer buffers of hundreds of MB were then freed and reallocated
   every layer. 4 GiB took the 8k prefill from 10.95 to 10.27 s wall, with the same GPU time and
   logits. Intermediates are freed during `eval`: a command buffer is flushed when the bytes

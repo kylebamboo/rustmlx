@@ -9,21 +9,37 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-/// Default upper bound on idle bytes kept in the free lists (4 GiB). Large prompts reuse
-/// per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at 1 GiB
-/// they were freed and reallocated every layer (about 0.8 s of host time at 8k). Change it
-/// with [`set_max_cached_bytes`]; eviction is by request recency, so stale buffers still go
-/// first whatever the cap.
+/// Upper limit of the default cap on idle bytes kept in the free lists (4 GiB). Large prompts
+/// reuse per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at
+/// 1 GiB they were freed and reallocated every layer (about 0.7 s of host time at 8k).
 pub const DEFAULT_MAX_CACHED_BYTES: usize = 4 << 30;
 
-static MAX_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_CACHED_BYTES);
+/// Default cap when physical memory cannot be read.
+const FALLBACK_MAX_CACHED_BYTES: usize = 1 << 30;
 
-/// The current cap on idle pooled bytes.
-pub fn max_cached_bytes() -> usize {
-    MAX_CACHED.load(Ordering::Relaxed)
+/// The default cap for a machine with `ram` bytes of physical memory:
+/// `min(DEFAULT_MAX_CACHED_BYTES, ram / 16)` (e.g. 3 GiB on 48 GB, 4 GiB from 64 GB up).
+pub fn default_max_cached_bytes(ram: Option<u64>) -> usize {
+    match ram {
+        Some(r) => DEFAULT_MAX_CACHED_BYTES.min(usize::try_from(r / 16).unwrap_or(usize::MAX)),
+        None => FALLBACK_MAX_CACHED_BYTES,
+    }
 }
 
-/// Set the cap on idle pooled bytes (0 disables pooling). Lowering it releases idle buffers
+/// `usize::MAX`: not set yet (the default for this machine applies).
+static MAX_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static AUTO_MAX_CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// The current cap on idle pooled bytes: the value given to [`set_max_cached_bytes`], else
+/// [`default_max_cached_bytes`] for this machine's physical memory.
+pub fn max_cached_bytes() -> usize {
+    match MAX_CACHED.load(Ordering::Relaxed) {
+        usize::MAX => *AUTO_MAX_CACHED.get_or_init(|| default_max_cached_bytes(kernels::metal::sys::physical_memory())),
+        set => set,
+    }
+}
+
+/// Set the cap on idle pooled bytes (0 disables pooling), overriding the machine default. Lowering it releases idle buffers
 /// now, least recently requested size classes first, until the pool fits.
 pub fn set_max_cached_bytes(bytes: usize) {
     MAX_CACHED.store(bytes, Ordering::Relaxed);
@@ -382,6 +398,16 @@ mod tests {
         assert!(p.bytes <= max_cached_bytes());
     }
 
+    #[test]
+    fn default_cap_scales_with_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(default_max_cached_bytes(Some(48 * gib)), 3 << 30);
+        assert_eq!(default_max_cached_bytes(Some(64 * gib)), 4 << 30);
+        assert_eq!(default_max_cached_bytes(Some(512 * gib)), 4 << 30);
+        assert_eq!(default_max_cached_bytes(Some(8 * gib)), 512 << 20);
+        assert_eq!(default_max_cached_bytes(None), 1 << 30);
+    }
+
     /// Lowering the cap (`set_max_cached_bytes`) trims the pool now, least recently
     /// requested size classes first, and stops as soon as it fits. Local pool.
     #[test]
@@ -397,7 +423,7 @@ mod tests {
         let released = p.shrink_to(3 * PAGE_SIZE);
         assert_eq!(released.iter().map(|b| b.len() / PAGE_SIZE).collect::<Vec<_>>(), [3], "the least recently requested class goes first");
         assert_eq!(p.bytes, 3 * PAGE_SIZE, "stops once it fits");
-        assert!(p.shrink_to(usize::MAX).is_empty());
+        assert!(p.shrink_to(usize::MAX - 1).is_empty());
         assert_eq!(p.shrink_to(0).len(), 2);
         assert_eq!(p.bytes, 0);
     }

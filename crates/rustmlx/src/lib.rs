@@ -67,12 +67,22 @@ pub struct DeviceInfo {
     pub max_buffer_length: usize,
     /// Metal's recommended working-set size in bytes.
     pub recommended_working_set: u64,
+    /// Physical memory in bytes (`hw.memsize`), if readable.
+    pub physical_memory: Option<u64>,
+    /// Cap on idle pooled buffer bytes now in effect ([`alloc::max_cached_bytes`]).
+    pub max_cached_bytes: usize,
 }
 
 /// Facts about the GPU, read once at context creation.
 pub fn device_info() -> Result<DeviceInfo> {
     let ctx = context()?;
-    Ok(DeviceInfo { gpu: ctx.device.name(), max_buffer_length: ctx.max_buffer_length, recommended_working_set: ctx.device.recommended_max_working_set_size() })
+    Ok(DeviceInfo {
+        gpu: ctx.device.name(),
+        max_buffer_length: ctx.max_buffer_length,
+        recommended_working_set: ctx.device.recommended_max_working_set_size(),
+        physical_memory: kernels::metal::sys::physical_memory(),
+        max_cached_bytes: alloc::max_cached_bytes(),
+    })
 }
 
 /// The hardware and OS on which [`verify_fp_contract`] confirmed the FP contract.
@@ -85,6 +95,8 @@ pub struct ContractReport {
     pub checks: usize,
     /// Largest single buffer in bytes (see [`DeviceInfo`]).
     pub max_buffer_length: usize,
+    /// Cap on idle pooled buffer bytes in effect (see [`DeviceInfo`]).
+    pub max_cached_bytes: usize,
 }
 
 /// Measure, on this GPU and OS, the floating-point behaviour the bit-exact contract rests
@@ -115,7 +127,7 @@ pub fn verify_fp_contract() -> Result<ContractReport> {
         )));
     }
     let relied_on = checks.iter().filter(|c| !c.informational()).count();
-    Ok(ContractReport { gpu: env.gpu, macos: env.macos, os_build: env.os_build, checks: relied_on, max_buffer_length: ctx.max_buffer_length })
+    Ok(ContractReport { gpu: env.gpu, macos: env.macos, os_build: env.os_build, checks: relied_on, max_buffer_length: ctx.max_buffer_length, max_cached_bytes: alloc::max_cached_bytes() })
 }
 
 /// RoPE cos/sin tables for positions `offset..offset + t` and `dims` rotary features, as
