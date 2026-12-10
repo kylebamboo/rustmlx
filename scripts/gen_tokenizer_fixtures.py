@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate tokenizer fixtures with Hugging Face `tokenizers` (dev-only; not a dependency).
 
-Trains three small byte-level BPE tokenizers (Qwen-, Llama-3- and GPT-2-style
-pre-tokenization) and records HF's encodings of a fuzz corpus, so the Rust tokenizer is
-checked against the reference implementation without any model download.
+Trains small byte-level BPE tokenizers in five configurations (Qwen-, Llama-3- and
+GPT-2-style pre-tokenization; Llama-3 with ByteLevel add_prefix_space; Qwen with the
+ByteLevel `use_regex` key absent, which HF reads as true) and records HF's encodings and
+decodings of a fuzz corpus, so the Rust tokenizer is checked against the reference
+implementation without any model download.
 
 Usage: python3 -m venv /tmp/v && /tmp/v/bin/pip install tokenizers
        /tmp/v/bin/python scripts/gen_tokenizer_fixtures.py crates/rustmlx/tests/fixtures
@@ -38,7 +40,9 @@ def corpus(seed, n):
              "  leading and trailing   ", "中文测试，你好世界！", "Привет, мир!", "مرحبا بالعالم", "emoji 😀👍🏽 👨‍👩‍👧",
              "tabs\tand nbsp　ideographic line", "<|im_start|>user\nhi<|im_end|>\n", "<|begin_of_text|>x",
              "!!!???...", "''''", "' s", "'S'T'RE'VE'M'LL'D", "x" * 100, " " * 20, "\n" * 5, "١٢٣ ²³ ½ Ⅻ", "é",
-             "café naïve", "", "a", " ", "Ǆ ǅ ǆ ﬁ", "𝔘𝔫𝔦𝔠𝔬𝔡𝔢"]
+             "café naïve", "", "a", " ", "Ǆ ǅ ǆ ﬁ", "𝔘𝔫𝔦𝔠𝔬𝔡𝔢", "Ġfoo a b é", "hi!!\n x's",
+             # letters assigned after HF's Oniguruma Unicode version: not \\p{L} to HF
+             "ab\u088fcd \u0c5cx \ua7ce\ua7cfy", "a" * 2000]
     pools = [" ", " ", "\n", "\t", "\r", "'", "s", "t", "S", "a", "Z", "0", "9", "!", ".", ",", "-", " ", "　",
              "é", "ß", "中", "ж", "ك", "😀", "٣", "²", "ſ", "<|im_start|>", "<|im_end|>", "<", "|", ">", " ", "\u0085", "ǅ"]
     out = list(fixed)
@@ -49,19 +53,23 @@ def corpus(seed, n):
     return out
 
 def build(kind):
-    tok = Tokenizer(models.BPE(ignore_merges=(kind == "llama3")))
-    if kind == "qwen":
+    tok = Tokenizer(models.BPE(ignore_merges=kind.startswith("llama3")))
+    if kind.startswith("qwen"):
         tok.normalizer = normalizers.NFC()
     if kind == "gpt2":
         tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=True)
     else:
-        pat = QWEN if kind == "qwen" else LLAMA3
-        tok.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Split(Regex(pat), "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+        pat = QWEN if kind.startswith("qwen") else LLAMA3
+        bl = pre_tokenizers.ByteLevel(add_prefix_space=(kind == "llama3_prefix"), use_regex=(kind == "qwen_regex"))
+        tok.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Split(Regex(pat), "isolated"), bl])
     tok.decoder = decoders.ByteLevel()
-    specials = {"qwen": ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], "llama3": ["<|begin_of_text|>", "<|eot_id|>"], "gpt2": ["<|endoftext|>"]}[kind]
+    specials = {"qwen": ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], "llama3": ["<|begin_of_text|>", "<|eot_id|>"], "gpt2": ["<|endoftext|>"]}[kind.split("_")[0]]
     trainer = trainers.BpeTrainer(vocab_size=700, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), special_tokens=specials, show_progress=False)
     tok.train_from_iterator(corpus(7, 1500) + [open(__file__).read()] * 3, trainer)
-    if kind == "llama3":
+    if kind == "qwen":
+        # non-special added tokens: decoded through the byte map like any token
+        tok.add_tokens([AddedToken("é", special=False), AddedToken("Ġfoo", special=False), AddedToken("a b", special=False)])
+    if kind.startswith("llama3"):
         bos = tok.token_to_id("<|begin_of_text|>")
         tok.post_processor = processors.TemplateProcessing(single="<|begin_of_text|> $A", special_tokens=[("<|begin_of_text|>", bos)])
     else:
@@ -69,13 +77,20 @@ def build(kind):
     return tok
 
 out_dir = sys.argv[1]
-for kind in ["qwen", "llama3", "gpt2"]:
-    tok = build(kind)
-    tok.save(f"{out_dir}/tokenizer_{kind}.json", pretty=False)
+for kind in ["qwen", "llama3", "gpt2", "llama3_prefix", "qwen_regex"]:
+    path = f"{out_dir}/tokenizer_{kind}.json"
+    build(kind).save(path, pretty=False)
+    if kind == "qwen_regex":
+        j = json.load(open(path))
+        del j["pre_tokenizer"]["pretokenizers"][1]["use_regex"]  # absent: HF defaults to true
+        json.dump(j, open(path, "w"), ensure_ascii=False, separators=(",", ":"))
+    tok = Tokenizer.from_file(path)
     cases = []
     for t in corpus(11, 250):
         ids = tok.encode(t, add_special_tokens=True).ids
-        unstable = kind == "qwen" and any(nfc_unstable_char(c) for c in t)
-        cases.append({"text": t, "ids": ids, "nfc_unstable": unstable})
+        unstable = kind.startswith("qwen") and any(nfc_unstable_char(c) for c in t)
+        cases.append({"text": t, "ids": ids, "nfc_unstable": unstable,
+                      "decoded": tok.decode(ids, skip_special_tokens=False), "decoded_skip": tok.decode(ids, skip_special_tokens=True),
+                      "pieces": [p for p, _ in tok.pre_tokenizer.pre_tokenize_str(t)]})
     json.dump(cases, open(f"{out_dir}/tokenizer_{kind}_cases.json", "w"), ensure_ascii=False)
     print(kind, len(cases), "cases,", sum(c["nfc_unstable"] for c in cases), "NFC-unstable")

@@ -7,16 +7,19 @@
 //!   refuses text containing any code point NFC could change or combine (see
 //!   `unicode_tables::NFC_UNSTABLE`), so accepted text is already NFC and the result is
 //!   exact. Rejecting valid input is acceptable; mis-tokenizing it is not;
-//! - pre-tokenizer: `Split` with exactly the Qwen2/3 or Llama-3 pattern (Isolated, not
-//!   inverted) followed by `ByteLevel` without regex, or `ByteLevel` with its own GPT-2
-//!   regex. The patterns are implemented by hand-written scanners with leftmost-first
-//!   alternation, matching Oniguruma's semantics;
+//! - pre-tokenizer: optionally `Split` with exactly the Qwen2/3 or Llama-3 pattern
+//!   (Isolated, not inverted), then `ByteLevel` (per piece: optional prefix space, then the
+//!   GPT-2 pattern if `use_regex`, which defaults to true as in HF). The patterns are
+//!   implemented by hand-written scanners with leftmost-first alternation, matching
+//!   Oniguruma's semantics;
 //! - added tokens (matched in the raw text, leftmost-longest) without lstrip/rstrip/
-//!   single_word; post-processor none, `ByteLevel`, `TemplateProcessing` (single sequence)
-//!   or a `Sequence` of those; decoder `ByteLevel`.
+//!   single_word; post-processor none, `ByteLevel`, one `TemplateProcessing` (single
+//!   sequence), or a `Sequence` of those; decoder `ByteLevel` (HF's per-token rule).
+//! - duplicate merges and token ids >= 2^24 are refused.
 //!
-//! Character classes: `\p{L}`/`\p{N}` from generated tables (Unicode version in
-//! `unicode_tables`), `\s` = Unicode White_Space (`char::is_whitespace`).
+//! Character classes: `\p{L}`, `\p{N}` and `\s` exactly as HF's bundled Oniguruma matches
+//! them (its Unicode version lags), measured from HF itself by
+//! `scripts/gen_unicode_tables.py` ([`HF_TOKENIZERS_VERSION`]).
 
 mod unicode_tables;
 
@@ -25,7 +28,10 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub use unicode_tables::UNICODE_VERSION;
+pub use unicode_tables::HF_TOKENIZERS_VERSION;
+
+/// Largest token id accepted (bounds the id table; real vocabularies are < 2^18).
+const MAX_VOCAB: usize = 1 << 24;
 
 const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -57,12 +63,18 @@ pub struct Tokenizer {
     byte_ids: [Option<u32>; 256],
     ignore_merges: bool,
     nfc: bool,
-    pattern: Pattern,
+    /// `Split` pattern (Qwen / Llama 3), if any, applied first.
+    split: Option<Pattern>,
+    /// ByteLevel `add_prefix_space`: a space before every piece not starting with one.
     add_prefix_space: bool,
+    /// ByteLevel `use_regex`: the GPT-2 pattern applied to every piece.
+    byte_level_regex: bool,
     added: Vec<AddedToken>,
     /// first byte -> indices into `added`, longest content first
     added_by_first: HashMap<u8, Vec<usize>>,
     special_ids: std::collections::HashSet<u32>,
+    byte_chars: [char; 256],
+    char_bytes: HashMap<char, u8>,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
 }
@@ -121,7 +133,11 @@ fn is_n(c: char) -> bool {
     }
 }
 fn is_s(c: char) -> bool {
-    c.is_whitespace()
+    if c.is_ascii() {
+        matches!(c, ' ' | '\t'..='\r')
+    } else {
+        in_table(unicode_tables::SPACE, c)
+    }
 }
 fn is_crlf(c: char) -> bool {
     c == '\r' || c == '\n'
@@ -249,8 +265,10 @@ impl Tokenizer {
         let pt = get("pre_tokenizer");
         let ty = |x: &Json| x.get("type").and_then(Json::as_str).unwrap_or("").to_string();
         let flag = |x: &Json, k: &str| x.get(k).and_then(Json::as_bool).unwrap_or(false);
-        let (pattern, add_prefix_space) = match ty(pt).as_str() {
-            "ByteLevel" if flag(pt, "use_regex") => (Pattern::Gpt2, flag(pt, "add_prefix_space")),
+        // ByteLevel's use_regex defaults to true when absent (as in HF)
+        let use_regex = |x: &Json| x.get("use_regex").and_then(Json::as_bool).unwrap_or(true);
+        let (split, add_prefix_space, byte_level_regex) = match ty(pt).as_str() {
+            "ByteLevel" => (None, flag(pt, "add_prefix_space"), use_regex(pt)),
             "Sequence" => {
                 let items = pt.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]);
                 let [split_cfg, bl] = items else { return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))) };
@@ -263,12 +281,11 @@ impl Tokenizer {
                 let ok = ty(split_cfg) == "Split"
                     && split_cfg.get("behavior").and_then(Json::as_str) == Some("Isolated")
                     && !flag(split_cfg, "invert")
-                    && ty(bl) == "ByteLevel"
-                    && !flag(bl, "use_regex");
+                    && ty(bl) == "ByteLevel";
                 if !ok {
                     return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
                 }
-                (pattern, flag(bl, "add_prefix_space"))
+                (Some(pattern), flag(bl, "add_prefix_space"), use_regex(bl))
             }
             _ => return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))),
         };
@@ -290,6 +307,9 @@ impl Tokenizer {
         let mut id_to_token: Vec<Option<String>> = vec![];
         let put = |id_to_token: &mut Vec<Option<String>>, id: u32, s: &str| -> Result<()> {
             let i = id as usize;
+            if i >= MAX_VOCAB {
+                return Err(fmt_err(format!("token id {id} exceeds {MAX_VOCAB}")));
+            }
             if id_to_token.len() <= i {
                 id_to_token.resize(i + 1, None);
             }
@@ -322,7 +342,9 @@ impl Tokenizer {
             };
             let id = |s: &str| vocab.get(s).copied().ok_or_else(|| fmt_err(format!("merge token {s:?} not in vocab")));
             let (ia, ib, im) = (id(&a)?, id(&b)?, id(&format!("{a}{b}"))?);
-            merges.entry((ia, ib)).or_insert((rank as u32, im));
+            if merges.insert((ia, ib), (rank as u32, im)).is_some() {
+                return Err(fmt_err(format!("duplicate merge {a:?} {b:?}")));
+            }
         }
         let bc = byte_chars();
         let mut byte_ids = [None; 256];
@@ -355,7 +377,9 @@ impl Tokenizer {
         for v in added_by_first.values_mut() {
             v.sort_by_key(|&i| std::cmp::Reverse(added[i].content.len()));
         }
-        let (prefix, suffix) = post_processor(get("post_processor"), &added)?;
+        let mut templates = 0;
+        let (prefix, suffix) = post_processor(get("post_processor"), &mut templates)?;
+        let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
             vocab,
             id_to_token,
@@ -363,11 +387,14 @@ impl Tokenizer {
             byte_ids,
             ignore_merges: flag(m, "ignore_merges"),
             nfc,
-            pattern,
+            split,
             add_prefix_space,
+            byte_level_regex,
             added,
             added_by_first,
             special_ids,
+            byte_chars: bc,
+            char_bytes,
             prefix,
             suffix,
         })
@@ -379,7 +406,11 @@ impl Tokenizer {
     }
 
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.added.iter().find(|t| t.content == token).map(|t| t.id).or_else(|| self.vocab.get(token).copied())
+        self.added_by_first
+            .get(token.as_bytes().first()?)
+            .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| t.content == token))
+            .map(|t| t.id)
+            .or_else(|| self.vocab.get(token).copied())
     }
 
     pub fn id_to_token(&self, id: u32) -> Option<&str> {
@@ -422,17 +453,50 @@ impl Tokenizer {
         {
             return Err(Error::Unsupported(format!("text contains U+{:04X}, which NFC normalisation could change (not implemented)", c as u32)));
         }
-        let owned;
-        let text = if self.add_prefix_space && !text.starts_with(' ') {
-            owned = format!(" {text}");
-            &owned
-        } else {
-            text
-        };
-        for piece in split(text, self.pattern) {
-            self.bpe(piece.as_bytes(), ids)?;
-        }
+        let mut err = None;
+        self.for_each_piece(text, |piece| {
+            if err.is_none()
+                && let Err(e) = self.bpe(piece.as_bytes(), ids)
+            {
+                err = Some(e);
+            }
+        });
+        err.map_or(Ok(()), Err)?;
         Ok(())
+    }
+
+    /// The pre-tokenizer: split pattern, then ByteLevel per piece (optional prefix space,
+    /// optional GPT-2 pattern). Calls `f` with each final piece.
+    fn for_each_piece(&self, text: &str, mut f: impl FnMut(&str)) {
+        let pieces = match self.split {
+            Some(p) => split(text, p),
+            None => vec![text],
+        };
+        for piece in pieces {
+            if piece.is_empty() {
+                continue; // HF drops empty pieces (no prefix space is added to nothing)
+            }
+            let owned;
+            let piece = if self.add_prefix_space && !piece.starts_with(' ') {
+                owned = format!(" {piece}");
+                &owned
+            } else {
+                piece
+            };
+            if self.byte_level_regex {
+                split(piece, Pattern::Gpt2).into_iter().for_each(&mut f);
+            } else {
+                f(piece);
+            }
+        }
+    }
+
+    /// Pre-tokenizer output for `text` in byte-level form (as HF's
+    /// `pre_tokenizer.pre_tokenize_str`: no normalisation, no added-token matching).
+    pub fn pre_tokenize(&self, text: &str) -> Vec<String> {
+        let mut out = vec![];
+        self.for_each_piece(text, |p| out.push(p.bytes().map(|b| self.byte_chars[b as usize]).collect()));
+        out
     }
 
     fn bpe(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<()> {
@@ -441,50 +505,63 @@ impl Tokenizer {
             .map(|&b| self.byte_ids[b as usize].ok_or_else(|| Error::Unsupported(format!("byte 0x{b:02x} has no token"))))
             .collect::<Result<_>>()?;
         if self.ignore_merges && sym.len() > 1 {
-            let bc = byte_chars();
-            let word: String = piece.iter().map(|&b| bc[b as usize]).collect();
+            let word: String = piece.iter().map(|&b| self.byte_chars[b as usize]).collect();
             if let Some(&id) = self.vocab.get(&word) {
                 ids.push(id);
                 return Ok(());
             }
         }
-        // repeatedly apply the lowest-ranked merge, leftmost first (HF's BPE order)
-        loop {
-            let best = sym
-                .windows(2)
-                .enumerate()
-                .filter_map(|(p, w)| self.merges.get(&(w[0], w[1])).map(|&(rank, id)| (rank, p, id)))
-                .min_by_key(|&(rank, p, _)| (rank, p));
-            let Some((_, p, id)) = best else { break };
-            sym[p] = id;
-            sym.remove(p + 1);
+        // HF's BPE order: repeatedly apply the lowest-ranked merge, leftmost first. A heap
+        // of candidate (rank, position) pairs over a linked list of symbols: O(n log n).
+        let n = sym.len();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect(); // usize::MAX = none
+        let mut next: Vec<usize> = (1..=n).collect(); // n = none
+        let mut alive = vec![true; n];
+        let mut heap = std::collections::BinaryHeap::new();
+        let push = |heap: &mut std::collections::BinaryHeap<_>, sym: &[u32], l: usize, r: usize| {
+            if let Some(&(rank, id)) = self.merges.get(&(sym[l], sym[r])) {
+                // (rank, position, expected right symbol, result)
+                heap.push(std::cmp::Reverse((rank, l, sym[l], sym[r], r, id)));
+            }
+        };
+        for i in 0..n.saturating_sub(1) {
+            push(&mut heap, &sym, i, i + 1);
         }
-        ids.extend_from_slice(&sym);
+        while let Some(std::cmp::Reverse((_, l, sl, sr, r, id))) = heap.pop() {
+            // stale entry: either side was merged away or changed since it was pushed
+            if !alive[l] || !alive[r] || next[l] != r || sym[l] != sl || sym[r] != sr {
+                continue;
+            }
+            sym[l] = id;
+            alive[r] = false;
+            next[l] = next[r];
+            if next[r] < n {
+                prev[next[r]] = l;
+            }
+            if prev[l] != usize::MAX {
+                push(&mut heap, &sym, prev[l], l);
+            }
+            if next[l] < n {
+                push(&mut heap, &sym, l, next[l]);
+            }
+        }
+        ids.extend((0..n).filter(|&i| alive[i]).map(|i| sym[i]));
         Ok(())
     }
 
-    /// Bytes of `ids` (byte-level tokens mapped back to bytes; added tokens verbatim).
+    /// Bytes of `ids`. As HF's ByteLevel decoder, per token (added tokens included): its
+    /// characters mapped back to bytes if all are in the byte map, else its raw UTF-8.
     pub fn decode_bytes(&self, ids: &[u32], skip_special_tokens: bool) -> Result<Vec<u8>> {
-        let bc = byte_chars();
-        let mut inv: HashMap<char, u8> = HashMap::with_capacity(256);
-        for (b, &c) in bc.iter().enumerate() {
-            inv.insert(c, b as u8);
-        }
         let mut out = vec![];
         for &id in ids {
             if skip_special_tokens && self.special_ids.contains(&id) {
                 continue;
             }
             let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
-            if self.added.iter().any(|t| t.id == id) {
-                out.extend_from_slice(tok.as_bytes());
-                continue;
-            }
-            for c in tok.chars() {
-                match inv.get(&c) {
-                    Some(&b) => out.push(b),
-                    None => out.extend_from_slice(c.to_string().as_bytes()),
-                }
+            let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();
+            match mapped {
+                Some(b) => out.extend(b),
+                None => out.extend_from_slice(tok.as_bytes()),
             }
         }
         Ok(out)
@@ -497,20 +574,26 @@ impl Tokenizer {
 }
 
 /// (prefix ids, suffix ids) of the single-sequence template.
-fn post_processor(p: &Json, added: &[AddedToken]) -> Result<(Vec<u32>, Vec<u32>)> {
+fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>, Vec<u32>)> {
     match p.get("type").and_then(Json::as_str) {
         None if p.is_null() => Ok((vec![], vec![])),
         Some("ByteLevel") => Ok((vec![], vec![])),
         Some("Sequence") => {
             let (mut pre, mut suf) = (vec![], vec![]);
             for q in p.get("processors").and_then(Json::as_array).unwrap_or(&[]) {
-                let (a, b) = post_processor(q, added)?;
+                let (a, b) = post_processor(q, templates)?;
                 pre.extend(a);
                 suf.extend(b);
             }
             Ok((pre, suf))
         }
         Some("TemplateProcessing") => {
+            // HF applies a Sequence's processors in turn (later prefixes go first); one
+            // template is all real tokenizers use, so refuse more rather than model that
+            *templates += 1;
+            if *templates > 1 {
+                return Err(unsupported("more than one TemplateProcessing"));
+            }
             let specials = p.get("special_tokens");
             let ids_of = |name: &str| -> Result<Vec<u32>> {
                 let ids = specials.and_then(|s| s.get(name)).and_then(|s| s.get("ids")).and_then(Json::as_array).ok_or_else(|| fmt_err(format!("template token {name:?}")))?;
@@ -527,7 +610,6 @@ fn post_processor(p: &Json, added: &[AddedToken]) -> Result<(Vec<u32>, Vec<u32>)
                     return Err(unsupported(format!("template item {}", item.to_json())));
                 }
             }
-            let _ = added;
             Ok((pre, suf))
         }
         _ => Err(unsupported(format!("post_processor {}", p.to_json()))),

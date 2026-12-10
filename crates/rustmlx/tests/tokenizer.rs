@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! Phase 4.2: the byte-level BPE tokenizer against Hugging Face `tokenizers`.
-//! Fixtures (scripts/gen_tokenizer_fixtures.py): three small tokenizers trained by HF with
-//! Qwen-, Llama-3- and GPT-2-style pre-tokenization, and HF's encodings of a fuzz corpus.
+//! Fixtures (scripts/gen_tokenizer_fixtures.py): small tokenizers trained by HF in five
+//! configurations, with HF's encodings and decodings of a fuzz corpus.
 
 use rustmlx::json::{self, Json};
 use rustmlx::tokenizer::Tokenizer;
@@ -20,12 +20,15 @@ fn check(kind: &str) -> (usize, usize) {
         let text = c.get("text").and_then(Json::as_str).unwrap();
         let want: Vec<u32> = c.get("ids").and_then(Json::as_array).unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect();
         let unstable = c.get("nfc_unstable").and_then(Json::as_bool).unwrap();
+        // pre-tokenizer pieces exactly as HF's pre_tokenize_str (independent of the vocab,
+        // so a split difference that BPE happens to hide is still caught)
+        let pieces: Vec<&str> = c.get("pieces").and_then(Json::as_array).unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(tok.pre_tokenize(text), pieces, "{kind} pieces: {text:?}");
         match tok.encode(text, true) {
             Ok(ids) => {
                 assert_eq!(ids, want, "{kind}: {text:?}");
-                // decoding (keeping specials) restores the text exactly
-                let body = if kind == "llama3" { &ids[1..] } else { &ids[..] };
-                assert_eq!(tok.decode(body, false).unwrap(), if kind == "gpt2" { format_gpt2(text) } else { text.to_string() }, "{kind} decode: {text:?}");
+                assert_eq!(tok.decode(&ids, false).unwrap(), c.get("decoded").and_then(Json::as_str).unwrap(), "{kind} decode: {text:?}");
+                assert_eq!(tok.decode(&ids, true).unwrap(), c.get("decoded_skip").and_then(Json::as_str).unwrap(), "{kind} decode skip: {text:?}");
                 ok += 1;
             }
             Err(Error::Unsupported(_)) if unstable => refused += 1,
@@ -36,21 +39,6 @@ fn check(kind: &str) -> (usize, usize) {
         }
     }
     (ok, refused)
-}
-
-/// GPT-2-style with add_prefix_space: each segment between added tokens gains a space.
-fn format_gpt2(text: &str) -> String {
-    let mut out = String::new();
-    for (i, seg) in text.split("<|endoftext|>").enumerate() {
-        if i > 0 {
-            out.push_str("<|endoftext|>");
-        }
-        if !seg.is_empty() && !seg.starts_with(' ') {
-            out.push(' ');
-        }
-        out.push_str(seg);
-    }
-    out
 }
 
 #[test]
@@ -70,6 +58,26 @@ fn gpt2_style_matches_hf() {
 }
 
 #[test]
+fn byte_level_prefix_space_is_per_piece() {
+    assert_eq!(check("llama3_prefix").1, 0);
+}
+
+#[test]
+fn absent_use_regex_means_true() {
+    let (ok, _) = check("qwen_regex");
+    assert!(ok > 450);
+}
+
+#[test]
+fn long_pieces_are_fast() {
+    let tok = Tokenizer::from_file(fixture("tokenizer_qwen.json")).unwrap();
+    let t = std::time::Instant::now();
+    let ids = tok.encode(&"a".repeat(200_000), false).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?} for one 200k-byte piece", t.elapsed());
+    assert_eq!(tok.decode(&ids, false).unwrap().len(), 200_000);
+}
+
+#[test]
 fn special_tokens_and_lookup() {
     let tok = Tokenizer::from_file(fixture("tokenizer_qwen.json")).unwrap();
     let start = tok.token_to_id("<|im_start|>").unwrap();
@@ -78,9 +86,14 @@ fn special_tokens_and_lookup() {
     assert_eq!(tok.decode(&ids, true).unwrap(), "user", "skip_special_tokens");
     assert_eq!(tok.id_to_token(start), Some("<|im_start|>"));
     assert!(tok.decode(&[u32::MAX], false).is_err());
-    // a split multi-byte character decodes lossily; the bytes are exact
-    let e = tok.encode("é", false).unwrap();
-    assert_eq!(tok.decode_bytes(&e, false).unwrap(), "é".as_bytes());
+    // bytes are exact for multi-byte characters
+    let e = tok.encode("ж中", false).unwrap();
+    assert_eq!(tok.decode_bytes(&e, false).unwrap(), "ж中".as_bytes());
+    // a non-special added token goes through the byte map like any token (HF): "é" is the
+    // byte-level character for byte 0xE9, so it decodes to that single (invalid) byte
+    let e = tok.token_to_id("é").unwrap();
+    assert_eq!(tok.decode_bytes(&[e], false).unwrap(), [0xe9]);
+    assert_eq!(tok.decode(&[tok.token_to_id("Ġfoo").unwrap()], false).unwrap(), " foo");
     let llama = Tokenizer::from_file(fixture("tokenizer_llama3.json")).unwrap();
     assert_eq!(llama.encode("hi", true).unwrap()[0], llama.token_to_id("<|begin_of_text|>").unwrap());
     assert_eq!(llama.encode("hi", false).unwrap(), llama.encode("hi", true).unwrap()[1..]);
@@ -113,6 +126,12 @@ fn unsupported_configurations_are_refused() {
     let other_split = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]}"#;
     assert!(edit(&["pre_tokenizer"], s(other_split)).is_err(), "unknown regex is refused, not approximated");
     assert!(edit(&["model", "merges"], s(r#"[["zz_not_in_vocab", "q"]]"#)).is_err());
+    let m = base.get("model").unwrap().get("merges").unwrap().as_array().unwrap();
+    let dup = Json::Array(vec![m[0].clone(), m[1].clone(), m[0].clone()]);
+    assert!(edit(&["model", "merges"], dup).is_err(), "duplicate merges are refused");
+    assert!(edit(&["model", "vocab"], s(r#"{"a": 4294967295}"#)).is_err(), "huge ids are refused, not allocated");
+    let two = r#"{"type":"Sequence","processors":[{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}}],"special_tokens":{}},{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}}],"special_tokens":{}}]}"#;
+    assert!(edit(&["post_processor"], s(two)).is_err());
 }
 
 /// The real Qwen3 tokenizer: `RUSTMLX_MODEL_DIR=... cargo test -p rustmlx --test tokenizer -- --ignored`
