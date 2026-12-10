@@ -97,6 +97,8 @@ pub struct Tokenizer {
     /// first byte -> indices into `added`, longest content first
     added_by_first: HashMap<u8, Vec<usize>>,
     special_ids: std::collections::HashSet<u32>,
+    /// Ids that decode to nothing (llama.cpp's UNUSED and BYTE token types in BPE vocabs).
+    empty_ids: std::collections::HashSet<u32>,
     byte_chars: [char; 256],
     char_bytes: HashMap<char, u8>,
     prefix: Vec<u32>,
@@ -432,6 +434,7 @@ impl Tokenizer {
             added,
             added_by_first,
             special_ids,
+            empty_ids: std::collections::HashSet::new(),
             byte_chars: bc,
             char_bytes,
             prefix,
@@ -638,7 +641,7 @@ impl Tokenizer {
     pub fn decode_bytes(&self, ids: &[u32], skip_special_tokens: bool) -> Result<Vec<u8>> {
         let mut out = vec![];
         for &id in ids {
-            if skip_special_tokens && self.special_ids.contains(&id) {
+            if (skip_special_tokens && self.special_ids.contains(&id)) || self.empty_ids.contains(&id) {
                 continue;
             }
             let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;

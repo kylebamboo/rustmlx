@@ -768,7 +768,15 @@ impl Gguf {
             return Err(md_err("embedding_length and attention.head_count must be positive"));
         }
         let num_kv_heads = self.usize_key(&k("attention.head_count_kv"))?.unwrap_or(num_heads);
-        let head_dim = self.usize_key(&k("attention.key_length"))?.unwrap_or(hidden_size / num_heads);
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(md_err(format!("attention.head_count_kv {num_kv_heads} must be positive and divide head_count {num_heads}")));
+        }
+        let head_dim = match self.usize_key(&k("attention.key_length"))? {
+            Some(0) => return Err(md_err("attention.key_length must be positive")),
+            Some(d) => d,
+            None if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
+            None => return Err(md_err(format!("no attention.key_length and embedding_length {hidden_size} is not a multiple of head_count {num_heads}"))),
+        };
         if let Some(vl) = self.usize_key(&k("attention.value_length"))?
             && vl != head_dim
         {

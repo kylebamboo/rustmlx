@@ -553,6 +553,9 @@ fn unsupported_models_are_clear_errors() {
     assert!(unsupported(&with(&[("qwen3.rope.dimension_count", Md::U32(16))], "partial")));
     assert!(unsupported(&with(&[("qwen3.attention.head_count", Md::Arr(4, vec![Md::U32(4), Md::U32(4)]))], "perlayer")));
     assert!(matches!(with(&[("qwen3.embedding_length", Md::Str("x".into()))], "badtype").model_config(), Err(Error::Format(_))));
+    // head counts that could never run are load-time Format errors (review fix)
+    assert!(matches!(with(&[("qwen3.attention.head_count_kv", Md::U32(0))], "kv0").model_config(), Err(Error::Format(_))));
+    assert!(matches!(with(&[("qwen3.attention.head_count_kv", Md::U32(3))], "kv3").model_config(), Err(Error::Format(_))));
     assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
     assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
     // an unsupported quantised type (Q4_0): a clear Unsupported naming it, not a misread

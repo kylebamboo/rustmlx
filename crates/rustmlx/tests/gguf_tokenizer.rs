@@ -102,6 +102,18 @@ fn gguf_tokenizer_metadata() {
     // longest first, not leftmost-longest: "ABCD" is A + BCD (HF would give AB + C + D)
     assert_eq!(t.encode("ABCD", false).unwrap(), [b'A' as u32, bcd as u32]);
     assert_eq!(t.encode("ABAB", false).unwrap(), [ab2 as u32, ab2 as u32]);
+    // decoding by token type, as llama.cpp's BPE token_to_piece (review fix): NORMAL through
+    // the byte map; CONTROL and UNKNOWN skipped unless special tokens are kept (then raw
+    // text); USER_DEFINED raw; UNUSED and BYTE nothing
+    let mut tk2 = tokens.clone();
+    tk2.extend(["[PAD9]", "<0x41>", "<unk>"]);
+    let mut ty2 = types.clone();
+    ty2.extend([5, 6, 2]);
+    let (pad, byte, unk) = (n as u32, n as u32 + 1, n as u32 + 2);
+    let t2 = tok_of(&base("qwen2", &tk2, &ty2, &["a b"])).unwrap();
+    let ids = [ab as u32, pad, s1 as u32, byte, unk, ab2 as u32];
+    assert_eq!(t2.decode(&ids, true).unwrap(), "abAB", "skip special");
+    assert_eq!(t2.decode(&ids, false).unwrap(), "ab<s1><unk>AB", "keep special");
     // refusals
     let mut v = ok.clone();
     v[0].1 = Md::Str("llama".into());

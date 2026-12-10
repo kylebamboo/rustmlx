@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet};
 const TYPE_UNKNOWN: i32 = 2;
 const TYPE_CONTROL: i32 = 3;
 const TYPE_USER_DEFINED: i32 = 4;
+const TYPE_UNUSED: i32 = 5;
+const TYPE_BYTE: i32 = 6;
 
 fn ferr(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("GGUF tokenizer: {m}"))
@@ -223,7 +225,10 @@ impl Tokenizer {
         for (i, t) in added.iter().enumerate() {
             added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
         }
-        let special_ids: HashSet<u32> = (0..n as u32).filter(|&i| control[i as usize]).collect();
+        // decode as llama.cpp's BPE `token_to_piece`: CONTROL and UNKNOWN are skipped unless
+        // special tokens are wanted; UNUSED and BYTE decode to nothing
+        let special_ids: HashSet<u32> = (0..n as u32).filter(|&i| control[i as usize] || types[i as usize] == TYPE_UNKNOWN).collect();
+        let empty_ids: HashSet<u32> = (0..n as u32).filter(|&i| matches!(types[i as usize], TYPE_UNUSED | TYPE_BYTE) && !special[i as usize]).collect();
         let verbatim_ids: HashSet<u32> = added.iter().map(|t| t.id).collect();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
@@ -242,6 +247,7 @@ impl Tokenizer {
             added,
             added_by_first,
             special_ids,
+            empty_ids,
             byte_chars: bc,
             char_bytes,
             prefix: if add_bos { vec![bos] } else { vec![] },

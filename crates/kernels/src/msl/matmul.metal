@@ -15,7 +15,7 @@
 // Configurations:
 // - RxMmBig   64x64 tiles, 16x8 threads, 8x4 per thread: the default (matmul, fused
 //             epilogues, quantised prefill, attention stages);
-// - RxMmSmall 32x32 tiles, 8x8 threads, 4x4 per thread: few rows (short prompts), where
+// - RxMmSmall 32x64 tiles (M x N), 16x8 threads, 4x4 per thread: few rows (short prompts), where
 //             the big tile leaves too few threadgroups for narrow outputs.
 
 template <uint RM_, uint RN_, uint WX_, uint WY_, uint BK_>

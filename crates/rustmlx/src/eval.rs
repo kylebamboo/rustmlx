@@ -730,7 +730,7 @@ const QMV_PRODUCERS: usize = 4;
 const QMV_MAX_ROWS: usize = 4;
 
 /// Rows (M) up to which quantized_matmul above QMV_MAX_ROWS rows uses the small-tile
-/// configuration (32x32 tiles: more threadgroups for narrow outputs). Bit-identical.
+/// configuration (32x64 tiles on 16x8 threads: more threadgroups for narrow outputs). Bit-identical.
 const QMM_SMALL_MAX_M: usize = 192;
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
