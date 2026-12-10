@@ -115,3 +115,40 @@ fn quant_argument_errors() {
     // constant groups dequantise exactly
     assert!(Array::dequantize(&wq, &sc, &bi, 32, 8).to_vec().unwrap().iter().all(|&v| v == 0.5));
 }
+
+/// Tiled quantised kernels: the small-tile configuration (with prefetch, M <= 192) and the
+/// big one, across their row-tile and column-tile edges, one group (K = 32) and long K, and
+/// a strided (transposed) x. Fused == unfused on both streams, GPU == CPU.
+#[test]
+fn tiled_qmatmul_edges_both_configurations() {
+    let mut r = Rng::new(83);
+    let cases = [(5usize, 32usize, 65usize), (31, 96, 31), (33, 32, 130), (64, 96, 65), (65, 32, 64), (192, 64, 33), (193, 96, 65), (257, 32, 31), (5, 4096, 31), (193, 4096, 7)];
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        for bits in [4u32, 8] {
+            for group in [32usize, 64] {
+                for &(m, k, n) in &cases {
+                    if k % group != 0 {
+                        continue;
+                    }
+                    let w: Vec<f32> = (0..n * k).map(|_| r.uniform(-0.5, 0.5)).collect();
+                    let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-2.0, 2.0)).collect();
+                    let wa = Array::from_slice(&w, &[n, k], Device::Gpu).unwrap().astype(dt);
+                    let (wq, sc, bi) = quantize(&wa, group, bits).unwrap();
+                    let tag = format!("{dt:?} bits={bits} group={group} m={m} k={k} n={n}");
+                    let fused = on_both(|d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
+                    let unfused = on_both(|d| {
+                        let wd = Array::dequantize(&wq.on(d), &sc.on(d), &bi.on(d), group, bits);
+                        Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).matmul(&wd.t())
+                    });
+                    assert_eq!(fused, unfused, "qmatmul {tag}");
+                    if k <= 96 {
+                        // x stored [K, M], read transposed (rows are not unit-stride)
+                        let xt: Vec<f32> = (0..k * m).map(|i| x[(i % m) * k + i / m]).collect();
+                        let strided = on_both(|d| Array::from_slice(&xt, &[k, m], d).unwrap().astype(dt).t().quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
+                        assert_eq!(strided, fused, "strided x {tag}");
+                    }
+                }
+            }
+        }
+    }
+}

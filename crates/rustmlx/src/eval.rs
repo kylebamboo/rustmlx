@@ -155,6 +155,57 @@ pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// (diagnostics: separates GPU time from host overhead and machine noise).
 pub(crate) static GPU_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Per-dispatch GPU profiling (diagnostics): when on, every node or fused region runs in its
+/// own command buffer and its GPU time is attributed to a kernel-class label.
+pub(crate) static PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Profile table: label -> (dispatching nodes, GPU seconds).
+pub(crate) static PROFILE_TABLE: std::sync::Mutex<Vec<(String, usize, f64)>> = std::sync::Mutex::new(Vec::new());
+
+fn profile_on() -> bool {
+    PROFILE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Flush and attribute the batch's GPU time to `label` (profile mode only).
+fn profile_flush(label: &str, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+    let t0 = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+    flush(batch, resolved)?;
+    let dt = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(t0) as f64 * 1e-9;
+    let mut tab = PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match tab.iter_mut().find(|e| e.0 == label) {
+        Some(e) => {
+            e.1 += 1;
+            e.2 += dt;
+        }
+        None => tab.push((label.to_string(), 1, dt)),
+    }
+    Ok(())
+}
+
+/// Kernel-class label of a GPU node (profile mode).
+fn prim_label(prim: Prim, inputs: &[Array]) -> String {
+    match prim {
+        Prim::QMatmul { .. } => {
+            let x = &inputs[0];
+            let rows: usize = x.shape()[..x.ndim().saturating_sub(1)].iter().product();
+            if rows <= QMV_MAX_ROWS {
+                "qmatvec".into()
+            } else if x.shape()[x.ndim() - 2] <= QMM_SMALL_MAX_M {
+                "qmatmul(small)".into()
+            } else {
+                "qmatmul".into()
+            }
+        }
+        Prim::Attention { .. } => {
+            if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
+        }
+        Prim::Binary(_) | Prim::Unary(_) | Prim::Compare(_) | Prim::Where | Prim::Cast | Prim::Copy => "elementwise".into(),
+        p => {
+            let d = format!("{p:?}");
+            d.split([' ', '(', '{']).next().unwrap_or("?").to_string()
+        }
+    }
+}
+
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -249,6 +300,13 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
         if let Some(r) = region_of[idx] {
             if let Some(region) = regions[r].take() {
                 run_region(ctx, &mut batch, &mut resolved, &region)?;
+                if profile_on() {
+                    let label = match region.spec.head {
+                        Some((_, h)) => format!("fused+{h:?}"),
+                        None => "fused elementwise".to_string(),
+                    };
+                    profile_flush(&label, &mut batch, &mut resolved)?;
+                }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -310,6 +368,9 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
                 batch.nodes.push(node);
+                if profile_on() {
+                    profile_flush(&prim_label(prim, &inputs), &mut batch, &mut resolved)?;
+                }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -574,12 +635,11 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
             Some((_, HeadKind::Matmul)) => {
                 // identical to the plain matmul dispatch
                 let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
-                let t = MatmulParams::TILE;
                 enc.set_buffer(0, head_ins[0].buffer(), 0);
                 enc.set_buffer(1, head_ins[1].buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
-                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
             }
             Some((_, h)) => {
                 // identical to the plain row-reduction dispatch: one threadgroup per output
@@ -650,12 +710,28 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
 /// parallelism over keys) instead of one threadgroup per query row. Bit-identical.
 const ATTN_DECODE_MAX_TQ: usize = 4;
 
+/// Keys from which attention with more than ATTN_DECODE_MAX_TQ query rows uses the chunked
+/// three-stage prefill schedule (tiled matmuls for scores and P @ V) instead of one
+/// threadgroup per query row. Bit-identical; this only picks the faster schedule.
+const ATTN_PREFILL_MIN_TK: usize = 1;
+
+/// Query rows per prefill-attention chunk when nonzero (tests: forces several chunks);
+/// 0 = sized by ATTN_PREFILL_SCRATCH. Only the schedule changes, never a bit.
+pub(crate) static ATTN_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Scratch bytes per prefill-attention chunk ([B, H, chunk, Tk] scores): sets the chunk.
+const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
+
 /// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
 const QMV_PRODUCERS: usize = 4;
 
 /// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
 /// kernels are bit-identical; this only picks the faster schedule.
 const QMV_MAX_ROWS: usize = 4;
+
+/// Rows (M) up to which quantized_matmul above QMV_MAX_ROWS rows uses the small-tile
+/// configuration (32x32 tiles: more threadgroups for narrow outputs). Bit-identical.
+const QMM_SMALL_MAX_M: usize = 192;
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
 /// scalar array would be).
@@ -1126,6 +1202,79 @@ fn encode_gpu(
             enc.dispatch_threads(MTLSize::new(p.d as usize, rows, 1), MTLSize::new(width, 1, 1));
             scratch.push(sc);
         }
+        Prim::Attention { scale_bits, mask } if inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK => {
+            // prefill schedule: per chunk of query rows, scores (tiled matmul) -> softmax ->
+            // P @ V (tiled matmul) through a [B, H, chunk, Tk] scratch buffer (bit-identical
+            // to the fused kernel; see attention.metal)
+            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+            let dt = node.dtype().name();
+            let (heads, tq, tk, g) = (p.b as usize * p.h as usize, p.tq as usize, p.tk as usize, (p.h / p.hkv) as usize);
+            let row_bytes = heads.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+            let forced = ATTN_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+            let tc = if forced > 0 { forced } else { ATTN_PREFILL_SCRATCH / row_bytes.max(1) }.clamp(1, tq);
+            let sc = Arc::new(Storage::alloc(row_bytes * tc)?);
+            // causal-skip predicate: per-group maxima, then the flag (see attention.metal)
+            let part_bytes = AttnParams::BOUND_GROUPS * 3 * 4;
+            let bound = Arc::new(Storage::alloc(part_bytes + 4)?);
+            let (qb, kb, vb) = (inputs[0].offset() * node.dtype().size(), inputs[1].offset() * node.dtype().size(), inputs[2].offset() * node.dtype().size());
+            let pbytes = p.to_bytes();
+            // Q, K, V bindings at 4-element-aligned offsets: the tiled stages may read vectors
+            let aligned = (0..3).fold(0u32, |a, k| a | (u32::from(inputs[k].offset().is_multiple_of(4)) << k));
+            let (scores, softmax, pv) = (ctx.pipeline(&format!("attn_scores_mm_{dt}"))?, ctx.pipeline(&format!("attn_softmax_mm_{dt}"))?, ctx.pipeline(&format!("attn_pv_mm_{dt}"))?);
+            let kv_groups = p.b as usize * p.hkv as usize;
+            dispatches = 0;
+            if p.masked != 0 {
+                enc.set_pipeline(&*ctx.pipeline(&format!("attn_bound_part_{dt}"))?);
+                enc.set_buffer(0, ins[0].buffer(), qb);
+                enc.set_buffer(1, ins[1].buffer(), kb);
+                enc.set_buffer(2, ins[2].buffer(), vb);
+                enc.set_buffer(3, bound.buffer(), 0);
+                enc.set_bytes(4, &pbytes);
+                enc.dispatch_threadgroups(MTLSize::x(AttnParams::BOUND_GROUPS), MTLSize::x(THREADGROUP));
+                enc.set_pipeline(&*ctx.pipeline("attn_bound_final")?);
+                enc.set_buffer(0, bound.buffer(), 0);
+                enc.set_buffer(1, bound.buffer(), part_bytes);
+                enc.set_bytes(2, &pbytes);
+                // scores stay finite below this (f16 overflows at 65504; see attention.metal)
+                enc.set_value(3, if node.dtype() == Dtype::F16 { 16384.0f32 } else { 1e37f32 });
+                enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
+                dispatches += 2;
+            }
+            for i0 in (0..tq).step_by(tc) {
+                let c = tc.min(tq - i0);
+                let (i0u, cu) = (i0 as u32, c as u32); // < tq, which fits u32 (attn_params)
+                enc.set_pipeline(&scores);
+                enc.set_buffer(0, ins[0].buffer(), qb);
+                enc.set_buffer(1, ins[1].buffer(), kb);
+                enc.set_buffer(2, sc.buffer(), 0);
+                enc.set_bytes(3, &pbytes);
+                enc.set_value(4, i0u);
+                enc.set_value(5, cu);
+                enc.set_buffer(6, bound.buffer(), part_bytes); // read only when masked
+                enc.set_value(7, aligned);
+                enc.dispatch_threadgroups(MTLSize::new(tk.div_ceil(MatmulParams::TILE_N), (g * c).div_ceil(MatmulParams::TILE_M), kv_groups), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+                enc.set_pipeline(&softmax);
+                enc.set_buffer(0, sc.buffer(), 0);
+                enc.set_bytes(1, &pbytes);
+                enc.set_value(2, i0u);
+                enc.set_value(3, cu);
+                enc.set_buffer(4, bound.buffer(), part_bytes);
+                enc.dispatch_threadgroups(MTLSize::x(heads * c), MTLSize::x(THREADGROUP));
+                enc.set_pipeline(&pv);
+                enc.set_buffer(0, sc.buffer(), 0);
+                enc.set_buffer(1, ins[2].buffer(), vb);
+                enc.set_buffer(2, out.buffer(), 0);
+                enc.set_bytes(3, &pbytes);
+                enc.set_value(4, i0u);
+                enc.set_value(5, cu);
+                enc.set_buffer(6, bound.buffer(), part_bytes);
+                enc.set_value(7, aligned);
+                enc.dispatch_threadgroups(MTLSize::new((p.d as usize).div_ceil(MatmulParams::TILE_N), (g * c).div_ceil(MatmulParams::TILE_M), kv_groups), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+                dispatches += 3;
+            }
+            scratch.push(sc);
+            scratch.push(bound);
+        }
         Prim::Attention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", node.dtype().name()))?);
@@ -1159,7 +1308,12 @@ fn encode_gpu(
             // few rows: the producer/consumer matrix-vector kernel (fixed ~8-17 KiB of
             // threadgroup tiles of 64-element chunks, so K is unbounded); else the tiled kernel
             let matvec = rows <= QMV_MAX_ROWS;
-            let kernel = if matvec { format!("qmatvec{bits}_{group}") } else { "qmatmul".to_string() };
+            let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
+            let kernel = match () {
+                _ if matvec => format!("qmatvec{bits}_{group}"),
+                _ if small => format!("qmatmul_small{bits}_{group}"),
+                _ => format!("qmatmul{bits}_{group}"),
+            };
             enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             for j in 1..4 {
@@ -1173,10 +1327,12 @@ fn encode_gpu(
                 // 1 consumer + 4 producer simdgroups per 32 output columns; group and bits
                 // are template parameters (buffers 6/7 unused)
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+            } else if small {
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
             } else {
-                let t = MatmulParams::TILE;
-                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
             }
         }
         Prim::GgufDequantize(fmt) => {
@@ -1215,14 +1371,13 @@ fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            let t = MatmulParams::TILE;
             enc.set_pipeline(&*ctx.pipeline(&format!("matmul_{}", node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-            enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+            let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));

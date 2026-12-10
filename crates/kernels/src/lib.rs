@@ -150,8 +150,17 @@ pub struct MatmulParams {
 
 impl MatmulParams {
     pub const MSL_SIZE: usize = 80;
-    /// Output tile edge (threadgroups cover 32x32 outputs; 16x16 threads).
-    pub const TILE: usize = 32;
+    /// Tiled matmul geometry (`RxMmBig` in matmul.metal): each threadgroup of
+    /// THREADS_X x THREADS_Y threads covers a TILE_M x TILE_N block of outputs.
+    pub const TILE_M: usize = 64;
+    pub const TILE_N: usize = 64;
+    pub const THREADS_X: usize = 16;
+    pub const THREADS_Y: usize = 8;
+    /// The small configuration (`RxMmSmall`, the `qmatmul_small*` kernels).
+    pub const SMALL_TILE_M: usize = 32;
+    pub const SMALL_TILE_N: usize = 64;
+    pub const SMALL_THREADS_X: usize = 16;
+    pub const SMALL_THREADS_Y: usize = 8;
     pub fn to_bytes(&self) -> Vec<u8> {
         Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .i64s(&[self.a_rs, self.a_cs, self.a_bs, self.a_off, self.b_rs, self.b_cs, self.b_bs, self.b_off])
@@ -161,6 +170,7 @@ impl MatmulParams {
 }
 
 /// Fused attention parameters. Mirrors `RxAttnParams` in attention.metal.
+/// `BOUND_GROUPS` is RX_ATTN_BOUND_TG (threadgroups of the causal-skip predicate).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct AttnParams {
     pub b: u32,
@@ -181,6 +191,7 @@ pub struct AttnParams {
 
 impl AttnParams {
     pub const MSL_SIZE: usize = 44;
+    pub const BOUND_GROUPS: usize = 256;
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .u32s(&[self.b, self.h, self.hkv, self.tq, self.tk, self.d, self.offset, self.window, self.masked])
@@ -297,7 +308,9 @@ impl Context {
         if missing.is_empty() {
             return Ok(());
         }
-        let mut src = full_source();
+        // templates and helpers only: the library's own instantiations are not recompiled
+        let mut src = String::from("#define RX_GENERATED 1\n");
+        src.push_str(&full_source());
         for (_, _, k) in &missing {
             src.push('\n');
             src.push_str(k);

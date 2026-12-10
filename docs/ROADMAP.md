@@ -220,6 +220,81 @@ Next:
 - prefill (8k prompt = 145 s: tiled matmuls and the one-threadgroup-per-row attention), Phase 6;
 - optional KV-cache quantisation as a model variant.
 
+### Prefill speed
+Same model and machine. `examples/bench_prefill.rs` runs prompts of several lengths and prints wall
+and GPU medians plus a hash of the last row's logits bits. With `--profile` it adds a per-kernel-class
+GPU breakdown: `alloc::set_kernel_profile` runs each node in its own command buffer. Before, at
+2k tokens, the quantised tiled matmul took 52% of GPU time and prompt attention 48%. At 8k they took
+19% and 80%.
+
+| Prompt | Before (wall, tok/s) | After (wall, tok/s) | GPU ms before → after |
+|---|---|---|---|
+| 20 | 0.164 s, 122 | 0.092 s, 217 | 162 → 89 |
+| 128 | 0.530 s, 241 | 0.167 s, 764 | 527 → 164 |
+| 512 | 2.16 s, 238 | 0.515 s, 994 | 2137 → 507 |
+| 2048 | 12.9 s, 159 | 2.04 s, 1001 | 12820 → 2002 |
+| 8192 | 134 s, 61 | 10.9 s, 751 | 132772 → 10126 |
+
+Medians of interleaved A/B runs. The logits hashes are identical at every length, and the generated
+text is unchanged. Decode is unchanged (49 tok/s; the decode kernels are untouched).
+
+All changes are bit-safe. Each output is still one FMA chain in k order from +0, and the reduction
+trees are unchanged:
+- **Tiled matmul core** (`matmul.metal`: `rx_mm_tiles`, configurations `RxMmCfg`). Each thread owns
+  an 8x4 block of outputs (was 2x2) on a 16x8-thread grid (64x64 tiles, BK = 16), reading operands
+  with float4 threadgroup loads. Tile loads use 4-element vectors along the operand's unit stride
+  when it is aligned. Dense bf16 4096³ went from 2.9 to 8.9 TFLOP/s. Measured and rejected:
+  - 8x8 blocks: about 5x slower (spills);
+  - BK = 32: slower;
+  - register-staged prefetch: slower at large M.
+- **Quantised prefill.** The B tile is dequantised one packed word per thread (PER values of one
+  column, one scale/bias load), exactly `R(fma(s, q, b))`. Prompts of at most 192 rows use a
+  32x64-tile configuration with register prefetch of the next k tile. With few threadgroups per
+  core the serial K loop is latency-bound, not FMA-bound. Generated fusion kernels compile the
+  library templates without its explicit instantiations. This changes compile time only: cold start
+  is faster than before.
+- **Prompt attention** (more than 4 query rows) uses the decode path's three stages, per chunk of
+  query rows (128 MiB of scores scratch):
+  - stage 1, scores: a tiled matmul whose epilogue applies the scale and mask roundings;
+  - stage 2: the unchanged softmax tree;
+  - stage 3, P @ V: a tiled matmul.
+
+  The G query heads of a KV head form one matrix. At 2k, attention went from 6.1 s to 0.22 s.
+- **Causal skip** (`attention.metal`, "Causal skip"). A GPU-computed predicate checks that Q, K and
+  V are finite and that `D·max|q|·max|k|` (with and without `|scale|`) is far below overflow (1e37,
+  or 16384 for f16). When it holds, every masked score is exactly -inf, and:
+  - stage 1 skips fully masked tiles;
+  - stage 2 stops at the query's position (the skipped terms are exact identities);
+  - stage 3 stops each tile's chains at its last visible key. A chain ending at -0 is patched to
+    +0 exactly when a skipped v has a clear sign bit (fma(+0, v, -0) = +0).
+
+  When the predicate fails, nothing is skipped. Tests cover inf/NaN/overflowing inputs and the -0
+  case.
+
+Mutation checks, each caught by the GPU == CPU tests:
+- k steps reversed or swapped inside a tile;
+- chains restarted at the second k tile;
+- a -0 chain start (caught by K = 0);
+- prefetch of the wrong tile;
+- vector lanes swapped (both staging layouts and the Q loader);
+- a two-rounding dequantisation;
+- the predicate forced true;
+- the -0 patch removed;
+- off-by-one limits in the softmax, the P @ V end, the score-tile skip and the softmax write range.
+
+Remaining, in order:
+- **qmatmul is 84-90% of prefill at 512-2k and 64% at 8k**, at about 9 TFLOP/s. A larger per-thread
+  block hits the register cliff. Next ideas: fewer instructions in tile staging (dequantise into
+  bf16 tiles), and an MMA path behind T1 if ever.
+- **Host time at 8k** is about 0.8 s, from the 1 GiB idle-pool cap: per-layer intermediates (the
+  gate/up output alone is 318 MB) are re-allocated every layer. A 4 GiB cap removes it (wall
+  11.34 vs 12.38 s at the time of that measurement). That is a memory-footprint decision.
+- **Attention at 8k** (3.3 s, 33%): the window's left side could be skipped too. Better P @ V
+  parallelism (N = D = 128 gives only 2 column tiles) is another lever.
+- Short prompts (20 tokens, 89 ms) are latency-bound in the K loop. A deeper prefetch, or a
+  qmatvec-style producer/consumer split with several rows per lane, was tried and was slower than
+  the tiles.
+
 ### Phase 5: compile/fusion + autodiff (2+ weeks, parallelisable)
 - Trace the graph and fuse maximal chains of fusible primitives into one generated kernel,
   cached by (op sequence, dtypes).

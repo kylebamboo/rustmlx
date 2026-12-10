@@ -38,6 +38,12 @@ struct RxBF16 {
     static ushort store(float x) { return rx_f32_to_bf16(x); }
 };
 
-// Explicit instantiation with a stable host name (the technique MLX uses).
+// Explicit instantiation with a stable host name (the technique MLX uses). Libraries of
+// generated kernels (RX_GENERATED) need the templates and helpers only, not the library's
+// own instantiations: skipping them changes compile time, not code.
+#ifdef RX_GENERATED
+#define RX_INSTANTIATE(NAME, FUNC, ...)
+#else
 #define RX_INSTANTIATE(NAME, FUNC, ...) \
     template [[host_name(NAME)]] [[kernel]] decltype(FUNC<__VA_ARGS__>) FUNC<__VA_ARGS__>;
+#endif

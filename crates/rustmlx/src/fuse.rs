@@ -462,8 +462,8 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
         }
         (Some((_, HeadKind::Matmul)), Some((t, _))) => {
             let _ = writeln!(s, "uint3 tg [[threadgroup_position_in_grid]], uint3 lt [[thread_position_in_threadgroup]]) {{");
-            let _ = writeln!(s, "    threadgroup float As[RX_MM_T][RX_MM_T];\n    threadgroup float Bs[RX_MM_T][RX_MM_T];");
-            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    rx_matmul_body<{t}>(A, B, P, tg, lt, As, Bs, epi);\n}}");
+            let _ = writeln!(s, "    threadgroup RxMatmulSmem sm;");
+            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    rx_matmul_body<{t}>(A, B, P, tg, lt, sm, epi);\n}}");
         }
         (Some((_, h)), Some((t, _))) => {
             let _ = writeln!(s, "RX_ROW_ATTRS) {{");

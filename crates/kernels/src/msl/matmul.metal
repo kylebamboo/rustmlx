@@ -2,9 +2,28 @@
 // Each output is one FMA chain in k order starting from +0 (the T2 contract). Tiles are
 // staged through threadgroup memory as exactly-widened f32; each thread walks k strictly in
 // order across tiles and stops at K (no fma against padding), so tiling never changes bits.
+//
+// Schedule (bit-neutral; host constants in `kernels::MatmulParams`): a threadgroup of
+// WX x WY threads computes a BM x BN output tile (BM = WY * RM, BN = WX * RN), each thread
+// owning an RM x RN register block of independent chains (rows ty*RM.., columns tx*RN..).
+// K advances in BK-wide tiles staged as [k][row] and [k][col], so a thread reads its
+// operands for one k step with float4 threadgroup loads. Measured on M3 Ultra (bf16, f32):
+// 8x4 blocks on 16x8 threads with BK = 16 were best; 8x8 blocks spill (about 5x slower),
+// BK = 32 and register-staged prefetch of the next tile were slower (threadgroup memory
+// per group and register pressure limit occupancy).
+//
+// Configurations:
+// - RxMmBig   64x64 tiles, 16x8 threads, 8x4 per thread: the default (matmul, fused
+//             epilogues, quantised prefill, attention stages);
+// - RxMmSmall 32x32 tiles, 8x8 threads, 4x4 per thread: few rows (short prompts), where
+//             the big tile leaves too few threadgroups for narrow outputs.
 
-constant constexpr uint RX_MM_T = 32;   // output tile is 32x32, k tile is 32
-constant constexpr uint RX_MM_W = 16;   // 16x16 = 256 threads, 2x2 outputs each
+template <uint RM_, uint RN_, uint WX_, uint WY_, uint BK_>
+struct RxMmCfg {
+    enum : uint { RM = RM_, RN = RN_, WX = WX_, WY = WY_, BK = BK_, BM = WY_ * RM_, BN = WX_ * RN_, NT = WX_ * WY_ };
+};
+typedef RxMmCfg<8, 4, 16, 8, 16> RxMmBig;
+typedef RxMmCfg<4, 4, 16, 8, 16> RxMmSmall;
 
 // Must match `kernels::MatmulParams::to_bytes`.
 struct RxMatmulParams {
@@ -12,6 +31,14 @@ struct RxMatmulParams {
     long b_rs, b_cs, b_bs, b_off;   // B strides (row, col, batch) and offset
     uint m, n, k, batch;
 };
+
+// Threadgroup staging of one k tile.
+template <typename C>
+struct RxMmSmem {
+    float As[C::BK][C::BM];
+    float Bs[C::BK][C::BN];
+};
+typedef RxMmSmem<RxMmBig> RxMatmulSmem;  // the default (used by generated fused kernels)
 
 // Epilogue visitor: receives each output's linear row-major index and its stored bits
 // (already rounded to T). The plain kernel stores; fused kernels run an elementwise chain.
@@ -21,46 +48,184 @@ struct RxStoreEpi {
     void operator()(ulong i, typename T::bits v) const thread { y[i] = v; }
 };
 
+// One k step of every chain of the thread's block: acc[i][j] = fma(A[row i][kk], B[kk][col j], acc[i][j]).
+template <typename C>
+static inline void rx_mm_fma_step(threadgroup const RxMmSmem<C>& sm, uint ty, uint tx, uint kk,
+                                  thread float (&acc)[C::RM][C::RN]) {
+    float a[C::RM], b[C::RN];
+    _Pragma("unroll") for (uint i = 0; i < C::RM; i += 4) {
+        const float4 v = *(threadgroup const float4*)&sm.As[kk][ty * C::RM + i];
+        a[i] = v[0]; a[i + 1] = v[1]; a[i + 2] = v[2]; a[i + 3] = v[3];
+    }
+    _Pragma("unroll") for (uint j = 0; j < C::RN; j += 4) {
+        const float4 v = *(threadgroup const float4*)&sm.Bs[kk][tx * C::RN + j];
+        b[j] = v[0]; b[j + 1] = v[1]; b[j + 2] = v[2]; b[j + 3] = v[3];
+    }
+    _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
+        _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
+}
+
+// Strided-operand tile loader: the X (rows or columns) x BK (k) tile of an operand.
+// The thread-to-element map follows the operand's unit stride (coalesced device reads);
+// it changes which thread stages a value, never the value. Out-of-range elements are 0
+// and are never consumed by an in-range chain (rows/columns beyond M/N are not stored;
+// k beyond K is never stepped). With `vec` (the unit-stride axis, its extent, the other
+// stride and the base all multiples of 4 elements) each read is one 4-element vector
+// load along the unit-stride axis, all 4 in range or all out (same values, fewer loads).
+template <typename T, typename C, uint X>
+struct RxStridedTile {
+    enum : uint { LD = X * C::BK / C::NT, LDV = LD / 4 };  // elements per thread
+    static_assert(LD % 4 == 0 && C::BK % 4 == 0 && X % 4 == 0, "vector staging needs 4 | LD, BK, X");
+    typedef vec<typename T::bits, 4> V4;
+    device const typename T::bits* p;
+    long s_mn, s_k;   // strides along the tile's row/col index and along k
+    uint lim_mn, lim_k;
+    bool k_fast;      // k is the unit-stride index
+    bool vec;         // 4-element vector reads along the unit-stride index
+    float r[LD];      // staged tile values
+
+    // device -> registers -> threadgroup memory
+    void fetch(uint mn0, uint k0, uint tid) thread {
+        if (vec && k_fast) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, x = c / (C::BK / 4), kq = (c % (C::BK / 4)) * 4;
+                const uint g = mn0 + x, gk = k0 + kq;
+                const V4 v = (g < lim_mn && gk < lim_k) ? *(device const V4*)(p + long(g) * s_mn + gk) : V4(0);
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) r[4 * q + i] = (g < lim_mn && gk < lim_k) ? T::load(v[i]) : 0.0f;
+            }
+        } else if (vec) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, kk = c / (X / 4), xq = (c % (X / 4)) * 4;
+                const uint g = mn0 + xq, gk = k0 + kk;
+                const V4 v = (g < lim_mn && gk < lim_k) ? *(device const V4*)(p + long(gk) * s_k + g) : V4(0);
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) r[4 * q + i] = (g < lim_mn && gk < lim_k) ? T::load(v[i]) : 0.0f;
+            }
+        } else {
+            _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
+                const uint e = tid + q * C::NT;
+                const uint x = k_fast ? e / C::BK : e % X;
+                const uint kk = k_fast ? e % C::BK : e / X;
+                const uint g = mn0 + x, gk = k0 + kk;
+                r[q] = (g < lim_mn && gk < lim_k) ? T::load(p[long(g) * s_mn + long(gk) * s_k]) : 0.0f;
+            }
+        }
+    }
+    void commit(threadgroup float (*S)[X], uint tid) const thread {
+        if (vec && k_fast) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, x = c / (C::BK / 4), kq = (c % (C::BK / 4)) * 4;
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) S[kq + i][x] = r[4 * q + i];
+            }
+        } else if (vec) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, kk = c / (X / 4), xq = (c % (X / 4)) * 4;
+                *(threadgroup float4*)&S[kk][xq] = float4(r[4 * q], r[4 * q + 1], r[4 * q + 2], r[4 * q + 3]);
+            }
+        } else {
+            _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
+                const uint e = tid + q * C::NT;
+                const uint x = k_fast ? e / C::BK : e % X;
+                const uint kk = k_fast ? e % C::BK : e / X;
+                S[kk][x] = r[q];
+            }
+        }
+    }
+};
+
+// A strided tile loader at element offset `off` from `base`. `aligned_base`: the binding
+// of `base` is 4-element aligned (offset-0 bindings), so `off` decides vector alignment.
+template <typename T, typename C, uint X>
+static inline RxStridedTile<T, C, X> rx_strided_tile(device const typename T::bits* base, long off, long s_mn, long s_k,
+                                                     uint lim_mn, uint lim_k, bool aligned_base) {
+    const bool k_fast = s_k == 1;
+    const long other = k_fast ? s_mn : s_k;
+    const uint lim_u = k_fast ? lim_k : lim_mn;
+    const bool vec = aligned_base && (k_fast || s_mn == 1) && (off & 3) == 0 && (other & 3) == 0 && (lim_u & 3u) == 0;
+    return RxStridedTile<T, C, X>{base + off, s_mn, s_k, lim_mn, lim_k, k_fast, vec};
+}
+
+// Generic tiled body. LA / LB stage the A tile [k][row] and the B tile [k][col] for k0:
+// fetch(mn0, k0, tid) reads device memory into the loader's registers, commit(tile, tid)
+// writes them to threadgroup memory. With PF the next tile's fetch is issued before the
+// current tile's FMAs (latency hiding when few threadgroups share a core); without, it
+// runs right before its commit (fewer live registers, better occupancy). Either way every
+// chain starts at +0 and takes k = 0..K-1 in order: full k tiles run a constant-trip loop,
+// a partial last tile stops at K. epi(row, col, acc) receives each in-range output's
+// final chain value; epilogues round it to T exactly once (T::store).
+template <typename T, typename C, bool PF, typename LA, typename LB, typename Epi>
+inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, uint row0, uint col0,
+                        uint3 lt, threadgroup RxMmSmem<C>& sm, thread const Epi& epi) {
+    const uint tid = lt.y * C::WX + lt.x;
+    float acc[C::RM][C::RN];
+    _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
+        _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) acc[i][j] = 0.0f;
+    if (PF && K > 0) {
+        la.fetch(row0, 0, tid);
+        lb.fetch(col0, 0, tid);
+    }
+    for (uint k0 = 0; k0 < K; k0 += C::BK) {
+        if (!PF) {
+            la.fetch(row0, k0, tid);
+            lb.fetch(col0, k0, tid);
+        }
+        la.commit(sm.As, tid);
+        lb.commit(sm.Bs, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (PF && k0 + C::BK < K) {
+            la.fetch(row0, k0 + C::BK, tid);
+            lb.fetch(col0, k0 + C::BK, tid);
+        }
+        const uint kmax = min(uint(C::BK), K - k0);
+        if (kmax == C::BK) {
+            for (uint kk = 0; kk < C::BK; ++kk) rx_mm_fma_step<C>(sm, lt.y, lt.x, kk, acc);
+        } else {
+            for (uint kk = 0; kk < kmax; ++kk) rx_mm_fma_step<C>(sm, lt.y, lt.x, kk, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    _Pragma("unroll") for (uint i = 0; i < C::RM; ++i) {
+        _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
+            const uint r = row0 + lt.y * C::RM + i, c = col0 + lt.x * C::RN + j;
+            if (r < m && c < n) epi(r, c, acc[i][j]);
+        }
+    }
+}
+
+// Adapts a linear-index epilogue (row-major [batch, M, N], stored bits) to rx_mm_tiles'
+// (row, col, chain value) form: the single rounding to T happens here.
+template <typename T, typename Epi>
+struct RxLinearEpi {
+    thread const Epi& epi;
+    ulong base;  // batch * M * N
+    uint n;
+    void operator()(uint r, uint c, float acc) const thread { epi(base + ulong(r) * n + c, T::store(acc)); }
+};
+
+template <typename T, typename C, typename Epi>
+inline void rx_matmul_body_cfg(device const typename T::bits* A,
+                               device const typename T::bits* B,
+                               constant RxMatmulParams&       P,
+                               uint3 tg, uint3 lt,
+                               threadgroup RxMmSmem<C>&       sm,
+                               thread const Epi& epi) {
+    const uint row0 = tg.y * C::BM, col0 = tg.x * C::BN, bz = tg.z;
+    // operands are bound at offset 0 (offsets travel in P)
+    RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
+    RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(B, P.b_off + long(bz) * P.b_bs, P.b_cs, P.b_rs, P.n, P.k, true);
+    RxLinearEpi<T, Epi> le{epi, ulong(bz) * P.m * P.n, P.n};
+    rx_mm_tiles<T, C, false>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, le);
+}
+
+// The default-configuration body, the interface of generated fused kernels:
+// `threadgroup RxMatmulSmem sm; rx_matmul_body<T>(A, B, P, tg, lt, sm, epi);`
 template <typename T, typename Epi>
 inline void rx_matmul_body(device const typename T::bits* A,
                            device const typename T::bits* B,
                            constant RxMatmulParams&       P,
                            uint3 tg, uint3 lt,
-                           threadgroup float (*As)[RX_MM_T],
-                           threadgroup float (*Bs)[RX_MM_T],
+                           threadgroup RxMatmulSmem&      sm,
                            thread const Epi& epi) {
-    const uint row0 = tg.y * RX_MM_T, col0 = tg.x * RX_MM_T, bz = tg.z;
-    const long a_base = P.a_off + long(bz) * P.a_bs;
-    const long b_base = P.b_off + long(bz) * P.b_bs;
-    const uint tid = lt.y * RX_MM_W + lt.x;
-
-    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    for (uint k0 = 0; k0 < P.k; k0 += RX_MM_T) {
-        // cooperative load: 256 threads x 4 elements per tile
-        for (uint e = tid; e < RX_MM_T * RX_MM_T; e += RX_MM_W * RX_MM_W) {
-            uint r = e / RX_MM_T, c = e % RX_MM_T;
-            uint gr = row0 + r, gk = k0 + c;
-            As[r][c] = (gr < P.m && gk < P.k) ? T::load(A[a_base + long(gr) * P.a_rs + long(gk) * P.a_cs]) : 0.0f;
-            uint gk2 = k0 + r, gc = col0 + c;
-            Bs[r][c] = (gk2 < P.k && gc < P.n) ? T::load(B[b_base + long(gk2) * P.b_rs + long(gc) * P.b_cs]) : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint kmax = min(RX_MM_T, P.k - k0);  // never fma against padding
-        for (uint kk = 0; kk < kmax; ++kk) {
-            for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
-                    acc[i][j] = fma(As[lt.y + i * RX_MM_W][kk], Bs[kk][lt.x + j * RX_MM_W], acc[i][j]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) {
-            uint r = row0 + lt.y + i * RX_MM_W, c = col0 + lt.x + j * RX_MM_W;
-            if (r < P.m && c < P.n) epi((ulong(bz) * P.m + r) * P.n + c, T::store(acc[i][j]));
-        }
-    }
+    rx_matmul_body_cfg<T, RxMmBig>(A, B, P, tg, lt, sm, epi);
 }
 
 template <typename T>
@@ -70,10 +235,9 @@ template <typename T>
                        constant RxMatmulParams&       P [[buffer(3)]],
                        uint3 tg [[threadgroup_position_in_grid]],
                        uint3 lt [[thread_position_in_threadgroup]]) {
-    threadgroup float As[RX_MM_T][RX_MM_T];  // [row][k]
-    threadgroup float Bs[RX_MM_T][RX_MM_T];  // [k][col]
+    threadgroup RxMatmulSmem sm;
     RxStoreEpi<T> epi{C};
-    rx_matmul_body<T>(A, B, P, tg, lt, As, Bs, epi);
+    rx_matmul_body<T>(A, B, P, tg, lt, sm, epi);
 }
 
 RX_INSTANTIATE("matmul_f32", matmul, RxF32)

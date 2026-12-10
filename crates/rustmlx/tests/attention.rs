@@ -36,13 +36,18 @@ fn run(c: &Case, dt: Dtype, seed: u64) {
     let mut r = Rng::new(seed);
     let mut data = |n: usize| -> Vec<f32> { (0..n).map(|_| r.uniform(-2.0, 2.0)).collect() };
     let (qd, kd, vd) = (data(c.b * c.h * c.tq * c.d), data(c.b * c.hkv * c.tk * c.d), data(c.b * c.hkv * c.tk * c.d));
+    run_with(c, dt, &qd, &kd, &vd);
+}
+
+/// Fused == unfused graph on both streams, and GPU == CPU, for the given q/k/v values.
+fn run_with(c: &Case, dt: Dtype, qd: &[f32], kd: &[f32], vd: &[f32]) {
     let scale = 1.0 / (c.d as f32).sqrt();
     let mk = |x: &[f32], s: &[usize], dev| Array::from_slice(x, s, dev).unwrap().astype(dt);
     let mut results = vec![];
     for dev in [Device::Gpu, Device::Cpu] {
-        let q = mk(&qd, &[c.b, c.h, c.tq, c.d], dev);
-        let k = mk(&kd, &[c.b, c.hkv, c.tk, c.d], dev);
-        let v = mk(&vd, &[c.b, c.hkv, c.tk, c.d], dev);
+        let q = mk(qd, &[c.b, c.h, c.tq, c.d], dev);
+        let k = mk(kd, &[c.b, c.hkv, c.tk, c.d], dev);
+        let v = mk(vd, &[c.b, c.hkv, c.tk, c.d], dev);
         let fused = Array::attention(&q, &k, &v, scale, c.mask).to_bits().unwrap();
         let reference = unfused(&q, &k, &v, c, scale, dt, dev).to_bits().unwrap();
         assert_eq!(fused, reference, "{dt:?} {dev:?} fused != unfused: b{} h{} hkv{} tq{} tk{} d{} {:?}", c.b, c.h, c.hkv, c.tq, c.tk, c.d, c.mask);
@@ -124,4 +129,125 @@ fn attention_argument_errors() {
     let near_max = AttnMask::Causal { offset: u32::MAX - 1, window: 0 };
     assert!(Array::try_attention(&q, &q, &q, 0.5, near_max).is_err(), "offset + Tq overflows");
     assert!(Array::try_attention(&q, &q, &q, 0.5, AttnMask::Causal { offset: u32::MAX - 2, window: 0 }).is_ok());
+}
+
+/// Tests that force the prefill chunk size run one at a time (the knob is process-wide; it
+/// only changes the schedule, but each test wants its own chunking exercised).
+static CHUNK_KNOB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_chunk_rows(rows: usize, f: impl FnOnce()) {
+    let _g = CHUNK_KNOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rustmlx::alloc::set_attention_chunk_rows(rows);
+    f();
+    rustmlx::alloc::set_attention_chunk_rows(0);
+}
+
+/// More than 4 query rows use the chunked prefill schedule (tiled scores and P @ V around
+/// the softmax tree). Small forced chunks make matmul tiles straddle chunk and GQA-head
+/// boundaries; finite inputs take the causal skip. Same bits as the graph, both streams.
+#[test]
+fn prefill_schedule_equals_unfused_across_chunks() {
+    let c = |b, h, hkv, tq, tk, d, mask| Case { b, h, hkv, tq, tk, d, mask };
+    let causal = |offset, window| AttnMask::Causal { offset, window };
+    let cases = [
+        c(1, 2, 2, 5, 5, 16, causal(0, 0)),       // smallest prefill
+        c(1, 8, 2, 37, 37, 64, causal(0, 0)),     // GQA: 4 * 37 rows cross 64-row tiles
+        c(2, 4, 1, 70, 100, 32, causal(30, 0)),   // batch 2, MQA, cache offset, Tk % 64 != 0
+        c(1, 2, 2, 20, 20, 128, causal(0, 6)),    // sliding window
+        c(1, 2, 1, 9, 130, 256, AttnMask::None),  // no mask, d = 256
+        c(1, 1, 1, 66, 66, 1, causal(0, 0)),      // d = 1: the score chain has K = 1
+        c(1, 2, 2, 7, 3, 8, causal(50, 4)),       // offset beyond Tk with a window: NaN rows
+    ];
+    for chunk in [0, 1, 3, 7, 50] {
+        with_chunk_rows(chunk, || {
+            for (n, cs) in cases.iter().enumerate() {
+                for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                    run(cs, dt, 300 + n as u64);
+                }
+            }
+        });
+    }
+}
+
+/// The causal skip is taken only when every masked score is provably -inf. Non-finite or
+/// overflowing inputs make masked scores NaN (and NaN rows), and NaN/inf values in V poison
+/// rows through p = 0: the full computation runs and the bits still match the graph.
+#[test]
+fn prefill_causal_skip_falls_back_on_nonfinite_or_huge_inputs() {
+    let cs = Case { b: 1, h: 2, hkv: 1, tq: 24, tk: 24, d: 16, mask: AttnMask::Causal { offset: 0, window: 0 } };
+    let (nq, nkv) = (cs.h * cs.tq * cs.d, cs.tk * cs.d);
+    let mut r = Rng::new(77);
+    let mut data = |n: usize| -> Vec<f32> { (0..n).map(|_| r.uniform(-2.0, 2.0)).collect() };
+    let (q0, k0, v0) = (data(nq), data(nkv), data(nkv));
+    with_chunk_rows(5, || {
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let mut k = k0.clone();
+            k[10 * cs.d + 3] = f32::INFINITY; // masked for queries < 10: NaN scores there
+            run_with(&cs, dt, &q0, &k, &v0);
+            let mut v = v0.clone();
+            v[12 * cs.d + 5] = f32::NAN; // p = 0 * NaN poisons column 5 of queries < 12
+            v[20 * cs.d + 1] = f32::INFINITY;
+            run_with(&cs, dt, &q0, &k0, &v);
+            // finite but overflowing dot products (f16 overflows at 65504)
+            let big = if dt == Dtype::F16 { 120.0 } else { 3e19 };
+            let (q, k): (Vec<f32>, Vec<f32>) = (q0.iter().map(|x| x * big).collect(), k0.iter().map(|x| x * big).collect());
+            run_with(&cs, dt, &q, &k, &v0);
+        }
+    });
+}
+
+/// With the causal skip, P @ V chains stop after a tile's last visible key; a chain that
+/// ends at -0 must still become +0 when a skipped key has v >= +0 (fma(+0, v, -0) = +0).
+/// Query 1 sees keys 0 and 1 with equal scores (p = 0.5, 0.5) and v0 + v1 cancelling to
+/// -2^-127, which flushes to -0. Column 0 has a positive v at a masked key (-> +0),
+/// column 1 only negative ones (stays -0).
+#[test]
+fn prefill_causal_skip_keeps_negative_zero_semantics() {
+    let cs = Case { b: 1, h: 1, hkv: 1, tq: 8, tk: 8, d: 2, mask: AttnMask::Causal { offset: 0, window: 0 } };
+    let q = vec![0.5f32; cs.tq * cs.d];
+    let mut k = vec![0.25f32; cs.tk * cs.d];
+    for j in 2..cs.tk {
+        k[j * cs.d] = j as f32 * 0.1; // keys 0 and 1 equal; the rest differ
+    }
+    let (v0, v1) = (2f32.powi(-119), -(2f32.powi(-119) + 2f32.powi(-126)));
+    let mut v = vec![-1.0f32; cs.tk * cs.d];
+    v[0] = v0;
+    v[1] = v0;
+    v[2] = v1;
+    v[3] = v1;
+    v[5 * cs.d] = 1.0; // column 0: a masked key (for query 1) with v > 0
+    for chunk in [1, 2] {
+        with_chunk_rows(chunk, || {
+            for dt in [Dtype::F32, Dtype::BF16] {
+                run_with(&cs, dt, &q, &k, &v);
+            }
+        });
+    }
+    // the case is live: query 1, column 1 really is -0 and column 0 +0
+    let mk = |x: &[f32], s: &[usize]| Array::from_slice(x, s, Device::Gpu).unwrap();
+    let o = Array::attention(&mk(&q, &[1, 1, 8, 2]), &mk(&k, &[1, 1, 8, 2]), &mk(&v, &[1, 1, 8, 2]), 1.0 / 2f32.sqrt(), cs.mask).to_vec().unwrap();
+    assert_eq!((o[2].to_bits(), o[3].to_bits()), (0, 0x8000_0000), "query 1: {:?}", &o[2..4]);
+}
+
+/// Prefill-schedule operands that are views at element offsets: odd offsets (scalar reads)
+/// and nonzero multiples of 4 (vector reads), K/V with a head stride larger than Tk * D.
+#[test]
+fn prefill_schedule_reads_offset_views() {
+    let (h, tq, tk, d) = (2usize, 9usize, 9usize, 16usize);
+    for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+        for off in [1usize, 3, 4, 8] {
+            let n = off + h * tq * d + 2 * (tk + 3) * d;
+            let vals: Vec<f32> = (0..n).map(|i| ((i * 37) % 23) as f32 * 0.05 - 0.5).collect();
+            let build = |dev: Device| {
+                let big = Array::from_slice(&vals, &[n], dev).unwrap().astype(dt);
+                let q = big.slice(0, off, off + h * tq * d).reshape(&[1, h, tq, d]);
+                // one KV head of capacity tk + 3 (head stride > Tk * D), viewed to Tk rows
+                let kv = big.slice(0, off + h * tq * d, off + h * tq * d + 2 * (tk + 3) * d).reshape(&[2, 1, tk + 3, d]);
+                let k = kv.slice(0, 0, 1).slice(2, 0, tk);
+                let v = kv.slice(0, 1, 2).slice(2, 0, tk);
+                Array::attention(&q, &k, &v, 0.25, AttnMask::Causal { offset: 0, window: 0 }).to_bits().unwrap()
+            };
+            assert_eq!(build(Device::Gpu), build(Device::Cpu), "{dt:?} offset {off}");
+        }
+    }
 }
