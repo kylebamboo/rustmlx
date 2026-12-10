@@ -294,8 +294,8 @@ fn exhaustive_u16(ctx: &Context, kernel: &str, name: &str, reference: impl Fn(u1
     Ok(Check { name: name.into(), checked: x.len() as u64, mismatches, example })
 }
 
-/// Owned exp over every f16 and bf16 input.
-pub fn exp_half_exhaustive(ctx: &Context) -> Result<Vec<Check>> {
+/// Owned exp and log over every f16 and bf16 input.
+pub fn owned_half_exhaustive(ctx: &Context) -> Result<Vec<Check>> {
     Ok(vec![
         exhaustive_u16(ctx, "exp_f16", "exp f16 (all 2^16)", |h| f32_to_f16(exp_f32(f16_to_f32(h))))?,
         exhaustive_u16(ctx, "exp_bf16", "exp bf16 (all 2^16)", |h| f32_to_bf16(exp_f32(bf16_to_f32(h))))?,
@@ -325,7 +325,7 @@ pub fn fast(ctx: &Context) -> Result<Vec<Check>> {
     v.push(contraction(ctx)?);
     v.push(compare_daz(ctx)?);
     v.extend(conversions(ctx)?);
-    v.extend(exp_half_exhaustive(ctx)?);
+    v.extend(owned_half_exhaustive(ctx)?);
     Ok(v)
 }
 

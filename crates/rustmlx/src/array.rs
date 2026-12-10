@@ -502,8 +502,9 @@ impl Array {
     }
 
     /// The max-shift used by `logsumexp` / `log_softmax`: the max over `axis` (kept), with
-    /// infinite maxima replaced by 0 so that all -inf rows give -inf and rows containing
-    /// +inf give +inf (never inf - inf).
+    /// infinite maxima replaced by 0, so `logsumexp` never computes inf - inf (all -inf rows
+    /// give -inf, rows with +inf give +inf). `log_softmax` of an all -inf row is still NaN
+    /// (docs/FP_CONTRACT.md).
     fn lse_shift(&self, axis: isize) -> Result<Array> {
         let m = self.try_max_axes(&[axis], true)?;
         let dev = self.device();
@@ -640,7 +641,8 @@ impl Array {
     pub fn try_mean_axes(&self, axes: &[isize], keepdims: bool) -> Result<Array> {
         self.reduce_axes(axes, keepdims, ReduceOp::Mean)
     }
-    /// Max over several axes (as `try_sum_axes`, flushed selection).
+    /// Max over several axes (as `try_sum_axes`, flushed selection). An empty axis list is
+    /// the identity (no reduction, so no flush).
     pub fn try_max_axes(&self, axes: &[isize], keepdims: bool) -> Result<Array> {
         self.reduce_axes(axes, keepdims, ReduceOp::Max)
     }

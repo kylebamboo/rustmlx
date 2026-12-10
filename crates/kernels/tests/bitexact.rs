@@ -9,7 +9,7 @@ use reference::rng::Rng;
 
 #[test]
 fn exp_f16_bf16_exhaustive() {
-    for c in kernels::probe::exp_half_exhaustive(&Context::new().unwrap()).unwrap() {
+    for c in kernels::probe::owned_half_exhaustive(&Context::new().unwrap()).unwrap() {
         assert!(c.ok(), "{}: {} mismatches, first {:?}", c.name, c.mismatches, c.example);
     }
 }

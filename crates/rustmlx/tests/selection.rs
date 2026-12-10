@@ -344,3 +344,19 @@ fn cross_entropy_is_mean_nll() {
     let g = f32::from_bits(got[0]) as f64;
     assert!((g - want).abs() < 1e-5 * want.abs().max(1.0), "{g} vs {want}");
 }
+
+/// f32 sqrt / rsqrt kernels: specials (incl. -0, negative, subnormal, inf) and a dense sample,
+/// against the measured hardware semantics (`reference::ops`).
+#[test]
+fn sqrt_rsqrt_f32_match_reference() {
+    use reference::elementwise::{UnaryOp, unary};
+    let mut r = Rng::new(67);
+    let mut x = specials();
+    x.extend((0..1 << 18).map(|_| f32::from_bits(r.next_u32())));
+    for (op, f) in [(UnaryOp::Sqrt, (|a: &Array| a.try_sqrt()) as fn(&Array) -> rustmlx::Result<Array>), (UnaryOp::Rsqrt, |a: &Array| a.try_rsqrt())] {
+        let got = on_both(|d| f(&Array::from_slice(&x, &[x.len()], d).unwrap()).unwrap());
+        for (i, &v) in x.iter().enumerate() {
+            assert_eq!(got[i], unary(op, v).to_bits(), "{op:?}({v:e}) ({:#010x})", v.to_bits());
+        }
+    }
+}

@@ -57,8 +57,12 @@ owned: written in `reference/src/math.rs` and mirrored line for line in `kernels
 - `sqrt`, `rsqrt` elementwise are the hardware instructions, correctly rounded under the FTZ model:
   measured over all 2^32 inputs. They are not owned code, so any chip or OS change shows up in fpcheck.
 - `logsumexp(x)` = `m + log(sum(exp(x - m)))` and `log_softmax(x)` = `(x - m) - log(sum(exp(x - m)))`,
-  graphs of the ops above, with `m = where(|max(x)| == inf, 0, max(x))`. All -inf rows give -inf and
-  rows containing +inf give +inf, never inf - inf.
+  graphs of the ops above, with `m = where(|max(x)| == inf, 0, max(x))`. `logsumexp` never computes
+  inf - inf: an all -inf row gives -inf, and a row containing +inf gives +inf. `log_softmax` of an all
+  -inf row is NaN, since it is -inf - (-inf) and the distribution is undefined. In a row containing +inf,
+  that element is NaN and the others are -inf. Mask rows so that at least one entry is finite.
+- Reducing over an empty axis list returns the input unchanged: no reduction runs, so nothing is
+  flushed or canonicalised.
 
 ## Conversions
 

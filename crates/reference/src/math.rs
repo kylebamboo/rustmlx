@@ -60,7 +60,7 @@ pub fn exp_f32(x: f32) -> f32 {
 }
 
 // log: musl/fdlibm logf reduction and polynomial (< 1 ulp), as an exact op sequence.
-const LOG_LN2_HI: f32 = f32::from_bits(0x3f31_7180); // 0.693138123 (low bits zero)
+const LOG_LN2_HI: f32 = f32::from_bits(0x3f31_7180); // 0.693138123 (17-bit significand)
 const LOG_LN2_LO: f32 = f32::from_bits(0x3717_f7d1); // 9.05800061e-6
 const LG1: f32 = f32::from_bits(0x3f2a_aaaa); // 0.666666627
 const LG2: f32 = f32::from_bits(0x3ecc_ce13); // 0.400009722
@@ -78,8 +78,10 @@ const LG4: f32 = f32::from_bits(0x3e78_9e26); // 0.242790788
 ///
 /// Every step uses [`crate::ops`] (GPU FTZ semantics); separate roundings, no fma.
 /// (Mutation note: replacing the last `d + k*LN2_HI` by `fma(k, LN2_HI, d)` is an
-/// *equivalent* mutant, since `k*LN2_HI` is exact (LN2_HI has 12 trailing zero bits, |k| <= 128):
-/// all 2^32 inputs agree. Fusing `s*(hfsq+R) + k*LN2_LO` instead is caught.)
+/// *equivalent* mutant, since `k*LN2_HI` is exact: LN2_HI = 0x3f317180 has a 17-bit
+/// significand (7 trailing zero mantissa bits) and |k| <= 127 needs 7 bits (k = ±128 is a power
+/// of two), so the product fits in 24 bits. All 2^32 inputs agree. Fusing
+/// `s*(hfsq+R) + k*LN2_LO` instead is caught.)
 pub fn log_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::from_bits(CANONICAL_NAN_F32);

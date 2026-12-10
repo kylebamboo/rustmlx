@@ -69,7 +69,7 @@ pub struct ContractReport {
 /// Measure, on this GPU and OS, the floating-point behaviour the bit-exact contract rests
 /// on (docs/FP_CONTRACT.md): flush-to-zero with tininess before rounding, correctly
 /// rounded + - * / sqrt rsqrt fma, no contraction, the f32 -> f16 conversion, the owned exp
-/// on all f16/bf16 inputs. Probes of hardware behaviour the kernels do not rely on
+/// and log on all f16/bf16 inputs. Probes of hardware behaviour the kernels do not rely on
 /// (hardware `bfloat()`, whether compares flush subnormal operands) are informational: they
 /// are neither counted in `checks` nor able to fail this check. About a second. Call it once at startup on hardware or an OS without
 /// a committed `docs/fp-baselines/` file. A divergence is reported as
