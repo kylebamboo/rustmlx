@@ -204,9 +204,12 @@ fn fp_contract_verifies_on_this_machine() {
     assert_eq!(info.max_buffer_length, r.max_buffer_length);
     assert!(info.max_buffer_length > 0);
     // a zero-copy wrap larger than any buffer is refused before Metal is asked
-    if let Ok(mem) = kernels::metal::HostMem::zeroed(info.max_buffer_length + (1 << 20)) {
-        let e = rustmlx::Array::from_host_mem(mem, &[4], rustmlx::Device::Gpu);
-        assert!(matches!(e, Err(rustmlx::Error::InvalidArgument(_))), "{e:?}");
+    match kernels::metal::HostMem::zeroed(info.max_buffer_length + (1 << 20)) {
+        Ok(mem) => {
+            let e = rustmlx::Array::from_host_mem(mem, &[4], rustmlx::Device::Gpu);
+            assert!(matches!(e, Err(rustmlx::Error::InvalidArgument(_))), "{e:?}");
+        }
+        Err(e) => eprintln!("SKIPPED oversized zero-copy check: host allocation refused ({e})"),
     }
 }
 
@@ -254,5 +257,5 @@ fn degenerate_shapes_behave_on_both_streams() {
     assert_eq!(tail.to_vec().unwrap(), vec![8.0; 3]);
     assert_eq!(tail.on(Device::Cpu).to_vec().unwrap(), vec![8.0; 3]);
     assert!(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[1 << 16, 1 << 16]).is_err(), "span 2^32");
-    assert!(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[65535, 65537]).is_ok(), "span 2^32 - 65536 - 1");
+    assert!(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[65535, 65537]).is_ok(), "span 65535 * 65537 = 2^32 - 1: exactly the limit");
 }

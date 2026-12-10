@@ -61,6 +61,34 @@ pub struct Layout2 {
     pub n: u32,
 }
 
+/// Strided layouts of three inputs over a contiguous output (`where`). Mirrors `RxLayout3`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Layout3 {
+    pub a_strides: [i64; MAX_DIMS],
+    pub b_strides: [i64; MAX_DIMS],
+    pub c_strides: [i64; MAX_DIMS],
+    pub shape: [u32; MAX_DIMS],
+    pub a_off: i64,
+    pub b_off: i64,
+    pub c_off: i64,
+    pub ndim: u32,
+    pub n: u32,
+}
+
+impl Layout3 {
+    pub const MSL_SIZE: usize = 256;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .i64s(&self.a_strides)
+            .i64s(&self.b_strides)
+            .i64s(&self.c_strides)
+            .u32s(&self.shape)
+            .i64s(&[self.a_off, self.b_off, self.c_off])
+            .u32s(&[self.ndim, self.n])
+            .0
+    }
+}
+
 /// Field-by-field native-endian serialisation (no `unsafe` struct reinterpretation).
 /// Field order and widths follow the MSL structs, which have no padding.
 struct Bytes(Vec<u8>);
@@ -290,10 +318,11 @@ mod tests {
     #[test]
     fn layout_bytes_match_msl_struct_sizes() {
         let ctx = Context::new().unwrap();
-        let y = ctx.empty::<u32>(2).unwrap();
+        let y = ctx.empty::<u32>(3).unwrap();
         ctx.run_elementwise("layout_sizes", &[&y], 1).unwrap();
-        let sizes: Vec<u32> = y.to_vec(0, 2).unwrap();
-        assert_eq!(sizes, vec![Layout1::MSL_SIZE as u32, Layout2::MSL_SIZE as u32]);
+        let sizes: Vec<u32> = y.to_vec(0, 3).unwrap();
+        assert_eq!(sizes, vec![Layout1::MSL_SIZE as u32, Layout2::MSL_SIZE as u32, Layout3::MSL_SIZE as u32]);
+        assert_eq!(Layout3::default().to_bytes().len(), Layout3::MSL_SIZE);
         assert_eq!(Layout1::default().to_bytes().len(), Layout1::MSL_SIZE);
         assert_eq!(Layout2::default().to_bytes().len(), Layout2::MSL_SIZE);
         let y = ctx.empty::<u32>(1).unwrap();

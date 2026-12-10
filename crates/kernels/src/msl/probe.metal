@@ -17,6 +17,8 @@ RX_BINARY(probe_div, x / z)
 RX_BINARY(probe_sqrt, sqrt(x))
 // If contraction were on, the compiler may emit fma(x, z, x) here.
 RX_BINARY(probe_mul_add_unfused, x * z + x)
+// Hardware comparison of raw (unflushed) operands; kernels never rely on it.
+RX_BINARY(probe_cmp_eq_raw, (x == z) ? 1.0f : 0.0f)
 RX_BINARY(probe_fma, fma(x, z, x))
 
 kernel void probe_f32_to_f16_hw(device const float* a [[buffer(0)]],

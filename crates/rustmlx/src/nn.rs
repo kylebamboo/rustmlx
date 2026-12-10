@@ -581,7 +581,7 @@ impl LlamaModel {
                     _ => {
                         // (re)allocate: zeros of the new capacity, old rows, then the new ones
                         let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
-                        let zeros = Array::scalar(0.0, dev)?.astype(new.dtype()).try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.contiguous();
+                        let zeros = Array::scalar(0.0, dev)?.try_astype(new.dtype())?.try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.try_contiguous()?;
                         let grown = match buf {
                             Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
                             _ => zeros,

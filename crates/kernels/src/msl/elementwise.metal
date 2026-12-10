@@ -25,6 +25,19 @@ struct RxLayout2 {
     uint n;
 };
 
+// Must match `kernels::Layout3::to_bytes`.
+struct RxLayout3 {
+    long a_strides[RX_MAX_DIMS];
+    long b_strides[RX_MAX_DIMS];
+    long c_strides[RX_MAX_DIMS];
+    uint shape[RX_MAX_DIMS];
+    long a_off;
+    long b_off;
+    long c_off;
+    uint ndim;
+    uint n;
+};
+
 static inline long rx_offset1(uint i, constant RxLayout1& L) {
     long ia = L.a_off;
     for (int d = int(L.ndim) - 1; d >= 0; --d) {
@@ -39,6 +52,64 @@ struct RxSub { static float apply(float x, float z) { return x - z; } };
 struct RxMul { static float apply(float x, float z) { return x * z; } };
 struct RxDiv { static float apply(float x, float z) { return x / z; } };
 struct RxExp { static float apply(float x) { return rx_exp(x); } };
+// Selections on bit-flushed operands (docs/FP_CONTRACT.md "Sign, selection and comparison ops").
+static inline float rx_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return as_type<float>(CANONICAL_NAN_F32);
+    if (a < b) return a;
+    if (b < a) return b;
+    return (as_type<uint>(b) & 0x80000000u) ? b : a; // tie (incl. +0/-0): negative
+}
+struct RxMaximum { static float apply(float x, float z) { return rx_max(rx_flush(x), rx_flush(z)); } };
+struct RxMinimum { static float apply(float x, float z) { return rx_min(rx_flush(x), rx_flush(z)); } };
+struct RxNeg  { static float apply(float x) { return as_type<float>(as_type<uint>(x) ^ 0x80000000u); } };
+struct RxAbs  { static float apply(float x) { return as_type<float>(as_type<uint>(x) & 0x7fffffffu); } };
+struct RxRelu { static float apply(float x) { return rx_max(rx_flush(x), 0.0f); } };
+struct RxEq { static bool apply(float a, float b) { return a == b; } };
+struct RxNe { static bool apply(float a, float b) { return a != b; } };
+struct RxLt { static bool apply(float a, float b) { return a < b; } };
+struct RxLe { static bool apply(float a, float b) { return a <= b; } };
+struct RxGt { static bool apply(float a, float b) { return a > b; } };
+struct RxGe { static bool apply(float a, float b) { return a >= b; } };
+
+// Comparison: flushed operands (bit manipulation), u32 0/1 output.
+template <typename T, typename Op>
+[[kernel]] void compare_strided(device const typename T::bits* a [[buffer(0)]],
+                                device const typename T::bits* b [[buffer(1)]],
+                                device uint*                   y [[buffer(2)]],
+                                constant RxLayout2&            L [[buffer(3)]],
+                                uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    long ia = L.a_off, ib = L.b_off;
+    uint idx = i;
+    for (int d = int(L.ndim) - 1; d >= 0; --d) {
+        uint c = idx % L.shape[d]; idx /= L.shape[d];
+        ia += long(c) * L.a_strides[d];
+        ib += long(c) * L.b_strides[d];
+    }
+    y[i] = Op::apply(rx_flush(T::load(a[ia])), rx_flush(T::load(b[ib]))) ? 1u : 0u;
+}
+
+// where(cond, a, b): bit move of a or b (cond u32, non-zero = true); B = element bits.
+template <typename B>
+[[kernel]] void where_strided(device const uint* c [[buffer(0)]],
+                              device const B*    a [[buffer(1)]],
+                              device const B*    b [[buffer(2)]],
+                              device B*          y [[buffer(3)]],
+                              constant RxLayout3& L [[buffer(4)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    long ia = L.a_off, ib = L.b_off, ic = L.c_off;
+    uint idx = i;
+    for (int d = int(L.ndim) - 1; d >= 0; --d) {
+        uint k = idx % L.shape[d]; idx /= L.shape[d];
+        ia += long(k) * L.a_strides[d];
+        ib += long(k) * L.b_strides[d];
+        ic += long(k) * L.c_strides[d];
+    }
+    y[i] = c[ia] != 0u ? a[ib] : b[ic];
+}
+RX_INSTANTIATE("where_strided_b32", where_strided, uint)
+RX_INSTANTIATE("where_strided_b16", where_strided, ushort)
 
 template <typename T, typename Op>
 [[kernel]] void binary_strided(device const typename T::bits* a [[buffer(0)]],
@@ -91,7 +162,18 @@ template <typename B>
     RX_INSTANTIATE("sub_strided_" #TN, binary_strided, T, RxSub)    \
     RX_INSTANTIATE("mul_strided_" #TN, binary_strided, T, RxMul)    \
     RX_INSTANTIATE("div_strided_" #TN, binary_strided, T, RxDiv)    \
-    RX_INSTANTIATE("exp_strided_" #TN, unary_strided, T, RxExp)
+    RX_INSTANTIATE("exp_strided_" #TN, unary_strided, T, RxExp)    \
+    RX_INSTANTIATE("maximum_strided_" #TN, binary_strided, T, RxMaximum) \
+    RX_INSTANTIATE("minimum_strided_" #TN, binary_strided, T, RxMinimum) \
+    RX_INSTANTIATE("neg_strided_" #TN, unary_strided, T, RxNeg)    \
+    RX_INSTANTIATE("abs_strided_" #TN, unary_strided, T, RxAbs)    \
+    RX_INSTANTIATE("relu_strided_" #TN, unary_strided, T, RxRelu)  \
+    RX_INSTANTIATE("eq_strided_" #TN, compare_strided, T, RxEq)    \
+    RX_INSTANTIATE("ne_strided_" #TN, compare_strided, T, RxNe)    \
+    RX_INSTANTIATE("lt_strided_" #TN, compare_strided, T, RxLt)    \
+    RX_INSTANTIATE("le_strided_" #TN, compare_strided, T, RxLe)    \
+    RX_INSTANTIATE("gt_strided_" #TN, compare_strided, T, RxGt)    \
+    RX_INSTANTIATE("ge_strided_" #TN, compare_strided, T, RxGe)
 
 RX_INST_FLOAT_OPS(f32, RxF32)
 RX_INST_FLOAT_OPS(f16, RxF16)
@@ -110,7 +192,7 @@ RX_INSTANTIATE("copy_strided_b16", copy_strided, ushort)
 // Reports the MSL struct sizes so tests can check the Rust serialisation against the
 // compiler, not against hand arithmetic.
 kernel void layout_sizes(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    if (i == 0) { y[0] = uint(sizeof(RxLayout1)); y[1] = uint(sizeof(RxLayout2)); }
+    if (i == 0) { y[0] = uint(sizeof(RxLayout1)); y[1] = uint(sizeof(RxLayout2)); y[2] = uint(sizeof(RxLayout3)); }
 }
 
 // ---- indexing ----

@@ -9,7 +9,7 @@ use crate::layout::*;
 use kernels::metal::{Error, HostMem, Result};
 pub use reference::attention::Mask as AttnMask;
 pub use reference::dtype::Dtype;
-use reference::elementwise::{BinaryOp, UnaryOp};
+use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,6 +38,10 @@ pub(crate) enum Prim {
     RmsNorm { eps_bits: u32 },
     /// LayerNorm over the last axis; inputs [x, weight, bias].
     LayerNorm { eps_bits: u32 },
+    /// Comparison of two float inputs (broadcast) -> u32 0/1.
+    Compare(CompareOp),
+    /// Selection; inputs [cond u32, a, b] (broadcast); bit move.
+    Where,
     /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
     SwiGlu,
     /// `dest` with `src` written at `at` along `axis`; inputs [dest, src]. May reuse dest's
@@ -159,7 +163,7 @@ impl Array {
     /// Contiguous pending result of `prim` with `dtype`, on `device`.
     fn op(prim: Prim, dtype: Dtype, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
         // an op allocates its output: reject a size no buffer can hold now, not at eval
-        crate::alloc::check_buffer_bytes(validate_shape(&shape)?.saturating_mul(dtype.size()))?;
+        crate::alloc::check_buffer_bytes(crate::alloc::bucket(validate_shape(&shape)?.saturating_mul(dtype.size())))?;
         let strides = row_major_strides(&shape);
         Array::new(dtype, shape, strides, 0, device, State::Pending { prim, inputs })
     }
@@ -465,6 +469,119 @@ impl Array {
     /// If the shapes do not broadcast, or the inputs differ in device or dtype.
     pub fn binary(&self, other: &Array, op: BinaryOp) -> Array {
         or_panic(self.try_binary(other, op))
+    }
+
+    fn unary_op(&self, op: UnaryOp) -> Result<Array> {
+        self.require_float(&format!("{op:?}"))?;
+        Array::op(Prim::Unary(op), self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+
+    /// `-x` by sign-bit flip (exact; docs/FP_CONTRACT.md "Sign, selection and comparison ops").
+    pub fn try_neg(&self) -> Result<Array> {
+        self.unary_op(UnaryOp::Neg)
+    }
+    /// `|x|` by sign-bit clear (exact).
+    pub fn try_abs(&self) -> Result<Array> {
+        self.unary_op(UnaryOp::Abs)
+    }
+    /// `maximum(x, +0)` (flushed selection; NaN propagates).
+    pub fn try_relu(&self) -> Result<Array> {
+        self.unary_op(UnaryOp::Relu)
+    }
+    /// Elementwise maximum (flushed selection; NaN wins; +0 beats -0).
+    pub fn try_maximum(&self, other: &Array) -> Result<Array> {
+        self.try_binary(other, BinaryOp::Maximum)
+    }
+    /// Elementwise minimum (flushed selection; NaN wins; -0 beats +0).
+    pub fn try_minimum(&self, other: &Array) -> Result<Array> {
+        self.try_binary(other, BinaryOp::Minimum)
+    }
+    /// `minimum(maximum(x, lo), hi)`.
+    pub fn try_clamp(&self, lo: &Array, hi: &Array) -> Result<Array> {
+        self.try_maximum(lo)?.try_minimum(hi)
+    }
+
+    /// Comparison of bit-flushed operands (IEEE: -0 == +0, NaN unordered), broadcast, as a
+    /// `u32` 0/1 mask.
+    pub fn try_compare(&self, other: &Array, op: CompareOp) -> Result<Array> {
+        self.require_float(&format!("{op:?}"))?;
+        if self.dtype() != other.dtype() || self.device() != other.device() {
+            return Err(invalid(format!("{op:?}: inputs {:?} on {:?} and {:?} on {:?}", self.dtype(), self.device(), other.dtype(), other.device())));
+        }
+        let shape = broadcast_shapes(self.shape(), other.shape())?;
+        Array::op(Prim::Compare(op), Dtype::U32, shape, self.device(), vec![self.clone(), other.clone()])
+    }
+
+    /// `cond ? a : b` per element (cond `u32`, non-zero = true), all three broadcast; a bit
+    /// move of the chosen value. `a` and `b` share a dtype.
+    pub fn try_where(cond: &Array, a: &Array, b: &Array) -> Result<Array> {
+        if cond.dtype() != Dtype::U32 || a.dtype() != b.dtype() || cond.device() != a.device() || a.device() != b.device() {
+            return Err(invalid(format!(
+                "where needs a u32 condition and two values of one dtype on one device: {:?}, {:?}, {:?}",
+                cond.dtype(),
+                a.dtype(),
+                b.dtype()
+            )));
+        }
+        let shape = broadcast_shapes(&broadcast_shapes(cond.shape(), a.shape())?, b.shape())?;
+        Array::op(Prim::Where, a.dtype(), shape, a.device(), vec![cond.clone(), a.clone(), b.clone()])
+    }
+
+    /// Sum over several axes at once (one flattened row per output, in row-major order of
+    /// the original axes; one fixed tree). `keepdims` keeps reduced axes as size 1.
+    pub fn try_sum_axes(&self, axes: &[isize], keepdims: bool) -> Result<Array> {
+        self.reduce_axes(axes, keepdims, ReduceOp::Sum)
+    }
+    /// Mean over several axes (as `try_sum_axes`, divided once by the element count).
+    pub fn try_mean_axes(&self, axes: &[isize], keepdims: bool) -> Result<Array> {
+        self.reduce_axes(axes, keepdims, ReduceOp::Mean)
+    }
+    /// Max over several axes (as `try_sum_axes`, flushed selection).
+    pub fn try_max_axes(&self, axes: &[isize], keepdims: bool) -> Result<Array> {
+        self.reduce_axes(axes, keepdims, ReduceOp::Max)
+    }
+
+    fn reduce_axes(&self, axes: &[isize], keepdims: bool, op: ReduceOp) -> Result<Array> {
+        self.require_float(&format!("{op:?}"))?;
+        let n = self.ndim() as isize;
+        let mut red: Vec<usize> = vec![];
+        for &a in axes {
+            let ax = if a < 0 { a + n } else { a };
+            if !(0..n).contains(&ax) || red.contains(&(ax as usize)) {
+                return Err(invalid(format!("axes {axes:?} invalid for rank {n}")));
+            }
+            red.push(ax as usize);
+        }
+        red.sort_unstable();
+        let kept: Vec<usize> = (0..self.ndim()).filter(|d| !red.contains(d)).collect();
+        // kept axes first, then the reduced axes in their original order: one flat row
+        let perm: Vec<usize> = kept.iter().chain(red.iter()).copied().collect();
+        let mut shape: Vec<usize> = kept.iter().map(|&d| self.shape()[d]).collect();
+        let row: usize = red.iter().map(|&d| self.shape()[d]).product();
+        shape.push(row);
+        let flat = self.try_transpose(&perm)?.try_reshape(&shape)?;
+        let r = Array::op(Prim::Reduce(op), self.dtype(), shape[..shape.len() - 1].to_vec(), self.device(), vec![flat.try_contiguous()?])?;
+        if keepdims {
+            let full: Vec<usize> = (0..self.ndim()).map(|d| if red.contains(&d) { 1 } else { self.shape()[d] }).collect();
+            r.try_reshape(&full)
+        } else {
+            Ok(r)
+        }
+    }
+
+    /// Sum of this array down to `shape`, the shape it was broadcast from (the VJP of
+    /// broadcasting): every broadcast axis (leading extra axes, and axes where `shape` has
+    /// 1) is summed at once with `try_sum_axes`.
+    pub fn try_sum_to_shape(&self, shape: &[usize]) -> Result<Array> {
+        if broadcast_shapes(shape, self.shape())? != self.shape() {
+            return Err(invalid(format!("{:?} is not a broadcast of {shape:?}", self.shape())));
+        }
+        let extra = self.ndim() - shape.len();
+        let axes: Vec<isize> = (0..self.ndim()).filter(|&d| d < extra || (shape[d - extra] == 1 && self.shape()[d] != 1)).map(|d| d as isize).collect();
+        if axes.is_empty() {
+            return self.try_reshape(shape);
+        }
+        self.try_sum_axes(&axes, true)?.try_reshape(shape)
     }
 
     /// Elementwise owned `exp` (docs/FP_CONTRACT.md).

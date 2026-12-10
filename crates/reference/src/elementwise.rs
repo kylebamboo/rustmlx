@@ -1,8 +1,9 @@
 //! Elementwise ops: the per-element spec of `elementwise.metal`.
 //! (Index/stride handling is integer-exact and lives in the array backends.)
 
-use crate::fp::canon;
+use crate::fp::{canon, flush};
 use crate::ops;
+use crate::reduce::max_combine;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
@@ -10,11 +11,56 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    /// Selection on bit-flushed operands; NaN wins; tie (+0/-0) -> +0.
+    Maximum,
+    /// Selection on bit-flushed operands; NaN wins; tie (+0/-0) -> -0.
+    Minimum,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Exp,
+    /// Sign-bit flip (no arithmetic: a subnormal stays subnormal).
+    Neg,
+    /// Sign-bit clear.
+    Abs,
+    /// `maximum(x, +0)`.
+    Relu,
+}
+
+/// Comparisons on bit-flushed operands (IEEE: -0 == +0, NaN unordered); u32 0/1 result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// `minimum` combine (mirror of `reduce::max_combine`): NaN -> canonical NaN; the smaller
+/// value; on a tie (incl. +0 vs -0) the negative one.
+#[inline]
+pub fn min_combine(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::from_bits(crate::fp::CANONICAL_NAN_F32);
+    }
+    if b < a || (a == b && b.is_sign_negative()) { b } else { a }
+}
+
+/// The comparison result for (a, b) after flushing both.
+#[inline]
+pub fn compare(op: CompareOp, a: f32, b: f32) -> bool {
+    let (a, b) = (flush(a), flush(b));
+    match op {
+        CompareOp::Eq => a == b,
+        CompareOp::Ne => a != b,
+        CompareOp::Lt => a < b,
+        CompareOp::Le => a <= b,
+        CompareOp::Gt => a > b,
+        CompareOp::Ge => a >= b,
+    }
 }
 
 /// op(a, b) in f32 with GPU primitive semantics (no NaN canonicalisation: the store does it).
@@ -25,6 +71,8 @@ pub fn binary_f32(op: BinaryOp, a: f32, b: f32) -> f32 {
         BinaryOp::Sub => ops::sub(a, b),
         BinaryOp::Mul => ops::mul(a, b),
         BinaryOp::Div => ops::div(a, b),
+        BinaryOp::Maximum => max_combine(flush(a), flush(b)),
+        BinaryOp::Minimum => min_combine(flush(a), flush(b)),
     }
 }
 
@@ -51,5 +99,8 @@ pub fn binary(op: BinaryOp, a: f32, b: f32) -> f32 {
 pub fn unary(op: UnaryOp, a: f32) -> f32 {
     match op {
         UnaryOp::Exp => crate::math::exp_f32(a), // already canonical
+        UnaryOp::Neg => canon(f32::from_bits(a.to_bits() ^ 0x8000_0000)),
+        UnaryOp::Abs => canon(f32::from_bits(a.to_bits() & 0x7fff_ffff)),
+        UnaryOp::Relu => max_combine(flush(a), 0.0),
     }
 }

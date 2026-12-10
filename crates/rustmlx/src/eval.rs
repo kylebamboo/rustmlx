@@ -346,6 +346,8 @@ fn binary_kernel(op: BinaryOp, dt: Dtype) -> String {
         BinaryOp::Sub => "sub",
         BinaryOp::Mul => "mul",
         BinaryOp::Div => "div",
+        BinaryOp::Maximum => "maximum",
+        BinaryOp::Minimum => "minimum",
     };
     format!("{name}_strided_{}", dt.name())
 }
@@ -353,7 +355,15 @@ fn binary_kernel(op: BinaryOp, dt: Dtype) -> String {
 /// Kernel for a one-input elementwise prim producing `node` from `input`.
 fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<String> {
     match prim {
-        Prim::Unary(UnaryOp::Exp) => Ok(format!("exp_strided_{}", out.name())),
+        Prim::Unary(op) => {
+            let name = match op {
+                UnaryOp::Exp => "exp",
+                UnaryOp::Neg => "neg",
+                UnaryOp::Abs => "abs",
+                UnaryOp::Relu => "relu",
+            };
+            Ok(format!("{name}_strided_{}", out.name()))
+        }
         Prim::Copy => Ok(format!("copy_strided_b{}", out.size() * 8)),
         Prim::Cast => Ok(format!("cast_strided_{}_{}", input.name(), out.name())),
         p => Err(Error::Internal(format!("{p:?} is not a one-input elementwise kernel"))),
@@ -392,6 +402,47 @@ fn encode_gpu(
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &layout.to_bytes());
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::Compare(op) => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let layout = Layout2 {
+                a_strides: strides_i64(&broadcast_strides(a.shape(), a.strides(), shape)?),
+                b_strides: strides_i64(&broadcast_strides(b.shape(), b.strides(), shape)?),
+                shape: dims_u32(shape),
+                a_off: a.offset() as i64,
+                b_off: b.offset() as i64,
+                ndim: shape.len() as u32,
+                n: n as u32,
+            };
+            let name = format!("{op:?}").to_lowercase();
+            enc.set_pipeline(&*ctx.pipeline(&format!("{name}_strided_{}", a.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_bytes(3, &layout.to_bytes());
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::Where => {
+            let st = |a: &Array| -> Result<[i64; MAX_DIMS]> { Ok(strides_i64(&broadcast_strides(a.shape(), a.strides(), shape)?)) };
+            let (c, a, b) = (&inputs[0], &inputs[1], &inputs[2]);
+            let layout = kernels::Layout3 {
+                a_strides: st(c)?,
+                b_strides: st(a)?,
+                c_strides: st(b)?,
+                shape: dims_u32(shape),
+                a_off: c.offset() as i64,
+                b_off: a.offset() as i64,
+                c_off: b.offset() as i64,
+                ndim: shape.len() as u32,
+                n: n as u32,
+            };
+            enc.set_pipeline(&*ctx.pipeline(&format!("where_strided_b{}", node.dtype().size() * 8))?);
+            for (k, st) in ins.iter().enumerate() {
+                enc.set_buffer(k, st.buffer(), 0);
+            }
+            enc.set_buffer(3, out.buffer(), 0);
+            enc.set_bytes(4, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::Unary(_) | Prim::Copy | Prim::Cast => {
@@ -694,6 +745,34 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                     odt.store(reference::elementwise::binary_f32(op, x, z))
                 })
                 .collect()
+        }
+        Prim::Compare(op) => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);
+            let sa = broadcast_strides(a.shape(), a.strides(), shape)?;
+            let sb = broadcast_strides(b.shape(), b.strides(), shape)?;
+            check(shape, &sa, a.offset(), xa.len())?;
+            check(shape, &sb, b.offset(), xb.len())?;
+            (0..n)
+                .map(|i| {
+                    let x = a.dtype().load(xa[strided_offset(i, shape, &sa, a.offset())]);
+                    let z = b.dtype().load(xb[strided_offset(i, shape, &sb, b.offset())]);
+                    u32::from(reference::elementwise::compare(op, x, z))
+                })
+                .collect()
+        }
+        Prim::Where => {
+            let mut wins = vec![];
+            let mut strides = vec![];
+            for (k, a) in inputs.iter().enumerate() {
+                let w = bits_of(&ins[k], a)?;
+                let st = broadcast_strides(a.shape(), a.strides(), shape)?;
+                check(shape, &st, a.offset(), w.len())?;
+                wins.push(w);
+                strides.push(st);
+            }
+            let at = |k: usize, i: usize| wins[k][strided_offset(i, shape, &strides[k], inputs[k].offset())];
+            (0..n).map(|i| if at(0, i) != 0 { at(1, i) } else { at(2, i) }).collect()
         }
         Prim::Unary(_) | Prim::Copy | Prim::Cast => {
             let a = &inputs[0];

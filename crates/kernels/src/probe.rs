@@ -28,7 +28,7 @@ impl Check {
     /// Records hardware behaviour the kernels do not rely on (e.g. hardware `bfloat()`,
     /// which the kernels avoid): reported, but not part of the contract's pass/fail.
     pub fn informational(&self) -> bool {
-        self.name.starts_with("bfloat()")
+        self.name.starts_with("bfloat()") || self.name.starts_with("compare flushes")
     }
 
     /// Fails the contract: a mismatch in behaviour the kernels rely on.
@@ -302,10 +302,26 @@ pub fn exp_half_exhaustive(ctx: &Context) -> Result<Vec<Check>> {
     ])
 }
 
+/// Does the hardware flush subnormal compare operands (`subnormal == 0` true)? Measured as
+/// "matches flush-then-compare". Informational: comparison kernels flush by bit
+/// manipulation first, so their results do not depend on it (and on a chip where this
+/// check reports mismatches, that explicit flush is what keeps them exact).
+pub fn compare_daz(ctx: &Context) -> Result<Check> {
+    let mut a = vec![];
+    for k in [1u32, 2, 0x0040_0000, 0x007f_ffff] {
+        a.extend([f32::from_bits(k), f32::from_bits(k | 0x8000_0000)]);
+    }
+    let b = vec![0.0f32; a.len()];
+    let g = ctx.map_f32("probe_cmp_eq_raw", &[&a, &b])?;
+    let want = |x: f32, z: f32| if reference::fp::flush(x) == reference::fp::flush(z) { 1.0 } else { 0.0 };
+    Ok(compare_f32("compare flushes subnormal operands", &a, &b, &g, want))
+}
+
 pub fn fast(ctx: &Context) -> Result<Vec<Check>> {
     let mut v = arithmetic(ctx)?;
     v.extend(underflow_boundary(ctx)?);
     v.push(contraction(ctx)?);
+    v.push(compare_daz(ctx)?);
     v.extend(conversions(ctx)?);
     v.extend(exp_half_exhaustive(ctx)?);
     Ok(v)

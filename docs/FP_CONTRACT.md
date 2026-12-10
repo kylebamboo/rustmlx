@@ -180,10 +180,32 @@ including every intermediate rounding R = store-then-load in the dtype:
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
 
+## Sign, selection and comparison ops
+These are exact (no rounding), so their semantics are fixed bit for bit:
+- **`neg`, `abs`.** Flip or clear the sign bit by bit manipulation, never `0 - x`. A subnormal stays
+  subnormal (no arithmetic, so no DAZ). NaN becomes the canonical NaN. For f16/bf16 the result is
+  exactly representable, so the store does not round.
+- **`maximum(a, b)`, `minimum(a, b)`, `relu(x) = maximum(x, +0)`.** These use the reductions'
+  combines on bit-flushed operands. NaN in either gives the canonical NaN. Ties, including +0 vs -0,
+  go to +0 for max and -0 for min. A subnormal operand acts, and is returned, as its signed zero.
+  `clamp(x, lo, hi) = minimum(maximum(x, lo), hi)`.
+- **Comparisons** (`eq ne lt le gt ge`) compare bit-flushed operands with IEEE semantics: -0 == +0,
+  NaN is unordered (only `ne` is true). The result is a `u32` 0/1 mask. Measured on the M3 Ultra: the
+  hardware already flushes subnormal compare operands (fpcheck's informational "compare flushes subnormal
+  operands"), so there the explicit flush is equivalent and no test can catch its removal. It is kept
+  because the spec does not promise this, and it makes the result independent of the chip.
+- **`where(cond, a, b)`.** `cond` is `u32` (non-zero means true). It is a bit move of `a` or `b`, like
+  `copy`, so NaN payloads pass through. `a` and `b` share a dtype, and all three broadcast.
+- **Reductions over several axes** (`sum_axes`, `mean_axes`, `max_axes`) reduce the reduced axes as
+  one flattened row, in row-major order of the original axes, with the single fixed tree. Kept axes
+  stay in order. `sum_to_shape(target)` (the broadcast VJP) is `sum_axes` over every broadcast axis
+  at once.
+
 ## Rules for future ops
-- **Comparisons and boolean casts** (`==`, `<`, `where`, `any`, `astype(bool)`) flush operands by bit
-  manipulation before comparing, as max and argmax already do. Hardware may treat subnormal compare
-  operands as zero; MLX has reported `any` and `astype(bool)` doing so. The result must not depend on that.
+- **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit
+  manipulation before comparing, as max, argmax and the comparison ops above already do. Hardware may
+  treat subnormal compare operands as zero; MLX has reported `any` and `astype(bool)` doing so. The
+  result must not depend on that.
 - **Rounding mode.** Metal cannot select the f32 arithmetic rounding mode. Round-to-nearest-even is a
   measured property (`fpcheck`'s exhaustive and boundary sweeps), never an assumption, so every new chip
   or OS is re-checked.

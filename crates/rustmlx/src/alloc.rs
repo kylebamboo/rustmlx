@@ -13,13 +13,62 @@ use std::sync::{Mutex, MutexGuard};
 pub const MAX_CACHED_BYTES: usize = 1 << 30;
 
 /// Free lists and their byte total, updated together under one lock so the cap check and
-/// the accounting can never interleave with another thread's push, pop or clear.
+/// the accounting can never interleave with another thread's push, pop or clear. Each idle
+/// buffer carries the time it was returned (`clock`), for least-recently-returned eviction.
 struct Pool {
-    lists: Option<HashMap<usize, Vec<Buffer>>>,
+    lists: Option<HashMap<usize, Vec<(u64, Buffer)>>>,
     bytes: usize,
+    clock: u64,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { lists: None, bytes: 0 });
+impl Pool {
+    const fn new() -> Pool {
+        Pool { lists: None, bytes: 0, clock: 0 }
+    }
+
+    /// The most recently returned idle buffer of exactly `size` bytes, if any.
+    fn take(&mut self, size: usize) -> Option<Buffer> {
+        let m = self.lists.as_mut()?;
+        let (_, b) = m.get_mut(&size)?.pop()?;
+        if m.get(&size).is_some_and(Vec::is_empty) {
+            m.remove(&size);
+        }
+        self.bytes -= size;
+        Some(b)
+    }
+
+    /// Return `buf` to the pool, keeping at most `cap` idle bytes. When full, the least
+    /// recently returned buffers are evicted (stale ones, e.g. a KV cache's pre-growth
+    /// capacities, go first; buffers that come back every step stay). A buffer larger than
+    /// `cap` is not kept. Returns the buffers to release; the caller drops them after
+    /// unlocking, so releasing memory never blocks other threads' pool access.
+    #[must_use]
+    fn put(&mut self, buf: Buffer, cap: usize) -> Vec<Buffer> {
+        let size = buf.len();
+        if size > cap {
+            return vec![buf];
+        }
+        let mut released = vec![];
+        let lists = self.lists.get_or_insert_with(HashMap::new);
+        while self.bytes + size > cap {
+            // oldest idle buffer: the front of some size list (each list is in return order)
+            let Some(oldest) = lists.iter().filter_map(|(&k, v)| v.first().map(|(t, _)| (*t, k))).min().map(|(_, k)| k) else { break };
+            let Some(v) = lists.get_mut(&oldest) else { break };
+            let (_, b) = v.remove(0);
+            if v.is_empty() {
+                lists.remove(&oldest);
+            }
+            self.bytes -= b.len();
+            released.push(b);
+        }
+        self.clock += 1;
+        self.bytes += size;
+        lists.entry(size).or_default().push((self.clock, buf));
+        released
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 
@@ -29,7 +78,7 @@ fn pool() -> MutexGuard<'static, Pool> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn bucket(bytes: usize) -> usize {
+pub(crate) fn bucket(bytes: usize) -> usize {
     bytes.max(1).div_ceil(PAGE_SIZE) * PAGE_SIZE
 }
 
@@ -43,21 +92,9 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn alloc(bytes: usize) -> Result<Storage> {
-        check_buffer_bytes(bytes)?;
         let size = bucket(bytes);
-        let reused = {
-            let mut p = pool();
-            let b = p.lists.as_mut().and_then(|m| m.get_mut(&size)).and_then(|v| v.pop());
-            if b.is_some() {
-                p.bytes -= size;
-                if let Some(m) = p.lists.as_mut()
-                    && m.get(&size).is_some_and(Vec::is_empty)
-                {
-                    m.remove(&size);
-                }
-            }
-            b
-        };
+        check_buffer_bytes(size)?; // the size Metal is actually asked for
+        let reused = pool().take(size);
         let buf = match reused {
             Some(b) => b,
             None => context()?.device.new_buffer(size, ResourceOptions::SHARED)?,
@@ -71,7 +108,7 @@ impl Storage {
     pub(crate) fn from_host_mem(mem: HostMem) -> Result<Storage> {
         // HostMem is page-aligned by construction (its only constructors guarantee it), so
         // the size is the one thing Metal could still refuse
-        check_buffer_bytes(mem.len())?;
+        check_buffer_bytes(mem.len())?; // HostMem lengths are whole pages
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
         Ok(Storage { buf: Some(buf), pooled: false })
@@ -124,36 +161,8 @@ impl Drop for Storage {
         if !self.pooled {
             return;
         }
-        let size = buf.len();
-        let mut p = pool();
-        // Full: make room by evicting the largest idle buffers, but only ones at least as
-        // large as this one; otherwise drop this one. Large idle buffers are typically
-        // stale (e.g. a KV cache's pre-growth capacity) while the per-step intermediates
-        // that keep coming back are small; refusing the incoming buffer instead made every
-        // decode step at long context allocate ~200 fresh Metal buffers.
-        while p.bytes + size > MAX_CACHED_BYTES {
-            let Some(largest) = p.lists.as_ref().and_then(|m| m.iter().filter(|(_, v)| !v.is_empty()).map(|(&k, _)| k).max()) else { break };
-            if largest < size {
-                return; // dropped -> released to Metal
-            }
-            let lists = p.lists.get_or_insert_with(HashMap::new);
-            let evicted = lists.get_mut(&largest).and_then(Vec::pop);
-            if lists.get(&largest).is_some_and(Vec::is_empty) {
-                lists.remove(&largest);
-            }
-            match evicted {
-                Some(b) => {
-                    p.bytes -= b.len();
-                    drop(b); // released to Metal
-                }
-                None => break,
-            }
-        }
-        if p.bytes + size > MAX_CACHED_BYTES {
-            return;
-        }
-        p.bytes += size;
-        p.lists.get_or_insert_with(HashMap::new).entry(size).or_default().push(buf);
+        let released = pool().put(buf, MAX_CACHED_BYTES);
+        drop(released); // released to Metal outside the lock
     }
 }
 
@@ -201,9 +210,12 @@ pub fn cached_bytes() -> usize {
 
 /// Release every cached buffer back to Metal.
 pub fn clear_cache() {
-    let mut p = pool();
-    p.lists = None;
-    p.bytes = 0;
+    let lists = {
+        let mut p = pool();
+        p.bytes = 0;
+        p.lists.take()
+    };
+    drop(lists); // released outside the lock
 }
 
 #[cfg(test)]
@@ -234,38 +246,48 @@ mod tests {
             }
         });
         let p = pool();
-        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
+        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|(_, b)| b.len()).sum();
         assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
         assert!(p.bytes <= MAX_CACHED_BYTES);
     }
 
-    /// Measured at 8k-token decode: a pool full of large stale buffers (a KV cache's
-    /// pre-growth capacities) refused every small returning buffer, so each step allocated
-    /// ~200 fresh Metal buffers. When full, the largest idle buffers (>= the incoming one)
-    /// are evicted instead; a larger incoming buffer still never evicts smaller ones.
+    /// Measured at 8k-token decode: a pool full of stale large buffers (a KV cache's
+    /// pre-growth capacities) refused every returning buffer, so each step allocated ~200
+    /// fresh Metal buffers. Eviction is least-recently-returned: stale buffers go first, a
+    /// buffer that keeps coming back stays (largest-first eviction would thrash it). Runs on
+    /// a local pool (the global one is shared with concurrently running tests).
     #[test]
-    fn full_pool_evicts_large_idle_buffers_for_small_ones() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        clear_cache();
-        let big = MAX_CACHED_BYTES / 4;
-        let bigs: Vec<Storage> = (0..4).map(|_| Storage::alloc(big).unwrap()).collect();
-        drop(bigs); // the pool is now full of large idle buffers
-        assert_eq!(cached_bytes(), MAX_CACHED_BYTES);
-        let small = 7 * PAGE_SIZE; // a size no other test uses
-        drop(Storage::alloc(small).unwrap());
-        {
-            let p = pool();
-            let m = p.lists.as_ref().unwrap();
-            assert_eq!(m.get(&small).map(Vec::len), Some(1), "the small buffer is cached");
-            assert_eq!(m.get(&big).map(Vec::len), Some(3), "one large idle buffer was evicted");
-            assert!(p.bytes <= MAX_CACHED_BYTES);
-        }
-        // a larger-than-everything incoming buffer is dropped, evicting nothing
-        drop(Storage::alloc(big + PAGE_SIZE).unwrap());
-        let p = pool();
-        assert!(!p.lists.as_ref().unwrap().contains_key(&(big + PAGE_SIZE)));
-        assert_eq!(p.lists.as_ref().unwrap().get(&small).map(Vec::len), Some(1));
-        drop(p);
-        clear_cache();
+    fn full_pool_evicts_least_recently_returned() {
+        let dev = &crate::context().unwrap().device;
+        let buf = |pages: usize| dev.new_buffer(pages * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
+        let cap = 6 * PAGE_SIZE;
+        let mut p = Pool::new();
+        let held = |p: &Pool| -> Vec<usize> {
+            let mut v: Vec<usize> = p.lists.iter().flat_map(|m| m.values()).flatten().map(|(_, b)| b.len() / PAGE_SIZE).collect();
+            v.sort_unstable();
+            v
+        };
+        assert!(p.put(buf(3), cap).is_empty()); // stale large (oldest)
+        assert!(p.put(buf(2), cap).is_empty());
+        assert!(p.put(buf(1), cap).is_empty()); // full: 6 pages
+        // a small returning buffer evicts the oldest (the stale large one), not itself
+        let r = p.put(buf(1), cap);
+        assert_eq!(r.iter().map(|b| b.len() / PAGE_SIZE).collect::<Vec<_>>(), [3]);
+        assert_eq!(held(&p), [1, 1, 2]);
+        // a large buffer that keeps coming back is recent, so it survives small returns
+        let l = buf(3);
+        let r = p.put(l, cap);
+        assert_eq!(r.iter().map(|b| b.len() / PAGE_SIZE).sum::<usize>(), 2, "oldest (2 pages) evicted");
+        let l = p.take(3 * PAGE_SIZE).unwrap(); // used this step
+        let r = p.put(buf(1), cap); // a small one returns meanwhile: room exists
+        assert!(r.is_empty());
+        let r = p.put(l, cap); // the large one returns: evicts the oldest small ones, not itself
+        assert!(r.iter().all(|b| b.len() == PAGE_SIZE));
+        assert!(held(&p).contains(&3));
+        assert!(p.bytes <= cap);
+        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|(_, b)| b.len()).sum();
+        assert_eq!(p.bytes, listed);
+        // larger than the cap: not kept
+        assert_eq!(p.put(buf(7), cap).len(), 1);
     }
 }
