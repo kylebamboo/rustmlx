@@ -206,6 +206,15 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   because the spec does not promise this, and it makes the result independent of the chip.
 - **`where(cond, a, b)`.** `cond` is `u32` (non-zero means true). It is a bit move of `a` or `b`, like
   `copy`, so NaN payloads pass through. `a` and `b` share a dtype, and all three broadcast.
+- **`take_along_last(x, idx)`** is `x[..., idx[...]]`, a bit move. An index past the last axis gives the
+  dtype's canonical NaN, as `take_rows` does.
+- **`scatter_add_rows(base, idx, src)`** (the VJP of `take_rows`). Every row touched by an in-range index
+  is `base` plus its contributions in index order, accumulated in f32 with one rounding per add
+  (`reference::ops::add`), then stored once. Untouched rows are a bit copy of `base`, and indices past
+  the table are skipped. The GPU order is fixed without atomics: a pass computes each index's next
+  occurrence, and one thread per (row, column) follows that chain.
+- **`cross_entropy(logits, targets)`** is `-mean(take_along_last(log_softmax(logits), targets))` over all
+  positions: a graph of the ops above.
 - **Reductions over several axes** (`sum_axes`, `mean_axes`, `max_axes`) reduce the reduced axes as
   one flattened row, in row-major order of the original axes, with the single fixed tree. Kept axes
   stay in order. `sum_to_shape(target)` (the broadcast VJP) is `sum_axes` over every broadcast axis

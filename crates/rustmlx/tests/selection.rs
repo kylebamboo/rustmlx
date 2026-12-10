@@ -252,3 +252,95 @@ fn log_f32_dense_sample_matches_reference() {
         assert_eq!(got[i], reference::math::log_f32(v).to_bits(), "log {v:e} ({:#010x})", v.to_bits());
     }
 }
+
+#[test]
+fn take_along_last_gathers_and_marks_out_of_range() {
+    let mut r = Rng::new(64);
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let x: Vec<f32> = (0..3 * 4 * 6).map(|_| r.uniform(-3.0, 3.0)).collect();
+        let idx = [5u32, 0, 2, 9, 1, 1, 3, 4, 0, 5, 2, 7];
+        let got = on_both(|d| arr(&x, &[3, 4, 6], dt, d).try_take_along_last(&Array::from_indices(&idx, &[3, 4], d).unwrap()).unwrap());
+        for (k, &j) in idx.iter().enumerate() {
+            let want = if (j as usize) < 6 { dt.store(x[k * 6 + j as usize]) } else { dt.canonical_nan().unwrap() };
+            assert_eq!(got[k], want, "{dt:?} position {k} index {j}");
+        }
+    }
+    let g = Device::Gpu;
+    let x = Array::from_slice(&[0.0; 6], &[2, 3], g).unwrap();
+    assert!(x.try_take_along_last(&Array::from_indices(&[0, 0, 0], &[3], g).unwrap()).is_err(), "idx shape");
+    assert!(x.try_take_along_last(&x.slice(1, 0, 1).reshape(&[2])).is_err(), "idx dtype");
+}
+
+/// Independent oracle: base, then contributions in index order, f32 adds (GPU FTZ model),
+/// one store; untouched rows a bit copy; indices >= v skipped.
+fn scatter_oracle(base: &[f32], v: usize, d: usize, idx: &[u32], src: &[f32], dt: Dtype) -> Vec<u32> {
+    let mut out: Vec<u32> = base.iter().map(|&b| dt.store(b)).collect();
+    let mut acc: Vec<Option<f32>> = vec![None; v * d];
+    for (i, &row) in idx.iter().enumerate() {
+        if row as usize >= v {
+            continue;
+        }
+        for c in 0..d {
+            let e = row as usize * d + c;
+            let a = acc[e].unwrap_or(dt.load(out[e]));
+            acc[e] = Some(reference::ops::add(a, dt.load(dt.store(src[i * d + c]))));
+        }
+    }
+    for (e, a) in acc.iter().enumerate() {
+        if let Some(a) = a {
+            out[e] = dt.store(*a);
+        }
+    }
+    out
+}
+
+#[test]
+fn scatter_add_rows_accumulates_in_index_order() {
+    let mut r = Rng::new(65);
+    let (v, d) = (7, 5);
+    // mixed magnitudes so that the order of the f32 adds changes the result
+    let mag = |r: &mut Rng, i: usize| if i.is_multiple_of(3) { r.uniform(-1.0e7, 1.0e7) } else { r.uniform(-1.0, 1.0) };
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        for idx in [
+            vec![3u32, 1, 3, 3, 6, 100, 0, 3, 1, 1, 6, 2, 3, 3, 0, 5, 3, 1, 4, 3], // duplicates + one out of range
+            vec![2; 300],                                                           // one hot row
+            vec![],                                                                 // nothing
+        ] {
+            let n = idx.len();
+            let base: Vec<f32> = (0..v * d).map(|i| mag(&mut r, i)).collect();
+            let src: Vec<f32> = (0..n * d).map(|i| mag(&mut r, i)).collect();
+            let got = on_both(|dev| {
+                Array::try_scatter_add_rows(&arr(&base, &[v, d], dt, dev), &Array::from_indices(&idx, &[n], dev).unwrap(), &arr(&src, &[n, d], dt, dev)).unwrap()
+            });
+            let base_t: Vec<f32> = base.iter().map(|&b| dt.load(dt.store(b))).collect();
+            assert_eq!(got, scatter_oracle(&base_t, v, d, &idx, &src, dt), "{dt:?} n={n}");
+        }
+    }
+    // N-d indices, and argument errors
+    let g = Device::Gpu;
+    let base = Array::from_slice(&[0.0; 6], &[3, 2], g).unwrap();
+    let y = Array::try_scatter_add_rows(&base, &Array::from_indices(&[1, 2, 1, 0], &[2, 2], g).unwrap(), &Array::from_slice(&[1.0; 8], &[2, 2, 2], g).unwrap()).unwrap();
+    assert_eq!(y.to_vec().unwrap(), vec![1.0, 1.0, 2.0, 2.0, 1.0, 1.0]);
+    assert!(Array::try_scatter_add_rows(&base, &Array::from_indices(&[0], &[1], g).unwrap(), &Array::from_slice(&[1.0; 3], &[1, 3], g).unwrap()).is_err(), "src row width");
+}
+
+#[test]
+fn cross_entropy_is_mean_nll() {
+    let mut r = Rng::new(66);
+    let (n, v) = (6, 11);
+    let logits: Vec<f32> = (0..n * v).map(|_| r.uniform(-4.0, 4.0)).collect();
+    let t: Vec<u32> = (0..n as u32).map(|i| (i * 7 + 2) % v as u32).collect();
+    let got = on_both(|d| Array::try_cross_entropy(&Array::from_slice(&logits, &[n, v], d).unwrap(), &Array::from_indices(&t, &[n], d).unwrap()).unwrap());
+    assert_eq!(got.len(), 1);
+    let want: f64 = (0..n)
+        .map(|i| {
+            let row = &logits[i * v..(i + 1) * v];
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = m + row.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+            lse - row[t[i] as usize] as f64
+        })
+        .sum::<f64>()
+        / n as f64;
+    let g = f32::from_bits(got[0]) as f64;
+    assert!((g - want).abs() < 1e-5 * want.abs().max(1.0), "{g} vs {want}");
+}

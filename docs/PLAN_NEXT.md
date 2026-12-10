@@ -1,6 +1,8 @@
 # Plan: operators, fusion, autodiff, KV quantisation, paged attention
 
-Status: draft for discussion. It sits between the current state (decode at 50 tok/s short /
+Status: A1 and A2 done. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Next: B (fusion), C (autodiff).
+
+Originally a draft for discussion. It sits between the current state (decode at 50 tok/s short /
 28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6.
 
 ## Ground rules (all five areas)

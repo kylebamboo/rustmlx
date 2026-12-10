@@ -42,6 +42,10 @@ pub(crate) enum Prim {
     Compare(CompareOp),
     /// Selection; inputs [cond u32, a, b] (broadcast); bit move.
     Where,
+    /// Gather along the last axis; inputs [x [rows, v] row-major, idx u32 [rows] row-major].
+    TakeAlongLast,
+    /// Row scatter-add; inputs [base [v, d], idx u32 [n], src [n, d]], all row-major.
+    ScatterAddRows,
     /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
     SwiGlu,
     /// `dest` with `src` written at `at` along `axis`; inputs [dest, src]. May reuse dest's
@@ -571,6 +575,60 @@ impl Array {
         }
         let shape = broadcast_shapes(&broadcast_shapes(cond.shape(), a.shape())?, b.shape())?;
         Array::op(Prim::Where, a.dtype(), shape, a.device(), vec![cond.clone(), a.clone(), b.clone()])
+    }
+
+    /// `x[..., idx[...]]`: for each position of `idx` (the shape of `x` without its last
+    /// axis), the element of that row at `idx`. A bit move; an index past the last axis
+    /// gives the dtype's canonical NaN (u32: 0).
+    pub fn try_take_along_last(&self, idx: &Array) -> Result<Array> {
+        let nd = self.ndim();
+        if nd == 0 || idx.dtype() != Dtype::U32 || idx.device() != self.device() || idx.shape() != &self.shape()[..nd - 1] {
+            return Err(invalid(format!(
+                "take_along_last needs u32 indices shaped like x without its last axis: x {:?}, idx {:?} {:?}",
+                self.shape(),
+                idx.shape(),
+                idx.dtype()
+            )));
+        }
+        Array::op(Prim::TakeAlongLast, self.dtype(), idx.shape().to_vec(), self.device(), vec![self.try_contiguous()?, idx.try_contiguous()?])
+    }
+
+    /// `base` with `src` rows added into the rows named by `idx` (the VJP of `take_rows`):
+    /// `base` [V, D], `idx` u32 (N indices, any shape), `src` [idx shape.., D]. Each touched
+    /// row is `base` plus its contributions in index order, accumulated in f32 and rounded
+    /// once; indices >= V are skipped (docs/FP_CONTRACT.md).
+    pub fn try_scatter_add_rows(base: &Array, idx: &Array, src: &Array) -> Result<Array> {
+        base.require_float("scatter_add_rows")?;
+        let ok = base.ndim() == 2
+            && idx.dtype() == Dtype::U32
+            && src.dtype() == base.dtype()
+            && src.ndim() == idx.ndim() + 1
+            && src.shape()[..idx.ndim()] == *idx.shape()
+            && src.shape()[idx.ndim()] == base.shape()[1]
+            && idx.device() == base.device()
+            && src.device() == base.device();
+        if !ok {
+            return Err(invalid(format!(
+                "scatter_add_rows: base {:?} {:?}, idx {:?} {:?}, src {:?} {:?}",
+                base.shape(),
+                base.dtype(),
+                idx.shape(),
+                idx.dtype(),
+                src.shape(),
+                src.dtype()
+            )));
+        }
+        let n = idx.size();
+        let (idx, src) = (idx.try_reshape(&[n])?, src.try_reshape(&[n, base.shape()[1]])?);
+        Array::op(Prim::ScatterAddRows, base.dtype(), base.shape().to_vec(), base.device(), vec![base.try_contiguous()?, idx, src])
+    }
+
+    /// Mean negative log-likelihood: `-mean(take_along_last(log_softmax(logits), targets))`
+    /// over all positions; `logits` [.., V], `targets` u32 [..]. A scalar (0-d).
+    pub fn try_cross_entropy(logits: &Array, targets: &Array) -> Result<Array> {
+        let picked = logits.try_log_softmax(-1)?.try_take_along_last(targets)?;
+        let axes: Vec<isize> = (0..picked.ndim() as isize).collect();
+        picked.try_mean_axes(&axes, false)?.try_neg()
     }
 
     /// Sum over several axes at once (one flattened row per output, in row-major order of

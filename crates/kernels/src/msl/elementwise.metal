@@ -247,6 +247,76 @@ template <typename B>
 RX_INSTANTIATE("take_rows_b32", take_rows, uint)
 RX_INSTANTIATE("take_rows_b16", take_rows, ushort)
 
+// Gather along the last axis: y[r] = x[r, idx[r]] (row-major [rows, v]); index >= v -> oob.
+// Twin of reference::index::take_along_last.
+template <typename B>
+[[kernel]] void take_along_last(device const B*    x     [[buffer(0)]],
+                                device const uint* idx   [[buffer(1)]],
+                                device B*          y     [[buffer(2)]],
+                                constant uint&     v     [[buffer(3)]],
+                                constant uint&     x_off [[buffer(4)]],
+                                constant uint&     i_off [[buffer(5)]],
+                                constant uint&     oob   [[buffer(6)]],
+                                constant uint&     n     [[buffer(7)]],
+                                uint r [[thread_position_in_grid]]) {
+    if (r >= n) return;
+    uint j = idx[i_off + r];
+    y[r] = j < v ? x[x_off + ulong(r) * v + j] : B(oob);
+}
+RX_INSTANTIATE("take_along_last_b32", take_along_last, uint)
+RX_INSTANTIATE("take_along_last_b16", take_along_last, ushort)
+
+// Row scatter-add, deterministic without atomics (twin of reference::index::scatter_add_rows).
+// Pass 1: for each index i, next[i] = the next j > i with the same row (n if none), and
+// first[i] = 1 if no j < i has it. O(n^2) integer compares over the indices only.
+kernel void scatter_links(device const uint* idx   [[buffer(0)]],
+                          device uint*       next  [[buffer(1)]],
+                          device uint*       first [[buffer(2)]],
+                          constant uint&     i_off [[buffer(3)]],
+                          constant uint&     n     [[buffer(4)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    const uint r = idx[i_off + i];
+    uint nx = n;
+    for (uint j = i + 1; j < n; ++j) {
+        if (idx[i_off + j] == r) { nx = j; break; }
+    }
+    uint f = 1u;
+    for (uint j = 0; j < i; ++j) {
+        if (idx[i_off + j] == r) { f = 0u; break; }
+    }
+    next[i] = nx;
+    first[i] = f;
+}
+
+// Pass 2 (after `out` holds a bit copy of base): one thread per (first occurrence i, column
+// c) walks row idx[i]'s contributions in index order: acc = base, acc += src[j] in f32 (one
+// rounding each), one store. Indices >= v are skipped.
+template <typename T>
+[[kernel]] void scatter_add_rows(device const typename T::bits* src   [[buffer(0)]],
+                                 device const uint*             idx   [[buffer(1)]],
+                                 device const uint*             next  [[buffer(2)]],
+                                 device const uint*             first [[buffer(3)]],
+                                 device typename T::bits*       out   [[buffer(4)]],
+                                 constant uint& v     [[buffer(5)]],
+                                 constant uint& d     [[buffer(6)]],
+                                 constant uint& n     [[buffer(7)]],
+                                 constant uint& s_off [[buffer(8)]],
+                                 constant uint& i_off [[buffer(9)]],
+                                 uint t [[thread_position_in_grid]]) {
+    if (t >= n * d) return;
+    const uint i = t / d, c = t % d;
+    const uint r = idx[i_off + i];
+    if (first[i] == 0u || r >= v) return;
+    const ulong o = ulong(r) * d + c;
+    float acc = T::load(out[o]);
+    for (uint j = i; j < n; j = next[j]) acc = acc + T::load(src[s_off + ulong(j) * d + c]);
+    out[o] = T::store(acc);
+}
+RX_INSTANTIATE("scatter_add_rows_f32", scatter_add_rows, RxF32)
+RX_INSTANTIATE("scatter_add_rows_f16", scatter_add_rows, RxF16)
+RX_INSTANTIATE("scatter_add_rows_bf16", scatter_add_rows, RxBF16)
+
 // Fused SwiGLU: exactly the graph astype(silu(astype(g, f32)) * astype(u, f32), T) with
 // silu(x) = x / (1 + exp(x * -1)), op for op, each intermediate stored as f32 (canonical
 // NaN). `neg_one` arrives at run time (-1.0) so the multiply cannot be rewritten as a sign

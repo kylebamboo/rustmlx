@@ -426,6 +426,56 @@ fn encode_gpu(
             enc.set_bytes(3, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
+        Prim::TakeAlongLast => {
+            let (x, ix) = (&inputs[0], &inputs[1]);
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("take_along_last size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(&format!("take_along_last_b{}", node.dtype().size() * 8))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u(x.shape()[x.ndim() - 1])?);
+            enc.set_value(4, u(x.offset())?);
+            enc.set_value(5, u(ix.offset())?);
+            enc.set_value(6, node.dtype().canonical_nan().unwrap_or(0));
+            enc.set_value(7, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::ScatterAddRows => {
+            let (base, ix, src) = (&inputs[0], &inputs[1], &inputs[2]);
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("scatter_add_rows size beyond 2^32-1".into()));
+            let (v, d, ni) = (base.shape()[0], base.shape()[1], ix.size());
+            // out = bit copy of base
+            let layout = Layout1 { a_strides: strides_i64(base.strides()), shape: dims_u32(shape), a_off: base.offset() as i64, ndim: shape.len() as u32, n: u(n)? };
+            enc.set_pipeline(&*ctx.pipeline(&format!("copy_strided_b{}", node.dtype().size() * 8))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, out.buffer(), 0);
+            enc.set_bytes(2, &layout.to_bytes());
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+            if ni > 0 && d > 0 {
+                let links = Arc::new(Storage::alloc(2 * ni * 4)?); // next | first
+                enc.set_pipeline(&*ctx.pipeline("scatter_links")?);
+                enc.set_buffer(0, ins[1].buffer(), 0);
+                enc.set_buffer(1, links.buffer(), 0);
+                enc.set_buffer(2, links.buffer(), ni * 4);
+                enc.set_value(3, u(ix.offset())?);
+                enc.set_value(4, u(ni)?);
+                enc.dispatch_threads(MTLSize::x(ni), MTLSize::x(THREADGROUP));
+                enc.set_pipeline(&*ctx.pipeline(&format!("scatter_add_rows_{}", node.dtype().name()))?);
+                enc.set_buffer(0, ins[2].buffer(), 0);
+                enc.set_buffer(1, ins[1].buffer(), 0);
+                enc.set_buffer(2, links.buffer(), 0);
+                enc.set_buffer(3, links.buffer(), ni * 4);
+                enc.set_buffer(4, out.buffer(), 0);
+                enc.set_value(5, u(v)?);
+                enc.set_value(6, u(d)?);
+                enc.set_value(7, u(ni)?);
+                enc.set_value(8, u(src.offset())?);
+                enc.set_value(9, u(ix.offset())?);
+                enc.dispatch_threads(MTLSize::x(ni * d), MTLSize::x(THREADGROUP));
+                dispatches += 2;
+                scratch.push(links);
+            }
+        }
         Prim::Where => {
             let st = |a: &Array| -> Result<[i64; MAX_DIMS]> { Ok(strides_i64(&broadcast_strides(a.shape(), a.strides(), shape)?)) };
             let (c, a, b) = (&inputs[0], &inputs[1], &inputs[2]);
@@ -763,6 +813,30 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                     u32::from(reference::elementwise::compare(op, x, z))
                 })
                 .collect()
+        }
+        Prim::TakeAlongLast => {
+            let (x, ix) = (&inputs[0], &inputs[1]);
+            let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], ix)?);
+            check(x.shape(), x.strides(), x.offset(), xb.len())?;
+            check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
+            let v = x.shape()[x.ndim() - 1];
+            reference::index::take_along_last(&xb[x.offset()..x.offset() + n * v], n, v, &ib[ix.offset()..ix.offset() + n], odt)
+        }
+        Prim::ScatterAddRows => {
+            let (base, ix, src) = (&inputs[0], &inputs[1], &inputs[2]);
+            let (bb, ib, sb) = (bits_of(&ins[0], base)?, bits_of(&ins[1], ix)?, bits_of(&ins[2], src)?);
+            check(base.shape(), base.strides(), base.offset(), bb.len())?;
+            check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
+            check(src.shape(), src.strides(), src.offset(), sb.len())?;
+            let (v, d, ni) = (base.shape()[0], base.shape()[1], ix.size());
+            reference::index::scatter_add_rows(
+                &bb[base.offset()..base.offset() + v * d],
+                v,
+                d,
+                &ib[ix.offset()..ix.offset() + ni],
+                &sb[src.offset()..src.offset() + ni * d],
+                odt,
+            )
         }
         Prim::Where => {
             let mut wins = vec![];
