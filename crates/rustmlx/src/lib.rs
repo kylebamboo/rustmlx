@@ -22,6 +22,7 @@ pub mod gguf;
 mod gguf_quant;
 pub mod grad;
 pub mod json;
+pub mod lora;
 pub mod nn;
 pub mod optim;
 mod layout;

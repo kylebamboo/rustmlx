@@ -369,6 +369,15 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   - norm backward passes compute in f32 and round once to the input dtype;
   - u32 inputs, `compare`, `dequantize` and quantised weights have no gradient (`quantized_matmul`
     differentiates w.r.t. x only).
+- **Stacked projections.** The x-gradient of a stacked layer (`Linear::fuse`, e.g. q/k/v) is one
+  chain over all stacked outputs, `g_stack @ W_stack`, not the sum of per-part chains. So input
+  gradients depend on whether a model's projections were stacked. That is decided at load time from
+  the weights' kinds and dtypes alone (dense and MLX-quantised stack; GGUF does not), identically on
+  both streams, so T2 holds; but a stacked and an unstacked model differ by rounding.
+- **Gradient norm** (`optim::grad_norm(&[g_1, .., g_P])`): `s_p = tree-sum(f32(g_p) · f32(g_p))` over
+  each tensor's elements in row-major order (one flattened row, the fixed tree), then
+  `sqrt(tree-sum([s_1, .., s_P]))` in the given tensor order (for LoRA, the parameter order below).
+  A graph of the ops above, so bit-identical on both streams.
 - **Evidence.**
   - GPU == CPU gradient bits, and identical across runs, for every rule.
   - Hand-built formula graphs are matched bit for bit.
@@ -389,7 +398,14 @@ on both streams by construction. These definitions pin the graph.
   3. `d = mul(u, s)`;
   4. `y = R_dt(sub(f32(base), d))`: the only rounding to `dt`.
   Mathematically `y = base + s·(x Aᵀ) Bᵀ` (PEFT's `base + lora_B(lora_A(x)) * scaling`); `neg(B)` and
-  `sub` only fix the signs of zeros so that the next identity holds.
+  `sub` only fix the signs of zeros so that the next identity holds. Relation to PEFT's order
+  (x cast to the adapter dtype, `(x Aᵀ) Bᵀ`, then `* s` after B, the sum in f32, one rounding to the
+  base dtype): with the same chains, `v = h @ Bᵀ` and our `u` satisfy `u = −v` exactly except for the
+  sign of a zero (RNE and FTZ are sign-symmetric; an exact-zero sum is +0 either way), so `u·s = −(v·s)`
+  likewise and `sub(f32(base), u·s) = add(f32(base), v·s)` whenever that sum is nonzero. The two orders
+  differ only in the sign of an output that is exactly zero (for B = 0, PEFT's turns `-0` into `+0`).
+  PEFT's own matmuls (BLAS / Metal Performance Shaders) use other accumulation orders, so agreement
+  with PEFT is a tolerance, not bits.
 - **B = 0 identity (the reason for the form).** If every entry of B is ±0 and h is finite, then
   `y == base` bit for bit, so a freshly initialised adapter leaves every logit unchanged. Proof: each
   `u` chain is `acc = +0; acc = fma(h_k, ∓0, acc)`; `h_k·(±0)` is a zero and `+0 + (±0) = +0` (RNE), so
@@ -408,8 +424,10 @@ on both streams by construction. These definitions pin the graph.
   `sqrt` are IEEE f64 (correctly rounded, so `f64::sqrt` is exact to the spec; no libm), and the f64
   result is rounded to f32 once (RNE). This is PEFT's `lora_alpha / r` or `lora_alpha / math.sqrt(r)`
   in Python floats, then used as an f32 multiplier. `s` must be finite and > 0 (alpha > 0).
-  Per-module r and alpha follow PEFT's `rank_pattern` / `alpha_pattern` (first matching key, regex
-  `(.*\.)?(key)$` against the module path `model.layers.{i}.{self_attn|mlp}.{name}`).
+  Per-module r and alpha follow PEFT's `rank_pattern` / `alpha_pattern`: the first key in JSON order
+  for which `re.match(rf"(.*\.)?({key})$", path)` succeeds, with `path` the module path
+  `model.layers.{i}.{self_attn|mlp}.{name}`. Keys are limited to `[A-Za-z0-9_.]` (with `.` matching
+  any character, as in the regex) and an optional leading `^`; other regex syntax is refused.
 - **Initialisation.** `B = +0` everywhere. `A = mul(sub(mul(u, 2), 1), bound)` with
   `u = random::uniform(key, [r, in])`, `key = Key::new(seed).fold_in(layer).fold_in(m)`, and m the
   module's index in (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj) = 0..6.
@@ -425,7 +443,13 @@ on both streams by construction. These definitions pin the graph.
   tokens[t_j]))`, and `loss = div(sum(nll), f32(n))`: the fixed-tree f32 sum over the n values in
   position order, then one division by n (n < 2^24, exact). Masked positions do not enter the graph.
 - **Optimizer.** AdamW (above, f32) over the adapter parameters only, in a fixed order: layer, then
-  module index m, then A before B.
+  module index m, then A before B. Each step also reports `grad_norm` of the adapter gradients in that
+  order.
+- **Gradients at B = 0.** With every B entry ±0 and finite activations and cotangents, every dA entry
+  is exactly +0: `dh = du @ neg(B)` is a chain of `fma(g, ±0, acc)` from +0, which stays +0 (as in the
+  identity above), and `dA = dhᵀ @ x32` is a chain of `fma(+0, x, acc)` from +0, again +0. dB =
+  `s`-scaled `(-du)ᵀ @ h` is generally nonzero, so the first AdamW step moves only B (and A only through
+  weight decay); from the second step on dA is nonzero.
 - **Evidence.** `rustmlx/tests/lora.rs`: B = 0 adapters on every module give the base logits bit for
   bit on GPU and CPU for dense bf16, MLX 4-bit and GGUF Q8_0/Q4_K/Q6_K models, and an adapted layer
   keeps a -0 base output; a 20-step fine-tune of a quantised model gives identical losses and adapter
