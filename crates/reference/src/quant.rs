@@ -60,11 +60,23 @@ pub fn dequant_at(spec: &QuantSpec, packed: &[u32], scales: &[u32], biases: &[u3
     dt.load(dt.store(fma(dt.load(scales[g]), q, dt.load(biases[g]))))
 }
 
+/// (packed u32 words, scale bits, bias bits) as produced by [`quantize`].
+pub type Quantized = (Vec<u32>, Vec<u32>, Vec<u32>);
+
 /// Quantise W [n, k] (f32 values) to (packed, scales bits, biases bits). Per group:
 /// bias = min, scale = (max - min) / (2^bits - 1) (or 1 if the group is constant), both
 /// rounded to `dt`; q = clamp(rint((w - bias_t) / scale_t), 0, 2^bits - 1) using the rounded
-/// parameters. Host-side preparation; deterministic (only `ops`).
-pub fn quantize(w: &[f32], n: usize, k: usize, group: usize, bits: u32, dt: Dtype) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+/// parameters. Host-side preparation; deterministic (only `ops`). Errors on invalid
+/// (k, group, bits), `w.len() != n * k`, a non-finite weight, or a group whose range (or
+/// rounded scale/bias) is not finite in `dt`.
+pub fn quantize(w: &[f32], n: usize, k: usize, group: usize, bits: u32, dt: Dtype) -> Result<Quantized, String> {
+    check(k, group, bits)?;
+    if n.checked_mul(k) != Some(w.len()) {
+        return Err(format!("quantize: {} weights for [{n}, {k}]", w.len()));
+    }
+    if let Some(i) = w.iter().position(|v| !v.is_finite()) {
+        return Err(format!("quantize: non-finite weight {} at index {i}", w[i]));
+    }
     let levels = ((1u32 << bits) - 1) as f32;
     let per = 32 / bits as usize;
     let mut packed = vec![0u32; n * words_per_row(k, bits)];
@@ -77,6 +89,9 @@ pub fn quantize(w: &[f32], n: usize, k: usize, group: usize, bits: u32, dt: Dtyp
             let scale = if range > 0.0 { div(range, levels) } else { 1.0 };
             let (s_bits, b_bits) = (dt.store(scale), dt.store(lo));
             let (s, b) = (dt.load(s_bits), dt.load(b_bits));
+            if !range.is_finite() || !s.is_finite() || !b.is_finite() {
+                return Err(format!("quantize: row {row} group at {g0} has range {range}, not representable in {}", dt.name()));
+            }
             scales.push(s_bits);
             biases.push(b_bits);
             for (j, &v) in vals.iter().enumerate() {
@@ -86,30 +101,78 @@ pub fn quantize(w: &[f32], n: usize, k: usize, group: usize, bits: u32, dt: Dtyp
             }
         }
     }
-    (packed, scales, biases)
+    Ok((packed, scales, biases))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Bound (FP_CONTRACT): s/2, plus for 16-bit parameters the clamp error
+    /// (2^bits - 1)·|range/levels - s| + |lo - b|, plus rounding the result to the dtype.
+    /// For f32 the extra terms are ~0 and the bound is half a step.
     #[test]
-    fn roundtrip_error_is_bounded_by_half_a_step() {
-        let (n, k) = (3, 128);
-        let w: Vec<f32> = (0..n * k).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
-        for bits in [4u32, 8] {
-            for group in [32usize, 64, 128] {
-                let (p, s, b) = quantize(&w, n, k, group, bits, Dtype::F32);
-                let spec = QuantSpec { k, group, bits, dt: Dtype::F32 };
-                for row in 0..n {
-                    for kk in 0..k {
-                        let d = dequant_at(&spec, &p, &s, &b, row, kk);
-                        let step = f32::from_bits(s[row * (k / group) + kk / group]);
-                        assert!((d - w[row * k + kk]).abs() <= 0.5 * step * 1.0001, "bits {bits} group {group}");
+    fn roundtrip_error_is_bounded() {
+        // random data: 8-bit bf16 reaches ~0.8 steps here (the clamp case), so the
+        // 16-bit terms are exercised, not just stated
+        let (n, k) = (64, 128);
+        let mut r = crate::rng::Rng::new(5);
+        let w: Vec<f32> = (0..n * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let rel_out = match dt {
+                Dtype::F32 => 2f64.powi(-24),
+                Dtype::F16 => 2f64.powi(-11),
+                _ => 2f64.powi(-8),
+            };
+            for bits in [4u32, 8] {
+                let levels = ((1u32 << bits) - 1) as f64;
+                for group in [32usize, 64, 128] {
+                    let (p, s, b) = quantize(&w, n, k, group, bits, dt).unwrap();
+                    let spec = QuantSpec { k, group, bits, dt };
+                    let mut worst_steps: f64 = 0.0;
+                    for row in 0..n {
+                        for kk in 0..k {
+                            let gi = row * (k / group) + kk / group;
+                            let g = &w[row * k + kk / group * group..][..group];
+                            let lo = g.iter().fold(f32::INFINITY, |a, &v| a.min(v)) as f64;
+                            let hi = g.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v)) as f64;
+                            let (st, bt) = (dt.load(s[gi]) as f64, dt.load(b[gi]) as f64);
+                            let d = dequant_at(&spec, &p, &s, &b, row, kk) as f64;
+                            let bound = 0.5 * st + levels * ((hi - lo) / levels - st).abs() + (lo - bt).abs() + d.abs() * rel_out;
+                            let err = (d - w[row * k + kk] as f64).abs();
+                            assert!(err <= bound * 1.0001, "{dt:?} bits {bits} group {group}: err {err} > bound {bound}");
+                            worst_steps = worst_steps.max(err / st);
+                        }
+                    }
+                    if dt == Dtype::F32 {
+                        assert!(worst_steps <= 0.5001, "f32 is half a step: {worst_steps}");
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn quantize_rejects_bad_input() {
+        let w = vec![0.5f32; 2 * 64];
+        assert!(quantize(&w, 2, 100, 32, 4, Dtype::F32).is_err(), "k not a multiple / length mismatch");
+        assert!(quantize(&w, 2, 64, 32, 0, Dtype::F32).is_err());
+        assert!(quantize(&w, 2, 64, 32, 32, Dtype::F32).is_err());
+        assert!(quantize(&w, 3, 64, 32, 4, Dtype::F32).is_err(), "length mismatch");
+        for bad in [f32::INFINITY, f32::NAN] {
+            let mut v = w.clone();
+            v[5] = bad;
+            assert!(quantize(&v, 2, 64, 32, 4, Dtype::F32).is_err(), "{bad}");
+        }
+        let mut v = w.clone();
+        v[0] = f32::MAX;
+        v[1] = -f32::MAX; // range overflows
+        assert!(quantize(&v, 2, 64, 32, 4, Dtype::F32).is_err());
+        let mut v = w;
+        v[0] = 1e6; // fine in f32, bias/scale overflow f16
+        v[1] = -1e6;
+        assert!(quantize(&v, 2, 64, 32, 4, Dtype::F32).is_ok());
+        assert!(quantize(&v, 2, 64, 32, 4, Dtype::F16).is_err());
         assert!(check(100, 32, 4).is_err() && check(128, 48, 4).is_err() && check(128, 32, 3).is_err());
     }
 }

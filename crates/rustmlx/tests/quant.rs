@@ -85,6 +85,23 @@ fn quant_argument_errors() {
     let x = Array::from_slice(&[1.0; 2 * 64], &[2, 64], g).unwrap();
     assert!(x.try_quantized_matmul(&wq, &sc, &bi, 32, 8).is_err(), "K mismatch");
     assert!(Array::try_dequantize(&wq, &sc, &bi, 64, 8).is_err(), "wrong group for the layout");
+    assert!(Array::try_dequantize(&wq, &sc, &bi, usize::MAX, 8).is_err(), "huge group is an error, not an overflow");
+    let mut bad = vec![0.5f32; 4 * 128];
+    bad[7] = f32::INFINITY;
+    assert!(quantize(&Array::from_slice(&bad, &[4, 128], g).unwrap(), 32, 8).is_err(), "non-finite weight");
+    // parameters at odd element offsets (2-byte-aligned byte offsets) in 16-bit dtypes
+    for dt in [Dtype::BF16, Dtype::F16] {
+        let w = Array::from_slice(&(0..4 * 64).map(|i| (i % 11) as f32 * 0.1).collect::<Vec<_>>(), &[4, 64], g).unwrap().astype(dt);
+        let (wq, sc, bi) = quantize(&w, 32, 4).unwrap();
+        let shift = |a: &Array| Array::concatenate(&[&a.reshape(&[8]).slice(0, 0, 1), &a.reshape(&[8])], 0).slice(0, 1, 9).reshape(&[4, 2]);
+        let (sc, bi) = (shift(&sc), shift(&bi));
+        let got = Array::dequantize(&wq, &sc, &bi, 32, 4).to_bits().unwrap();
+        let c = Device::Cpu;
+        assert_eq!(got, Array::dequantize(&wq.on(c), &sc.on(c), &bi.on(c), 32, 4).to_bits().unwrap(), "{dt:?}");
+        let x = Array::from_slice(&[0.5; 3 * 64], &[3, 64], g).unwrap().astype(dt);
+        let got = x.quantized_matmul(&wq, &sc, &bi, 32, 4).to_bits().unwrap();
+        assert_eq!(got, x.on(c).quantized_matmul(&wq.on(c), &sc.on(c), &bi.on(c), 32, 4).to_bits().unwrap(), "{dt:?}");
+    }
     // constant groups dequantise exactly
     assert!(Array::dequantize(&wq, &sc, &bi, 32, 8).to_vec().unwrap().iter().all(|&v| v == 0.5));
 }

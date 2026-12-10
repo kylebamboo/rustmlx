@@ -79,15 +79,15 @@ fn fully_masked_rows_are_nan_and_offsets_work() {
     let kv = Array::from_slice(&[0.25; 80], &[1, 1, 10, 8], Device::Gpu).unwrap();
     let o = Array::attention(&q, &kv, &kv, 0.35, c.mask).to_vec().unwrap();
     assert!(o.iter().all(|x| x.is_nan()));
-    // inputs that are views with a non-zero (odd) offset in a 16-bit dtype
-    let big = Array::from_slice(&(0..2 * 3 * 16).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<_>>(), &[2, 3, 16], Device::Gpu)
-        .unwrap()
-        .astype(Dtype::BF16);
-    let q = big.slice(0, 1, 2).reshape(&[1, 1, 3, 16]); // offset 48 elements
-    let k = big.slice(1, 1, 3).slice(0, 0, 1).reshape(&[1, 1, 2, 16]); // offset 16
-    let got = Array::attention(&q, &k, &k, 0.25, AttnMask::None).to_bits().unwrap();
-    let want = Array::attention(&q.on(Device::Cpu), &k.on(Device::Cpu), &k.on(Device::Cpu), 0.25, AttnMask::None).to_bits().unwrap();
-    assert_eq!(got, want);
+    // inputs that are views at odd element offsets in 16-bit dtypes: byte offsets of 2 mod 4
+    for dt in [Dtype::BF16, Dtype::F16] {
+        let big = Array::from_slice(&(0..3 * 17).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<_>>(), &[3 * 17], Device::Gpu).unwrap().astype(dt);
+        let q = big.slice(0, 1, 49).reshape(&[1, 1, 3, 16]); // offset 1 element
+        let k = big.slice(0, 3, 35).reshape(&[1, 1, 2, 16]); // offset 3
+        let got = Array::attention(&q, &k, &k, 0.25, AttnMask::None).to_bits().unwrap();
+        let want = Array::attention(&q.on(Device::Cpu), &k.on(Device::Cpu), &k.on(Device::Cpu), 0.25, AttnMask::None).to_bits().unwrap();
+        assert_eq!(got, want, "{dt:?}");
+    }
 }
 
 #[test]
@@ -100,4 +100,8 @@ fn attention_argument_errors() {
     assert!(Array::try_attention(&big, &big, &big, 0.5, AttnMask::None).is_err(), "D > 256");
     assert!(Array::try_attention(&q, &q, &q, f32::NAN, AttnMask::None).is_err());
     assert!(Array::try_attention(&q, &q.astype(Dtype::F16), &q, 0.5, AttnMask::None).is_err());
+    // query positions offset + i must fit the GPU's uint
+    let near_max = AttnMask::Causal { offset: u32::MAX - 1, window: 0 };
+    assert!(Array::try_attention(&q, &q, &q, 0.5, near_max).is_err(), "offset + Tq overflows");
+    assert!(Array::try_attention(&q, &q, &q, 0.5, AttnMask::Causal { offset: u32::MAX - 2, window: 0 }).is_ok());
 }

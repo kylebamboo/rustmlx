@@ -481,17 +481,20 @@ fn encode_gpu(
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            let rows = (p.b * p.h * p.tq) as usize;
-            enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
+            // B*H*Tq is bounded by the validated output shape; checked anyway (the kernel indexes in uint)
+            let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))?;
+            enc.dispatch_threadgroups(MTLSize::x(rows as usize), MTLSize::x(THREADGROUP));
         }
         Prim::Dequantize { group, bits } => {
-            let k = shape[1] as u32;
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("dequantize size beyond 2^32-1".into()));
+            u(n)?; // the kernel's bounds guard computes rows * K in uint
+            let (rows, k) = (u(shape[0])?, u(shape[1])?);
             enc.set_pipeline(&*ctx.pipeline(&format!("dequantize_{}", node.dtype().name()))?);
             for j in 0..3 {
                 enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
             }
             enc.set_buffer(3, out.buffer(), 0);
-            enc.set_value(4, shape[0] as u32);
+            enc.set_value(4, rows);
             enc.set_value(5, k);
             enc.set_value(6, group);
             enc.set_value(7, bits);

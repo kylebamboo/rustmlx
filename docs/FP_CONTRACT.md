@@ -170,8 +170,12 @@ including every intermediate rounding R = store-then-load in the dtype:
   compatibility, not MLX bit compatibility.
 - `rustmlx::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
   (2^bits - 1) (1 for a constant group), both rounded to the dtype; then `q = clamp(rint((w - bias) / scale))`
-  using the rounded parameters. Round-trip error is at most half a step.
-- Evidence: `rustmlx/tests/quant.rs`. In 3 dtypes × {4, 8} bits × {32, 64, 128} groups × decode and prefill
+  using the rounded parameters. Non-finite weights, and groups whose range or rounded parameters are not
+  finite in the dtype, are rejected. Round-trip error is at most half a step (`s/2`) for f32. For f16/bf16
+  it is at most `s/2 + (2^bits - 1)·|range/(2^bits - 1) - s| + |min - b|` (clamping after the scale and
+  bias are rounded) plus the final rounding of the result to the dtype. For 8-bit bf16 that is about one
+  step, not half (measured 0.8 on uniform data).
+- Evidence: `rustmlx/tests/quant.rs`, and `reference::quant` tests for the bound in each dtype. In 3 dtypes × {4, 8} bits × {32, 64, 128} groups × decode and prefill
   shapes, dequantize equals the reference oracle and fused equals unfused on both streams, plus batched
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.

@@ -52,7 +52,8 @@ pub fn rope_tables(offset: u32, t: usize, dims: usize, base: f64, scale: f64, de
 
 /// Quantise a 2-D float weight `w` [N, K] to MLX's affine format: `(wq U32 [N, K*bits/32],
 /// scales [N, K/group], biases [N, K/group])` in `w`'s dtype, on `w`'s device. Host-side
-/// (evaluates `w`), deterministic: see `reference::quant::quantize`.
+/// (evaluates `w`), deterministic: see `reference::quant::quantize`. Non-finite weights, or a
+/// group whose range overflows f32, are rejected.
 pub fn quantize(w: &Array, group: usize, bits: u32) -> Result<(Array, Array, Array)> {
     if w.ndim() != 2 || !w.dtype().is_float() {
         return Err(Error::InvalidArgument(format!("quantize needs a 2-D float matrix, got {:?} {:?}", w.shape(), w.dtype())));
@@ -60,7 +61,7 @@ pub fn quantize(w: &Array, group: usize, bits: u32) -> Result<(Array, Array, Arr
     let (n, k) = (w.shape()[0], w.shape()[1]);
     reference::quant::check(k, group, bits).map_err(Error::InvalidArgument)?;
     let (dt, dev) = (w.dtype(), w.device());
-    let (p, s, b) = reference::quant::quantize(&w.to_vec()?, n, k, group, bits, dt);
+    let (p, s, b) = reference::quant::quantize(&w.to_vec()?, n, k, group, bits, dt).map_err(Error::InvalidArgument)?;
     let params = |bits_: &[u32]| match dt {
         Dtype::F32 => Array::from_slice(&bits_.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(), &[n, k / group], dev),
         _ => Array::from_bits16(&bits_.iter().map(|&x| x as u16).collect::<Vec<_>>(), &[n, k / group], dt, dev),

@@ -690,7 +690,13 @@ impl Array {
                 v.shape()
             )));
         }
-        let _ = (tq, tk);
+        let _ = tk;
+        // the GPU computes query positions offset + i in uint; keep them exact
+        if let AttnMask::Causal { offset, .. } = mask
+            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
+        {
+            return Err(invalid(format!("attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
+        }
         Array::op(
             Prim::Attention { scale_bits: scale.to_bits(), mask },
             q.dtype(),
@@ -708,7 +714,9 @@ impl Array {
 
     fn check_quant(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<(usize, usize)> {
         let n = wq.shape().first().copied().unwrap_or(0);
-        let k = scales.shape().get(1).copied().unwrap_or(0) * group;
+        // validate group/bits before using group in arithmetic
+        reference::quant::check(group, group, bits).map_err(invalid)?;
+        let k = scales.shape().get(1).copied().unwrap_or(0).checked_mul(group).ok_or_else(|| invalid("quantised K overflows".to_string()))?;
         reference::quant::check(k, group, bits).map_err(invalid)?;
         let ok = wq.dtype() == Dtype::U32
             && wq.shape() == [n, reference::quant::words_per_row(k, bits)]
