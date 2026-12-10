@@ -12,6 +12,7 @@ pub mod attention;
 pub mod dtype;
 pub mod elementwise;
 pub mod fp;
+pub mod gguf;
 pub mod index;
 pub mod linalg;
 pub mod math;
