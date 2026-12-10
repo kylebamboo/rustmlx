@@ -198,7 +198,7 @@ generalises it.
 6. **E** with a batching API (2+ weeks), after a design review.
 
 Still outstanding from earlier: NFC in the tokenizer (small), prefill speed (an 8k prompt takes
-about 145 s), fpcheck baselines on other chips.
+about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on other chips.
 
 ## Decisions needed
 1. **Order.** Training (C) first, or inference features (D, A3 sampling, E) first?

@@ -1364,7 +1364,8 @@ fn encode_gpu(
             if matvec {
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
             } else {
-                let t = MatmulParams::TILE;
+                // gguf_qmatmul's own geometry (gguf.metal: RX_GG_T = 32, RX_GG_W = 16)
+                let t = 32;
                 let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
                 enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
             }

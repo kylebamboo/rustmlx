@@ -72,7 +72,11 @@ template <typename T, typename F>
     y[i] = T::store(rx_gguf_at<T, F>(QS, M, i / K, i % K, K));
 }
 
-// Y [batch, M, N] = X [batch, M, K] @ dequantize(W [N, K]).T  (tiled; prefill)
+// Y [batch, M, N] = X [batch, M, K] @ dequantize(W [N, K]).T  (tiled; prefill). Its own
+// 32x32 tile on 16x16 threads, 2x2 outputs each (independent of the dense matmul's tiles):
+// each output is one FMA chain in k order from +0, stopping at K.
+constant constexpr uint RX_GG_T = 32;
+constant constexpr uint RX_GG_W = 16;
 template <typename T, typename F>
 [[kernel]] void gguf_qmatmul(device const typename T::bits* A  [[buffer(0)]],
                              device const uint*             QS [[buffer(1)]],
@@ -81,27 +85,27 @@ template <typename T, typename F>
                              constant RxMatmulParams&       P  [[buffer(4)]],
                              uint3 tg [[threadgroup_position_in_grid]],
                              uint3 lt [[thread_position_in_threadgroup]]) {
-    threadgroup float As[RX_MM_T][RX_MM_T];
-    threadgroup float Bs[RX_MM_T][RX_MM_T];
-    const uint row0 = tg.y * RX_MM_T, col0 = tg.x * RX_MM_T, bz = tg.z;
+    threadgroup float As[RX_GG_T][RX_GG_T];
+    threadgroup float Bs[RX_GG_T][RX_GG_T];
+    const uint row0 = tg.y * RX_GG_T, col0 = tg.x * RX_GG_T, bz = tg.z;
     const long a_base = P.a_off + long(bz) * P.a_bs;
-    const uint tid = lt.y * RX_MM_W + lt.x;
+    const uint tid = lt.y * RX_GG_W + lt.x;
 
     float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    for (uint k0 = 0; k0 < P.k; k0 += RX_MM_T) {
-        for (uint e = tid; e < RX_MM_T * RX_MM_T; e += RX_MM_W * RX_MM_W) {
-            uint r = e / RX_MM_T, c = e % RX_MM_T;
+    for (uint k0 = 0; k0 < P.k; k0 += RX_GG_T) {
+        for (uint e = tid; e < RX_GG_T * RX_GG_T; e += RX_GG_W * RX_GG_W) {
+            uint r = e / RX_GG_T, c = e % RX_GG_T;
             uint gr = row0 + r, gk = k0 + c;
             As[r][c] = (gr < P.m && gk < P.k) ? T::load(A[a_base + long(gr) * P.a_rs + long(gk) * P.a_cs]) : 0.0f;
             uint gk2 = k0 + r, gn = col0 + c;
             Bs[r][c] = (gk2 < P.k && gn < P.n) ? rx_gguf_at<T, F>(QS, MT, gn, gk2, P.k) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint kmax = min(RX_MM_T, P.k - k0); // never fma against padding
+        const uint kmax = min(RX_GG_T, P.k - k0); // never fma against padding
         for (uint kk = 0; kk < kmax; ++kk) {
             for (uint i = 0; i < 2; ++i) {
                 for (uint j = 0; j < 2; ++j) {
-                    acc[i][j] = fma(As[lt.y + i * RX_MM_W][kk], Bs[kk][lt.x + j * RX_MM_W], acc[i][j]);
+                    acc[i][j] = fma(As[lt.y + i * RX_GG_W][kk], Bs[kk][lt.x + j * RX_GG_W], acc[i][j]);
                 }
             }
         }
@@ -109,7 +113,7 @@ template <typename T, typename F>
     }
     for (uint i = 0; i < 2; ++i) {
         for (uint j = 0; j < 2; ++j) {
-            uint r = row0 + lt.y + i * RX_MM_W, c = col0 + lt.x + j * RX_MM_W;
+            uint r = row0 + lt.y + i * RX_GG_W, c = col0 + lt.x + j * RX_GG_W;
             if (r < P.m && c < P.n) C[(ulong(bz) * P.m + r) * P.n + c] = T::store(acc[i][j]);
         }
     }

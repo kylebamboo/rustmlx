@@ -217,7 +217,7 @@ gives GPU time without host noise.
 Next:
 - fused q/k-norm + RoPE, and residual + RMSNorm;
 - the remaining attention cost (P @ V chains at long context);
-- prefill (8k prompt = 145 s: tiled matmuls and the one-threadgroup-per-row attention), Phase 6;
+- prefill: done (see "Prefill speed": 8k prompt 134 s -> 10.9 s, bit-identical);
 - optional KV-cache quantisation as a model variant.
 
 ### Prefill speed

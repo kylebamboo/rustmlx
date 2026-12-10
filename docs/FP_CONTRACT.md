@@ -123,7 +123,8 @@ separate primitive (contraction is off):
 
 - C[i, j] = one FMA chain in k order: `acc = +0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }` with
   `ops::fma` semantics, then a single store in the output dtype. K = 0 gives +0.
-- The kernel stages 32×32 tiles of exactly widened values through threadgroup memory. Each thread walks k
+- The kernel stages tiles of exactly widened values through threadgroup memory: 64×64 output tiles with
+  16-wide k tiles by default; each thread owns 8×4 outputs; vector loads when aligned. Each thread walks k
   strictly in order across tiles, and in a partial tile it stops at K rather than running `fma` against
   padding (0 × inf would give NaN). So tiling never changes bits.
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
@@ -164,10 +165,18 @@ including every intermediate rounding R = store-then-load in the dtype:
 - `o_d = dot_chain_j(p_j, v_jd)` in key order, stored once.
 - Visibility: key j is visible to query i iff `j <= offset + i` and, with window w > 0, `(offset + i) - j < w`.
   A fully masked row is NaN (as softmax of an all -inf row). Tk = 0 gives +0.
-- Kernel: one threadgroup per query row, in three passes over the keys (max, sum, output). Scores are recomputed
-  in each pass (identical bits), so threadgroup memory never limits context length. In the output pass, p is
-  staged in blocks of 256 keys and each thread runs one output dimension's FMA chain through the blocks in key
-  order, never `fma` against padding. GQA maps query head h to kv head `h / (H / Hkv)`.
+- Kernels (any schedule must give exactly the bits above):
+  - Decode (few query rows): three stages, scores, then the softmax tree, then P @ V with each output one chain
+    in key order.
+  - Prefill: query rows in chunks, also in three stages: scores via the tiled matmul (then the scale and mask
+    roundings), the unchanged softmax tree, and P @ V via the tiled matmul.
+  - Causal skip: when a GPU-side check proves Q, K and V finite and no dot product can overflow, every masked
+    score is exactly -inf. Fully masked tiles are then not computed, softmax stops at the query's position, and
+    P @ V chains stop at the last visible key. Each skipped term changes nothing exactly, except that a chain
+    ending at -0 becomes +0 when a skipped value has a clear sign bit, as the full chain would; the kernel applies
+    that correction. When the check fails, nothing is skipped.
+  - The single-pass fused kernel remains only for Tk = 0.
+  - GQA maps query head h to kv head `h / (H / Hkv)`.
 - Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16, for no mask,
   causal, KV-cache offsets, sliding windows, GQA/MQA, Tk crossing 256-key blocks, D up to 256, fully masked
   rows and inputs at odd offsets. Dropping the rounding of p is detected.
