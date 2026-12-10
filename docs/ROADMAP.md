@@ -41,6 +41,47 @@ decode runs at about 50 tok/s at short context and 28-30 tok/s at 8k; prefill at
 (20 tokens); training is shown on a small decoder (AdamW, bit-identical GPU/CPU), and LoRA on
 `LlamaModel` is not started.
 
+### GGUF (item 1, part 1: file, config, tokenizer, F32/F16/BF16 weights)
+
+Done:
+- `rustmlx::gguf`: GGUF v2/v3 reader (little-endian only; big-endian files are refused). Every
+  metadata type including nested arrays, tensor infos, `general.alignment`, and data offsets.
+  Every count and size is checked against the bytes left before anything is allocated, so
+  malformed files give `Error::Format` and never a panic or a huge allocation. Tests cover
+  truncation at every byte, 30k random corruptions, absurd counts, and depth bombs. Tensor
+  data is mapped as for safetensors (shared `filemap`): zero-copy when aligned, otherwise
+  one aligned copy. F32, F16 and BF16 tensors become arrays. Every other ggml type is
+  available as raw blocks (`raw_bytes`, `raw_words`).
+- Model config for `llama`, `qwen2` and `qwen3` (dims, heads, KV heads, head dim, RoPE base,
+  eps, context length, tied embeddings). RoPE scaling keys and `rope_freqs.weight` are recorded.
+  Loading refuses any scaling that is not the identity (`Unsupported`); Llama-3 frequency
+  factors would need per-frequency tables in `reference::rope`. `Gguf::load_model` maps
+  llama.cpp tensor names onto `LlamaModel` and refuses unknown tensors. Synthetic Qwen3
+  (tied), Qwen2 (biases) and Llama checkpoints written as GGUF (F32, F16, BF16, F32 norms in
+  an F16 file, alignments 1/32/64) give logits bit-identical to the same weights loaded
+  from safetensors, on GPU and CPU.
+- Q/K permutation: llama.cpp's converter permutes the Q/K rows (and biases) of `llama`
+  checkpoints only (`LlamaModel.permute`, `undo_permute`), because llama.cpp runs `llama`
+  with interleaved ("normal") RoPE. `qwen2`/`qwen3` use NeoX (split-half) RoPE and are not
+  permuted (`Qwen2Model` does not inherit the permutation). The loader un-permutes `llama`
+  Q/K, an exact row reordering, so every architecture runs our split-half RoPE. A test
+  shows that skipping the un-permutation changes the logits.
+- Tokenizer from GGUF metadata (`Tokenizer::from_gguf`): `gpt2` BPE with the `qwen2` or
+  `llama-bpe` pre-tokenizer families, with llama.cpp's semantics (no NFC, its own Unicode
+  tables measured from the binary, ASCII-only contraction folding, special tokens split
+  longest first, control-token promotion by text, add_bos/add_eos). Anything else is refused.
+  Identical to `llama-tokenize` on 1489 of 1489 cases each for the real Qwen3 GGUF and for
+  two fixture vocabularies (multilingual, edge cases and fuzz;
+  `scripts/gen_gguf_tokenizer_fixtures.py`).
+
+Left:
+- Quantised weights: Q8_0/Q4_K dequant and matmul (reference + MSL + `nn`), then a
+  `Linear` built from `raw_words`. `load_model` currently refuses quantised tensors by name.
+- Llama-3 RoPE frequency factors and yarn/linear scaling. Other architectures. SentencePiece
+  (`llama`) and other pre-tokenizers. llama-tokenize adds EOS only for models that add BOS,
+  so `add_eos_token` is covered by unit tests only.
+- Agreement of logits with llama.cpp on a real model, reported as a measured bound.
+
 ## Done
 
 - **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.

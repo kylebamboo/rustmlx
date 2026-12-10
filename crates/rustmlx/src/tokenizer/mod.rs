@@ -20,7 +20,13 @@
 //! Character classes: `\p{L}`, `\p{N}` and `\s` exactly as HF's bundled Oniguruma matches
 //! them (its Unicode version lags), measured from HF itself by
 //! `scripts/gen_unicode_tables.py` ([`HF_TOKENIZERS_VERSION`]).
+//!
+//! GGUF files ([`Tokenizer::from_gguf`]) are tokenized as llama.cpp does, which differs
+//! from HF in its character tables, contraction case folding, special-token splitting
+//! and normalisation (none); see the `gguf` submodule.
 
+mod gguf;
+mod llama_cpp_tables;
 mod unicode_tables;
 
 use crate::json::{self, Json};
@@ -28,7 +34,18 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use llama_cpp_tables::LLAMA_CPP_VERSION;
 pub use unicode_tables::HF_TOKENIZERS_VERSION;
+
+/// Whose regex semantics the pre-tokenizer scanners reproduce.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Classes {
+    /// HF `tokenizers` (Oniguruma): its Unicode tables; `(?i:'s|...)` folds case with
+    /// Unicode simple folding (U+017F LONG S matches `s`).
+    Hf,
+    /// llama.cpp: its own (older) Unicode tables; contractions fold ASCII case only.
+    LlamaCpp,
+}
 
 /// Largest token id accepted (bounds the id table; real vocabularies are < 2^18).
 const MAX_VOCAB: usize = 1 << 24;
@@ -65,6 +82,13 @@ pub struct Tokenizer {
     nfc: bool,
     /// `Split` pattern (Qwen / Llama 3), if any, applied first.
     split: Option<Pattern>,
+    classes: Classes,
+    /// llama.cpp special-token splitting: indices into `added`, each token's every
+    /// occurrence split out in this order (longest first). `None`: HF's leftmost-longest.
+    special_order: Option<Vec<usize>>,
+    /// Ids decoded as their raw text, never through the byte map (llama.cpp's control and
+    /// user-defined tokens).
+    verbatim_ids: std::collections::HashSet<u32>,
     /// ByteLevel `add_prefix_space`: a space before every piece not starting with one.
     add_prefix_space: bool,
     /// ByteLevel `use_regex`: the GPT-2 pattern applied to every piece.
@@ -118,33 +142,40 @@ fn in_table(t: &[(u32, u32)], c: char) -> bool {
     .is_ok()
 }
 
-fn is_l(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_alphabetic()
-    } else {
-        in_table(unicode_tables::LETTER, c)
+impl Classes {
+    fn l(self, c: char) -> bool {
+        match (c.is_ascii(), self) {
+            (true, _) => c.is_ascii_alphabetic(),
+            (false, Classes::Hf) => in_table(unicode_tables::LETTER, c),
+            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::LETTER, c),
+        }
+    }
+    fn n(self, c: char) -> bool {
+        match (c.is_ascii(), self) {
+            (true, _) => c.is_ascii_digit(),
+            (false, Classes::Hf) => in_table(unicode_tables::NUMBER, c),
+            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::NUMBER, c),
+        }
+    }
+    fn s(self, c: char) -> bool {
+        match (c.is_ascii(), self) {
+            (true, _) => matches!(c, ' ' | '\t'..='\r'),
+            (false, Classes::Hf) => in_table(unicode_tables::SPACE, c),
+            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::SPACE, c),
+        }
+    }
+    /// `[^\s\p{L}\p{N}]`
+    fn other(self, c: char) -> bool {
+        !self.s(c) && !self.l(c) && !self.n(c)
+    }
+    /// Whether `c` matches the contraction letter `want` (ASCII lowercase) case-insensitively.
+    fn fold_eq(self, c: char, want: char) -> bool {
+        c == want || c.to_ascii_lowercase() == want || (self == Classes::Hf && want == 's' && c == '\u{17f}')
     }
 }
-fn is_n(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_digit()
-    } else {
-        in_table(unicode_tables::NUMBER, c)
-    }
-}
-fn is_s(c: char) -> bool {
-    if c.is_ascii() {
-        matches!(c, ' ' | '\t'..='\r')
-    } else {
-        in_table(unicode_tables::SPACE, c)
-    }
-}
+
 fn is_crlf(c: char) -> bool {
     c == '\r' || c == '\n'
-}
-/// `[^\s\p{L}\p{N}]`
-fn is_other(c: char) -> bool {
-    !is_s(c) && !is_l(c) && !is_n(c)
 }
 
 /// Whether NFC could change text containing `c`.
@@ -153,7 +184,11 @@ fn nfc_unstable(c: char) -> bool {
 }
 
 /// Pre-tokenize `text` into pieces (byte ranges) with leftmost-first alternation.
-fn split(text: &str, pattern: Pattern) -> Vec<&str> {
+fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
+    let is_l = |c: char| cl.l(c);
+    let is_n = |c: char| cl.n(c);
+    let is_s = |c: char| cl.s(c);
+    let is_other = |c: char| cl.other(c);
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let n = cs.len();
     let at = |i: usize| cs[i].1;
@@ -164,8 +199,9 @@ fn split(text: &str, pattern: Pattern) -> Vec<&str> {
         }
         j
     };
-    // contraction after an apostrophe at i; `fold` = case-insensitive (Unicode folding:
-    // only U+017F LONG S folds onto one of these ASCII letters)
+    // contraction after an apostrophe at i; `fold` = case-insensitive (HF: Unicode
+    // folding, where only U+017F LONG S folds onto one of these ASCII letters; llama.cpp:
+    // ASCII case only)
     let contraction = |i: usize, fold: bool| -> Option<usize> {
         if at(i) != '\'' {
             return None;
@@ -173,7 +209,7 @@ fn split(text: &str, pattern: Pattern) -> Vec<&str> {
         let eq = |j: usize, want: char| {
             j < n && {
                 let c = at(j);
-                c == want || (fold && (c.to_ascii_lowercase() == want || (want == 's' && c == '\u{17f}')))
+                c == want || (fold && cl.fold_eq(c, want))
             }
         };
         for alt in ["s", "t", "re", "ve", "m", "ll", "d"] {
@@ -388,6 +424,9 @@ impl Tokenizer {
             ignore_merges: flag(m, "ignore_merges"),
             nfc,
             split,
+            classes: Classes::Hf,
+            special_order: None,
+            verbatim_ids: std::collections::HashSet::new(),
             add_prefix_space,
             byte_level_regex,
             added,
@@ -422,6 +461,18 @@ impl Tokenizer {
     /// when the tokenizer normalises with NFC.
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         let mut ids = if add_special_tokens { self.prefix.clone() } else { vec![] };
+        if let Some(order) = &self.special_order {
+            for frag in self.split_specials(text, order) {
+                match frag {
+                    Ok(id) => ids.push(id),
+                    Err(t) => self.encode_plain(t, &mut ids)?,
+                }
+            }
+            if add_special_tokens {
+                ids.extend_from_slice(&self.suffix);
+            }
+            return Ok(ids);
+        }
         let bytes = text.as_bytes();
         let (mut start, mut i) = (0, 0);
         while i < bytes.len() {
@@ -441,6 +492,39 @@ impl Tokenizer {
             ids.extend_from_slice(&self.suffix);
         }
         Ok(ids)
+    }
+
+    /// llama.cpp's special-token splitting: for each token in `order`, every (leftmost,
+    /// non-overlapping) occurrence in the remaining text fragments is split out. Fragments
+    /// in order: `Ok(id)` for a token, `Err(text)` for non-empty plain text.
+    fn split_specials<'t>(&self, text: &'t str, order: &[usize]) -> Vec<std::result::Result<u32, &'t str>> {
+        let mut frags = if text.is_empty() { vec![] } else { vec![Err(text)] };
+        for &k in order {
+            let t = &self.added[k];
+            if !frags.iter().any(|f| matches!(f, Err(s) if s.contains(t.content.as_str()))) {
+                continue;
+            }
+            let mut next = Vec::with_capacity(frags.len() + 2);
+            for f in frags {
+                let Err(s) = f else {
+                    next.push(f);
+                    continue;
+                };
+                let mut start = 0;
+                for (i, m) in s.match_indices(t.content.as_str()) {
+                    if i > start {
+                        next.push(Err(&s[start..i]));
+                    }
+                    next.push(Ok(t.id));
+                    start = i + m.len();
+                }
+                if start < s.len() {
+                    next.push(Err(&s[start..]));
+                }
+            }
+            frags = next;
+        }
+        frags
     }
 
     /// Text without added tokens: normalise (check), pre-tokenize, byte-level BPE.
@@ -469,7 +553,7 @@ impl Tokenizer {
     /// optional GPT-2 pattern). Calls `f` with each final piece.
     fn for_each_piece(&self, text: &str, mut f: impl FnMut(&str)) {
         let pieces = match self.split {
-            Some(p) => split(text, p),
+            Some(p) => split(text, p, self.classes),
             None => vec![text],
         };
         for piece in pieces {
@@ -484,7 +568,7 @@ impl Tokenizer {
                 piece
             };
             if self.byte_level_regex {
-                split(piece, Pattern::Gpt2).into_iter().for_each(&mut f);
+                split(piece, Pattern::Gpt2, self.classes).into_iter().for_each(&mut f);
             } else {
                 f(piece);
             }
@@ -558,6 +642,10 @@ impl Tokenizer {
                 continue;
             }
             let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
+            if self.verbatim_ids.contains(&id) {
+                out.extend_from_slice(tok.as_bytes());
+                continue;
+            }
             let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();
             match mapped {
                 Some(b) => out.extend(b),
@@ -632,7 +720,7 @@ mod tests {
     #[test]
     fn splits() {
         fn s(t: &str, p: Pattern) -> Vec<&str> {
-            split(t, p)
+            split(t, p, Classes::Hf)
         }
         assert_eq!(s("Hello world", Pattern::Qwen), ["Hello", " world"]);
         assert_eq!(s("I'm  here's", Pattern::Qwen), ["I", "'m", " ", " here", "'s"]);
@@ -643,6 +731,11 @@ mod tests {
         assert_eq!(s("x   ", Pattern::Qwen), ["x", "   "]);
         assert_eq!(s("I'M", Pattern::Qwen), ["I", "'M"]);
         assert_eq!(s("I'M", Pattern::Gpt2), ["I", "'", "M"]);
+        // llama.cpp: no LONG S folding; Unicode 16 letters are not letters yet
+        assert_eq!(s("x'\u{17f}x", Pattern::Qwen), ["x", "'\u{17f}", "x"]);
+        assert_eq!(split("x'\u{17f}x", Pattern::Qwen, Classes::LlamaCpp), ["x", "'\u{17f}x"]);
+        assert_eq!(s("a\u{1c89}", Pattern::Qwen), ["a\u{1c89}"]);
+        assert_eq!(split("a\u{1c89}", Pattern::Qwen, Classes::LlamaCpp), ["a", "\u{1c89}"]);
         assert_eq!(s(" hello  world", Pattern::Gpt2), [" hello", " ", " world"]);
     }
 }

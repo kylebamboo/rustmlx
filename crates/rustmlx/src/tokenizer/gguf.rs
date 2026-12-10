@@ -1,0 +1,264 @@
+//! Tokenizers from GGUF metadata, tokenized as llama.cpp does.
+//!
+//! Supported: `tokenizer.ggml.model = "gpt2"` (byte-level BPE) with the pre-tokenizer
+//! `tokenizer.ggml.pre` of the Qwen2 family (`qwen2`, `deepseek-r1-qwen`) or Llama 3
+//! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary).
+//! Everything else is refused. The semantics follow llama.cpp, the format's reference,
+//! where it differs from Hugging Face `tokenizers`:
+//! - no normalisation (HF's Qwen tokenizers apply NFC; llama.cpp does not);
+//! - character classes from llama.cpp's Unicode tables (`llama_cpp_tables`, measured from
+//!   the binary by `scripts/gen_gguf_tokenizer_fixtures.py`) and contractions that fold
+//!   ASCII case only;
+//! - special tokens are control, user-defined and unknown tokens (`token_type` 3, 4, 2),
+//!   plus the tokens llama.cpp promotes to control tokens by their text (`<|im_end|>`,
+//!   `</s>`, FIM tokens, ...). They are split out of the text longest first, each one at
+//!   all its occurrences, before pre-tokenization (llama.cpp's partition, which can differ
+//!   from HF's leftmost-longest matching when special tokens overlap). Same-length special
+//!   tokens that could overlap, where llama.cpp's order is unspecified, are refused;
+//! - with `add_special_tokens`, BOS is prepended if `tokenizer.ggml.add_bos_token` (default
+//!   true for Llama 3, false for Qwen2) and EOS appended if `add_eos_token`;
+//! - decoding: control and user-defined tokens decode to their raw text.
+
+use super::{AddedToken, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars};
+use crate::gguf::{Gguf, Header, Value};
+use crate::{Error, Result};
+use std::collections::{HashMap, HashSet};
+
+const TYPE_UNKNOWN: i32 = 2;
+const TYPE_CONTROL: i32 = 3;
+const TYPE_USER_DEFINED: i32 = 4;
+
+fn ferr(m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("GGUF tokenizer: {m}"))
+}
+
+fn unsupported(m: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("GGUF tokenizer: {m}"))
+}
+
+/// Tokens llama.cpp marks as control tokens by their text when the metadata does not name
+/// the token of that role (`(id key, texts)`; at most one per role is promoted).
+const PROMOTED_BY_ROLE: [(&str, &[&str]); 8] = [
+    (
+        "tokenizer.ggml.eot_token_id",
+        &["<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>"],
+    ),
+    ("tokenizer.ggml.eom_token_id", &["<|eom_id|>"]),
+    ("tokenizer.ggml.fim_pre_token_id", &["<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>", "▁<PRE>", "<|code_prefix|>", "<|prefix|>"]),
+    ("tokenizer.ggml.fim_suf_token_id", &["<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<｜fim▁hole｜>", "<SUF>", "▁<SUF>", "<|code_suffix|>", "<|suffix|>"]),
+    ("tokenizer.ggml.fim_mid_token_id", &["<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<｜fim▁end｜>", "<MID>", "▁<MID>", "<|code_middle|>", "<|middle|>"]),
+    ("tokenizer.ggml.fim_pad_token_id", &["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"]),
+    ("tokenizer.ggml.fim_rep_token_id", &["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"]),
+    ("tokenizer.ggml.fim_sep_token_id", &["<|file_sep|>"]),
+];
+
+/// Deprecated keys llama.cpp also reads for a role.
+const ROLE_ALIASES: [(&str, &str); 3] =
+    [("tokenizer.ggml.fim_pre_token_id", "tokenizer.ggml.prefix_token_id"), ("tokenizer.ggml.fim_suf_token_id", "tokenizer.ggml.suffix_token_id"), ("tokenizer.ggml.fim_mid_token_id", "tokenizer.ggml.middle_token_id")];
+
+/// End-of-generation texts llama.cpp always marks as control tokens.
+const PROMOTED_EOG: &[&str] = &[
+    "<|eot_id|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<|call|>",
+    "<|flush|>",
+    "<|calls|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+];
+
+/// Texts llama.cpp always makes user-defined (special, but not control) tokens.
+const FORCED_USER_DEFINED: &[&str] = &["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"];
+
+/// Whether some suffix of `a` is a prefix of `b` (or vice versa), so that occurrences of
+/// two different same-length tokens could overlap in a text.
+fn can_overlap(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len().min(b.len());
+    (1..n).any(|k| a[a.len() - k..] == b[..k] || b[b.len() - k..] == a[..k])
+}
+
+impl Tokenizer {
+    /// The tokenizer of an opened GGUF file (see [`Tokenizer::from_gguf_header`]).
+    pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
+        Tokenizer::from_gguf_header(g.header())
+    }
+
+    /// The tokenizer described by GGUF metadata, with llama.cpp's semantics (module docs of
+    /// `tokenizer::gguf`). Unsupported models and pre-tokenizers are `Error::Unsupported`.
+    pub fn from_gguf_header(h: &Header) -> Result<Tokenizer> {
+        let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+        let string = |k: &str| -> Result<Option<&str>> {
+            get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
+        };
+        let model = string("tokenizer.ggml.model")?.ok_or_else(|| ferr("missing tokenizer.ggml.model"))?;
+        if model != "gpt2" {
+            return Err(unsupported(format!("model {model:?} (only \"gpt2\" byte-level BPE)")));
+        }
+        let pre = string("tokenizer.ggml.pre")?.ok_or_else(|| unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)"))?;
+        let (pattern, ignore_merges, default_add_bos) = match pre {
+            "qwen2" | "deepseek-r1-qwen" => (Pattern::Qwen, false, false),
+            "llama3" | "llama-v3" | "llama-bpe" => (Pattern::Llama3, true, true),
+            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, deepseek-r1-qwen, llama3, llama-v3, llama-bpe)"))),
+        };
+        // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
+        let name = string("general.name")?.unwrap_or("").to_lowercase();
+        let arch = string("general.architecture")?.unwrap_or("");
+        if ["phi-3", "phi3", "modern-bert"].iter().any(|m| name.contains(m)) || ["nomic-bert-moe", "jina-bert-v3"].contains(&arch) {
+            return Err(unsupported(format!("model {name:?} / {arch:?}: llama.cpp strips spaces around some of its special tokens (not modelled)")));
+        }
+        let tokens = get("tokenizer.ggml.tokens").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.tokens must be an array of strings"))?;
+        let n = tokens.len();
+        if n == 0 || n > MAX_VOCAB {
+            return Err(ferr(format!("{n} tokens (1 to {MAX_VOCAB} supported)")));
+        }
+        let types: Vec<i32> = match get("tokenizer.ggml.token_type") {
+            None => vec![1; n],
+            Some(v) => {
+                let t = v.as_array().and_then(|a| a.as_i32s()).ok_or_else(|| ferr("tokenizer.ggml.token_type must be an array of i32"))?;
+                if t.len() != n {
+                    return Err(ferr(format!("{} token types for {n} tokens", t.len())));
+                }
+                t.to_vec()
+            }
+        };
+        // text -> id; a repeated text maps to its last id, as in llama.cpp
+        let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+        let id_key = |k: &str| -> Result<Option<u32>> {
+            match get(k) {
+                None => Ok(None),
+                Some(v) => v.as_u64().and_then(|x| u32::try_from(x).ok()).map(Some).ok_or_else(|| ferr(format!("{k} must be a token id"))),
+            }
+        };
+        // an id outside the vocabulary is ignored by llama.cpp (it keeps its default)
+        let in_vocab = |id: Option<u32>| id.filter(|&i| (i as usize) < n);
+        let flag = |k: &str, default: bool| -> Result<bool> {
+            match get(k) {
+                None => Ok(default),
+                Some(v) => v.as_bool().ok_or_else(|| ferr(format!("{k} must be a bool"))),
+            }
+        };
+        let bos = in_vocab(id_key("tokenizer.ggml.bos_token_id")?).unwrap_or(11);
+        let eos = in_vocab(id_key("tokenizer.ggml.eos_token_id")?).unwrap_or(11);
+        let (add_bos, add_eos) = (flag("tokenizer.ggml.add_bos_token", default_add_bos)?, flag("tokenizer.ggml.add_eos_token", false)?);
+        if (add_bos && bos as usize >= n) || (add_eos && eos as usize >= n) {
+            return Err(ferr("BOS/EOS token id outside the vocabulary"));
+        }
+
+        // special (partitioned) and control (skipped on decode) tokens
+        let mut special: Vec<bool> = types.iter().map(|&t| matches!(t, TYPE_CONTROL | TYPE_USER_DEFINED | TYPE_UNKNOWN)).collect();
+        let mut control: Vec<bool> = types.iter().map(|&t| t == TYPE_CONTROL).collect();
+        let mut promote = |id: u32| {
+            special[id as usize] = true;
+            control[id as usize] = true;
+        };
+        for (key, texts) in PROMOTED_BY_ROLE {
+            let alias = ROLE_ALIASES.iter().find(|(k, _)| *k == key).map(|(_, a)| *a);
+            let named = in_vocab(id_key(key)?).is_some() || alias.map(|a| id_key(a).map(in_vocab)).transpose()?.flatten().is_some();
+            if named {
+                continue;
+            }
+            let found: Vec<u32> = texts.iter().filter_map(|t| vocab.get(*t).copied()).collect();
+            if found.len() > 1 && found.iter().any(|&i| types[i as usize] != TYPE_CONTROL) {
+                return Err(unsupported(format!("several candidate tokens {found:?} for {key}: which one llama.cpp promotes is unspecified")));
+            }
+            found.into_iter().for_each(&mut promote);
+        }
+        PROMOTED_EOG.iter().filter_map(|t| vocab.get(*t).copied()).for_each(&mut promote);
+        for t in FORCED_USER_DEFINED {
+            if let Some(&i) = vocab.get(*t) {
+                special[i as usize] = true;
+                control[i as usize] = false;
+            }
+        }
+
+        // merges: "left right", split at the first space after the first byte
+        let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
+        let mut merges = HashMap::with_capacity(merge_list.len());
+        for (rank, m) in merge_list.iter().enumerate() {
+            let pos = m.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|p| p + 1).ok_or_else(|| ferr(format!("merge {m:?} has no space")))?;
+            let (a, b) = (&m[..pos], &m[pos + 1..]);
+            let id = |s: &str| vocab.get(s).copied().ok_or_else(|| ferr(format!("merge token {s:?} not in the vocabulary")));
+            let (ia, ib, im) = (id(a)?, id(b)?, id(&format!("{a}{b}"))?);
+            if merges.insert((ia, ib), (rank as u32, im)).is_some() {
+                return Err(ferr(format!("duplicate merge {m:?}")));
+            }
+        }
+
+        let bc = byte_chars();
+        let mut byte_ids = [None; 256];
+        for (b, c) in bc.iter().enumerate() {
+            byte_ids[b] = vocab.get(&c.to_string()).copied();
+        }
+        // special tokens, longest first (ties by id); refuse ties llama.cpp could order
+        // either way with a different result
+        let mut added = vec![];
+        for (i, t) in tokens.iter().enumerate() {
+            if special[i] {
+                if t.is_empty() {
+                    return Err(ferr(format!("special token {i} is empty")));
+                }
+                added.push(AddedToken { content: t.clone(), id: i as u32 });
+            }
+        }
+        added.sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
+        for group in added.chunk_by(|a, b| a.content.len() == b.content.len()) {
+            for (x, a) in group.iter().enumerate() {
+                if let Some(b) = group[x + 1..].iter().find(|b| a.content == b.content || can_overlap(a.content.as_bytes(), b.content.as_bytes())) {
+                    return Err(unsupported(format!("special tokens {:?} ({}) and {:?} ({}) can overlap; llama.cpp's order between them is unspecified", a.content, a.id, b.content, b.id)));
+                }
+            }
+        }
+        let order: Vec<usize> = (0..added.len()).collect();
+        let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
+        for (i, t) in added.iter().enumerate() {
+            added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
+        }
+        let special_ids: HashSet<u32> = (0..n as u32).filter(|&i| control[i as usize]).collect();
+        let verbatim_ids: HashSet<u32> = added.iter().map(|t| t.id).collect();
+        let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        Ok(Tokenizer {
+            vocab,
+            id_to_token: tokens.iter().map(|t| Some(t.clone())).collect(),
+            merges,
+            byte_ids,
+            ignore_merges,
+            nfc: false,
+            split: Some(pattern),
+            classes: Classes::LlamaCpp,
+            special_order: Some(order),
+            verbatim_ids,
+            add_prefix_space: false,
+            byte_level_regex: false,
+            added,
+            added_by_first,
+            special_ids,
+            byte_chars: bc,
+            char_bytes,
+            prefix: if add_bos { vec![bos] } else { vec![] },
+            suffix: if add_eos { vec![eos] } else { vec![] },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_overlap;
+
+    #[test]
+    fn overlap() {
+        assert!(can_overlap(b"<a|", b"|b>"));
+        assert!(can_overlap(b"|b>", b"<a|"));
+        assert!(!can_overlap(b"<|a|>", b"<|b|>"));
+        assert!(!can_overlap(b"ab", b"ab"[..0].as_ref()));
+    }
+}

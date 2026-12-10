@@ -1,0 +1,177 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! Tokenizers from GGUF metadata against llama.cpp's `llama-tokenize` (fixtures from
+//! scripts/gen_gguf_tokenizer_fixtures.py), metadata variations and refusals, and the
+//! real-file check.
+
+#[path = "support/gguf_writer.rs"]
+mod gguf_writer;
+
+use gguf_writer::{Md, build, strs};
+use rustmlx::gguf::{self, Gguf, GgmlType};
+use rustmlx::json::{self, Json};
+use rustmlx::tokenizer::Tokenizer;
+use rustmlx::{Device, Error};
+use std::path::{Path, PathBuf};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// (matched cases, of which with special tokens added)
+fn check_cases(tok: &Tokenizer, cases_file: &Path) -> usize {
+    let j = json::parse_bytes(&std::fs::read(cases_file).unwrap()).unwrap();
+    let ids = |c: &Json| -> Vec<u32> { c.get("ids").and_then(Json::as_array).unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect() };
+    let mut n = 0;
+    let mut mismatches = vec![];
+    // llama-tokenize adds BOS/EOS only when the model adds BOS (`add_special` in the file)
+    let add = j.get("add_special").and_then(Json::as_bool).unwrap();
+    for (key, add_special) in [("cases", false), ("with_special", add)] {
+        for c in j.get(key).and_then(Json::as_array).unwrap() {
+            let text = c.get("text").and_then(Json::as_str).unwrap();
+            let got = tok.encode(text, add_special).unwrap();
+            if got != ids(c) {
+                mismatches.push(format!("{text:?}: got {got:?}, llama.cpp {:?}", ids(c)));
+            }
+            n += 1;
+        }
+    }
+    assert!(mismatches.is_empty(), "{} of {n} differ from llama.cpp:\n{}", mismatches.len(), mismatches[..mismatches.len().min(10)].join("\n"));
+    n
+}
+
+#[test]
+fn qwen2_gguf_tokenizer_matches_llama_cpp() {
+    let g = Gguf::open(fixture("gguf_tok_qwen2.gguf"), Device::Cpu).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    assert!(check_cases(&tok, &fixture("gguf_tok_qwen2_cases.json")) > 1400);
+    // promoted by text: "</s>" (end of generation) and "<|fim_prefix|>" are NORMAL in the file
+    let eos = tok.token_to_id("</s>").unwrap();
+    assert_eq!(tok.encode("a</s>b", false).unwrap()[1], eos);
+    assert_eq!(tok.decode(&[eos], true).unwrap(), "", "promoted tokens are control tokens");
+    assert_eq!(tok.decode(&tok.encode("x<|im_start|>y", false).unwrap(), false).unwrap(), "x<|im_start|>y");
+}
+
+#[test]
+fn llama3_gguf_tokenizer_matches_llama_cpp() {
+    let g = Gguf::open(fixture("gguf_tok_llama3.gguf"), Device::Cpu).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    assert!(check_cases(&tok, &fixture("gguf_tok_llama3_cases.json")) > 1400);
+    assert_eq!(tok.encode("hi", true).unwrap()[0], 0, "BOS added (add_bos_token)");
+}
+
+/// Tokenizer metadata variations: what is refused and how special tokens are split.
+#[test]
+fn gguf_tokenizer_metadata() {
+    let base = |pre: &str, tokens: &[&str], types: &[i32], merges: &[&str]| -> Vec<(&'static str, Md)> {
+        vec![
+            ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Md::Str(pre.into())),
+            ("tokenizer.ggml.tokens", strs(tokens)),
+            ("tokenizer.ggml.token_type", Md::Arr(5, types.iter().map(|&t| Md::I32(t)).collect())),
+            ("tokenizer.ggml.merges", strs(merges)),
+        ]
+    };
+    let byte_tokens: Vec<String> = {
+        // GPT-2 byte map: printable bytes map to themselves, the rest to U+0100..
+        let mut v = vec![];
+        let mut extra = 0;
+        for b in 0..256u32 {
+            let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+            v.push(char::from_u32(if printable { b } else { extra += 1; 255 + extra }).unwrap().to_string());
+        }
+        v
+    };
+    let tok_of = |kvs: &[(&str, Md)]| Tokenizer::from_gguf_header(&gguf::parse_header(&build(kvs, &[], 32)).unwrap());
+    let mut tokens: Vec<&str> = byte_tokens.iter().map(String::as_str).collect();
+    tokens.extend(["ab", "<s1>", "<s1>x", "x<s1", "<s2>", "AB", "BCD"]);
+    let n = tokens.len();
+    let mut types = vec![1; n];
+    let (ab, s1, s1x, xs1, s2) = (256, 257, 258, 259, 260);
+    types[s1] = 3;
+    types[s1x] = 4;
+    types[s2] = 3;
+    let (ab2, bcd) = (261, 262);
+    types[ab2] = 4;
+    types[bcd] = 3;
+    let ok = base("qwen2", &tokens, &types, &["a b"]);
+    let t = tok_of(&ok).unwrap();
+    assert_eq!(t.encode("ab", false).unwrap(), [ab as u32]);
+    // longest first: "<s1>x" wins over "<s1>" wherever it occurs
+    assert_eq!(t.encode("<s1>x<s1>", false).unwrap(), [s1x as u32, s1 as u32]);
+    assert_eq!(t.encode("<s2><s1>", true).unwrap(), [s2 as u32, s1 as u32], "no BOS/EOS by default for qwen2");
+    // longest first, not leftmost-longest: "ABCD" is A + BCD (HF would give AB + C + D)
+    assert_eq!(t.encode("ABCD", false).unwrap(), [b'A' as u32, bcd as u32]);
+    assert_eq!(t.encode("ABAB", false).unwrap(), [ab2 as u32, ab2 as u32]);
+    // refusals
+    let mut v = ok.clone();
+    v[0].1 = Md::Str("llama".into());
+    assert!(matches!(tok_of(&v), Err(Error::Unsupported(_))), "SentencePiece");
+    let mut v = ok.clone();
+    v[1].1 = Md::Str("gpt-4o".into());
+    assert!(matches!(tok_of(&v), Err(Error::Unsupported(_))), "unknown pre-tokenizer");
+    assert!(matches!(tok_of(&ok[..1].iter().chain(&ok[2..]).cloned().collect::<Vec<_>>()), Err(Error::Unsupported(_))), "no pre-tokenizer");
+    let mut v = ok.clone();
+    v[3].1 = Md::Arr(5, vec![Md::I32(1); n - 1]);
+    assert!(tok_of(&v).is_err(), "token_type length");
+    let mut v = ok.clone();
+    v[4].1 = strs(&["a c"]);
+    assert!(tok_of(&v).is_err(), "merge result not in the vocabulary");
+    let mut v = ok.clone();
+    v[4].1 = strs(&["ab"]);
+    assert!(tok_of(&v).is_err(), "merge without a space");
+    // same-length special tokens that can overlap ("x<s1" / "<s1>"): order unspecified
+    let mut types2 = types.clone();
+    types2[xs1] = 4;
+    assert!(matches!(tok_of(&base("qwen2", &tokens, &types2, &["a b"])), Err(Error::Unsupported(_))));
+    // two candidates for one promoted role, not named in metadata: ambiguous
+    let mut tokens3 = tokens.clone();
+    tokens3[s1] = "<|fim_prefix|>";
+    tokens3[s2] = "<PRE>";
+    let mut types3 = types.clone();
+    types3[s1] = 1;
+    assert!(matches!(tok_of(&base("qwen2", &tokens3, &types3, &["a b"])), Err(Error::Unsupported(_))));
+    let mut named = base("qwen2", &tokens3, &types3, &["a b"]);
+    named.push(("tokenizer.ggml.fim_pre_token_id", Md::U32(s2 as u32)));
+    assert!(tok_of(&named).is_ok(), "the role is named: no promotion by text");
+    // llama-bpe: BOS by default; out-of-range BOS id with add_bos
+    let mut l3 = base("llama-bpe", &tokens, &types, &["a b"]);
+    l3.push(("tokenizer.ggml.bos_token_id", Md::U32(s2 as u32)));
+    assert_eq!(tok_of(&l3).unwrap().encode("a", true).unwrap(), [s2 as u32, 97]);
+    l3.push(("tokenizer.ggml.add_eos_token", Md::Bool(true)));
+    l3.push(("tokenizer.ggml.eos_token_id", Md::U32(s1 as u32)));
+    assert_eq!(tok_of(&l3).unwrap().encode("a", true).unwrap(), [s2 as u32, 97, s1 as u32]);
+    // an out-of-range BOS id is ignored (llama.cpp keeps its default, 11): fine with 12
+    // tokens, an error with 11 since BOS is added by default for llama-bpe
+    let mut small = base("llama-bpe", &tokens[..12], &types[..12], &[]);
+    small.push(("tokenizer.ggml.bos_token_id", Md::U32(9999)));
+    assert_eq!(tok_of(&small).unwrap().encode("", true).unwrap(), [11]);
+    let mut smaller = base("llama-bpe", &tokens[..11], &types[..11], &[]);
+    smaller.push(("tokenizer.ggml.bos_token_id", Md::U32(9999)));
+    assert!(tok_of(&smaller).is_err());
+}
+
+/// The real file: llama-tokenize's ids on the fixture corpus, its config, a clear error
+/// for its quantised weights, and raw blocks.
+/// `RUSTMLX_GGUF=$HOME/models/Qwen3-Embedding-0.6B-Q8_0.gguf cargo test --release -p rustmlx --test gguf_tokenizer -- --ignored`
+#[test]
+#[ignore]
+fn real_gguf() {
+    let path = PathBuf::from(std::env::var("RUSTMLX_GGUF").expect("set RUSTMLX_GGUF"));
+    let g = Gguf::open(&path, Device::Gpu).unwrap();
+    assert!(g.is_mapped());
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let n = check_cases(&tok, &fixture("gguf_tok_real_cases.json"));
+    eprintln!("{n} cases identical to llama-tokenize");
+    let mc = g.model_config().unwrap();
+    eprintln!("{mc:?}");
+    match g.load_model() {
+        Err(Error::Unsupported(m)) => assert!(m.contains("Q8_0"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => {} // once quantised GGUF weights are wired
+    }
+    let t = g.info("blk.0.attn_q.weight").unwrap();
+    assert_eq!(t.ty, GgmlType::Q8_0);
+    let raw = g.raw_bytes("blk.0.attn_q.weight").unwrap();
+    assert_eq!(raw.len(), t.dims[1] * t.row_bytes());
+    assert_eq!(g.raw_words("blk.0.attn_q.weight").unwrap().shape(), &[raw.len() / 4]);
+}

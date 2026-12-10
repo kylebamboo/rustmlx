@@ -1,441 +1,575 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! GGUF block quantisation (Q8_0, Q4_K). The pinned dequantisation (docs/FP_CONTRACT.md,
-//! "GGUF quantisation") on both streams equals an independent decoder of the raw bytes
-//! written here (f64 arithmetic, no `reference` code), on random and adversarial blocks;
-//! `gguf_matmul` (decode matvec and tiled prefill) equals the unfused dense graph; the
-//! x-gradient matches the dense twin. Real tensors: ignored tests, see `real_*` below.
+//! GGUF: the header parser (every value type, malformed files: truncation at every byte,
+//! random corruption, absurd counts), tensors as arrays and raw blocks, and Llama/Qwen2/Qwen3
+//! checkpoints written as GGUF == the same weights as safetensors (logits bit for bit, GPU
+//! and CPU).
 
+#[path = "support/gguf_writer.rs"]
+mod gguf_writer;
+
+use gguf_writer::{Md, T, build, put_str, strs, tmp};
 use reference::dtype::Dtype;
 use reference::rng::Rng;
-use rustmlx::grad::grad;
-use rustmlx::{Array, Device, GgufFormat, GgufWeight, Result};
+use rustmlx::gguf::{self, ArrayValue, Gguf, GgmlType, Value};
+use rustmlx::nn::LlamaModel;
+use rustmlx::{Array, Device, Error, safetensors};
+use std::path::{Path, PathBuf};
 
-const DTYPES: [Dtype; 3] = [Dtype::F32, Dtype::F16, Dtype::BF16];
-
-fn on_both(build: impl Fn(Device) -> Array) -> Vec<u32> {
-    let g = build(Device::Gpu).to_bits().unwrap();
-    let c = build(Device::Cpu).to_bits().unwrap();
-    assert_eq!(g, c, "GPU and CPU streams differ");
-    g
-}
-
-// ---- independent decoder (raw GGUF bytes -> exact f64 -> one rounding) --------------------
-
-/// IEEE half -> f64, by hand.
-fn half(h: u16) -> f64 {
-    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = ((h >> 10) & 0x1f) as i32;
-    let m = (h & 0x3ff) as f64;
-    match e {
-        0 => s * m * 2f64.powi(-24),
-        31 if m == 0.0 => s * f64::INFINITY,
-        31 => f64::NAN,
-        _ => s * (1.0 + m / 1024.0) * 2f64.powi(e - 15),
-    }
-}
-
-/// Every weight of `raw` (n rows of k) as dtype bits. All products are exact in f64 and the
-/// Q4_K difference needs < 53 bits, so `as f32` is the only rounding before the dtype store.
-fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u32> {
-    let mut out = vec![];
-    match fmt {
-        GgufFormat::Q8_0 => {
-            for b in raw.chunks(34) {
-                let d = half(u16::from_le_bytes([b[0], b[1]]));
-                for &q in &b[2..34] {
-                    out.push(d * (q as i8) as f64);
-                }
-            }
-        }
-        GgufFormat::Q4K => {
-            for b in raw.chunks(144) {
-                let d = half(u16::from_le_bytes([b[0], b[1]]));
-                let dmin = half(u16::from_le_bytes([b[2], b[3]]));
-                let s = &b[4..16];
-                let qs = &b[16..144];
-                // 6-bit scale/min of sub-block j, written out from the bit layout
-                let sm = |j: usize| -> (f64, f64) {
-                    let (sc, m) = if j < 4 {
-                        (s[j] % 64, s[j + 4] % 64)
-                    } else {
-                        (s[j + 4] % 16 + (s[j - 4] / 64) * 16, s[j + 4] / 16 + (s[j] / 64) * 16)
-                    };
-                    (sc as f64, m as f64)
-                };
-                for e in 0..256 {
-                    let (c, l, high) = (e / 64, e % 32, (e % 64) >= 32);
-                    let byte = qs[32 * c + l];
-                    let q = if high { byte / 16 } else { byte % 16 } as f64;
-                    let (sc, m) = sm(e / 32);
-                    out.push(d * sc * q - dmin * m);
-                }
-            }
-        }
-    }
-    assert!(out.len().is_multiple_of(k));
-    out.into_iter().map(|v| dt.store(v as f32)).collect()
-}
-
-// ---- block generators --------------------------------------------------------------------
-
-/// Adversarial f16 scales: ±0, subnormals, extremes, ±inf, NaNs.
-const SPECIAL_D: [u16; 12] = [0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00, 0x7d01];
-
-/// A random finite, moderate f16 (|x| in about [2^-14, 2^2]).
-fn rand_half(r: &mut Rng) -> u16 {
-    let e = 1 + r.next_u32() % 17;
-    ((r.next_u32() & 1) << 15) as u16 | (e << 10) as u16 | (r.next_u32() & 0x3ff) as u16
-}
-
-fn rand_bytes(r: &mut Rng, n: usize) -> Vec<u8> {
-    (0..n).map(|_| r.next_u32() as u8).collect()
-}
-
-/// `blocks` raw blocks; `adv` mixes in adversarial scales and quant/scale extremes.
-fn blocks(fmt: GgufFormat, r: &mut Rng, blocks: usize, adv: bool) -> Vec<u8> {
-    let mut raw = vec![];
-    for b in 0..blocks {
-        let pick = |r: &mut Rng| if adv && r.next_u32().is_multiple_of(3) { SPECIAL_D[(r.next_u32() as usize) % SPECIAL_D.len()] } else { rand_half(r) };
-        match fmt {
-            GgufFormat::Q8_0 => {
-                raw.extend(pick(r).to_le_bytes());
-                let mut q = rand_bytes(r, 32);
-                if adv {
-                    match b % 4 {
-                        0 => q.iter_mut().for_each(|v| *v = 0x80), // -128
-                        1 => q.iter_mut().for_each(|v| *v = 0x7f), // 127
-                        2 => q[..4].copy_from_slice(&[0x80, 0x7f, 0x00, 0xff]),
-                        _ => {}
-                    }
-                }
-                raw.extend(q);
-            }
-            GgufFormat::Q4K => {
-                raw.extend(pick(r).to_le_bytes());
-                raw.extend(pick(r).to_le_bytes());
-                let mut s = rand_bytes(r, 12);
-                let mut q = rand_bytes(r, 128);
-                if adv {
-                    match b % 5 {
-                        0 => s.iter_mut().for_each(|v| *v = 0xff), // every sc = m = 63
-                        1 => s.iter_mut().for_each(|v| *v = 0x00), // every sc = m = 0
-                        2 => q.iter_mut().for_each(|v| *v = 0xff), // q = 15
-                        3 => q.iter_mut().for_each(|v| *v = 0x00), // q = 0
-                        _ => {}
-                    }
-                }
-                raw.extend(s);
-                raw.extend(q);
-            }
-        }
-    }
-    raw
-}
-
-fn formats() -> [(GgufFormat, &'static [usize]); 2] {
-    // K: one block, a partial last 64-chunk (Q8_0: 96, 224), several 64-chunks
-    [(GgufFormat::Q8_0, &[32, 96, 224, 1024]), (GgufFormat::Q4K, &[256, 768])]
-}
-
-// ---- tests ---------------------------------------------------------------------------------
-
-#[test]
-fn known_blocks_on_both_streams() {
-    // Q8_0: d = -2 (0xc000), q = -128..127 stepping
-    let mut raw = vec![0x00, 0xc0];
-    raw.extend((0..32).map(|i| (i as i8).wrapping_mul(9).wrapping_add(i8::MIN) as u8));
-    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[1, 32], Device::Gpu).unwrap();
-    let got = on_both(|d| w.on(d).dequantize(Dtype::F32));
-    let want: Vec<u32> = (0..32).map(|i| (-2.0 * (i as i8).wrapping_mul(9).wrapping_add(i8::MIN) as f32).to_bits()).collect();
-    assert_eq!(got, want);
-
-    // Q4_K: d = 0.5, dmin = 1/1024 + 1/2^24 (inexact difference); sc = 63, m = 63 everywhere;
-    // q = 15 in low nibbles and 1 in high nibbles
-    let mut raw = vec![0x00, 0x38, 0x01, 0x14];
-    raw.extend([0xff; 12]);
-    raw.extend([0x1f; 128]);
-    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4K, &[256], Device::Gpu).unwrap();
-    assert_eq!(w.shape(), &[256]);
-    let got = on_both(|d| w.on(d).dequantize(Dtype::F32));
-    let dmin = (1.0f64 + 1.0 / 1024.0) * 2f64.powi(-10);
-    for (e, g) in got.iter().enumerate() {
-        let q = if (e % 64) < 32 { 15.0 } else { 1.0 };
-        let want = (0.5 * 63.0 * q - dmin * 63.0) as f32; // exact f64, one rounding
-        assert_eq!(f32::from_bits(*g), want, "e {e}");
-    }
-    assert_ne!(f32::from_bits(got[0]) as f64, 0.5 * 63.0 * 15.0 - dmin * 63.0, "the subtract does round here");
+/// A small file with every metadata type and three tensors (F32, F16, Q8_0).
+fn sample() -> (Vec<(&'static str, Md)>, Vec<T>) {
+    let kvs = vec![
+        ("general.architecture", Md::Str("test".into())),
+        ("u8", Md::U8(200)),
+        ("i8", Md::I8(-5)),
+        ("u16", Md::U16(65000)),
+        ("i16", Md::I16(-300)),
+        ("u32", Md::U32(4_000_000_000)),
+        ("i32", Md::I32(-7)),
+        ("f32", Md::F32(1.5)),
+        ("bool", Md::Bool(true)),
+        ("str", Md::Str("héllo".into())),
+        ("u64", Md::U64(1 << 40)),
+        ("i64", Md::I64(-(1 << 40))),
+        ("f64", Md::F64(-0.25)),
+        ("arr.u8", Md::Arr(0, vec![Md::U8(1), Md::U8(2)])),
+        ("arr.i32", Md::Arr(5, vec![Md::I32(-1), Md::I32(3)])),
+        ("arr.bool", Md::Arr(7, vec![Md::Bool(false), Md::Bool(true)])),
+        ("arr.str", strs(&["a", "", "ç"])),
+        ("arr.f64", Md::Arr(12, vec![Md::F64(2.5)])),
+        ("arr.empty", Md::Arr(4, vec![])),
+        ("arr.nested", Md::Arr(9, vec![Md::Arr(8, vec![Md::Str("x".into())]), Md::Arr(6, vec![Md::F32(0.5), Md::F32(-1.0)])])),
+    ];
+    let f32s: Vec<u8> = [1.0f32, -2.0, 0.5, 3.25, 7.0, 8.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let f16s: Vec<u8> = [0x3c00u16, 0xc000, 0x3800, 0x0001].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let q8: Vec<u8> = (0..68u8).collect(); // two Q8_0 blocks
+    let tensors = vec![
+        T { name: "a".into(), ty: GgmlType::F32, dims: vec![3, 2], data: f32s },
+        T { name: "b".into(), ty: GgmlType::F16, dims: vec![4], data: f16s },
+        T { name: "q".into(), ty: GgmlType::Q8_0, dims: vec![32, 2], data: q8 },
+    ];
+    (kvs, tensors)
 }
 
 #[test]
-fn dequantize_matches_independent_decoder() {
-    let mut r = Rng::new(9001);
-    for (fmt, ks) in formats() {
-        for &k in ks {
-            for adv in [false, true] {
-                let n = 7;
-                let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
-                let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-                for dt in DTYPES {
-                    let got = on_both(|d| w.on(d).dequantize(dt));
-                    assert_eq!(got, decode(fmt, &raw, k, dt), "{fmt:?} k={k} adv={adv} {dt:?}");
-                }
+fn parses_every_value_type() {
+    let (kvs, tensors) = sample();
+    let bytes = build(&kvs, &tensors, 32);
+    let h = gguf::parse_header(&bytes).unwrap();
+    assert_eq!((h.version, h.alignment, h.data_start % 32), (3, 32, 0));
+    let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
+    assert_eq!(get("u8"), Value::U8(200));
+    assert_eq!(get("i8"), Value::I8(-5));
+    assert_eq!(get("u16"), Value::U16(65000));
+    assert_eq!(get("i16"), Value::I16(-300));
+    assert_eq!(get("u32"), Value::U32(4_000_000_000));
+    assert_eq!(get("i32"), Value::I32(-7));
+    assert_eq!(get("f32"), Value::F32(1.5));
+    assert_eq!(get("bool"), Value::Bool(true));
+    assert_eq!(get("str"), Value::String("héllo".into()));
+    assert_eq!(get("u64"), Value::U64(1 << 40));
+    assert_eq!(get("i64"), Value::I64(-(1 << 40)));
+    assert_eq!(get("f64"), Value::F64(-0.25));
+    assert_eq!(get("arr.u8"), Value::Array(ArrayValue::U8(vec![1, 2])));
+    assert_eq!(get("arr.i32"), Value::Array(ArrayValue::I32(vec![-1, 3])));
+    assert_eq!(get("arr.bool"), Value::Array(ArrayValue::Bool(vec![false, true])));
+    assert_eq!(get("arr.str"), Value::Array(ArrayValue::String(vec!["a".into(), "".into(), "ç".into()])));
+    assert_eq!(get("arr.f64"), Value::Array(ArrayValue::F64(vec![2.5])));
+    assert_eq!(get("arr.empty"), Value::Array(ArrayValue::U32(vec![])));
+    assert_eq!(get("arr.nested"), Value::Array(ArrayValue::Array(vec![ArrayValue::String(vec!["x".into()]), ArrayValue::F32(vec![0.5, -1.0])])));
+    assert_eq!(get("i8").as_u64(), None);
+    assert_eq!(get("u16").as_u64(), Some(65000));
+    let names: Vec<(&str, GgmlType, Vec<usize>, usize)> = h.tensors.iter().map(|t| (t.name.as_str(), t.ty, t.shape(), t.nbytes)).collect();
+    assert_eq!(names, [("a", GgmlType::F32, vec![2, 3], 24), ("b", GgmlType::F16, vec![4], 8), ("q", GgmlType::Q8_0, vec![2, 32], 68)]);
+    assert_eq!(h.tensors[2].row_bytes(), 34);
+    // version 2 has the same layout
+    let mut v2 = bytes.clone();
+    v2[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(gguf::parse_header(&v2).unwrap().version, 2);
+}
+
+#[test]
+fn tensors_as_arrays_and_raw_blocks() {
+    let (kvs, tensors) = sample();
+    // alignment 1: an odd-sized tensor first puts "a" (F32) at offset 34, so it is copied
+    let mut odd = vec![T { name: "q1".into(), ty: GgmlType::Q8_0, dims: vec![32], data: (100..134u8).collect() }];
+    odd.extend(sample().1);
+    for (align, tensors) in [(32, &tensors), (64, &tensors), (1, &odd)] {
+        let mut kvs = kvs.clone();
+        if align != 32 {
+            kvs.push(("general.alignment", Md::U32(align as u32)));
+        }
+        let path = tmp(&format!("sample{align}.gguf"));
+        std::fs::write(&path, build(&kvs, tensors, align)).unwrap();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let g = Gguf::open(&path, dev).unwrap();
+            // the mapping itself serves when the data section starts on 8 bytes
+            assert_eq!(g.is_mapped(), g.header().data_start.is_multiple_of(8), "alignment {align}");
+            assert!(align == 1 || g.is_mapped());
+            assert_eq!(g.header().alignment, align);
+            let a = g.array("a").unwrap();
+            assert_eq!((a.shape(), a.dtype()), (&[2usize, 3][..], Dtype::F32));
+            assert_eq!(a.to_vec().unwrap(), [1.0, -2.0, 0.5, 3.25, 7.0, 8.0]);
+            assert_eq!(g.array("b").unwrap().to_bits().unwrap(), [0x3c00, 0xc000, 0x3800, 0x0001]);
+            assert_eq!(g.is_shared("a"), align != 1, "alignment {align}");
+            assert!(matches!(g.array("q"), Err(Error::Unsupported(_))));
+            assert_eq!(g.raw_bytes("q").unwrap(), (0..68u8).collect::<Vec<_>>());
+            let words = g.raw_words("q").unwrap();
+            assert_eq!(words.shape(), &[17]);
+            assert_eq!(words.to_bits().unwrap()[0], u32::from_le_bytes([0, 1, 2, 3]));
+            assert!(g.array("nope").is_err());
+            if align == 1 {
+                // 34 bytes: not a whole number of words, so a zero-padded copy
+                let w = g.raw_words("q1").unwrap().to_bits().unwrap();
+                assert_eq!((w.len(), w[0], w[8]), (9, u32::from_le_bytes([100, 101, 102, 103]), u32::from_le_bytes([132, 133, 0, 0])));
             }
         }
     }
 }
 
 #[test]
-fn gguf_matmul_equals_unfused_on_both_streams() {
-    let mut r = Rng::new(9002);
-    for (fmt, ks) in formats() {
-        for &k in ks {
-            // n not a multiple of 32; m <= 4 is the matvec, m > 4 the tiled kernel
-            for &(m, n) in &[(1usize, 70usize), (3, 33), (4, 1), (5, 40), (33, 65)] {
-                for adv in [false, true] {
-                    let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
-                    let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-                    let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-2.0, 2.0)).collect();
-                    for dt in DTYPES {
-                        let tag = format!("{fmt:?} m={m} k={k} n={n} adv={adv} {dt:?}");
-                        let xa = |d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt);
-                        let fused = on_both(|d| xa(d).gguf_matmul(&w.on(d)));
-                        let unfused = on_both(|d| xa(d).matmul(&w.on(d).dequantize(dt).t()));
-                        assert_eq!(fused, unfused, "{tag}");
-                    }
-                }
-            }
-        }
+fn malformed_headers_are_errors() {
+    let (kvs, tensors) = sample();
+    let good = build(&kvs, &tensors, 32);
+    let bad = |b: &[u8]| gguf::parse_header(b).is_err();
+    // every truncation (the last tensor ends at the end of the file)
+    for n in 0..good.len() {
+        assert!(bad(&good[..n]), "truncated to {n} bytes accepted");
     }
-}
-
-#[test]
-fn gguf_matmul_batched_and_strided_inputs() {
-    let mut r = Rng::new(9003);
-    for (fmt, k) in [(GgufFormat::Q8_0, 96usize), (GgufFormat::Q4K, 256)] {
-        let n = 37;
-        let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), false);
-        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-        for shape in [vec![1usize, 2, k], vec![2, 3, k], vec![2, 1, 2, k]] {
-            let x: Vec<f32> = (0..shape.iter().product()).map(|_| r.uniform(-1.0, 1.0)).collect();
-            let fused = on_both(|d| Array::from_slice(&x, &shape, d).unwrap().gguf_matmul(&w.on(d)));
-            let unfused = on_both(|d| Array::from_slice(&x, &shape, d).unwrap().matmul(&w.on(d).dequantize(Dtype::F32).t()));
-            assert_eq!(fused, unfused, "{fmt:?} {shape:?}");
-        }
-        // x as a transposed view (column stride != 1), decode and prefill row counts
-        for m in [2usize, 9] {
-            let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
-            let fused = on_both(|d| Array::from_slice(&x, &[k, m], d).unwrap().t().gguf_matmul(&w.on(d)));
-            let unfused = on_both(|d| Array::from_slice(&x, &[k, m], d).unwrap().t().matmul(&w.on(d).dequantize(Dtype::F32).t()));
-            assert_eq!(fused, unfused, "{fmt:?} transposed m={m}");
-        }
-    }
-}
-
-fn sum_all(x: &Array) -> Result<Array> {
-    let axes: Vec<isize> = (0..x.ndim() as isize).collect();
-    x.try_sum_axes(&axes, false)
-}
-
-#[test]
-fn gradient_wrt_x_matches_dense_twin() {
-    let mut r = Rng::new(9004);
-    for (fmt, k) in [(GgufFormat::Q8_0, 64usize), (GgufFormat::Q4K, 256)] {
-        let n = 24;
-        let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), false);
-        for m in [1usize, 6] {
-            let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-0.1, 0.1)).collect();
-            let mut per_dev = vec![];
-            for d in [Device::Gpu, Device::Cpu] {
-                let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], d).unwrap();
-                let xa = Array::from_slice(&x, &[m, k], d).unwrap();
-                let gq = grad(|p| sum_all(&p[0].try_gguf_matmul(&w)?.exp()), std::slice::from_ref(&xa)).unwrap();
-                let wd = w.dequantize(Dtype::F32);
-                let gd = grad(|p| sum_all(&p[0].try_matmul(&wd.t())?.exp()), &[xa]).unwrap();
-                let (a, b) = (gq[0].to_bits().unwrap(), gd[0].to_bits().unwrap());
-                assert_eq!(a, b, "{fmt:?} m={m} {d:?}: gguf gradient == dense-twin gradient");
-                per_dev.push(a);
-            }
-            assert_eq!(per_dev[0], per_dev[1], "{fmt:?} m={m}: GPU and CPU gradients differ");
-        }
-    }
-}
-
-#[test]
-fn rejects_bad_input() {
-    let raw = vec![0u8; 34 * 2];
-    assert!(GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[2, 32], Device::Gpu).is_ok());
-    assert!(GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[1, 64], Device::Gpu).is_ok());
-    assert!(GgufWeight::from_blocks(&raw[..67], GgufFormat::Q8_0, &[2, 32], Device::Gpu).is_err(), "short");
-    assert!(GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[4, 16], Device::Gpu).is_err(), "K not a block multiple");
-    assert!(GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[], Device::Gpu).is_err(), "no shape");
-    assert!(GgufWeight::from_blocks(&raw, GgufFormat::Q4K, &[1, 256], Device::Gpu).is_err(), "wrong format length");
-    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[2, 32], Device::Gpu).unwrap();
-    assert!(w.try_dequantize(Dtype::U32).is_err());
-    let x = Array::from_slice(&[0.0; 64], &[2, 32], Device::Gpu).unwrap();
-    assert!(x.try_gguf_matmul(&w).is_ok());
-    assert!(Array::from_slice(&[0.0; 64], &[1, 64], Device::Gpu).unwrap().try_gguf_matmul(&w).is_err(), "K mismatch");
-    assert!(x.on(Device::Cpu).try_gguf_matmul(&w).is_err(), "device mismatch");
-    let w3 = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[1, 2, 32], Device::Gpu).unwrap();
-    assert_eq!(w3.dequantize(Dtype::F32).shape(), &[1, 2, 32]);
-    assert!(x.try_gguf_matmul(&w3).is_err(), "matmul needs a 2-D weight");
-}
-
-// ---- real GGUF files (ignored; paths from env vars) -----------------------------------------
-//
-// RUSTMLX_GGUF       a GGUF file with Q8_0 tensors (e.g. Qwen3-Embedding-0.6B-Q8_0.gguf)
-// RUSTMLX_GGUF_Q4K   a GGUF file with Q4_K tensors (e.g. `llama-quantize --allow-requantize
-//                    <q8_0 file> <out> Q4_K_M`)
-// RUSTMLX_GGUF_F32 / RUSTMLX_GGUF_Q4K_F32 (optional): the same files converted to F32 by
-//                    `llama-quantize --allow-requantize <file> <out> F32`, i.e. dequantised by
-//                    llama.cpp's own `dequantize_row_*`; then the agreement is measured.
-//
-// cargo test --release -p rustmlx --test gguf -- --ignored --nocapture
-
-/// Minimal test-only GGUF reader: tensor name -> (ggml type, ne, absolute data offset).
-/// Parses just the header (GGUF v2/v3); not a loader.
-mod mini_gguf {
-    use std::collections::HashMap;
-    use std::io::{Read, Seek, SeekFrom};
-
-    pub struct Info {
-        pub ty: u32,
-        pub ne: Vec<u64>,
-        pub offset: u64,
-    }
-
-    struct R<F: Read>(F, u64);
-    impl<F: Read> R<F> {
-        fn bytes(&mut self, n: usize) -> Vec<u8> {
-            let mut b = vec![0u8; n];
-            self.0.read_exact(&mut b).unwrap();
-            self.1 += n as u64;
-            b
-        }
-        fn u32(&mut self) -> u32 {
-            u32::from_le_bytes(self.bytes(4).try_into().unwrap())
-        }
-        fn u64(&mut self) -> u64 {
-            u64::from_le_bytes(self.bytes(8).try_into().unwrap())
-        }
-        fn string(&mut self) -> String {
-            let n = self.u64() as usize;
-            String::from_utf8(self.bytes(n)).unwrap()
-        }
-        /// Skip one value of `ty`, returning it if it is a u32 (for general.alignment).
-        fn value(&mut self, ty: u32) -> Option<u32> {
-            match ty {
-                0 | 1 | 7 => drop(self.bytes(1)),
-                2 | 3 => drop(self.bytes(2)),
-                4 | 5 => return Some(self.u32()),
-                6 => drop(self.bytes(4)),
-                10..=12 => drop(self.bytes(8)),
-                8 => drop(self.string()),
-                9 => {
-                    let (et, n) = (self.u32(), self.u64());
-                    for _ in 0..n {
-                        self.value(et);
-                    }
-                }
-                t => panic!("GGUF value type {t}"),
-            }
-            None
-        }
-    }
-
-    pub fn read(path: &str) -> HashMap<String, Info> {
-        let f = std::io::BufReader::new(std::fs::File::open(path).unwrap());
-        let mut r = R(f, 0);
-        assert_eq!(r.bytes(4), b"GGUF");
-        let version = r.u32();
-        assert!(version >= 2, "GGUF v{version}");
-        let (nt, nkv) = (r.u64(), r.u64());
-        let mut align = 32u64;
-        for _ in 0..nkv {
-            let key = r.string();
-            let ty = r.u32();
-            let v = r.value(ty);
-            if key == "general.alignment" {
-                align = v.unwrap() as u64;
-            }
-        }
-        let mut infos = vec![];
-        for _ in 0..nt {
-            let name = r.string();
-            let nd = r.u32();
-            let ne: Vec<u64> = (0..nd).map(|_| r.u64()).collect();
-            let (ty, off) = (r.u32(), r.u64());
-            infos.push((name, Info { ty, ne, offset: off }));
-        }
-        let data = r.1.div_ceil(align) * align;
-        infos.into_iter().map(|(n, mut i)| (n, { i.offset += data; i })).collect()
-    }
-
-    pub fn tensor_bytes(path: &str, off: u64, len: usize) -> Vec<u8> {
-        let mut f = std::fs::File::open(path).unwrap();
-        f.seek(SeekFrom::Start(off)).unwrap();
-        let mut b = vec![0u8; len];
-        f.read_exact(&mut b).unwrap();
+    assert!(!bad(&good));
+    let set = |at: usize, v: &[u8]| {
+        let mut b = good.clone();
+        b[at..at + v.len()].copy_from_slice(v);
         b
+    };
+    assert!(bad(&set(0, b"GGUG")));
+    assert!(bad(&set(4, &1u32.to_le_bytes())), "version 1");
+    assert!(bad(&set(4, &4u32.to_le_bytes())));
+    assert!(bad(&set(4, &3u32.to_be_bytes())), "big-endian");
+    // absurd counts fail fast without allocating
+    for count in [u64::MAX, 1 << 62, 1 << 40, 4] {
+        assert!(bad(&set(8, &count.to_le_bytes())), "tensor count {count}");
+        assert!(bad(&set(16, &count.to_le_bytes())), "kv count {count}");
     }
+    // structural errors
+    let file = |kvs: &[(&str, Md)], tensors: &[T]| build(kvs, tensors, 32);
+    // an array count far beyond the file (a string array of 2^40 would ask for 24 TiB)
+    for (ty, items) in [(8u32, vec![Md::Str("a".into())]), (9, vec![Md::Arr(0, vec![])]), (4, vec![Md::U32(1)])] {
+        let mut f = file(&[("arr", Md::Arr(ty, items))], &[]);
+        let at = 24 + 8 + 3 + 4 + 4; // header, key "arr", value type, element type
+        for count in [1u64 << 40, 1 << 55, 1 << 58, 1 << 61, u64::MAX] {
+            f[at..at + 8].copy_from_slice(&count.to_le_bytes());
+            assert!(bad(&f), "array of {count} elements of type {ty}");
+        }
+    }
+    let t = |name: &str, ty, dims: Vec<u64>, n: usize| T { name: name.into(), ty, dims, data: vec![0; n] };
+    assert!(bad(&file(&[("k", Md::U8(1)), ("k", Md::U8(2))], &[])), "duplicate key");
+    assert!(bad(&file(&[], &[t("x", GgmlType::F32, vec![1], 4), t("x", GgmlType::F32, vec![1], 4)])), "duplicate tensor");
+    assert!(bad(&file(&[], &[t("x", GgmlType::Q8_0, vec![31], 34)])), "row not a whole block");
+    assert!(bad(&file(&[], &[t("x", GgmlType::F32, vec![1, 1, 1, 1, 1], 4)])), "5 dims");
+    assert!(bad(&file(&[], &[t("x", GgmlType::F32, vec![1 << 62, 1 << 62], 4)])), "size overflow");
+    assert!(bad(&file(&[("general.alignment", Md::U32(24))], &[])), "alignment not a power of two");
+    assert!(bad(&file(&[("general.alignment", Md::U64(32))], &[])), "alignment not u32");
+    assert!(bad(&file(&[("general.alignment", Md::U32(0))], &[])));
+    let mut bool2 = file(&[("b", Md::Bool(true))], &[]);
+    let at = bool2.len() - 1;
+    bool2[at] = 2;
+    assert!(bad(&bool2), "bool byte 2");
+    let mut utf8 = file(&[("s", Md::Str("ab".into()))], &[]);
+    let at = utf8.len() - 1;
+    utf8[at] = 0xff;
+    assert!(bad(&utf8), "invalid UTF-8");
+    assert!(bad(&file(&[("t", Md::Arr(13, vec![]))], &[])), "unknown array type");
+    // nesting: MAX_DEPTH levels are fine, one more is refused (no stack exhaustion)
+    let nest = |depth: usize| (1..depth).fold(Md::Arr(0, vec![Md::U8(1)]), |inner, _| Md::Arr(9, vec![inner]));
+    assert!(!bad(&file(&[("n", nest(gguf::MAX_DEPTH))], &[])));
+    assert!(bad(&file(&[("n", nest(gguf::MAX_DEPTH + 1))], &[])));
+    let mut deep = b"GGUF".to_vec();
+    deep.extend(3u32.to_le_bytes());
+    deep.extend(0u64.to_le_bytes());
+    deep.extend(1u64.to_le_bytes());
+    put_str(&mut deep, "deep");
+    deep.extend(9u32.to_le_bytes());
+    for _ in 0..100_000 {
+        deep.extend(9u32.to_le_bytes());
+        deep.extend(1u64.to_le_bytes());
+    }
+    assert!(bad(&deep), "100k-deep nesting");
+    // tensors outside the data section or overlapping; misaligned offsets
+    let mut two = file(&[], &[t("x", GgmlType::F32, vec![8], 32), t("y", GgmlType::F32, vec![8], 32)]);
+    let pos = two.windows(8).rposition(|w| w == 32u64.to_le_bytes()).unwrap(); // y's offset field
+    two[pos..pos + 8].copy_from_slice(&0u64.to_le_bytes());
+    assert!(bad(&two), "overlap");
+    two[pos..pos + 8].copy_from_slice(&16u64.to_le_bytes());
+    assert!(bad(&two), "misaligned offset");
+    two[pos..pos + 8].copy_from_slice(&64u64.to_le_bytes());
+    assert!(bad(&two), "past the data section");
+    two[pos..pos + 8].copy_from_slice(&(u64::MAX - 31).to_le_bytes());
+    assert!(bad(&two), "offset overflow");
 }
 
-fn real(fmt: GgufFormat, var: &str, f32_var: &str) {
-    let Ok(path) = std::env::var(var) else {
-        eprintln!("{var} not set: skipped");
-        return;
-    };
-    let reference = std::env::var(f32_var).ok().map(|p| (mini_gguf::read(&p), p));
-    let infos = mini_gguf::read(&path);
-    let mut names: Vec<&String> = infos.iter().filter(|(_, i)| i.ty == fmt.ggml_type() && i.ne.len() == 2).map(|(n, _)| n).collect();
-    names.sort();
-    // two whole layers plus one more tensor of each other kind keep the CPU stream quick
-    let names: Vec<&String> = names.into_iter().filter(|n| n.starts_with("blk.0.") || n.starts_with("blk.27.") || n.starts_with("output")).collect();
-    assert!(!names.is_empty(), "no {fmt:?} tensors in {path}");
+/// Random corruption: overwrite bytes with random values, or u64 fields with large ones.
+/// Every result is Ok or Err; nothing panics or allocates beyond the file's size.
+#[test]
+fn random_corruptions_never_panic() {
+    let (kvs, tensors) = sample();
+    let good = build(&kvs, &tensors, 32);
     let mut r = Rng::new(77);
-    let (mut checked, mut weights, mut llama_diff) = (0, 0usize, 0usize);
-    for name in names {
-        let i = &infos[name];
-        let (k, n) = (i.ne[0] as usize, i.ne[1] as usize);
-        let len = n * k / fmt.block_elems() * fmt.block_bytes();
-        let raw = mini_gguf::tensor_bytes(&path, i.offset, len);
-        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-        let deq = on_both(|d| w.on(d).dequantize(Dtype::F32));
-        assert!(deq.iter().all(|&b| f32::from_bits(b).is_finite()), "{name}: non-finite weight");
-        assert_eq!(deq, decode(fmt, &raw, k, Dtype::F32), "{name}: independent decoder");
-        if let Some((ref_infos, ref_path)) = &reference {
-            let ri = &ref_infos[name];
-            assert_eq!(ri.ty, 0, "{name}: reference file tensor is not F32");
-            let b = mini_gguf::tensor_bytes(ref_path, ri.offset, n * k * 4);
-            let lc: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            llama_diff += lc.iter().zip(&deq).filter(|(a, b)| a != b).count();
-        }
-        // decode matvec and a tiled prefill == the dequantised dense matmul, bit for bit
-        for m in [1usize, 4, 8] {
-            let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
-            for dt in [Dtype::F32, Dtype::BF16] {
-                let fused = on_both(|d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).gguf_matmul(&w.on(d)));
-                let dense = Array::from_slice(&x, &[m, k], Device::Gpu).unwrap().astype(dt).matmul(&w.dequantize(dt).t()).to_bits().unwrap();
-                assert_eq!(fused, dense, "{name} m={m} {dt:?}");
+    let mut errs = 0;
+    for i in 0..30_000 {
+        let mut b = good.clone();
+        for _ in 0..1 + (r.next_u32() % 4) {
+            let at = (r.next_u32() as usize) % b.len();
+            match i % 3 {
+                0 => b[at] = r.next_u32() as u8,
+                1 if at + 8 <= b.len() => b[at..at + 8].copy_from_slice(&(r.next_u64() >> (r.next_u32() % 64)).to_le_bytes()),
+                _ => b[at] ^= 1 << (r.next_u32() % 8),
             }
         }
-        checked += 1;
-        weights += n * k;
+        if r.next_u32().is_multiple_of(8) {
+            b.truncate((r.next_u32() as usize) % b.len());
+        }
+        errs += gguf::parse_header(&b).is_err() as usize;
     }
-    eprintln!("{fmt:?}: {checked} tensors, {weights} weights: finite, == independent decoder, matvec/matmul == dense (GPU == CPU)");
-    if reference.is_some() {
-        eprintln!("{fmt:?}: llama.cpp dequantize_row_* (F32 copy) differs in {llama_diff} of {weights} weights");
-        assert_eq!(llama_diff, 0, "f32 dequant is expected to agree with llama.cpp bit for bit");
-    }
+    assert!(errs > 10_000, "{errs} errors: corruption should usually be caught");
 }
 
 #[test]
-#[ignore = "needs RUSTMLX_GGUF (a Q8_0 GGUF file)"]
-fn real_q8_0_tensors() {
-    real(GgufFormat::Q8_0, "RUSTMLX_GGUF", "RUSTMLX_GGUF_F32");
+fn malformed_file_on_disk_is_an_error() {
+    let (kvs, tensors) = sample();
+    let good = build(&kvs, &tensors, 32);
+    let p = tmp("trunc.gguf");
+    std::fs::write(&p, &good[..good.len() - 1]).unwrap();
+    assert!(matches!(Gguf::open(&p, Device::Gpu), Err(Error::Format(_))));
+    std::fs::write(&p, []).unwrap();
+    assert!(Gguf::open(&p, Device::Gpu).is_err());
+}
+
+// ---- models: GGUF == safetensors ------------------------------------------------------
+
+const D: usize = 64;
+const H: usize = 4;
+const HKV: usize = 2;
+const HD: usize = 32;
+const F: usize = 128;
+const V: usize = 96;
+const L: usize = 2;
+const TOKENS: [u32; 9] = [3, 17, 95, 0, 42, 42, 7, 60, 1];
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Arch {
+    Qwen3,
+    Qwen2,
+    Llama,
+}
+
+/// Random weights by Hugging Face name (row-major shapes), rounded to `dt`: (name, bits, shape).
+fn synth(arch: Arch, seed: u64, dt: Dtype) -> Vec<(String, Vec<u32>, Vec<usize>)> {
+    let mut r = Rng::new(seed);
+    let mut t = vec![];
+    let mut add = |name: String, shape: Vec<usize>, scale: f32, center: f32| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+        let bits = Array::from_slice(&v, &shape, Device::Cpu).unwrap().astype(dt).to_bits().unwrap();
+        t.push((name, bits, shape));
+    };
+    add("model.embed_tokens.weight".into(), vec![V, D], 1.0, 0.0);
+    for i in 0..L {
+        let p = format!("model.layers.{i}");
+        for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+            add(format!("{p}.self_attn.{n}.weight"), vec![o, k], 1.0 / (k as f32).sqrt(), 0.0);
+            if arch == Arch::Qwen2 && n != "o_proj" {
+                add(format!("{p}.self_attn.{n}.bias"), vec![o], 0.1, 0.0);
+            }
+        }
+        if arch == Arch::Qwen3 {
+            add(format!("{p}.self_attn.q_norm.weight"), vec![HD], 0.3, 1.0);
+            add(format!("{p}.self_attn.k_norm.weight"), vec![HD], 0.3, 1.0);
+        }
+        add(format!("{p}.mlp.gate_proj.weight"), vec![F, D], 1.0 / (D as f32).sqrt(), 0.0);
+        add(format!("{p}.mlp.up_proj.weight"), vec![F, D], 1.0 / (D as f32).sqrt(), 0.0);
+        add(format!("{p}.mlp.down_proj.weight"), vec![D, F], 1.0 / (F as f32).sqrt(), 0.0);
+        add(format!("{p}.input_layernorm.weight"), vec![D], 0.3, 1.0);
+        add(format!("{p}.post_attention_layernorm.weight"), vec![D], 0.3, 1.0);
+    }
+    add("model.norm.weight".into(), vec![D], 0.3, 1.0);
+    if arch != Arch::Qwen3 {
+        add("lm_head.weight".into(), vec![V, D], 1.0 / (D as f32).sqrt(), 0.0);
+    }
+    t
+}
+
+fn arrays(t: &[(String, Vec<u32>, Vec<usize>)], dt: Dtype) -> Vec<(String, Array)> {
+    t.iter()
+        .map(|(n, bits, shape)| {
+            let a = match dt {
+                Dtype::F32 => Array::from_slice(&bits.iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>(), shape, Device::Cpu),
+                _ => Array::from_bits16(&bits.iter().map(|&b| b as u16).collect::<Vec<_>>(), shape, dt, Device::Cpu),
+            };
+            (n.clone(), a.unwrap())
+        })
+        .collect()
+}
+
+/// The safetensors model directory.
+fn write_safetensors(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, name: &str) -> PathBuf {
+    let d = tmp(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let cfg = format!(
+        r#"{{"hidden_size":{D},"num_hidden_layers":{L},"num_attention_heads":{H},"num_key_value_heads":{HKV},"head_dim":{HD},
+        "intermediate_size":{F},"vocab_size":{V},"rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":{}}}"#,
+        arch == Arch::Qwen3
+    );
+    std::fs::write(d.join("config.json"), cfg).unwrap();
+    let a = arrays(t, dt);
+    let refs: Vec<(&str, &Array)> = a.iter().map(|(n, x)| (n.as_str(), x)).collect();
+    safetensors::save(d.join("model.safetensors"), &refs, &[]).unwrap();
+    d
+}
+
+/// llama.cpp's converter permutation of Q/K rows for `llama` (inverse of `unpermute_rows`):
+/// Hugging Face row h*hd + j*hd/2 + i is stored at h*hd + 2i + j.
+fn permute_rows(bits: &[u32], shape: &[usize], heads: usize) -> Vec<u32> {
+    let cols: usize = shape[1..].iter().product();
+    let hd = shape[0] / heads;
+    let mut out = vec![0; bits.len()];
+    for h in 0..heads {
+        for j in 0..2 {
+            for i in 0..hd / 2 {
+                let (src, dst) = (h * hd + j * hd / 2 + i, h * hd + 2 * i + j);
+                out[dst * cols..(dst + 1) * cols].copy_from_slice(&bits[src * cols..(src + 1) * cols]);
+            }
+        }
+    }
+    out
+}
+
+/// The same weights as a GGUF file: llama.cpp names, ggml dims, `norm_dt` for 1-D tensors.
+fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str) -> PathBuf {
+    let a = match arch {
+        Arch::Qwen3 => "qwen3",
+        Arch::Qwen2 => "qwen2",
+        Arch::Llama => "llama",
+    };
+    let k = |s: &str| format!("{a}.{s}");
+    let mut kvs: Vec<(String, Md)> = vec![
+        ("general.architecture".into(), Md::Str(a.into())),
+        (k("block_count"), Md::U32(L as u32)),
+        (k("context_length"), Md::U32(4096)),
+        (k("embedding_length"), Md::U32(D as u32)),
+        (k("feed_forward_length"), Md::U32(F as u32)),
+        (k("attention.head_count"), Md::U32(H as u32)),
+        (k("attention.head_count_kv"), Md::U32(HKV as u32)),
+        (k("attention.key_length"), Md::U32(HD as u32)),
+        (k("attention.value_length"), Md::U32(HD as u32)),
+        (k("rope.freq_base"), Md::F32(1_000_000.0)),
+        (k("attention.layer_norm_rms_epsilon"), Md::F32(1e-6)),
+        (k("vocab_size"), Md::U32(V as u32)),
+    ];
+    if align != 32 {
+        kvs.push(("general.alignment".into(), Md::U32(align as u32)));
+    }
+    let gname = |hf: &str| -> String {
+        let (base, suffix) = hf.rsplit_once('.').unwrap();
+        let top = [("model.embed_tokens", "token_embd"), ("model.norm", "output_norm"), ("lm_head", "output")];
+        if let Some((_, g)) = top.iter().find(|(h, _)| *h == base) {
+            return format!("{g}.{suffix}");
+        }
+        let rest = base.strip_prefix("model.layers.").unwrap();
+        let (i, module) = rest.split_once('.').unwrap();
+        let map = [
+            ("input_layernorm", "attn_norm"),
+            ("self_attn.q_proj", "attn_q"),
+            ("self_attn.k_proj", "attn_k"),
+            ("self_attn.v_proj", "attn_v"),
+            ("self_attn.o_proj", "attn_output"),
+            ("self_attn.q_norm", "attn_q_norm"),
+            ("self_attn.k_norm", "attn_k_norm"),
+            ("post_attention_layernorm", "ffn_norm"),
+            ("mlp.gate_proj", "ffn_gate"),
+            ("mlp.up_proj", "ffn_up"),
+            ("mlp.down_proj", "ffn_down"),
+        ];
+        let g = map.iter().find(|(h, _)| *h == module).unwrap().1;
+        format!("blk.{i}.{g}.{suffix}")
+    };
+    let mut tensors = vec![];
+    for (n, bits, shape) in t {
+        let mut bits = bits.clone();
+        if arch == Arch::Llama && (n.contains("q_proj") || n.contains("k_proj")) {
+            bits = permute_rows(&bits, shape, if n.contains("q_proj") { H } else { HKV });
+        }
+        let this_dt = if shape.len() == 1 { norm_dt } else { dt };
+        let data: Vec<u8> = match (dt, this_dt) {
+            (Dtype::F32, _) => bits.iter().flat_map(|b| b.to_le_bytes()).collect(),
+            (_, Dtype::F32) => bits.iter().flat_map(|&b| Dtype::F32.store(dt.load(b)).to_le_bytes()).collect(), // exact widening
+            _ => bits.iter().flat_map(|&b| (b as u16).to_le_bytes()).collect(),
+        };
+        let ty = match this_dt {
+            Dtype::F32 => GgmlType::F32,
+            Dtype::F16 => GgmlType::F16,
+            _ => GgmlType::BF16,
+        };
+        tensors.push(T { name: gname(n), ty, dims: shape.iter().rev().map(|&d| d as u64).collect(), data });
+    }
+    let kv_refs: Vec<(&str, Md)> = kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let p = tmp(&format!("{name}.gguf"));
+    std::fs::write(&p, build(&kv_refs, &tensors, align)).unwrap();
+    p
+}
+
+fn st_logits(dir: &Path, dev: Device) -> Vec<u32> {
+    let m = LlamaModel::load(dir, dev).unwrap();
+    m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_bits().unwrap()
+}
+
+fn gguf_logits(path: &Path, dev: Device) -> Vec<u32> {
+    let m = Gguf::open(path, dev).unwrap().load_model().unwrap();
+    m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_bits().unwrap()
 }
 
 #[test]
-#[ignore = "needs RUSTMLX_GGUF_Q4K (a GGUF file with Q4_K tensors)"]
-fn real_q4_k_tensors() {
-    real(GgufFormat::Q4K, "RUSTMLX_GGUF_Q4K", "RUSTMLX_GGUF_Q4K_F32");
+fn gguf_models_equal_safetensors_models() {
+    let cases = [
+        (Arch::Qwen3, Dtype::F32, Dtype::F32, 32),
+        (Arch::Qwen3, Dtype::F16, Dtype::F16, 32),
+        (Arch::Qwen3, Dtype::F16, Dtype::F32, 32), // llama.cpp's F32 norms in an F16 file
+        (Arch::Qwen3, Dtype::BF16, Dtype::BF16, 1), // unaligned: copied, same bits
+        (Arch::Qwen2, Dtype::F32, Dtype::F32, 64),
+        (Arch::Qwen2, Dtype::F16, Dtype::F32, 32),
+        (Arch::Llama, Dtype::F32, Dtype::F32, 32),
+        (Arch::Llama, Dtype::F16, Dtype::F16, 32),
+    ];
+    for (k, (arch, dt, norm_dt, align)) in cases.into_iter().enumerate() {
+        let t = synth(arch, 900 + k as u64, dt);
+        let st = write_safetensors(&t, arch, dt, &format!("st{k}"));
+        let gg = write_gguf(&t, arch, dt, norm_dt, align, &format!("m{k}"));
+        let g = Gguf::open(&gg, Device::Gpu).unwrap();
+        let mc = g.model_config().unwrap();
+        assert_eq!(mc.config, rustmlx::nn::Config { tie_word_embeddings: Some(arch == Arch::Qwen3), ..LlamaModel::load(&st, Device::Cpu).unwrap().config });
+        assert_eq!(mc.context_length, Some(4096));
+        let want = st_logits(&st, Device::Gpu);
+        assert_eq!(want.len(), TOKENS.len() * V);
+        for dev in [Device::Gpu, Device::Cpu] {
+            assert_eq!(gguf_logits(&gg, dev), want, "{arch:?} {dt:?}/{norm_dt:?} align {align} on {dev:?}");
+        }
+        std::fs::remove_dir_all(&st).ok();
+        std::fs::remove_file(&gg).ok();
+    }
+}
+
+/// Loading the permuted `llama` Q/K rows without un-permuting would change the logits: the
+/// equality above depends on the un-permutation.
+#[test]
+fn llama_qk_permutation_matters() {
+    let t = synth(Arch::Llama, 950, Dtype::F32);
+    let st = write_safetensors(&t, Arch::Llama, Dtype::F32, "perm_st");
+    let gg = write_gguf(&t, Arch::Llama, Dtype::F32, Dtype::F32, 32, "perm");
+    // the same file declared as qwen2 (no un-permutation; same tensors otherwise)
+    let bytes = std::fs::read(&gg).unwrap();
+    let as_qwen2 = replace_all(&bytes, b"llama", b"qwen2");
+    let q2 = tmp("perm_q2.gguf");
+    std::fs::write(&q2, as_qwen2).unwrap();
+    assert_ne!(gguf_logits(&q2, Device::Gpu), st_logits(&st, Device::Gpu));
+    assert_eq!(gguf_logits(&gg, Device::Gpu), st_logits(&st, Device::Gpu));
+    // unpermute_rows inverts the converter's permutation
+    let x: Vec<f32> = (0..(H * HD * 3)).map(|i| i as f32).collect();
+    let p = permute_rows(&x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), &[H * HD, 3], H);
+    let pa = Array::from_slice(&p.iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>(), &[H * HD, 3], Device::Cpu).unwrap();
+    assert_eq!(gguf::unpermute_rows(&pa, H, HD).unwrap().to_vec().unwrap(), x);
+    std::fs::remove_dir_all(&st).ok();
+}
+
+fn replace_all(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut out = hay.to_vec();
+    let mut i = 0;
+    while i + from.len() <= out.len() {
+        if &out[i..i + from.len()] == from {
+            out[i..i + from.len()].copy_from_slice(to);
+            i += from.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn unsupported_models_are_clear_errors() {
+    let t = synth(Arch::Qwen3, 960, Dtype::F32);
+    let gg = write_gguf(&t, Arch::Qwen3, Dtype::F32, Dtype::F32, 32, "unsup");
+    let bytes = std::fs::read(&gg).unwrap();
+    let with = |extra: &[(&str, Md)], name: &str| {
+        // re-write the header with extra metadata, keeping the tensors
+        let g = gguf::parse_header(&bytes).unwrap();
+        let mut kvs: Vec<(String, Md)> = vec![];
+        for (k, v) in &g.metadata {
+            let md = match v {
+                Value::String(s) => Md::Str(s.clone()),
+                Value::U32(x) => Md::U32(*x),
+                Value::F32(x) => Md::F32(*x),
+                _ => unreachable!(),
+            };
+            if !extra.iter().any(|(e, _)| e == k) {
+                kvs.push((k.clone(), md));
+            }
+        }
+        kvs.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        let tensors: Vec<T> = g
+            .tensors
+            .iter()
+            .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
+            .collect();
+        let refs: Vec<(&str, Md)> = kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let p = tmp(&format!("{name}.gguf"));
+        std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
+        Gguf::open(&p, Device::Gpu).unwrap()
+    };
+    let unsupported = |g: &Gguf| matches!(g.load_model(), Err(Error::Unsupported(_)));
+    assert!(with(&[], "plain").load_model().is_ok());
+    let yarn = with(&[("qwen3.rope.scaling.type", Md::Str("yarn".into())), ("qwen3.rope.scaling.factor", Md::F32(4.0)), ("qwen3.rope.scaling.original_context_length", Md::U32(32768))], "yarn");
+    let rs = yarn.model_config().unwrap().rope_scaling;
+    assert_eq!((rs.kind.as_deref(), rs.factor, rs.original_context_length), (Some("yarn"), Some(4.0), Some(32768)));
+    assert!(unsupported(&yarn), "yarn scaling");
+    assert!(with(&[("qwen3.rope.scaling.type", Md::Str("none".into()))], "none").load_model().is_ok());
+    assert!(with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(1.0))], "lin1").load_model().is_ok());
+    assert!(unsupported(&with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(2.0))], "lin2")));
+    assert!(unsupported(&with(&[("qwen3.rope.scale_linear", Md::F32(2.0))], "scale_linear")));
+    assert!(unsupported(&with(&[("general.architecture", Md::Str("gemma".into()))], "gemma")));
+    assert!(unsupported(&with(&[("qwen3.rope.dimension_count", Md::U32(16))], "partial")));
+    assert!(unsupported(&with(&[("qwen3.attention.head_count", Md::Arr(4, vec![Md::U32(4), Md::U32(4)]))], "perlayer")));
+    assert!(matches!(with(&[("qwen3.embedding_length", Md::Str("x".into()))], "badtype").model_config(), Err(Error::Format(_))));
+    assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
+    assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
+    // a quantised tensor: a clear Unsupported naming it, not a misread
+    let g = gguf::parse_header(&bytes).unwrap();
+    let mut tensors: Vec<T> = g
+        .tensors
+        .iter()
+        .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
+        .collect();
+    let q = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_up.weight").unwrap();
+    q.ty = GgmlType::Q8_0;
+    q.data = vec![0; F * D / 32 * 34];
+    let p = tmp("q8.gguf");
+    let refs: Vec<(String, Md)> = g
+        .metadata
+        .iter()
+        .map(|(k, v)| {
+            let md = match v {
+                Value::String(s) => Md::Str(s.clone()),
+                Value::U32(x) => Md::U32(*x),
+                Value::F32(x) => Md::F32(*x),
+                _ => unreachable!(),
+            };
+            (k.clone(), md)
+        })
+        .collect();
+    let refs: Vec<(&str, Md)> = refs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
+    match Gguf::open(&p, Device::Gpu).unwrap().load_model() {
+        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("Q8_0"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("quantised tensor accepted"),
+    }
 }

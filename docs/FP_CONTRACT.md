@@ -240,7 +240,7 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
   subnormal d) and its f16 paths round to half. Its matmuls (`vec_dot_*` with int8-quantised activations on
   the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
   tolerance.
-- Evidence: `rustmlx/tests/gguf.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
+- Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot); the reference against an independent
   decoder of the raw bytes written in the test and against hand-worked blocks; `gguf_matmul` == the unfused
