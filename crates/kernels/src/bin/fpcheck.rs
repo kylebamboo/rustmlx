@@ -45,14 +45,14 @@ fn run() -> kernels::metal::Result<ExitCode> {
     let _ = writeln!(report);
     let _ = writeln!(report, "{:<34} {:>12} {:>12}  result", "check", "checked", "mismatches");
     for c in &checks {
-        let _ = writeln!(report, "{:<34} {:>12} {:>12}  {}", c.name, c.checked, c.mismatches, if c.ok() { "PASS" } else { "FAIL" });
+        let _ = writeln!(report, "{:<34} {:>12} {:>12}  {}", c.name, c.checked, c.mismatches, if c.ok() { "PASS" } else if c.informational() { "INFO (not relied on)" } else { "FAIL" });
         if let (false, Some(e)) = (c.ok(), &c.example) {
             let _ = writeln!(report, "    first: {e}");
         }
     }
     let _ = writeln!(report);
     let _ = writeln!(report, "info: without contract(off) + default options, {contracted_without_pragma}/1048576 x*z+x results were contracted");
-    let failed = checks.iter().filter(|c| !c.ok()).count();
+    let failed = checks.iter().filter(|c| c.breaks_contract()).count();
     let _ = writeln!(report, "{}", if failed == 0 { "CONTRACT INTACT".to_string() } else { format!("CONTRACT BROKEN: {failed} check(s) failed") });
     print!("{report}");
 

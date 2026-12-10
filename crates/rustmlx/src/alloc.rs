@@ -43,6 +43,7 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn alloc(bytes: usize) -> Result<Storage> {
+        check_buffer_bytes(bytes)?;
         let size = bucket(bytes);
         let reused = {
             let mut p = pool();
@@ -63,6 +64,9 @@ impl Storage {
 
     /// Zero-copy wrap of host memory (ownership moves to Metal).
     pub(crate) fn from_host_mem(mem: HostMem) -> Result<Storage> {
+        // HostMem is page-aligned by construction (its only constructors guarantee it), so
+        // the size is the one thing Metal could still refuse
+        check_buffer_bytes(mem.len())?;
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
         Ok(Storage { buf: Some(buf), pooled: false })
@@ -125,10 +129,21 @@ impl Drop for Storage {
     }
 }
 
-/// GPU execution time of every command buffer `eval` has completed so far, in seconds
-/// (process-wide; difference two readings to time a workload on the GPU alone).
+/// GPU execution time of every command buffer `eval` has completed so far, in seconds.
+/// Process-wide: the difference of two readings times a workload only while no other
+/// thread is evaluating (concurrent evals add their own, possibly overlapping, time).
 pub fn gpu_seconds() -> f64 {
     crate::eval::GPU_NANOS.load(Ordering::Relaxed) as f64 * 1e-9
+}
+
+/// `InvalidArgument` if `bytes` exceeds the device's largest buffer (checked before any
+/// Metal call, which would otherwise return nil).
+pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {
+    let max = context()?.max_buffer_length;
+    if bytes > max {
+        return Err(kernels::metal::Error::InvalidArgument(format!("{bytes} bytes exceed this device's maxBufferLength ({max} bytes)")));
+    }
+    Ok(())
 }
 
 /// `write_slice` evaluations so far that reused their destination's buffer in place.

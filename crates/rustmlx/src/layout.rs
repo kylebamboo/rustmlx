@@ -132,6 +132,9 @@ pub(crate) fn extent(shape: &[usize], strides: &[isize], offset: usize) -> usize
 pub(crate) fn kv_head_stride(shape: &[usize], strides: &[isize]) -> Option<usize> {
     let [b, h, t, d] = *shape else { return None };
     let [sb, sh, st, sd] = *strides else { return None };
+    if b * h * t * d == 0 {
+        return Some(0); // nothing is addressed
+    }
     if (d > 1 && sd != 1) || (t > 1 && st != d as isize) {
         return None;
     }

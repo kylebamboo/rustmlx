@@ -11,6 +11,7 @@ kernel void NAME(device const float* a [[buffer(0)]],                      \
 }
 
 RX_BINARY(probe_add, x + z)
+RX_BINARY(probe_sub, x - z)
 RX_BINARY(probe_mul, x * z)
 RX_BINARY(probe_div, x / z)
 RX_BINARY(probe_sqrt, sqrt(x))

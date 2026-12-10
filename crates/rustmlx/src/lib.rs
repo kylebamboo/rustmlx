@@ -37,20 +37,40 @@ pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
 
+/// The device rustmlx runs on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub gpu: String,
+    /// Largest single buffer in bytes (`maxBufferLength`): no array that needs storage
+    /// may be larger (such shapes are rejected with `InvalidArgument` when built).
+    pub max_buffer_length: usize,
+    /// Metal's recommended working-set size in bytes.
+    pub recommended_working_set: u64,
+}
+
+/// Facts about the GPU, read once at context creation.
+pub fn device_info() -> Result<DeviceInfo> {
+    let ctx = context()?;
+    Ok(DeviceInfo { gpu: ctx.device.name(), max_buffer_length: ctx.max_buffer_length, recommended_working_set: ctx.device.recommended_max_working_set_size() })
+}
+
 /// The hardware and OS on which [`verify_fp_contract`] confirmed the FP contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractReport {
     pub gpu: String,
     pub macos: String,
     pub os_build: String,
-    /// Probe checks run (all passed).
+    /// Contract checks run (all passed); informational probes are not counted.
     pub checks: usize,
+    /// Largest single buffer in bytes (see [`DeviceInfo`]).
+    pub max_buffer_length: usize,
 }
 
 /// Measure, on this GPU and OS, the floating-point behaviour the bit-exact contract rests
 /// on (docs/FP_CONTRACT.md): flush-to-zero with tininess before rounding, correctly
-/// rounded + - * / sqrt rsqrt fma, no contraction, conversions, the owned exp on all
-/// f16/bf16 inputs. About a second. Call it once at startup on hardware or an OS without
+/// rounded + - * / sqrt rsqrt fma, no contraction, the f32 -> f16 conversion, the owned exp
+/// on all f16/bf16 inputs. Probes of hardware behaviour the kernels avoid (hardware
+/// `bfloat()`) are informational and never fail this check. About a second. Call it once at startup on hardware or an OS without
 /// a committed `docs/fp-baselines/` file. A divergence is reported as
 /// `Error::Unsupported`, naming each failed check; nothing is checked implicitly.
 /// (`fpcheck --full` adds the exhaustive 2^32 sweeps and writes a baseline.)
@@ -60,7 +80,7 @@ pub fn verify_fp_contract() -> Result<ContractReport> {
     let checks = kernels::probe::fast(ctx)?;
     let failed: Vec<String> = checks
         .iter()
-        .filter(|c| !c.ok())
+        .filter(|c| c.breaks_contract())
         .map(|c| format!("{} ({} of {} mismatched{})", c.name, c.mismatches, c.checked, c.example.as_ref().map(|e| format!("; first: {e}")).unwrap_or_default()))
         .collect();
     if !failed.is_empty() {
@@ -72,7 +92,8 @@ pub fn verify_fp_contract() -> Result<ContractReport> {
             failed.join("; ")
         )));
     }
-    Ok(ContractReport { gpu: env.gpu, macos: env.macos, os_build: env.os_build, checks: checks.len() })
+    let relied_on = checks.iter().filter(|c| !c.informational()).count();
+    Ok(ContractReport { gpu: env.gpu, macos: env.macos, os_build: env.os_build, checks: relied_on, max_buffer_length: ctx.max_buffer_length })
 }
 
 /// RoPE cos/sin tables for positions `offset..offset + t` and `dims` rotary features, as

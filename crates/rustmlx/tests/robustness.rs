@@ -164,7 +164,7 @@ fn failures_are_results_not_panics_or_aborts() {
     let bad = |r: rustmlx::Result<Array>| matches!(r, Err(Error::InvalidArgument(_)));
     // bad shapes
     assert!(bad(Array::from_slice(&[1.0; 5], &[2, 3], g)), "data length");
-    assert!(bad(Array::from_slice(&[], &[1; 9], g)), "rank > 8");
+    assert!(bad(Array::from_slice(&[1.0], &[1; 9], g)), "rank > 8 (data length matches)");
     assert!(bad(Array::from_slice(&[], &[usize::MAX, 2, 0], g)), "element count overflow");
     assert!(bad(a.try_matmul(&a)), "matmul inner dims");
     assert!(bad(a.try_reshape(&[4, 2])), "reshape count");
@@ -200,4 +200,59 @@ fn failures_are_results_not_panics_or_aborts() {
 fn fp_contract_verifies_on_this_machine() {
     let r = rustmlx::verify_fp_contract().expect("the FP contract holds on the development machine");
     assert!(r.checks >= 10 && !r.gpu.is_empty());
+    let info = rustmlx::device_info().unwrap();
+    assert_eq!(info.max_buffer_length, r.max_buffer_length);
+    assert!(info.max_buffer_length > 0);
+    // a zero-copy wrap larger than any buffer is refused before Metal is asked
+    if let Ok(mem) = kernels::metal::HostMem::zeroed(info.max_buffer_length + (1 << 20)) {
+        let e = rustmlx::Array::from_host_mem(mem, &[4], rustmlx::Device::Gpu);
+        assert!(matches!(e, Err(rustmlx::Error::InvalidArgument(_))), "{e:?}");
+    }
+}
+
+/// Edge cases from review: 0-d arrays, empty dimensions (reduced or not), attention with
+/// empty sequence or head dimension, near-limit shapes. Clear results, equal on both
+/// streams, never a panic or a Metal abort.
+#[test]
+fn degenerate_shapes_behave_on_both_streams() {
+    use rustmlx::{Array, AttnMask, Device, Error};
+    let both = |f: &dyn Fn(Device) -> rustmlx::Result<Array>| -> rustmlx::Result<Vec<u32>> {
+        let g = f(Device::Gpu).and_then(|a| a.to_bits());
+        let c = f(Device::Cpu).and_then(|a| a.to_bits());
+        assert_eq!(g.is_ok(), c.is_ok(), "streams disagree: {g:?} vs {c:?}");
+        if let (Ok(x), Ok(y)) = (&g, &c) {
+            assert_eq!(x, y, "streams differ");
+        }
+        g
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    // 0-d
+    assert_eq!(both(&|d| { let s = Array::scalar(2.0, d)?; Ok(&s + &s) }).unwrap(), bits(&[4.0]));
+    assert_eq!(both(&|d| { let s = Array::scalar(2.0, d)?; Ok(&s * &Array::from_slice(&[1.0, 3.0], &[2], d)?) }).unwrap(), bits(&[2.0, 6.0]));
+    assert!(matches!(Array::scalar(2.0, Device::Gpu).unwrap().try_sum(-1), Err(Error::InvalidArgument(_))), "rank 0 has no axis");
+    // empty dimensions: reduced and not
+    let e = |d| Array::from_slice(&[], &[0, 4], d);
+    assert!(both(&|d| e(d)?.try_sum(-1)).unwrap().is_empty());
+    assert_eq!(both(&|d| e(d)?.try_sum(0)).unwrap(), bits(&[0.0; 4]), "empty sum is 0");
+    assert_eq!(both(&|d| e(d)?.try_max(0)).unwrap(), bits(&[f32::NEG_INFINITY; 4]), "empty max is -inf");
+    assert!(both(&|d| e(d)?.try_mean(0)).unwrap().iter().all(|&b| f32::from_bits(b).is_nan()), "empty mean is NaN");
+    assert!(e(Device::Gpu).unwrap().try_argmax(0).is_err(), "argmax of nothing");
+    assert!(both(&|d| e(d)?.try_slice(1, 1, 3)).unwrap().is_empty());
+    assert!(both(&|d| Array::try_concatenate(&[&e(d)?, &e(d)?], 0)).unwrap().is_empty());
+    // attention with empty dimensions
+    let mk = |sh: &[usize], d| Array::from_slice(&vec![0.5; sh.iter().product()], sh, d);
+    for mask in [AttnMask::None, AttnMask::Causal { offset: 0, window: 0 }] {
+        let att = |q: &[usize], k: &[usize]| both(&|d| Array::try_attention(&mk(q, d)?, &mk(k, d)?, &mk(k, d)?, 0.5, mask));
+        assert_eq!(att(&[1, 2, 3, 4], &[1, 2, 0, 4]).unwrap(), vec![0; 24], "no keys: empty softmax, empty sum = 0");
+        assert!(att(&[1, 2, 1, 0], &[1, 2, 3, 0]).unwrap().is_empty(), "head_dim 0");
+        assert!(att(&[1, 2, 0, 4], &[1, 2, 3, 4]).unwrap().is_empty(), "no queries");
+    }
+    // near-limit shapes: a span of 2^32-1 elements is legal (views need no storage), 2^32 is not
+    let one = Array::from_slice(&[7.0, 8.0], &[2, 1], Device::Gpu).unwrap();
+    let wide = one.try_broadcast_to(&[2, (1usize << 31) - 1]).unwrap();
+    let tail = wide.try_slice(1, (1 << 31) - 4, (1 << 31) - 1).unwrap().try_slice(0, 1, 2).unwrap();
+    assert_eq!(tail.to_vec().unwrap(), vec![8.0; 3]);
+    assert_eq!(tail.on(Device::Cpu).to_vec().unwrap(), vec![8.0; 3]);
+    assert!(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[1 << 16, 1 << 16]).is_err(), "span 2^32");
+    assert!(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[65535, 65537]).is_ok(), "span 2^32 - 65536 - 1");
 }

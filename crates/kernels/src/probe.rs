@@ -24,6 +24,17 @@ impl Check {
     pub fn ok(&self) -> bool {
         self.mismatches == 0
     }
+
+    /// Records hardware behaviour the kernels do not rely on (e.g. hardware `bfloat()`,
+    /// which the kernels avoid): reported, but not part of the contract's pass/fail.
+    pub fn informational(&self) -> bool {
+        self.name.starts_with("bfloat()")
+    }
+
+    /// Fails the contract: a mismatch in behaviour the kernels rely on.
+    pub fn breaks_contract(&self) -> bool {
+        !self.ok() && !self.informational()
+    }
 }
 
 /// Hardware-probe comparison: any NaN matches any NaN (payloads are hardware-defined).
@@ -101,8 +112,9 @@ fn mixed_inputs(seed: u64) -> (Vec<f32>, Vec<f32>) {
 /// + * / sqrt rsqrt fma on 1M mixed inputs (random bits, subnormals, tiny normals).
 pub fn arithmetic(ctx: &Context) -> Result<Vec<Check>> {
     let (a, b) = mixed_inputs(1);
-    let cases: [BinRef; 6] = [
+    let cases: [BinRef; 7] = [
         ("probe_add", &ops::add),
+        ("probe_sub", &ops::sub),
         ("probe_mul", &ops::mul),
         ("probe_div", &ops::div),
         ("probe_sqrt", &|x, _| ops::sqrt(x)),

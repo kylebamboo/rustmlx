@@ -148,12 +148,18 @@ impl Array {
             return Err(invalid(format!("rank {} exceeds the maximum of {}", shape.len(), kernels::MAX_DIMS)));
         }
         validate_shape(&shape)?;
+        // every view op yields strides >= 0 (broadcast: 0); kernels and `extent` rely on it
+        if strides.len() != shape.len() || strides.iter().any(|&st| st < 0) {
+            return Err(Error::Internal(format!("strides {strides:?} for shape {shape:?}: negative or mismatched")));
+        }
         LIVE_NODES.fetch_add(1, Ordering::Relaxed);
         Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state) })))
     }
 
     /// Contiguous pending result of `prim` with `dtype`, on `device`.
     fn op(prim: Prim, dtype: Dtype, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
+        // an op allocates its output: reject a size no buffer can hold now, not at eval
+        crate::alloc::check_buffer_bytes(validate_shape(&shape)?.saturating_mul(dtype.size()))?;
         let strides = row_major_strides(&shape);
         Array::new(dtype, shape, strides, 0, device, State::Pending { prim, inputs })
     }
@@ -309,7 +315,7 @@ impl Array {
         if validate_shape(shape)? != self.size() {
             return Err(invalid(format!("cannot reshape {:?} to {shape:?}", self.shape())));
         }
-        let src = self.contiguous();
+        let src = self.try_contiguous()?;
         src.view(shape.to_vec(), row_major_strides(shape), src.0.offset, src.device())
     }
 
@@ -391,7 +397,7 @@ impl Array {
         }
         let mut shape = indices.shape().to_vec();
         shape.push(self.shape()[1]);
-        Array::op(Prim::TakeRows, self.dtype(), shape, self.device(), vec![self.contiguous(), indices.contiguous()])
+        Array::op(Prim::TakeRows, self.dtype(), shape, self.device(), vec![self.try_contiguous()?, indices.try_contiguous()?])
     }
 
     /// # Panics
@@ -401,25 +407,36 @@ impl Array {
     }
 
     /// Row-major version of this array (no-op if already row-major).
-    pub fn contiguous(&self) -> Array {
+    pub fn try_contiguous(&self) -> Result<Array> {
         if self.is_row_major() {
-            return self.clone();
+            return Ok(self.clone());
         }
-        or_panic(Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()]))
+        Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_contiguous`] (an output larger than the device's largest buffer).
+    pub fn contiguous(&self) -> Array {
+        or_panic(self.try_contiguous())
     }
 
     /// Convert to `dtype` (exact widening; round-to-nearest-even narrowing; canonical NaN).
     /// # Panics
     /// On integer dtypes (only `argmax` produces them; read them with `to_bits`).
     pub fn astype(&self, dtype: Dtype) -> Array {
+        or_panic(self.try_astype(dtype))
+    }
+
+    /// As [`Array::astype`], returning `Err` instead of panicking.
+    pub fn try_astype(&self, dtype: Dtype) -> Result<Array> {
         if dtype == self.dtype() {
-            return self.clone();
+            return Ok(self.clone());
         }
-        or_panic(self.require_float("astype"));
+        self.require_float("astype")?;
         if !dtype.is_float() {
-            or_panic::<()>(Err(Error::Unsupported(format!("astype to {dtype:?}"))));
+            return Err(Error::Unsupported(format!("astype to {dtype:?}")));
         }
-        or_panic(Array::op(Prim::Cast, dtype, self.shape().to_vec(), self.device(), vec![self.clone()]))
+        Array::op(Prim::Cast, dtype, self.shape().to_vec(), self.device(), vec![self.clone()])
     }
 
     // ---- compute ops ------------------------------------------------------------------------
@@ -450,9 +467,16 @@ impl Array {
         or_panic(self.try_binary(other, op))
     }
 
+    /// Elementwise owned `exp` (docs/FP_CONTRACT.md).
+    pub fn try_exp(&self) -> Result<Array> {
+        self.require_float("exp")?;
+        Array::op(Prim::Unary(UnaryOp::Exp), self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_exp`] (integer dtype, or an output larger than the largest buffer).
     pub fn exp(&self) -> Array {
-        or_panic(self.require_float("exp"));
-        or_panic(Array::op(Prim::Unary(UnaryOp::Exp), self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()]))
+        or_panic(self.try_exp())
     }
 
     fn require_float(&self, what: &str) -> Result<()> {
@@ -478,7 +502,7 @@ impl Array {
             perm.push(ax);
             self.try_transpose(&perm)?
         };
-        Ok((ax, moved.contiguous()))
+        Ok((ax, moved.try_contiguous()?))
     }
 
     fn try_reduce(&self, axis: isize, op: ReduceOp) -> Result<Array> {
@@ -595,7 +619,7 @@ impl Array {
                 up.dtype()
             )));
         }
-        Array::op(Prim::SwiGlu, gate.dtype(), gate.shape().to_vec(), gate.device(), vec![gate.contiguous(), up.contiguous()])
+        Array::op(Prim::SwiGlu, gate.dtype(), gate.shape().to_vec(), gate.device(), vec![gate.try_contiguous()?, up.try_contiguous()?])
     }
 
     /// # Panics
@@ -636,7 +660,7 @@ impl Array {
                 p.device()
             )));
         }
-        Ok(p.contiguous())
+        p.try_contiguous()
     }
 
     /// RMSNorm over the last axis: `(x * rsqrt(mean(x^2) + eps)) * weight`.
@@ -646,7 +670,7 @@ impl Array {
             return Err(invalid("rms_norm of a 0-d array".into()));
         }
         let w = self.check_param(weight, "rms_norm weight")?;
-        let x = self.contiguous();
+        let x = self.try_contiguous()?;
         Array::op(Prim::RmsNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w])
     }
 
@@ -658,7 +682,7 @@ impl Array {
         }
         let w = self.check_param(weight, "layer_norm weight")?;
         let b = self.check_param(bias, "layer_norm bias")?;
-        let x = self.contiguous();
+        let x = self.try_contiguous()?;
         Array::op(Prim::LayerNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w, b])
     }
 
@@ -701,7 +725,7 @@ impl Array {
         let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
             let v = x.try_broadcast_to(&[batch.clone(), vec![r, c]].concat())?;
             let nb = batch.len();
-            if collapse_batch(&v.shape()[..nb], &v.strides()[..nb]).is_some() { Ok(v) } else { Ok(v.contiguous()) }
+            if collapse_batch(&v.shape()[..nb], &v.strides()[..nb]).is_some() { Ok(v) } else { Ok(v.try_contiguous()?) }
         };
         let (a, b) = (operand(self, m, k)?, operand(other, k, n)?);
         let out_shape = [batch.clone(), vec![m, n]].concat();
@@ -739,8 +763,8 @@ impl Array {
         if cos.shape() != sin.shape() || 2 * cos.shape()[1] > d {
             return Err(invalid(format!("rope tables {:?}/{:?} do not fit feature dim {d}", cos.shape(), sin.shape())));
         }
-        let x = self.contiguous();
-        Array::op(Prim::Rope { traditional }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, cos.contiguous(), sin.contiguous()])
+        let x = self.try_contiguous()?;
+        Array::op(Prim::Rope { traditional }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, cos.try_contiguous()?, sin.try_contiguous()?])
     }
 
     /// # Panics
@@ -790,9 +814,9 @@ impl Array {
                 let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
                 let (k, v) = match (hs(k), hs(v)) {
                     (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
-                    _ => (k.contiguous(), v.contiguous()),
+                    _ => (k.try_contiguous()?, v.try_contiguous()?),
                 };
-                vec![q.contiguous(), k, v]
+                vec![q.try_contiguous()?, k, v]
             },
         )
     }
@@ -836,7 +860,7 @@ impl Array {
     /// `w = R(fma(scale, q, bias))` (see `reference::quant`).
     pub fn try_dequantize(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<Array> {
         let (n, k) = Array::check_quant(wq, scales, biases, group, bits)?;
-        let ins = vec![wq.contiguous(), scales.contiguous(), biases.contiguous()];
+        let ins = vec![wq.try_contiguous()?, scales.try_contiguous()?, biases.try_contiguous()?];
         Array::op(Prim::Dequantize { group: group as u32, bits }, scales.dtype(), vec![n, k], scales.device(), ins)
     }
 
@@ -863,10 +887,10 @@ impl Array {
             )));
         }
         let nb = nd - 2;
-        let x = if collapse_batch(&self.shape()[..nb], &self.strides()[..nb]).is_some() { self.clone() } else { self.contiguous() };
+        let x = if collapse_batch(&self.shape()[..nb], &self.strides()[..nb]).is_some() { self.clone() } else { self.try_contiguous()? };
         let mut shape = self.shape().to_vec();
         shape[nd - 1] = n;
-        let ins = vec![x, wq.contiguous(), scales.contiguous(), biases.contiguous()];
+        let ins = vec![x, wq.try_contiguous()?, scales.try_contiguous()?, biases.try_contiguous()?];
         Array::op(Prim::QMatmul { group: group as u32, bits }, self.dtype(), shape, self.device(), ins)
     }
 

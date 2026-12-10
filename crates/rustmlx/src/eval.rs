@@ -89,7 +89,7 @@ impl OpenBatch {
         match self.cb.take() {
             Some(cb) => {
                 cb.commit_and_wait()?;
-                GPU_NANOS.fetch_add((cb.gpu_time() * 1e9) as usize, std::sync::atomic::Ordering::Relaxed);
+                GPU_NANOS.fetch_add((cb.gpu_time() * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             None => Ok(()),
@@ -109,7 +109,7 @@ impl Drop for OpenBatch {
 
 /// GPU execution time of all command buffers eval has completed, in nanoseconds
 /// (diagnostics: separates GPU time from host overhead and machine noise).
-pub(crate) static GPU_NANOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static GPU_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

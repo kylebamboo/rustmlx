@@ -168,6 +168,8 @@ pub struct Context {
     pub device: Device,
     pub queue: CommandQueue,
     pub library: Library,
+    /// The device's largest buffer in bytes (`maxBufferLength`), read once.
+    pub max_buffer_length: usize,
     pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
 }
 
@@ -176,7 +178,8 @@ impl Context {
         let device = Device::system_default()?;
         let queue = device.new_command_queue()?;
         let library = device.new_library_with_source(&full_source(), &CompileOptions::bit_exact()?)?;
-        Ok(Context { device, queue, library, pipelines: Mutex::new(HashMap::new()) })
+        let max_buffer_length = device.max_buffer_length();
+        Ok(Context { device, queue, library, max_buffer_length, pipelines: Mutex::new(HashMap::new()) })
     }
 
     /// Compile an ad-hoc source with explicit options (used by probes).
