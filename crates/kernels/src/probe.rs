@@ -23,6 +23,8 @@ impl Check {
     }
 }
 
+/// Hardware-probe comparison: any NaN matches any NaN (payloads are hardware-defined).
+/// Owned kernels must instead be compared on exact bits (they store the canonical NaN).
 fn same(g: u32, w: f32) -> bool {
     g == w.to_bits() || (f32::from_bits(g).is_nan() && w.is_nan())
 }
@@ -153,16 +155,65 @@ pub fn underflow_boundary(ctx: &Context) -> Vec<Check> {
         mismatches: if discriminating > 0 { 0 } else { 1 },
         example: Some(format!("{discriminating} inputs round up to 2^-126 under IEEE")),
     }];
-    let cases: [(&str, &dyn Fn(f32, f32) -> f32); 3] = [
-        ("probe_mul", &ops::mul),
-        ("probe_div", &ops::div),
-        ("probe_fma", &|x, z| ops::fma(x, z, x)),
-    ];
+    let cases: [(&str, &dyn Fn(f32, f32) -> f32); 2] = [("probe_mul", &ops::mul), ("probe_div", &ops::div)];
     for (k, f) in cases {
         let g = ctx.map_f32(k, &[&a, &b]).unwrap();
         out.push(compare_f32(&format!("{} (2^-126 boundary)", &k[6..]), &a, &b, &g, f));
     }
+    out.extend(fma_underflow_boundary(ctx));
     out
+}
+
+/// fma(a, b, c) whose exact value straddles 2^-126, in two families:
+/// (1) c = 0, a*b just below/above 2^-126 (the round-up-to-MIN case);
+/// (2) cancellation: a*b ~ 2^-125, c ~ -2^-126, so a*b + c lands within a few ulp of 2^-126.
+pub fn fma_underflow_boundary(ctx: &Context) -> Vec<Check> {
+    let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
+    for k in 1..=2048u32 {
+        for j in 0..16u32 {
+            let x = f32::from_bits(0x3f80_0000 - k); // just below 1
+            let y = f32::from_bits(0x0080_0000 + j); // just above 2^-126
+            for (aa, cc) in [(x, 0.0f32), (-x, 0.0), (x, -0.0)] {
+                a.push(aa);
+                b.push(y);
+                c.push(cc);
+            }
+            let x2 = f32::from_bits(0x4000_0000 - k); // just below 2
+            for m in [0u32, 1, 7] {
+                let cm = -f32::from_bits(0x0080_0000 + m);
+                a.extend([x2, -x2]);
+                b.extend([y, y]);
+                c.extend([cm, -cm]);
+            }
+        }
+    }
+    let n = a.len();
+    let naive = |i: usize| flush(flush(a[i]).mul_add(flush(b[i]), flush(c[i])));
+    let discriminating = (0..n).filter(|&i| naive(i).to_bits() != ops::fma(a[i], b[i], c[i]).to_bits()).count();
+    let near_min = (0..n).filter(|&i| (a[i] as f64 * b[i] as f64 + c[i] as f64).abs() < 2.0 * f32::MIN_POSITIVE as f64).count();
+
+    let (ab, bb, cb, yb) = (ctx.buffer(&a), ctx.buffer(&b), ctx.buffer(&c), ctx.empty::<f32>(n));
+    ctx.run_elementwise("probe_fma3", &[&ab, &bb, &cb, &yb], n).unwrap();
+    let g = unsafe { yb.as_slice::<f32>() };
+    let mut mismatches = 0;
+    let mut example = None;
+    for i in 0..n {
+        let w = ops::fma(a[i], b[i], c[i]);
+        if !same(g[i].to_bits(), w) {
+            mismatches += 1;
+            example.get_or_insert_with(|| format!("a={:#010x} b={:#010x} c={:#010x} gpu={:#010x} ref={:#010x}",
+                a[i].to_bits(), b[i].to_bits(), c[i].to_bits(), g[i].to_bits(), w.to_bits()));
+        }
+    }
+    vec![
+        Check {
+            name: "fma boundary inputs discriminate".into(),
+            checked: n as u64,
+            mismatches: if discriminating > 0 && near_min > n / 2 { 0 } else { 1 },
+            example: Some(format!("{discriminating} differ under round-then-flush; {near_min} exact results within 2x of 2^-126")),
+        },
+        Check { name: "fma (2^-126 boundary)".into(), checked: n as u64, mismatches, example },
+    ]
 }
 
 /// `x*z+x` must not be contracted into an FMA under the prelude pragmas.
@@ -333,7 +384,8 @@ pub fn exhaustive(ctx: &Context) -> Vec<Check> {
         sweep_u32(ctx, "probe_div_f16pairs_from_index", "div f32 (all f16 pairs)", |i, g| {
             same(g, ops::div(f16_to_f32((i >> 16) as u16), f16_to_f32(i as u16)))
         }),
-        sweep_u32(ctx, "exp_f32_bits_from_index", "exp f32 (all 2^32)", |i, g| same(g, exp_f32(f32::from_bits(i)))),
+        // Owned kernel: exact bits, including the canonical NaN (no NaN-class leniency).
+        sweep_u32(ctx, "exp_f32_bits_from_index", "exp f32 (all 2^32, exact bits)", |i, g| g == exp_f32(f32::from_bits(i)).to_bits()),
         div_dense_extremes(ctx),
     ]
 }

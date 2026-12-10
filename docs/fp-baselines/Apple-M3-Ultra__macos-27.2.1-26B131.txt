@@ -3,7 +3,7 @@ macOS     : 27.2.1 (26B131)
 CPU       : Apple M3 Ultra
 GPU       : Apple M3 Ultra
 MSL       : 3.2 (runtime-compiled, safe math, precise fns, contract(off))
-unix time : 1796914318
+unix time : 1796914722
 
 check                                   checked   mismatches  result
 add (mixed)                             1048576            0  PASS
@@ -15,7 +15,8 @@ fma (mixed)                             1048576            0  PASS
 boundary inputs discriminate             262144            0  PASS
 mul (2^-126 boundary)                    262144            0  PASS
 div (2^-126 boundary)                    262144            0  PASS
-fma (2^-126 boundary)                    262144            0  PASS
+fma boundary inputs discriminate         294912            0  PASS
+fma (2^-126 boundary)                    294912            0  PASS
 x*z+x not contracted                    1048576            0  PASS
 half() == RNE                           1048576            0  PASS
 bfloat() == RNE(DAZ)                    1048576            0  PASS
@@ -24,7 +25,7 @@ exp bf16 (all 2^16)                       65536            0  PASS
 sqrt f32 (all 2^32)                  4294967296            0  PASS
 rsqrt f32 (all 2^32)                 4294967296            0  PASS
 div f32 (all f16 pairs)              4294967296            0  PASS
-exp f32 (all 2^32)                   4294967296            0  PASS
+exp f32 (all 2^32, exact bits)       4294967296            0  PASS
 div f32 (16M near extremes)            16777216            0  PASS
 
 info: without contract(off) + default options, 363759/1048576 x*z+x results were contracted

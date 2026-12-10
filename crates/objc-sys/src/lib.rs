@@ -67,20 +67,30 @@ pub fn sel(name: &CStr) -> SEL {
 /// ```
 ///
 /// The selector is resolved once per call site and cached.
+///
+/// # Safety
+/// Expands to a raw `objc_msgSend`, so it must be used inside an `unsafe` block. The caller
+/// guarantees the receiver is a valid object (or nil), the selector exists on it, and the
+/// declared argument/return types match the method's real C signature.
 #[macro_export]
 macro_rules! msg {
     ($ret:ty; $obj:expr, $sel:literal $(, $arg:expr => $t:ty)* $(,)?) => {{
         static SEL_CACHE: ::std::sync::OnceLock<$crate::SEL> = ::std::sync::OnceLock::new();
         let s = *SEL_CACHE.get_or_init(|| {
-            $crate::sel(unsafe { ::core::ffi::CStr::from_bytes_with_nul_unchecked(concat!($sel, "\0").as_bytes()) })
+            $crate::sel(::core::ffi::CStr::from_bytes_with_nul(concat!($sel, "\0").as_bytes()).unwrap())
         });
-        #[allow(unused_unsafe)]
-        unsafe {
-            let f: unsafe extern "C" fn($crate::id, $crate::SEL $(, $t)*) -> $ret =
-                ::core::mem::transmute($crate::objc_msgSend as unsafe extern "C" fn());
-            f($obj as $crate::id, s $(, $arg)*)
-        }
+        let f: unsafe extern "C" fn($crate::id, $crate::SEL $(, $t)*) -> $ret =
+            $crate::__msg_send_fn();
+        f($obj as $crate::id, s $(, $arg)*)
     }};
+}
+
+#[doc(hidden)]
+/// Reinterpret `objc_msgSend` as a concrete signature. Only for use by [`msg!`].
+pub unsafe fn __msg_send_fn<F: Copy>() -> F {
+    assert_eq!(size_of::<F>(), size_of::<unsafe extern "C" fn()>());
+    let f = objc_msgSend as unsafe extern "C" fn();
+    unsafe { core::mem::transmute_copy(&f) }
 }
 
 /// Owned (+1 retained) Objective-C object. Releases on drop.
@@ -135,20 +145,25 @@ const NS_UTF8_STRING_ENCODING: NSUInteger = 4;
 /// Create an owned NSString from a Rust str (+1, no autorelease involved).
 pub fn nsstring(s: &str) -> Id {
     let cls = class(c"NSString");
-    let alloc: id = msg!(id; cls, "alloc");
-    let p: id = msg!(id; alloc, "initWithBytes:length:encoding:",
-        s.as_ptr() as *const c_void => *const c_void,
-        s.len() => NSUInteger,
-        NS_UTF8_STRING_ENCODING => NSUInteger);
+    // SAFETY: NSString class + standard alloc/init with matching signatures.
+    let p: id = unsafe {
+        let alloc: id = msg!(id; cls, "alloc");
+        msg!(id; alloc, "initWithBytes:length:encoding:",
+            s.as_ptr() as *const c_void => *const c_void,
+            s.len() => NSUInteger,
+            NS_UTF8_STRING_ENCODING => NSUInteger)
+    };
     unsafe { Id::from_owned(p) }.expect("NSString init failed")
 }
 
 /// Copy an NSString (borrowed) into a Rust String. Call inside an autorelease pool.
-pub fn string_from_nsstring(s: id) -> String {
+/// # Safety
+/// `s` must be nil or a valid NSString.
+pub unsafe fn string_from_nsstring(s: id) -> String {
     if s.is_null() {
         return String::new();
     }
-    let p: *const c_char = msg!(*const c_char; s, "UTF8String");
+    let p: *const c_char = unsafe { msg!(*const c_char; s, "UTF8String") };
     if p.is_null() {
         return String::new();
     }
@@ -156,13 +171,17 @@ pub fn string_from_nsstring(s: id) -> String {
 }
 
 /// `[error localizedDescription]` as a Rust String (borrowed NSError).
-pub fn nserror_description(err: id) -> String {
+/// # Safety
+/// `err` must be nil or a valid NSError.
+pub unsafe fn nserror_description(err: id) -> String {
     if err.is_null() {
         return "unknown error (nil NSError)".into();
     }
     autoreleasepool(|| {
-        let d: id = msg!(id; err, "localizedDescription");
-        string_from_nsstring(d)
+        unsafe {
+            let d: id = msg!(id; err, "localizedDescription");
+            string_from_nsstring(d)
+        }
     })
 }
 
@@ -174,8 +193,8 @@ mod tests {
     fn nsstring_roundtrip() {
         autoreleasepool(|| {
             let s = nsstring("hello, métal");
-            assert_eq!(string_from_nsstring(s.as_ptr()), "hello, métal");
-            let len: NSUInteger = msg!(NSUInteger; s.as_ptr(), "lengthOfBytesUsingEncoding:", 4usize => NSUInteger);
+            assert_eq!(unsafe { string_from_nsstring(s.as_ptr()) }, "hello, métal");
+            let len: NSUInteger = unsafe { msg!(NSUInteger; s.as_ptr(), "lengthOfBytesUsingEncoding:", 4usize => NSUInteger) };
             assert_eq!(len, "hello, métal".len());
         });
     }

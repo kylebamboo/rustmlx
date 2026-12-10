@@ -101,26 +101,26 @@ impl Device {
     }
 
     pub fn name(&self) -> String {
-        autoreleasepool(|| objc_sys::string_from_nsstring(msg!(id; self.as_ptr(), "name")))
+        autoreleasepool(|| unsafe { objc_sys::string_from_nsstring(msg!(id; self.as_ptr(), "name")) })
     }
 
     pub fn max_threads_per_threadgroup(&self) -> MTLSize {
-        msg!(MTLSize; self.as_ptr(), "maxThreadsPerThreadgroup")
+        unsafe { msg!(MTLSize; self.as_ptr(), "maxThreadsPerThreadgroup") }
     }
 
     pub fn recommended_max_working_set_size(&self) -> u64 {
-        msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize")
+        unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
     }
 
     pub fn new_command_queue(&self) -> CommandQueue {
-        let p = msg!(id; self.as_ptr(), "newCommandQueue");
+        let p = unsafe { msg!(id; self.as_ptr(), "newCommandQueue") };
         CommandQueue(unsafe { Id::from_owned(p) }.expect("newCommandQueue returned nil"))
     }
 
     /// Device-allocated buffer. Contents are unspecified: treat as uninitialised.
     pub fn new_buffer(&self, len: usize, options: usize) -> Buffer {
-        let p = msg!(id; self.as_ptr(), "newBufferWithLength:options:",
-            len.max(1) => NSUInteger, options => NSUInteger);
+        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithLength:options:",
+            len.max(1) => NSUInteger, options => NSUInteger) };
         Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithLength returned nil"))
     }
 
@@ -130,8 +130,8 @@ impl Device {
         if bytes == 0 {
             return self.new_buffer(1, options);
         }
-        let p = msg!(id; self.as_ptr(), "newBufferWithBytes:length:options:",
-            data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options => NSUInteger);
+        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithBytes:length:options:",
+            data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options => NSUInteger) };
         Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithBytes returned nil"))
     }
 
@@ -139,11 +139,11 @@ impl Device {
     /// freed by a deallocator block when the last reference to the buffer (including
     /// in-flight command buffers) is released.
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Buffer {
-        let p = msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
+        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
             mem.ptr as *mut c_void => *mut c_void,
             mem.len => NSUInteger,
             resource::STORAGE_MODE_SHARED => NSUInteger,
-            &HOSTMEM_DEALLOC_BLOCK as *const GlobalBlock as id => id);
+            &HOSTMEM_DEALLOC_BLOCK as *const GlobalBlock as id => id) };
         let buf = Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithBytesNoCopy returned nil"));
         core::mem::forget(mem); // now owned by the deallocator block
         buf
@@ -153,11 +153,11 @@ impl Device {
         autoreleasepool(|| {
             let src = objc_sys::nsstring(source);
             let mut err: id = NIL;
-            let p = msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
-                src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id);
+            let p = unsafe { msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
+                src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id) };
             match unsafe { Id::from_owned(p) } {
                 Some(l) => Ok(Library(l)),
-                None => Err(Error(format!("MSL compile failed: {}", nserror_description(err)))),
+                None => Err(Error(format!("MSL compile failed: {}", unsafe { nserror_description(err) }))),
             }
         })
     }
@@ -165,11 +165,11 @@ impl Device {
     pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
         autoreleasepool(|| {
             let mut err: id = NIL;
-            let p = msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
-                f.as_ptr() => id, &mut err as *mut id => *mut id);
+            let p = unsafe { msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
+                f.as_ptr() => id, &mut err as *mut id => *mut id) };
             match unsafe { Id::from_owned(p) } {
                 Some(ps) => Ok(ComputePipeline(ps)),
-                None => Err(Error(format!("pipeline creation failed: {}", nserror_description(err)))),
+                None => Err(Error(format!("pipeline creation failed: {}", unsafe { nserror_description(err) }))),
             }
         })
     }
@@ -197,18 +197,18 @@ impl CompileOptions {
 
     pub fn new() -> Self {
         let cls = objc_sys::class(c"MTLCompileOptions");
-        let a = msg!(id; cls, "alloc");
-        let p = msg!(id; a, "init");
+        let a = unsafe { msg!(id; cls, "alloc") };
+        let p = unsafe { msg!(id; a, "init") };
         CompileOptions(unsafe { Id::from_owned(p) }.expect("MTLCompileOptions init failed"))
     }
     pub fn set_math_mode(&self, m: MathMode) {
-        msg!((); self.as_ptr(), "setMathMode:", m as NSInteger => NSInteger);
+        unsafe { msg!((); self.as_ptr(), "setMathMode:", m as NSInteger => NSInteger) };
     }
     pub fn set_precise_fp_functions(&self, precise: bool) {
-        msg!((); self.as_ptr(), "setMathFloatingPointFunctions:", precise as NSInteger => NSInteger);
+        unsafe { msg!((); self.as_ptr(), "setMathFloatingPointFunctions:", precise as NSInteger => NSInteger) };
     }
     pub fn set_language_version(&self, v: usize) {
-        msg!((); self.as_ptr(), "setLanguageVersion:", v => NSUInteger);
+        unsafe { msg!((); self.as_ptr(), "setLanguageVersion:", v => NSUInteger) };
     }
 }
 
@@ -222,7 +222,7 @@ impl Library {
     pub fn function(&self, name: &str) -> Result<Function> {
         autoreleasepool(|| {
             let n = objc_sys::nsstring(name);
-            let p = msg!(id; self.as_ptr(), "newFunctionWithName:", n.as_ptr() => id);
+            let p = unsafe { msg!(id; self.as_ptr(), "newFunctionWithName:", n.as_ptr() => id) };
             unsafe { Id::from_owned(p) }
                 .map(Function)
                 .ok_or_else(|| Error(format!("kernel function `{name}` not found in library")))
@@ -232,19 +232,19 @@ impl Library {
 
 impl ComputePipeline {
     pub fn max_total_threads_per_threadgroup(&self) -> usize {
-        msg!(NSUInteger; self.as_ptr(), "maxTotalThreadsPerThreadgroup")
+        unsafe { msg!(NSUInteger; self.as_ptr(), "maxTotalThreadsPerThreadgroup") }
     }
     pub fn thread_execution_width(&self) -> usize {
-        msg!(NSUInteger; self.as_ptr(), "threadExecutionWidth")
+        unsafe { msg!(NSUInteger; self.as_ptr(), "threadExecutionWidth") }
     }
 }
 
 impl Buffer {
     pub fn contents(&self) -> *mut c_void {
-        msg!(*mut c_void; self.as_ptr(), "contents")
+        unsafe { msg!(*mut c_void; self.as_ptr(), "contents") }
     }
     pub fn len(&self) -> usize {
-        msg!(NSUInteger; self.as_ptr(), "length")
+        unsafe { msg!(NSUInteger; self.as_ptr(), "length") }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -261,7 +261,7 @@ impl Buffer {
 
 impl CommandQueue {
     pub fn command_buffer(&self) -> CommandBuffer {
-        let p = msg!(id; self.as_ptr(), "commandBuffer");
+        let p = unsafe { msg!(id; self.as_ptr(), "commandBuffer") };
         CommandBuffer(unsafe { Id::from_retained_autoreleased(p) }.expect("commandBuffer returned nil"))
     }
 }
@@ -280,17 +280,17 @@ pub enum CommandBufferStatus {
 
 impl CommandBuffer {
     pub fn compute_encoder(&self) -> ComputeEncoder {
-        let p = msg!(id; self.as_ptr(), "computeCommandEncoder");
+        let p = unsafe { msg!(id; self.as_ptr(), "computeCommandEncoder") };
         ComputeEncoder(unsafe { Id::from_retained_autoreleased(p) }.expect("computeCommandEncoder returned nil"))
     }
     pub fn commit(&self) {
-        msg!((); self.as_ptr(), "commit");
+        unsafe { msg!((); self.as_ptr(), "commit") };
     }
     pub fn wait_until_completed(&self) {
-        msg!((); self.as_ptr(), "waitUntilCompleted");
+        unsafe { msg!((); self.as_ptr(), "waitUntilCompleted") };
     }
     pub fn status(&self) -> CommandBufferStatus {
-        match msg!(NSUInteger; self.as_ptr(), "status") {
+        match unsafe { msg!(NSUInteger; self.as_ptr(), "status") } {
             0 => CommandBufferStatus::NotEnqueued,
             1 => CommandBufferStatus::Enqueued,
             2 => CommandBufferStatus::Committed,
@@ -307,8 +307,8 @@ impl CommandBuffer {
         match self.status() {
             CommandBufferStatus::Completed => Ok(()),
             s => {
-                let e = msg!(id; self.as_ptr(), "error");
-                Err(Error(format!("command buffer {s:?}: {}", nserror_description(e))))
+                let e = unsafe { msg!(id; self.as_ptr(), "error") };
+                Err(Error(format!("command buffer {s:?}: {}", unsafe { nserror_description(e) })))
             }
         }
     }
@@ -316,32 +316,32 @@ impl CommandBuffer {
 
 impl ComputeEncoder {
     pub fn set_pipeline(&self, p: &ComputePipeline) {
-        msg!((); self.as_ptr(), "setComputePipelineState:", p.as_ptr() => id);
+        unsafe { msg!((); self.as_ptr(), "setComputePipelineState:", p.as_ptr() => id) };
     }
     pub fn set_buffer(&self, index: usize, buf: &Buffer, offset: usize) {
-        msg!((); self.as_ptr(), "setBuffer:offset:atIndex:",
-            buf.as_ptr() => id, offset => NSUInteger, index => NSUInteger);
+        unsafe { msg!((); self.as_ptr(), "setBuffer:offset:atIndex:",
+            buf.as_ptr() => id, offset => NSUInteger, index => NSUInteger) };
     }
     /// Small inline constants (< 4 KiB).
     pub fn set_bytes<T: Copy>(&self, index: usize, value: &T) {
-        msg!((); self.as_ptr(), "setBytes:length:atIndex:",
+        unsafe { msg!((); self.as_ptr(), "setBytes:length:atIndex:",
             value as *const T as *const c_void => *const c_void,
-            size_of::<T>() => NSUInteger, index => NSUInteger);
+            size_of::<T>() => NSUInteger, index => NSUInteger) };
     }
     pub fn set_threadgroup_memory_length(&self, index: usize, len: usize) {
-        msg!((); self.as_ptr(), "setThreadgroupMemoryLength:atIndex:", len => NSUInteger, index => NSUInteger);
+        unsafe { msg!((); self.as_ptr(), "setThreadgroupMemoryLength:atIndex:", len => NSUInteger, index => NSUInteger) };
     }
     pub fn dispatch_threadgroups(&self, groups: MTLSize, threads_per_group: MTLSize) {
-        msg!((); self.as_ptr(), "dispatchThreadgroups:threadsPerThreadgroup:",
-            groups => MTLSize, threads_per_group => MTLSize);
+        unsafe { msg!((); self.as_ptr(), "dispatchThreadgroups:threadsPerThreadgroup:",
+            groups => MTLSize, threads_per_group => MTLSize) };
     }
     /// Non-uniform grid dispatch (supported on all Apple silicon).
     pub fn dispatch_threads(&self, threads: MTLSize, threads_per_group: MTLSize) {
-        msg!((); self.as_ptr(), "dispatchThreads:threadsPerThreadgroup:",
-            threads => MTLSize, threads_per_group => MTLSize);
+        unsafe { msg!((); self.as_ptr(), "dispatchThreads:threadsPerThreadgroup:",
+            threads => MTLSize, threads_per_group => MTLSize) };
     }
     pub fn end_encoding(&self) {
-        msg!((); self.as_ptr(), "endEncoding");
+        unsafe { msg!((); self.as_ptr(), "endEncoding") };
     }
 }
 
@@ -430,8 +430,11 @@ unsafe extern "C" fn hostmem_dealloc(_blk: *const GlobalBlock, ptr: *mut c_void,
 /// Used by leak tests.
 pub static HOSTMEM_LIVE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
 
-/// Is the object still alive and responding? Handy in leak/debug tests.
-pub fn responds_to(obj: id, selector: &core::ffi::CStr) -> bool {
+/// Does the object respond to `selector`?
+///
+/// # Safety
+/// `obj` must be nil or a valid Objective-C object.
+pub unsafe fn responds_to(obj: id, selector: &core::ffi::CStr) -> bool {
     let s = objc_sys::sel(selector);
-    msg!(BOOL; obj, "respondsToSelector:", s => objc_sys::SEL)
+    unsafe { msg!(BOOL; obj, "respondsToSelector:", s => objc_sys::SEL) }
 }

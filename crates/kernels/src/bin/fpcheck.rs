@@ -45,8 +45,16 @@ fn main() {
     let slug = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/fp-baselines");
     let path = dir.join(format!("{}__macos-{}-{}{}.txt", slug(&env.gpu), env.macos, env.os_build, if full { "" } else { ".fast" }));
-    if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &report)).is_ok() {
-        println!("wrote {}", path.display());
-    }
-    std::process::exit(if failed == 0 { 0 } else { 1 });
+    let wrote = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &report)) {
+        Ok(()) => {
+            println!("wrote {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!("error: could not write baseline record {}: {e}", path.display());
+            false
+        }
+    };
+    // A --full run exists to produce the committed record, so failing to write it is a failure.
+    std::process::exit(if failed == 0 && (wrote || !full) { 0 } else { 1 });
 }

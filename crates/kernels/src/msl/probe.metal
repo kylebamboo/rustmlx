@@ -53,3 +53,13 @@ kernel void probe_div_f16pairs_from_index(device uint* y [[buffer(0)]], constant
         y[i] = as_type<uint>(a / b);
     }
 }
+
+// Three-input fma probe: y = fma(a, b, c). Used to pin tininess-before-rounding for fma.
+kernel void probe_fma3(device const float* a [[buffer(0)]],
+                       device const float* b [[buffer(1)]],
+                       device const float* c [[buffer(2)]],
+                       device float*       y [[buffer(3)]],
+                       constant uint&      n [[buffer(4)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] = fma(a[i], b[i], c[i]);
+}

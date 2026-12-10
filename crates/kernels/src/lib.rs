@@ -26,6 +26,9 @@ pub fn full_source() -> String {
     s
 }
 
+/// Threads per threadgroup for every dispatch (and the reduction tree's fixed width).
+pub const THREADGROUP: usize = reference::reduce::TG;
+
 /// Device + queue + compiled library + pipeline cache.
 pub struct Context {
     pub device: Device,
@@ -56,6 +59,10 @@ impl Context {
         if p.thread_execution_width() != 32 {
             return Err(Error(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
+        // Every dispatch uses 256-thread groups, and reductions require exactly 256.
+        if p.max_total_threads_per_threadgroup() < THREADGROUP {
+            return Err(Error(format!("{name}: max {} threads/threadgroup < {THREADGROUP} required", p.max_total_threads_per_threadgroup())));
+        }
         map.insert(name.to_string(), p.clone());
         Ok(p)
     }
@@ -80,15 +87,18 @@ impl Context {
             }
             let n32 = u32::try_from(n).expect("n exceeds u32");
             enc.set_bytes(bufs.len(), &n32);
-            enc.dispatch_threads(MTLSize::x(n.max(1)), MTLSize::x(256));
+            enc.dispatch_threads(MTLSize::x(n.max(1)), MTLSize::x(THREADGROUP));
             enc.end_encoding();
             cb.commit_and_wait()
         })
     }
 
-    /// y[i] = op(a[i]) or op(a[i], b[i]) for f32 vectors.
+    /// y[i] = op(a[i]) or op(a[i], b[i]) for f32 vectors of equal length.
     pub fn map_f32(&self, kernel: &str, inputs: &[&[f32]]) -> Result<Vec<f32>> {
-        let n = inputs[0].len();
+        let n = inputs.first().ok_or_else(|| Error("map_f32: no inputs".into()))?.len();
+        if let Some(bad) = inputs.iter().find(|x| x.len() != n) {
+            return Err(Error(format!("map_f32: input lengths differ ({} vs {n})", bad.len())));
+        }
         let ins: Vec<Buffer> = inputs.iter().map(|x| self.buffer(x)).collect();
         let out = self.empty::<f32>(n);
         let mut refs: Vec<&Buffer> = ins.iter().collect();
@@ -99,8 +109,10 @@ impl Context {
 
     /// Sum each row of a [rows, n] matrix with the fixed reduction tree.
     pub fn sum_rows_f32(&self, x: &[f32], rows: usize) -> Result<Vec<f32>> {
-        assert!(rows > 0 && x.len() % rows == 0);
-        let n = (x.len() / rows) as u32;
+        if rows == 0 || x.len() % rows != 0 {
+            return Err(Error(format!("sum_rows_f32: {} elements not divisible into {rows} rows", x.len())));
+        }
+        let n = u32::try_from(x.len() / rows).map_err(|_| Error("sum_rows_f32: row length exceeds u32".into()))?;
         let pso = self.pipeline("sum_rows_f32")?;
         let xb = self.buffer(x);
         let yb = self.empty::<f32>(rows);
@@ -112,7 +124,7 @@ impl Context {
             enc.set_buffer(1, &yb, 0);
             enc.set_bytes(2, &n);
             // threadgroup size is part of the op spec: exactly reference::reduce::TG
-            enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(reference::reduce::TG));
+            enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
             enc.end_encoding();
             cb.commit_and_wait()
         })?;

@@ -33,10 +33,11 @@ impl Rng {
         (self.next_u64() >> 32) as u32
     }
 
-    /// Uniform in [lo, hi).
+    /// Uniform in [lo, hi). (f32 rounding of `lo + (hi-lo)*u` can hit `hi`; clamp it out.)
     pub fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32);
-        lo + (hi - lo) * u
+        let v = lo + (hi - lo) * u;
+        if v >= hi { hi.next_down().max(lo) } else { v }
     }
 
     /// Arbitrary bit pattern (includes NaN/inf/subnormals).
