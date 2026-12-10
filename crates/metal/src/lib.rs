@@ -248,6 +248,12 @@ impl Device {
         unsafe { msg!(MTLSize; self.as_ptr(), "maxThreadsPerThreadgroup") }
     }
 
+    /// Largest MTLBuffer this device can allocate, in bytes.
+    pub fn max_buffer_length(&self) -> usize {
+        // SAFETY: live MTLDevice; property `maxBufferLength` returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "maxBufferLength") }
+    }
+
     pub fn recommended_max_working_set_size(&self) -> u64 {
         // SAFETY: live MTLDevice; property returns uint64_t.
         unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
@@ -700,7 +706,12 @@ impl HostMem {
     }
 
     /// Map a whole file privately (copy-on-write: writes never reach the file), padded to a
-    /// multiple of [`PAGE_SIZE`]; the padding reads as zero. Returns the mapping and the
+    /// multiple of [`PAGE_SIZE`]; the padding reads as zero.
+    ///
+    /// The file must not be modified or truncated while mapped: pages not yet copied are
+    /// read from the file, so another writer could change them, and truncation makes
+    /// access raise SIGBUS. (The same contract as every mmap-based loader; this
+    /// workspace's own writers replace files by rename, which leaves mappings intact.) Returns the mapping and the
     /// file's length in bytes. Errors if the file is empty, or if the VM page size is not
     /// PAGE_SIZE (the padding would then reach past the file's last page).
     pub fn map_file(file: &std::fs::File) -> Result<(Self, usize)> {
@@ -716,6 +727,18 @@ impl HostMem {
         let ptr = sys::map_private(file, len)?;
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
         Ok((HostMem { ptr, len, kind: MemKind::Mapped }, file_len))
+    }
+
+    /// Read a whole file into a new heap allocation at byte `shift` (zero before and after).
+    /// Returns the allocation and the file's length.
+    pub fn read_file(file: &mut std::fs::File, shift: usize) -> Result<(Self, usize)> {
+        use std::io::{Read, Seek};
+        let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        let mut mem = HostMem::zeroed(shift.checked_add(file_len).ok_or(Error::Allocation { bytes: file_len })?)?;
+        file.seek(std::io::SeekFrom::Start(0)).map_err(|e| Error::Io(format!("seek: {e}")))?;
+        file.read_exact(&mut mem.as_mut_slice::<u8>()[shift..shift + file_len]).map_err(|e| Error::Io(format!("read: {e}")))?;
+        Ok((mem, file_len))
     }
 
     /// Size in bytes.
@@ -762,6 +785,31 @@ impl Drop for HostMem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_mapping_and_reading() {
+        let p = std::env::temp_dir().join(format!("rustmlx-metal-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..PAGE_SIZE + 5).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
+        let live = HOSTMEM_LIVE.load(Ordering::SeqCst);
+        let (m, len) = HostMem::map_file(&f).unwrap();
+        assert_eq!((len, m.len()), (data.len(), 2 * PAGE_SIZE));
+        assert_eq!(&m.as_slice::<u8>()[..len], &data[..]);
+        assert!(m.as_slice::<u8>()[len..].iter().all(|&b| b == 0), "padding reads as zero");
+        let (r, len2) = HostMem::read_file(&mut f, 3).unwrap();
+        assert_eq!(len2, data.len());
+        assert_eq!(&r.as_slice::<u8>()[3..3 + len2], &data[..]);
+        assert_eq!(&r.as_slice::<u8>()[..3], &[0, 0, 0]);
+        // a mapping handed to Metal is unmapped by the deallocator block
+        let dev = Device::system_default().unwrap();
+        let buf = dev.new_buffer_no_copy(m).unwrap();
+        assert_eq!(buf.to_vec::<u8>(PAGE_SIZE, 5).unwrap(), &data[PAGE_SIZE..]);
+        drop((buf, r));
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live);
+        assert!(HostMem::map_file(&std::fs::File::create(&p).unwrap()).is_err(), "empty file");
+        std::fs::remove_file(&p).ok();
+    }
 
     /// Permanent regression guard: dropping an open encoder must not abort the process
     /// (Metal asserts in -[_MTLCommandEncoder dealloc] without endEncoding).

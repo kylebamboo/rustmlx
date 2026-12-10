@@ -82,11 +82,19 @@ fn format_dtype_size(name: &str) -> Option<usize> {
     })
 }
 
+/// Where tensor bytes live.
+enum Backing {
+    /// One Metal buffer holding the file image (the mapping itself, or one aligned copy);
+    /// the data section starts at byte `data_start` of it.
+    Shared { storage: Arc<Storage>, data_start: usize },
+    /// The file is larger than one Metal buffer may be: the host image is kept and each
+    /// tensor is copied into its own buffer on `get`.
+    Host { image: HostMem, data_start: usize },
+}
+
 /// An opened safetensors file.
 pub struct SafeTensors {
-    storage: Arc<Storage>,
-    /// Position of the data section within `storage`, in bytes.
-    data_start: usize,
+    backing: Backing,
     mapped: bool,
     tensors: Vec<TensorInfo>,
     by_name: HashMap<String, usize>,
@@ -99,33 +107,54 @@ fn bad(path: &Path, m: impl std::fmt::Display) -> Error {
 }
 
 impl SafeTensors {
-    /// Map `path` and parse its header. Arrays from [`SafeTensors::get`] are on `device`.
+    /// Open `path` and parse its header. Arrays from [`SafeTensors::get`] are on `device`.
+    ///
+    /// The file must not be modified or truncated while it (or any array from it) is
+    /// alive when it is mapped ([`SafeTensors::is_mapped`]); see `HostMem::map_file`.
+    /// [`save`] replaces files atomically, so saving over an open file is safe.
     pub fn open(path: impl AsRef<Path>, device: Device) -> Result<SafeTensors> {
-        let path = path.as_ref();
-        let file = std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        let (mem, file_len) = HostMem::map_file(&file).map_err(|e| match e {
-            Error::InvalidArgument(m) => bad(path, m),
-            e => e,
-        })?;
-        let bytes: &[u8] = &mem.as_slice::<u8>()[..file_len];
-        let (data_start, tensors, metadata) = parse_header(bytes).map_err(|m| bad(path, m))?;
-        let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        let mapped = data_start.is_multiple_of(8);
-        let (storage, data_start) = if mapped {
-            (Storage::from_host_mem(mem)?, data_start)
-        } else {
-            // one aligned copy: shift the image so the data section starts on 8 bytes
-            let shift = (8 - data_start % 8) % 8;
-            let mut copy = HostMem::zeroed(shift + file_len)?;
-            copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(bytes);
-            drop(mem);
-            (Storage::from_host_mem(copy)?, shift + data_start)
-        };
-        Ok(SafeTensors { storage: Arc::new(storage), data_start, mapped, tensors, by_name, metadata, device })
+        let max = crate::context()?.device.max_buffer_length();
+        SafeTensors::open_with_buffer_limit(path, device, max)
     }
 
-    /// `true` if tensors are views of the file mapping itself (zero-copy); `false` if the
-    /// file was copied once into aligned memory (its data section was not 8-byte aligned).
+    /// [`SafeTensors::open`] as if the device's largest buffer were `max_buffer` bytes
+    /// (tests the per-tensor path without a huge file).
+    #[doc(hidden)]
+    pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<SafeTensors> {
+        let path = path.as_ref();
+        let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+        let mut file = std::fs::File::open(path).map_err(io)?;
+        let (image, file_len, from_map) = match HostMem::map_file(&file) {
+            Ok((m, len)) => (m, len, true),
+            Err(Error::InvalidArgument(m)) => return Err(bad(path, m)),
+            // e.g. a VM page size other than 16 KiB: read the file instead
+            Err(Error::Unsupported(_)) => {
+                let (m, len) = HostMem::read_file(&mut file, 0)?;
+                (m, len, false)
+            }
+            Err(e) => return Err(e),
+        };
+        let (data_start, tensors, metadata) = parse_header(&image.as_slice::<u8>()[..file_len]).map_err(|m| bad(path, m))?;
+        let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        let shift = (8 - data_start % 8) % 8;
+        let (backing, mapped) = if shift == 0 && image.len() <= max {
+            // zero-copy if `image` is the mapping
+            (Backing::Shared { storage: Arc::new(Storage::from_host_mem(image)?), data_start }, from_map)
+        } else if shift + file_len <= max {
+            // one aligned copy: shift the image so the data section starts on 8 bytes
+            let mut copy = HostMem::zeroed(shift + file_len)?;
+            copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(&image.as_slice::<u8>()[..file_len]);
+            drop(image);
+            (Backing::Shared { storage: Arc::new(Storage::from_host_mem(copy)?), data_start: shift + data_start }, false)
+        } else {
+            (Backing::Host { image, data_start }, false)
+        };
+        Ok(SafeTensors { backing, mapped, tensors, by_name, metadata, device })
+    }
+
+    /// `true` if tensors are views of the file mapping itself (zero-copy). `false` if the
+    /// file was copied once into aligned memory (data section not 8-byte aligned, or no
+    /// mapping possible), or is copied per tensor (larger than one Metal buffer).
     pub fn is_mapped(&self) -> bool {
         self.mapped
     }
@@ -154,13 +183,17 @@ impl SafeTensors {
     pub fn get(&self, name: &str) -> Result<Array> {
         let t = self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
         let dt = t.rustmlx_dtype().ok_or_else(|| Error::Unsupported(format!("tensor {name:?} has dtype {}", t.dtype)))?;
-        let (abs, bytes) = (self.data_start + t.begin, t.end - t.begin);
-        let size = dt.size();
-        if abs.is_multiple_of(size) && (abs + bytes) / size <= MAX_ELEMENT {
-            return Array::from_storage(self.storage.clone(), dt, &t.shape, abs / size, self.device);
+        if self.is_shared(name)
+            && let Backing::Shared { storage, data_start } = &self.backing
+        {
+            return Array::from_storage(storage.clone(), dt, &t.shape, (data_start + t.begin) / dt.size(), self.device);
         }
         // copy fallback
-        let data: Vec<u8> = self.storage.buffer().to_vec(abs, bytes)?;
+        let bytes = t.end - t.begin;
+        let data: Vec<u8> = match &self.backing {
+            Backing::Shared { storage, data_start } => storage.buffer().to_vec(data_start + t.begin, bytes)?,
+            Backing::Host { image, data_start } => image.as_slice::<u8>()[data_start + t.begin..data_start + t.end].to_vec(),
+        };
         let mut s = Storage::alloc(bytes)?;
         s.write(0, &data)?;
         Array::from_storage(Arc::new(s), dt, &t.shape, 0, self.device)
@@ -169,8 +202,9 @@ impl SafeTensors {
     /// Whether [`SafeTensors::get`] shares the file's storage for `name` (no per-tensor
     /// copy). Zero-copy overall if also [`SafeTensors::is_mapped`].
     pub fn is_shared(&self, name: &str) -> bool {
+        let Backing::Shared { data_start, .. } = &self.backing else { return false };
         self.info(name).and_then(|t| t.rustmlx_dtype().map(|dt| (t, dt))).is_some_and(|(t, dt)| {
-            let abs = self.data_start + t.begin;
+            let abs = data_start + t.begin;
             abs.is_multiple_of(dt.size()) && (abs + t.end - t.begin) / dt.size() <= MAX_ELEMENT
         })
     }
@@ -279,7 +313,19 @@ pub fn save(path: impl AsRef<Path>, tensors: &[(&str, &Array)], metadata: &[(&st
     out.extend_from_slice(&(h.len() as u64).to_le_bytes());
     out.extend_from_slice(&h);
     out.extend_from_slice(&data);
-    std::fs::write(path, out).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    // write a temporary file next to the target and rename it over the target: a file
+    // that is currently mapped (opened earlier) keeps its contents
+    let name = path.file_name().ok_or_else(|| Error::InvalidArgument(format!("{} is not a file path", path.display())))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    std::fs::write(&tmp, out).map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 #[cfg(test)]

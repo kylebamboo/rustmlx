@@ -179,6 +179,7 @@ impl Parser<'_> {
                 }
                 self.i += 1;
                 let mut v: Vec<(String, Json)> = vec![];
+                let mut seen: HashSet<String> = HashSet::new();
                 self.ws();
                 if self.peek() == Some(b'}') {
                     self.i += 1;
@@ -191,6 +192,9 @@ impl Parser<'_> {
                     }
                     let key_at = self.i;
                     let k = self.string()?;
+                    if !seen.insert(k.clone()) {
+                        return Err(JsonError { offset: key_at, message: format!("duplicate key {k:?}") });
+                    }
                     self.ws();
                     self.expect(b':')?;
                     self.ws();
@@ -201,10 +205,6 @@ impl Parser<'_> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
-                            let mut seen = HashSet::with_capacity(v.len());
-                            if let Some((k, _)) = v.iter().find(|(k, _)| !seen.insert(k.as_str())) {
-                                return Err(JsonError { offset: key_at, message: format!("duplicate key {k:?}") });
-                            }
                             return Ok(Json::Object(v));
                         }
                         _ => return Err(self.err("expected `,` or `}`")),
@@ -485,6 +485,8 @@ mod tests {
         assert!(parse(&deep).is_err());
         assert!(parse_bytes(b"\"\xff\"").is_err(), "invalid UTF-8");
         assert!(parse_bytes(b"\"\xed\xa0\x80\"").is_err(), "UTF-8-encoded surrogate");
+        let e = parse(r#"{"a":1,"a":2,"b":3}"#).unwrap_err();
+        assert_eq!(e.offset, 7, "points at the repeated key: {e}");
     }
 
     #[test]

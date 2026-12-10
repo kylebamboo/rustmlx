@@ -17,10 +17,19 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn tmp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rustmlx-test-{}", std::process::id()))
+}
+
 fn tmp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rustmlx-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+    std::fs::create_dir_all(tmp_dir()).unwrap();
+    tmp_dir().join(name)
+}
+
+/// Remove a test file and, if now empty, the per-process directory.
+fn cleanup(p: &std::path::Path) {
+    std::fs::remove_file(p).ok();
+    std::fs::remove_dir(tmp_dir()).ok();
 }
 
 #[test]
@@ -48,7 +57,7 @@ fn round_trip_every_dtype_zero_copy() {
         assert_eq!(b.to_bits().unwrap(), a.to_bits().unwrap(), "{name}");
     }
     assert!(st.get("nope").is_err());
-    std::fs::remove_file(&p).ok();
+    cleanup(&p);
 }
 
 /// Mapped tensors at non-zero element offsets feed GPU kernels and the CPU stream alike.
@@ -71,7 +80,7 @@ fn mapped_tensors_compute_identically_on_both_streams() {
         let got = Array::from_slice(&x, &[m, k], dev).unwrap().astype(Dtype::BF16).matmul(&wl.t()).to_bits().unwrap();
         assert_eq!(got, want, "{dev:?}");
     }
-    std::fs::remove_file(&p).ok();
+    cleanup(&p);
 }
 
 fn raw_file(header: &str, data_start_mod8: usize, data: &[u8]) -> Vec<u8> {
@@ -111,7 +120,7 @@ fn unaligned_layouts_load_correctly() {
         let bc = b.on(Device::Cpu);
         assert_eq!((&bc * &bc).to_vec().unwrap(), vec![1.0, 4.0]);
     }
-    std::fs::remove_file(&p).ok();
+    cleanup(&p);
 }
 
 #[test]
@@ -139,7 +148,42 @@ fn malformed_files_are_errors_and_mappings_are_released() {
     assert_eq!((&t + &t).sum(-1).to_vec().unwrap(), vec![2000.0]);
     drop(t);
     assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), before, "mapping released");
-    std::fs::remove_file(&p).ok();
+    cleanup(&p);
+}
+
+#[test]
+fn saving_over_an_open_file_and_oversized_files() {
+    let _serial = serial();
+    let p = tmp("replace.safetensors");
+    let a = Array::from_slice(&(0..4096).map(|i| i as f32).collect::<Vec<_>>(), &[4096], Device::Gpu).unwrap();
+    safetensors::save(&p, &[("a", &a)], &[]).unwrap();
+    let st = SafeTensors::open(&p, Device::Gpu).unwrap();
+    assert!(st.is_mapped());
+    let held = st.get("a").unwrap();
+    // replace the file with a much smaller one while it is mapped: the mapping keeps the
+    // old contents (save renames a new file into place; it never truncates in place)
+    let b = Array::from_slice(&[7.0], &[1], Device::Gpu).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let inode = std::fs::metadata(&p).unwrap().ino();
+    safetensors::save(&p, &[("b", &b)], &[]).unwrap();
+    // the guard: a new file was renamed into place (truncating the mapped file in place
+    // may raise SIGBUS or change data under live arrays; macOS does not always fault, so
+    // the values below alone would not catch it)
+    assert_ne!(std::fs::metadata(&p).unwrap().ino(), inode, "save must replace the file, not rewrite it in place");
+    assert_eq!(held.to_vec().unwrap()[4095], 4095.0);
+    assert_eq!((&held + &held).to_vec().unwrap()[4095], 8190.0);
+    assert_eq!(SafeTensors::open(&p, Device::Gpu).unwrap().get("b").unwrap().to_vec().unwrap(), vec![7.0]);
+    drop((st, held));
+
+    // a file larger than one Metal buffer may be: tensors are copied one by one
+    safetensors::save(&p, &[("a", &a), ("b", &b)], &[]).unwrap();
+    let st = SafeTensors::open_with_buffer_limit(&p, Device::Gpu, 1024).unwrap();
+    assert!(!st.is_mapped() && !st.is_shared("a") && !st.is_shared("b"));
+    assert_eq!(st.get("a").unwrap().to_bits().unwrap(), a.to_bits().unwrap());
+    assert_eq!(st.get("b").unwrap().to_vec().unwrap(), vec![7.0]);
+    let leftovers: Vec<_> = std::fs::read_dir(tmp_dir()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+    assert!(leftovers.is_empty(), "no temporary files left behind");
+    cleanup(&p);
 }
 
 /// Every *.safetensors / *.json under $RUSTMLX_MODEL_DIR parses; each tensor reads.
@@ -161,9 +205,12 @@ fn real_model_files() {
         } else if ext == "safetensors" {
             let st = SafeTensors::open(&p, Device::Gpu).unwrap();
             for t in st.tensors() {
+                if t.rustmlx_dtype().is_none() {
+                    assert!(st.get(&t.name).is_err(), "{}: unsupported dtype {}", t.name, t.dtype);
+                    continue;
+                }
                 let a = st.get(&t.name).unwrap();
-                assert!(st.is_shared(&t.name), "{}", t.name);
-                let _ = st.is_mapped(); // MLX files have unpadded headers: usually one aligned copy
+                let _ = st.is_shared(&t.name); // false only for tensors beyond 32-bit element indexing
                 // touch the first and last rows only (a full read would page in everything)
                 if a.size() > 0 {
                     let first = a.reshape(&[a.size()]).slice(0, 0, 1).to_bits().unwrap();
