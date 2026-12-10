@@ -131,6 +131,33 @@ separate primitive (contraction is off):
   separately. Pairs are `(i, i+dims/2)` (split-half) or `(2i, 2i+1)` (traditional). Features at index
   ≥ dims pass through (load, then store).
 
+## bf16/f16 model path
+
+Weights stay in their stored dtype (bf16/f16) in memory and are widened exactly to f32 on load. Every product
+and sum accumulates in f32 (matmul FMA chains, reduction trees). Each op's output is rounded to its dtype with
+RNE (bf16 via bit manipulation) **at exactly the points where the unfused graph stores a tensor**, and nowhere
+else. A fused kernel must reproduce those intermediate roundings; that is what makes "fusion never changes
+bits" a testable claim.
+
+## Attention (`reference::attention` ↔ `attention.metal`)
+
+Fused attention is *defined* as the unfused graph `softmax((q @ kᵀ) * scale + mask) @ v`, op for op,
+including every intermediate rounding R = store-then-load in the dtype:
+
+- `s_j = R(dot_chain_d(q, k_j))`, then `s_j = R(s_j * R(scale))`, then (masked modes) `s_j = R(s_j + mask_j)`
+  with `mask_j ∈ {+0, -inf}`.
+- `p = R(softmax_row(s))`: fixed-tree max with bit-flush, exp, fixed-tree sum, divide.
+- `o_d = dot_chain_j(p_j, v_jd)` in key order, stored once.
+- Visibility: key j is visible to query i iff `j <= offset + i` and, with window w > 0, `(offset + i) - j < w`.
+  A fully masked row is NaN (as softmax of an all -inf row). Tk = 0 gives +0.
+- Kernel: one threadgroup per query row, in three passes over the keys (max, sum, output). Scores are recomputed
+  in each pass (identical bits), so threadgroup memory never limits context length. In the output pass, p is
+  staged in blocks of 256 keys and each thread runs one output dimension's FMA chain through the blocks in key
+  order, never `fma` against padding. GQA maps query head h to kv head `h / (H / Hkv)`.
+- Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16, for no mask,
+  causal, KV-cache offsets, sliding windows, GQA/MQA, Tk crossing 256-key blocks, D up to 256, fully masked
+  rows and inputs at odd offsets. Dropping the rounding of p is detected.
+
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an

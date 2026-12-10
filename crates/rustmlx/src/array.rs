@@ -7,6 +7,7 @@
 use crate::alloc::Storage;
 use crate::layout::*;
 use kernels::metal::{Error, HostMem, Result};
+pub use reference::attention::Mask as AttnMask;
 pub use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -43,6 +44,8 @@ pub(crate) enum Prim {
     TakeRows,
     /// Rotary embedding; inputs [x row-major [.., T, D], cos [T, dims/2] f32, sin [T, dims/2] f32].
     Rope { traditional: bool },
+    /// Fused attention; inputs [q [B,H,Tq,D], k [B,Hkv,Tk,D], v [B,Hkv,Tk,D]], row-major.
+    Attention { scale_bits: u32, mask: reference::attention::Mask },
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -657,6 +660,46 @@ impl Array {
     /// As [`Array::try_rope`].
     pub fn rope(&self, cos: &Array, sin: &Array, traditional: bool) -> Array {
         or_panic(self.try_rope(cos, sin, traditional))
+    }
+
+    /// Fused scaled dot-product attention, bit-identical to
+    /// `softmax((q @ k^T) * scale + mask) @ v` built from the individual ops (see
+    /// `reference::attention`). `q`: [B, H, Tq, D]; `k`, `v`: [B, Hkv, Tk, D] with H a multiple
+    /// of Hkv (grouped-query attention); D <= 256.
+    pub fn try_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        q.require_float("attention")?;
+        let same = |a: &Array| a.dtype() == q.dtype() && a.device() == q.device() && a.ndim() == 4;
+        if q.ndim() != 4 || !same(k) || !same(v) {
+            return Err(invalid(format!(
+                "attention needs rank-4 q/k/v of one dtype and device, got {:?} {:?} {:?}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        let (qs, ks) = (q.shape(), k.shape());
+        let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
+        let (hkv, tk) = (ks[1], ks[2]);
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 256 || !scale.is_finite() {
+            return Err(invalid(format!(
+                "attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 256, finite scale",
+                v.shape()
+            )));
+        }
+        let _ = (tq, tk);
+        Array::op(
+            Prim::Attention { scale_bits: scale.to_bits(), mask },
+            q.dtype(),
+            qs.to_vec(),
+            q.device(),
+            vec![q.contiguous(), k.contiguous(), v.contiguous()],
+        )
+    }
+
+    /// # Panics
+    /// As [`Array::try_attention`].
+    pub fn attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {
+        or_panic(Array::try_attention(q, k, v, scale, mask))
     }
 
     // ---- evaluation ---------------------------------------------------------------------------

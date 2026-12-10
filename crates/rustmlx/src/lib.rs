@@ -18,7 +18,7 @@ mod array;
 mod eval;
 mod layout;
 
-pub use array::{Array, Device, Dtype, live_nodes};
+pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
 pub use eval::eval;
 pub use kernels::metal::{Error, Result};
 pub use reference::elementwise::{BinaryOp, UnaryOp};

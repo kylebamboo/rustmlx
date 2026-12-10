@@ -18,7 +18,7 @@ use crate::alloc::Storage;
 use crate::array::{Array, Device, Node, Prim, ReduceOp, State};
 use crate::layout::*;
 use kernels::metal::{CommandBuffer, ComputeEncoder, Error, MTLSize, Result, autorelease_pool};
-use kernels::{Layout1, Layout2, MAX_DIMS, MatmulParams, THREADGROUP};
+use kernels::{AttnParams, Layout1, Layout2, MAX_DIMS, MatmulParams, THREADGROUP};
 use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
@@ -224,6 +224,29 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     batch.bytes = 0;
     batch.dispatches = 0;
     Ok(())
+}
+
+/// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
+/// scalar array would be).
+fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference::attention::Mask) -> Result<AttnParams> {
+    let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("attention dim beyond 2^32-1".into()));
+    let (qs, ks) = (q.shape(), k.shape());
+    let (masked, offset, window) = match mask {
+        reference::attention::Mask::None => (0, 0, 0),
+        reference::attention::Mask::Causal { offset, window } => (1, offset, window),
+    };
+    Ok(AttnParams {
+        b: u(qs[0])?,
+        h: u(qs[1])?,
+        hkv: u(ks[1])?,
+        tq: u(qs[2])?,
+        tk: u(ks[2])?,
+        d: u(qs[3])?,
+        offset,
+        window,
+        masked,
+        scale: dt.load(dt.store(f32::from_bits(scale_bits))),
+    })
 }
 
 /// Matmul operand strides from the two input views (batch dims collapse to one stride).
@@ -432,6 +455,17 @@ fn encode_gpu(
             enc.set_value(11, u(sn.offset())?);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
+        Prim::Attention { scale_bits, mask } => {
+            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+            enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", node.dtype().name()))?);
+            for k in 0..3 {
+                enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * node.dtype().size());
+            }
+            enc.set_buffer(3, out.buffer(), 0);
+            enc.set_bytes(4, &p.to_bytes());
+            let rows = (p.b * p.h * p.tq) as usize;
+            enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
+        }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
             let t = MatmulParams::TILE;
@@ -570,6 +604,27 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 let cr = &cb[c.offset() + pos * half..c.offset() + (pos + 1) * half];
                 let sr = &sb[sn.offset() + pos * half..sn.offset() + (pos + 1) * half];
                 y.extend(reference::rope::rotate(&row, cr, sr, 2 * half, traditional).into_iter().map(|v| odt.store(v)));
+            }
+            y
+        }
+        Prim::Attention { scale_bits, mask } => {
+            let dt = node.dtype();
+            let p = attn_params(&inputs[0], &inputs[1], dt, scale_bits, mask)?;
+            let load = |k: usize| -> Result<Vec<f32>> {
+                let a = &inputs[k];
+                let bits = ins[k].read_bits(a.dtype())?;
+                check(a.shape(), a.strides(), a.offset(), bits.len())?;
+                Ok(bits[a.offset()..a.offset() + a.size()].iter().map(|&b| dt.load(b)).collect())
+            };
+            let (q, k, v) = (load(0)?, load(1)?, load(2)?);
+            let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);
+            let spec = reference::attention::AttnSpec { tk, d, scale_t: p.scale, mask, dt };
+            let mut y = Vec::with_capacity(n);
+            for row in 0..(p.b as usize) * h * tq {
+                let (i, hh, bb) = (row % tq, (row / tq) % h, row / (tq * h));
+                let kv = (bb * hkv + hh / (h / hkv)) * tk * d;
+                let o = reference::attention::attention_row(&spec, &q[row * d..(row + 1) * d], &k[kv..kv + tk * d], &v[kv..kv + tk * d], i);
+                y.extend(o.into_iter().map(|x| odt.store(x)));
             }
             y
         }

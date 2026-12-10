@@ -20,6 +20,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("norm.metal", include_str!("msl/norm.metal")),
     ("matmul.metal", include_str!("msl/matmul.metal")),
     ("rope.metal", include_str!("msl/rope.metal")),
+    ("attention.metal", include_str!("msl/attention.metal")),
     ("elementwise.metal", include_str!("msl/elementwise.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
@@ -124,6 +125,33 @@ impl MatmulParams {
             .i64s(&[self.a_rs, self.a_cs, self.a_bs, self.a_off, self.b_rs, self.b_cs, self.b_bs, self.b_off])
             .u32s(&[self.m, self.n, self.k, self.batch])
             .0
+    }
+}
+
+/// Fused attention parameters. Mirrors `RxAttnParams` in attention.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AttnParams {
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub tk: u32,
+    pub d: u32,
+    pub offset: u32,
+    pub window: u32,
+    pub masked: u32,
+    /// Already rounded to the dtype (R(scale)).
+    pub scale: f32,
+}
+
+impl AttnParams {
+    pub const MSL_SIZE: usize = 40;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[self.b, self.h, self.hkv, self.tq, self.tk, self.d, self.offset, self.window, self.masked])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        b
     }
 }
 
@@ -264,5 +292,8 @@ mod tests {
         ctx.run_elementwise("matmul_params_size", &[&y], 1).unwrap();
         assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![MatmulParams::MSL_SIZE as u32]);
         assert_eq!(MatmulParams::default().to_bytes().len(), MatmulParams::MSL_SIZE);
+        ctx.run_elementwise("attn_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![AttnParams::MSL_SIZE as u32]);
+        assert_eq!(AttnParams::default().to_bytes().len(), AttnParams::MSL_SIZE);
     }
 }
