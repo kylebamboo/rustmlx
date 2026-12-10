@@ -168,10 +168,290 @@ template <typename T>
     O[ulong(row) * P.d + dd] = T::store(acc);
 }
 
+// ---------------------------------------------------------------------------------------
+// Prefill schedule (many query rows): the same three stages, run per chunk of `tc` query
+// rows starting at query i0 (the scratch holds [B, H, tc, Tk] scores), with stages 1 and 3
+// on the tiled matmul core (matmul.metal). Per (batch, KV head) the G = H / Hkv query heads
+// sharing it form G * tc matrix rows r = g * tc + il (query head hk * G + g, query i0 + il).
+// - Stage 1: S = Q K^T: each score is the dot chain over d = 0..D-1 from +0, stored once
+//   (R), then the scale and mask steps of rx_attn_score on that value. Same ops, same order.
+// - Stage 2: per row, the max / sum / divide of attn_softmax (same per-thread strided
+//   order, same tree).
+// - Stage 3: O = P V: each output is the chain over keys j = 0..Tk-1 from +0 of
+//   fma(p_j, v_jd, acc), stored once, as in the fused kernel.
+// Grid (ceil(N / BN), ceil(G * tc / BM), B * Hkv) of RxMmBig threadgroups; N = Tk (stage 1) or D.
+//
+// Causal skip. Keys after a query's position (j > pos) are masked. When the per-call
+// predicate `safe` holds (attn_bound_*: Q, K, V finite, and D * max|q| * max|k| and that
+// times |scale| below a dtype limit far from overflow), every unmasked-path score
+// R(R(dot) * scale) is finite, so every masked score is exactly R(finite + -inf) = -inf.
+// Then, exactly:
+// - stage 1 need not compute a tile whose keys are all masked for all its rows (nothing
+//   reads those scores, below);
+// - stage 2: the max loop may stop at pos (rx_max(m, -inf) = m), and with m finite the sum
+//   loop too (each skipped term is rx_exp(-inf - m) = +0, and s + +0 = s); every masked
+//   p is R(+0 / s) = +0 and is written as such without reading its score. A row with
+//   m = -inf (no visible key) is NaN throughout, as the full computation gives;
+// - stage 3 may stop a tile's chains after the tile's last visible key: every skipped step
+//   is fma(+0, v, acc) with v finite, which returns acc, except that -0 becomes +0 as soon
+//   as a skipped v has its sign bit clear (+0 * v = +0, and -0 + +0 = +0). That case is
+//   rare (a chain underflowing to -0) and is patched exactly by scanning the skipped v.
+// Without `safe`, nothing is skipped.
+
+// Largest query index within the chunk (il) among tile rows [row0, row0 + bm) ∩ [0, rows).
+static inline uint rx_attn_il_max(uint row0, uint bm, uint rows, uint tc) {
+    const uint r_last = min(row0 + bm, rows) - 1u;
+    return (row0 / tc != r_last / tc) ? tc - 1u : r_last % tc;
+}
+
+// The causal-skip predicate, stage 1 of 2: per threadgroup, the largest |x| bit pattern
+// (abs bits as uint order magnitudes, with inf and NaN above every finite value) of Q, K, V.
+// Integer maxima: exact and order-free. Grid (RX_ATTN_BOUND_TG), RX_TG threads.
+#define RX_ATTN_BOUND_TG 256u
+template <typename T>
+[[kernel]] void attn_bound_part(device const typename T::bits* Q [[buffer(0)]],
+                                device const typename T::bits* K [[buffer(1)]],
+                                device const typename T::bits* V [[buffer(2)]],
+                                device uint*                   part [[buffer(3)]],
+                                constant RxAttnParams&         P [[buffer(4)]],
+                                uint g    [[threadgroup_position_in_grid]],
+                                uint t    [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint red[3][RX_TG / RX_SIMD];
+    const uint stride = RX_ATTN_BOUND_TG * RX_TG, first = g * RX_TG + t;
+    const ulong nq = ulong(P.b) * P.h * P.tq * P.d;
+    const ulong head = ulong(P.tk) * P.d, nkv = ulong(P.b) * P.hkv * head;
+    uint mq = 0u, mk = 0u, mv = 0u;
+    for (ulong e = first; e < nq; e += stride) mq = max(mq, as_type<uint>(T::load(Q[e])) & 0x7fffffffu);
+    for (ulong e = first; e < nkv; e += stride) {
+        const ulong at = (e / head) * P.kv_hs + e % head;
+        mk = max(mk, as_type<uint>(T::load(K[at])) & 0x7fffffffu);
+        mv = max(mv, as_type<uint>(T::load(V[at])) & 0x7fffffffu);
+    }
+    mq = simd_max(mq);
+    mk = simd_max(mk);
+    mv = simd_max(mv);
+    if (lane == 0) {
+        red[0][sg] = mq;
+        red[1][sg] = mk;
+        red[2][sg] = mv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 3) {
+        uint m = 0u;
+        for (uint i = 0; i < RX_TG / RX_SIMD; ++i) m = max(m, red[t][i]);
+        part[g * 3 + t] = m;
+    }
+}
+
+// Stage 2 of 2: flag[0] = 1 iff `safe` (see above). One threadgroup of RX_TG threads.
+// limit: 1e37 (f32, bf16) or 16384 (f16): with D <= 256 the chain grows by at most
+// (1 + 2^-24)^256 and each rounding by one part in 2^8, so every score stays finite.
+[[kernel]] void attn_bound_final(device const uint* part [[buffer(0)]],
+                                 device uint*       flag [[buffer(1)]],
+                                 constant RxAttnParams& P [[buffer(2)]],
+                                 constant float& limit [[buffer(3)]],
+                                 uint t    [[thread_position_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint red[3][RX_TG / RX_SIMD];
+    uint m[3] = {0u, 0u, 0u};
+    for (uint g = t; g < RX_ATTN_BOUND_TG; g += RX_TG)
+        for (uint i = 0; i < 3; ++i) m[i] = max(m[i], part[g * 3 + i]);
+    for (uint i = 0; i < 3; ++i) {
+        m[i] = simd_max(m[i]);
+        if (lane == 0) red[i][sg] = m[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint q = 0u, k = 0u, v = 0u;
+        for (uint i = 0; i < RX_TG / RX_SIMD; ++i) {
+            q = max(q, red[0][i]);
+            k = max(k, red[1][i]);
+            v = max(v, red[2][i]);
+        }
+        const uint fin = 0x7f7fffffu;  // largest finite magnitude
+        const float qk = (float(P.d) * as_type<float>(q)) * as_type<float>(k);
+        const float sc = as_type<float>(as_type<uint>(P.scale) & 0x7fffffffu);
+        // NaN products compare false: not safe
+        const bool safe = q <= fin && k <= fin && v <= fin && qk < limit && qk * sc < limit;
+        flag[0] = safe ? 1u : 0u;
+    }
+}
+
+// A loader over the chunk's query rows: row r -> Q row ((bz * G + g) * Tq + i0 + il), k = d.
+// With `vec` (Q bound 4-element aligned, D % 4 == 0) reads are 4-element vectors along d.
+template <typename T, typename C>
+struct RxAttnQTile {
+    enum : uint { LD = C::BM * C::BK / C::NT, LDV = LD / 4 };
+    typedef vec<typename T::bits, 4> V4;
+    device const typename T::bits* q;  // query (b, hk * G, i0) row
+    uint tc, rows, d;
+    ulong gs;                          // elements between query heads (Tq * D)
+    bool vec;
+    float v[LD];
+
+    void fetch(uint row0, uint k0, uint tid) thread {
+        if (vec) {
+            _Pragma("unroll") for (uint qq = 0; qq < LDV; ++qq) {
+                const uint c = tid + qq * C::NT, gr = row0 + c / (C::BK / 4), gk = k0 + (c % (C::BK / 4)) * 4;
+                const bool ok = gr < rows && gk < d;
+                const V4 x = ok ? *(device const V4*)(q + ulong(gr / tc) * gs + ulong(gr % tc) * d + gk) : V4(0);
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) v[4 * qq + i] = ok ? T::load(x[i]) : 0.0f;
+            }
+        } else {
+            _Pragma("unroll") for (uint qq = 0; qq < LD; ++qq) {
+                const uint e = tid + qq * C::NT;
+                const uint gr = row0 + e / C::BK, gk = k0 + e % C::BK;
+                v[qq] = (gr < rows && gk < d) ? T::load(q[ulong(gr / tc) * gs + ulong(gr % tc) * d + gk]) : 0.0f;
+            }
+        }
+    }
+    void commit(threadgroup float (*S)[C::BM], uint tid) const thread {
+        if (vec) {
+            _Pragma("unroll") for (uint qq = 0; qq < LDV; ++qq) {
+                const uint c = tid + qq * C::NT, x = c / (C::BK / 4), kq = (c % (C::BK / 4)) * 4;
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) S[kq + i][x] = v[4 * qq + i];
+            }
+        } else {
+            _Pragma("unroll") for (uint qq = 0; qq < LD; ++qq) {
+                const uint e = tid + qq * C::NT;
+                S[e % C::BK][e / C::BK] = v[qq];
+            }
+        }
+    }
+};
+
+template <typename T>
+struct RxAttnScoreEpi {
+    device typename T::bits* s;        // scratch rows of this (b, hk): [G * tc, Tk]
+    constant RxAttnParams& P;
+    uint tc, i0;
+    void operator()(uint r, uint j, float acc) const thread {
+        float x = rx_round<T>(acc);    // R(dot chain)
+        x = rx_round<T>(x * P.scale);
+        if (P.masked != 0) {
+            const uint pos = P.offset + i0 + r % tc;
+            const bool vis = j <= pos && (P.window == 0 || pos - j < P.window);
+            x = rx_round<T>(x + (vis ? 0.0f : -INFINITY));
+        }
+        s[ulong(r) * P.tk + j] = T::store(x);
+    }
+};
+
+template <typename T>
+[[kernel]] void attn_scores_mm(device const typename T::bits* Q [[buffer(0)]],
+                               device const typename T::bits* K [[buffer(1)]],
+                               device typename T::bits*       S [[buffer(2)]],
+                               constant RxAttnParams&         P [[buffer(3)]],
+                               constant uint&                i0 [[buffer(4)]],
+                               constant uint&                tc [[buffer(5)]],
+                               device const uint*          flag [[buffer(6)]],
+                               constant uint&           aligned [[buffer(7)]],
+                               uint3 tg [[threadgroup_position_in_grid]],
+                               uint3 lt [[thread_position_in_threadgroup]]) {
+    typedef RxMmBig C;
+    threadgroup RxMmSmem<C> sm;
+    const uint G = P.h / P.hkv, bz = tg.z, b = bz / P.hkv, hk = bz % P.hkv;
+    const uint rows = G * tc, row0 = tg.y * C::BM, col0 = tg.x * C::BN;
+    // every key of the tile after every row's position: not needed (see Causal skip)
+    if (P.masked != 0 && flag[0] != 0 && col0 > P.offset + i0 + rx_attn_il_max(row0, C::BM, rows, tc)) return;
+    // `aligned` bits: Q, K, V bound at 4-element-aligned offsets (vector reads allowed)
+    RxAttnQTile<T, C> la{Q + ((ulong(b) * P.h + hk * G) * P.tq + i0) * P.d, tc, rows, P.d, ulong(P.tq) * P.d,
+                         (aligned & 1u) != 0 && (P.d & 3u) == 0};
+    // K^T as the B operand: column j = key j, k index = d (unit stride)
+    RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(K, long(bz) * P.kv_hs, long(P.d), 1, P.tk, P.d, (aligned & 2u) != 0);
+    RxAttnScoreEpi<T> epi{S + ulong(bz) * rows * P.tk, P, tc, i0};
+    rx_mm_tiles<T, C, false>(la, lb, rows, P.tk, P.d, row0, col0, lt, sm, epi);
+}
+
+// Stage 2 for a chunk: rows (b * H + h) * tc + il. With the causal skip, the loops over keys
+// stop at the row's position (see Causal skip); otherwise this is attn_softmax.
+template <typename T>
+[[kernel]] void attn_softmax_mm(device typename T::bits* S [[buffer(0)]],
+                                constant RxAttnParams&   P [[buffer(1)]],
+                                constant uint&          i0 [[buffer(2)]],
+                                constant uint&          tc [[buffer(3)]],
+                                device const uint*    flag [[buffer(4)]],
+                                uint row  [[threadgroup_position_in_grid]],
+                                uint t    [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    device typename T::bits* s_row = S + ulong(row) * P.tk;
+    const bool skip = P.masked != 0 && flag[0] != 0;
+    const uint lim = skip ? min(P.tk, P.offset + i0 + row % tc + 1u) : P.tk;
+    // p is written up to the last key stage 3 reads for this row: its tile's kend
+    const uint G = P.h / P.hkv, r = ((row / tc) % G) * tc + row % tc;
+    const uint wlim = skip ? min(P.tk, P.offset + i0 + rx_attn_il_max(r - r % RxMmBig::BM, RxMmBig::BM, G * tc, tc) + 1u) : P.tk;
+    float m = -INFINITY;
+    for (uint j = t; j < lim; j += RX_TG) m = rx_max(m, rx_flush(T::load(s_row[j])));
+    m = rx_tg_max(m, partial, lane, sg);
+    if (skip && m == -INFINITY) {  // no visible key: NaN throughout (as computed in full)
+        for (uint j = t; j < wlim; j += RX_TG) s_row[j] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    float s = 0.0f;
+    for (uint j = t; j < lim; j += RX_TG) s = s + rx_exp(T::load(s_row[j]) - m);
+    s = rx_tg_sum(s, partial, lane, sg);
+    for (uint j = t; j < wlim; j += RX_TG) s_row[j] = j < lim ? T::store(rx_exp(T::load(s_row[j]) - m) / s) : T::store(0.0f);
+}
+
+template <typename T>
+struct RxAttnOutEpi {
+    device typename T::bits* o;        // output row of query head hk * G, query i0
+    device const typename T::bits* v;  // V of this (b, hk) (for the -0 patch)
+    uint tc, d, kend, tk;
+    ulong gs;                          // Tq * D
+    void operator()(uint r, uint c, float acc) const thread {
+        if (as_type<uint>(acc) == 0x80000000u) {
+            // -0 after the last computed key: the skipped steps fma(+0, v_j, -0) give +0
+            // from the first v_j with a clear sign bit on (see Causal skip)
+            for (uint j = kend; j < tk; ++j) {
+                if ((as_type<uint>(T::load(v[ulong(j) * d + c])) >> 31) == 0u) {
+                    acc = 0.0f;
+                    break;
+                }
+            }
+        }
+        o[ulong(r / tc) * gs + ulong(r % tc) * d + c] = T::store(acc);
+    }
+};
+
+template <typename T>
+[[kernel]] void attn_pv_mm(device const typename T::bits* S [[buffer(0)]],
+                           device const typename T::bits* V [[buffer(1)]],
+                           device typename T::bits*       O [[buffer(2)]],
+                           constant RxAttnParams&         P [[buffer(3)]],
+                           constant uint&                i0 [[buffer(4)]],
+                           constant uint&                tc [[buffer(5)]],
+                           device const uint*          flag [[buffer(6)]],
+                           constant uint&           aligned [[buffer(7)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint3 lt [[thread_position_in_threadgroup]]) {
+    typedef RxMmBig C;
+    threadgroup RxMmSmem<C> sm;
+    const uint G = P.h / P.hkv, bz = tg.z, b = bz / P.hkv, hk = bz % P.hkv;
+    const uint rows = G * tc, row0 = tg.y * C::BM, col0 = tg.x * C::BN;
+    // chains stop after the tile's last visible key (see Causal skip)
+    const bool skip = P.masked != 0 && flag[0] != 0;
+    const uint kend = skip ? min(P.tk, P.offset + i0 + rx_attn_il_max(row0, C::BM, rows, tc) + 1u) : P.tk;
+    device const typename T::bits* v = V + ulong(bz) * P.kv_hs;
+    RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(S, long(bz) * rows * P.tk, long(P.tk), 1, rows, P.tk, true);
+    RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(V, long(bz) * P.kv_hs, 1, long(P.d), P.d, P.tk, (aligned & 4u) != 0);
+    RxAttnOutEpi<T> epi{O + ((ulong(b) * P.h + hk * G) * P.tq + i0) * P.d, v, tc, P.d, kend, P.tk, ulong(P.tq) * P.d};
+    rx_mm_tiles<T, C, false>(la, lb, rows, P.d, kend, row0, col0, lt, sm, epi);
+}
+
 #define RX_INST_ATTN_DECODE(TN, T)                       \
     RX_INSTANTIATE("attn_scores_" #TN, attn_scores, T)   \
     RX_INSTANTIATE("attn_softmax_" #TN, attn_softmax, T) \
-    RX_INSTANTIATE("attn_pv_" #TN, attn_pv, T)
+    RX_INSTANTIATE("attn_pv_" #TN, attn_pv, T)           \
+    RX_INSTANTIATE("attn_scores_mm_" #TN, attn_scores_mm, T) \
+    RX_INSTANTIATE("attn_softmax_mm_" #TN, attn_softmax_mm, T) \
+    RX_INSTANTIATE("attn_bound_part_" #TN, attn_bound_part, T) \
+    RX_INSTANTIATE("attn_pv_mm_" #TN, attn_pv_mm, T)
 RX_INST_ATTN_DECODE(f32, RxF32)
 RX_INST_ATTN_DECODE(f16, RxF16)
 RX_INST_ATTN_DECODE(bf16, RxBF16)

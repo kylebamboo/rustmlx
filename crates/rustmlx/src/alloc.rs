@@ -255,6 +255,13 @@ pub fn kernel_profile() -> Vec<(String, usize, f64)> {
     tab
 }
 
+/// Force the query rows per chunk of the prefill attention schedule (0 restores the
+/// default sizing). Diagnostics and tests: it changes the schedule only, never a bit.
+#[doc(hidden)]
+pub fn set_attention_chunk_rows(rows: usize) {
+    crate::eval::ATTN_CHUNK_ROWS.store(rows, Ordering::Relaxed);
+}
+
 /// `InvalidArgument` if `bytes` exceeds the device's largest buffer (checked before any
 /// Metal call, which would otherwise return nil).
 pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {

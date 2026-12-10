@@ -123,3 +123,34 @@ fn degenerate_shapes_and_errors() {
     assert!(a.try_matmul(&a.t().on(Device::Cpu)).is_err(), "device");
     assert_eq!(a.matmul(&a.t()).to_vec().unwrap(), vec![3.0; 4]);
 }
+
+/// The tiled kernel's edges (64x64 output tiles, 16-wide k tiles): M, N, K one off a tile
+/// multiple either way, K = 1, very long K, and operands read through transposed or offset
+/// views (both loader layouts: k unit-stride and row/column unit-stride).
+#[test]
+fn tile_edges_long_k_and_strided_operands() {
+    let mut r = Rng::new(44);
+    let shapes = [(65, 17, 129), (64, 16, 64), (63, 15, 65), (130, 1, 70), (3, 5000, 7), (1, 20000, 2), (129, 48, 33)];
+    for dt in FLOATS {
+        for &(m, k, n) in &shapes {
+            let a = data(&mut r, m * k, dt);
+            let b = data(&mut r, k * n, dt);
+            let want: Vec<u32> = linalg::matmul(&load(&a, dt), &load(&b, dt), m, k, n).into_iter().map(|v| dt.store(v)).collect();
+            let got = on_both(|d| make(&a, &[m, k], dt, d).matmul(&make(&b, &[k, n], dt, d)));
+            assert_eq!(got, want, "{dt:?} {m}x{k}x{n}");
+            // A stored [K, M] and B stored [N, K], both read transposed in place
+            let at: Vec<u32> = (0..k * m).map(|i| a[(i % m) * k + i / m]).collect();
+            let bt: Vec<u32> = (0..n * k).map(|i| b[(i % k) * n + i / k]).collect();
+            let got = on_both(|d| make(&at, &[k, m], dt, d).t().matmul(&make(&bt, &[n, k], dt, d).t()));
+            assert_eq!(got, want, "{dt:?} {m}x{k}x{n} transposed operands");
+        }
+    }
+    // operands at element offsets inside larger buffers (row slices of a bigger matrix)
+    let (m, k, n) = (70, 33, 66);
+    let big = data(&mut r, (m + 3) * k, Dtype::BF16);
+    let b = data(&mut r, k * n, Dtype::BF16);
+    let want: Vec<u32> =
+        linalg::matmul(&load(&big[3 * k..], Dtype::BF16), &load(&b, Dtype::BF16), m, k, n).into_iter().map(|v| Dtype::BF16.store(v)).collect();
+    let got = on_both(|d| make(&big, &[m + 3, k], Dtype::BF16, d).slice(0, 3, m + 3).matmul(&make(&b, &[k, n], Dtype::BF16, d)));
+    assert_eq!(got, want, "offset view");
+}

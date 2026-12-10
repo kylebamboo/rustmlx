@@ -29,50 +29,69 @@ template <typename T>
     y[i] = T::store(rx_dequant<T>(wq, s, b, i / K, i % K, K, group, bits));
 }
 
-// Y [batch, M, N] = X [batch, M, K] @ dequantize(W [N, K]).T
-template <typename T>
+// Dequantising B-tile loader for the tiled matmul core: B[k][n] = w[n, k] for a BK x BN
+// tile. Each job is one packed word (PER consecutive k of one column, all in one group
+// since PER divides BK and BK divides GROUP), dequantised exactly as rx_dequant:
+// R(fma(scale, q, bias)). K is a multiple of GROUP, so k tiles are always full.
+template <typename T, typename C, uint BITS, uint GROUP>
+struct RxQuantTile {
+    enum : uint {
+        PER = 32u / BITS,
+        MASK = (1u << BITS) - 1u,
+        WPT = C::BK / PER,                     // words per column per tile
+        JOBS = C::BN * WPT,
+        JW = (JOBS + C::NT - 1) / C::NT,       // words per thread
+    };
+    static_assert(GROUP % C::BK == 0 && C::BK % PER == 0, "a word never straddles a group or a tile");
+    device const uint* wq;
+    device const typename T::bits* s;
+    device const typename T::bits* b;
+    uint n_lim, K;
+    uint w[JW];
+    float sc[JW], bi[JW];
+
+    void fetch(uint col0, uint k0, uint tid) thread {
+        const uint wpr = K / PER, gpr = K / GROUP;
+        _Pragma("unroll") for (uint jj = 0; jj < JW; ++jj) {
+            const uint j = tid + jj * C::NT, o = j / WPT, wi = j % WPT;
+            const uint col = col0 + o, k = k0 + wi * PER;
+            const bool ok = j < JOBS && col < n_lim;
+            w[jj] = ok ? wq[ulong(col) * wpr + k / PER] : 0u;
+            sc[jj] = ok ? T::load(s[ulong(col) * gpr + k / GROUP]) : 0.0f;
+            bi[jj] = ok ? T::load(b[ulong(col) * gpr + k / GROUP]) : 0.0f;
+        }
+    }
+    void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
+        _Pragma("unroll") for (uint jj = 0; jj < JW; ++jj) {
+            const uint j = tid + jj * C::NT, o = j / WPT, wi = j % WPT;
+            if (JOBS % C::NT != 0 && j >= JOBS) break;
+            _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
+                const float q = float((w[jj] >> (e * BITS)) & MASK); // exact (< 256)
+                S[wi * PER + e][o] = T::load(T::store(fma(sc[jj], q, bi[jj])));
+            }
+        }
+    }
+};
+
+// Y [batch, M, N] = X [batch, M, K] @ dequantize(W [N, K]).T: the dense tiled core with the
+// B tile dequantised on the fly, so it equals matmul(x, dequantize(w).T) bit for bit.
+// Grid (ceil(N / C::BN), ceil(M / C::BM), batch), C::WX x C::WY threads.
+template <typename T, uint BITS, uint GROUP, typename C, bool PF>
 [[kernel]] void qmatmul(device const typename T::bits* A  [[buffer(0)]],
                         device const uint*             WQ [[buffer(1)]],
                         device const typename T::bits* S  [[buffer(2)]],
                         device const typename T::bits* Bz [[buffer(3)]],
-                        device typename T::bits*       C  [[buffer(4)]],
+                        device typename T::bits*       Y  [[buffer(4)]],
                         constant RxMatmulParams&       P  [[buffer(5)]],
-                        constant uint&             group  [[buffer(6)]],
-                        constant uint&              bits  [[buffer(7)]],
                         uint3 tg [[threadgroup_position_in_grid]],
                         uint3 lt [[thread_position_in_threadgroup]]) {
-    threadgroup float As[RX_MM_T][RX_MM_T];
-    threadgroup float Bs[RX_MM_T][RX_MM_T];
-    const uint row0 = tg.y * RX_MM_T, col0 = tg.x * RX_MM_T, bz = tg.z;
-    const long a_base = P.a_off + long(bz) * P.a_bs;
-    const uint tid = lt.y * RX_MM_W + lt.x;
-
-    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    for (uint k0 = 0; k0 < P.k; k0 += RX_MM_T) {
-        for (uint e = tid; e < RX_MM_T * RX_MM_T; e += RX_MM_W * RX_MM_W) {
-            uint r = e / RX_MM_T, c = e % RX_MM_T;
-            uint gr = row0 + r, gk = k0 + c;
-            As[r][c] = (gr < P.m && gk < P.k) ? T::load(A[a_base + long(gr) * P.a_rs + long(gk) * P.a_cs]) : 0.0f;
-            uint gk2 = k0 + r, gn = col0 + c;
-            Bs[r][c] = (gk2 < P.k && gn < P.n) ? rx_dequant<T>(WQ, S, Bz, gn, gk2, P.k, group, bits) : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint kmax = min(RX_MM_T, P.k - k0);
-        for (uint kk = 0; kk < kmax; ++kk) {
-            for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
-                    acc[i][j] = fma(As[lt.y + i * RX_MM_W][kk], Bs[kk][lt.x + j * RX_MM_W], acc[i][j]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) {
-            uint r = row0 + lt.y + i * RX_MM_W, c = col0 + lt.x + j * RX_MM_W;
-            if (r < P.m && c < P.n) C[(ulong(bz) * P.m + r) * P.n + c] = T::store(acc[i][j]);
-        }
-    }
+    threadgroup RxMmSmem<C> sm;
+    const uint row0 = tg.y * C::BM, col0 = tg.x * C::BN, bz = tg.z;
+    RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
+    RxQuantTile<T, C, BITS, GROUP> lb{WQ, S, Bz, P.n, P.k};
+    RxStoreEpi<T> st{Y};
+    RxLinearEpi<T, RxStoreEpi<T>> epi{st, ulong(bz) * P.m * P.n, P.n};
+    rx_mm_tiles<T, C, PF>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
 }
 
 // Matrix-vector form for few rows (decode): Y [rows, N], rows = batch * M. Bit-identical
@@ -193,9 +212,17 @@ template <typename T, uint BITS, uint GROUP>
     if (consumer && n0 + tid < P.n) C[ulong(r) * P.n + n0 + tid] = T::store(acc);
 }
 
+#define RX_INST_QMM(TN, T, BITS, GROUP)                                                         \
+    RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmBig, false)   \
+    RX_INSTANTIATE("qmatmul_small" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSmall, true)
 #define RX_INST_QUANT(TN, T)                                    \
     RX_INSTANTIATE("dequantize_" #TN, dequantize, T)            \
-    RX_INSTANTIATE("qmatmul_" #TN, qmatmul, T)                  \
+    RX_INST_QMM(TN, T, 4, 32)                                   \
+    RX_INST_QMM(TN, T, 4, 64)                                   \
+    RX_INST_QMM(TN, T, 4, 128)                                  \
+    RX_INST_QMM(TN, T, 8, 32)                                   \
+    RX_INST_QMM(TN, T, 8, 64)                                   \
+    RX_INST_QMM(TN, T, 8, 128)                                  \
     RX_INSTANTIATE("qmatvec4_32_" #TN, qmatvec, T, 4, 32)       \
     RX_INSTANTIATE("qmatvec4_64_" #TN, qmatvec, T, 4, 64)       \
     RX_INSTANTIATE("qmatvec4_128_" #TN, qmatvec, T, 4, 128)     \
