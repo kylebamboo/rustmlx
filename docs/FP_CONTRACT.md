@@ -233,7 +233,9 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
   every 4-bit kernel.
 - **Agreement with llama.cpp (a bound, not a promise).** In f32, `dequantize_row_q8_0/q4_K` round exactly
   as above (the products are exact, so its compiler's contraction choice cannot matter; its f16 conversion is
-  exact): bit-identical dequantised weights, measured on real tensors in `tests/gguf.rs`. llama.cpp's Metal
+  exact): bit-identical dequantised weights. Measured: 0 of 31,457,280 Q8_0 weights (Qwen3-Embedding-0.6B
+  Q8_0, 14 tensors) and 0 of 23,068,672 Q4_K weights (its `llama-quantize` Q4_K_M copy, 10 tensors) differ
+  from the F32 file that `llama-quantize ... F32` (Homebrew llama.cpp 1.1.1) writes. llama.cpp's Metal
   dequantisers differ: Q4_K's high-nibble path computes `d / 16` in half precision (inexact for small or
   subnormal d) and its f16 paths round to half. Its matmuls (`vec_dot_*` with int8-quantised activations on
   the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
@@ -242,8 +244,12 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot); the reference against an independent
   decoder of the raw bytes written in the test and against hand-worked blocks; `gguf_matmul` == the unfused
-  graph; the x-gradient. Real tensors (ignored tests, `RUSTMLX_GGUF`, `RUSTMLX_GGUF_Q4K`): finite dequant,
-  matvec == dequantised dense matmul bit for bit.
+  graph; the x-gradient. Real tensors (ignored tests, `RUSTMLX_GGUF`, `RUSTMLX_GGUF_Q4K`, and optionally
+  `RUSTMLX_GGUF_F32`/`RUSTMLX_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec == dequantised
+  dense matmul bit for bit. Mutants caught: Q8_0 product rounded to f16 (kernel; and reference), q read
+  unsigned; Q4_K `d·sc` rounded to half (kernel), min high bits from the wrong byte, `d·(sc·q - m1/d)`
+  (reference); the matvec chain or a tiled K walk reordered. The equivalent form `fma(d1, q, -m1)` passes,
+  as the exact products predict.
 
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:
