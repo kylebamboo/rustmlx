@@ -630,4 +630,34 @@ impl LlamaModel {
         }
         Ok(out)
     }
+
+    /// Sampled decoding: as [`LlamaModel::generate_greedy`], but the token at step s is
+    /// `random::sample(logits_s, params, key.fold_in(s))`. With temperature 0 it equals
+    /// greedy decoding token for token. The same key gives the same tokens on every run and
+    /// on either device.
+    pub fn generate_sampled(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplingParams,
+        key: crate::random::Key,
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        params.validate()?;
+        let mut cache = self.new_cache();
+        let mut out = vec![];
+        let mut next = self.forward(prompt, &mut cache, true)?;
+        for s in 0..max_new {
+            let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+            let tok = crate::random::sample(&next, params, key.fold_in(step))?.to_bits()?[0];
+            out.push(tok);
+            on_token(tok);
+            if stop.contains(&tok) {
+                break;
+            }
+            next = self.forward(&[tok], &mut cache, true)?;
+        }
+        Ok(out)
+    }
 }

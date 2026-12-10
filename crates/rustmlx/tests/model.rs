@@ -405,6 +405,65 @@ fn failed_forwards_leave_the_cache_intact() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Exit test A3: a seeded sampling loop (temperature, top-k, top-p) generates identical
+/// tokens on GPU and CPU and on every run; temperature 0 is greedy decoding.
+#[test]
+fn seeded_sampling_is_identical_on_both_streams_and_across_runs() {
+    use rustmlx::random::{Key, SamplingParams};
+    let s = synth(Style::Qwen3, 500);
+    let d = write(&s, Style::Qwen3, true, false, "sampling");
+    let g = LlamaModel::load(&d, Device::Gpu).unwrap();
+    let c = LlamaModel::load(&d, Device::Cpu).unwrap();
+    let prompt = &TOKENS[..4];
+    let n = 24;
+    let sp = |temperature, top_k, top_p| SamplingParams { temperature, top_k, top_p };
+    let mut seqs = vec![];
+    // the synthetic logits are peaked (top gap ~19), so high temperatures make the draws matter
+    for (p, seed) in [(sp(12.0, 20, 0.9), 1u64), (sp(20.0, 0, 1.0), 2), (sp(16.0, 5, 1.0), 3), (sp(14.0, 0, 0.5), 4), (sp(16.0, 0, 1.0), 5)] {
+        let key = Key::new(seed);
+        let a = g.generate_sampled(prompt, n, &[], &p, key, |_| {}).unwrap();
+        assert_eq!(a.len(), n);
+        assert_eq!(a, c.generate_sampled(prompt, n, &[], &p, key, |_| {}).unwrap(), "GPU != CPU for {p:?}");
+        assert_eq!(a, g.generate_sampled(prompt, n, &[], &p, key, |_| {}).unwrap(), "rerun differs for {p:?}");
+        seqs.push(a);
+    }
+    for q in &seqs {
+        let mut u = q.clone();
+        u.sort_unstable();
+        u.dedup();
+        assert!(u.len() > 4, "degenerate draws {q:?}");
+    }
+    // the draws are random: other seeds give other sequences
+    let p = sp(16.0, 0, 1.0);
+    assert!((6..10u64).all(|s| g.generate_sampled(prompt, n, &[], &p, Key::new(s), |_| {}).unwrap() != seqs[4]));
+    // temperature 0 == greedy, whatever the key; stop tokens end the loop
+    let greedy = g.generate_greedy(prompt, n, &[], |_| {}).unwrap();
+    assert_eq!(g.generate_sampled(prompt, n, &[], &SamplingParams::default(), Key::new(1), |_| {}).unwrap(), greedy);
+    let stop = [seqs[0][3]];
+    let first = seqs[0].iter().position(|t| *t == stop[0]).unwrap();
+    assert_eq!(g.generate_sampled(prompt, n, &stop, &sp(12.0, 20, 0.9), Key::new(1), |_| {}).unwrap(), seqs[0][..=first]);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A3 on a real checkpoint: seeded sampling gives the same tokens on GPU and CPU (about 8
+/// minutes, almost all of it the single-threaded CPU stream).
+/// `RUSTMLX_MODEL_DIR=<Qwen3-VL-4B-Instruct-4bit> cargo test --release -p rustmlx --test model -- --ignored`
+#[test]
+#[ignore]
+fn real_model_seeded_sampling_streams_agree() {
+    use rustmlx::random::{Key, SamplingParams};
+    let dir = PathBuf::from(std::env::var("RUSTMLX_MODEL_DIR").expect("set RUSTMLX_MODEL_DIR"));
+    let tok = rustmlx::tokenizer::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    let prompt = tok.encode("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", false).unwrap();
+    let p = SamplingParams { temperature: 0.8, top_k: 40, top_p: 0.95 };
+    let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let a = g.generate_sampled(&prompt, 4, &[], &p, Key::new(7), |_| {}).unwrap();
+    assert_eq!(a, g.generate_sampled(&prompt, 4, &[], &p, Key::new(7), |_| {}).unwrap(), "rerun differs");
+    drop(g);
+    let c = LlamaModel::load(&dir, Device::Cpu).unwrap();
+    assert_eq!(a, c.generate_sampled(&prompt, 4, &[], &p, Key::new(7), |_| {}).unwrap(), "GPU != CPU");
+}
+
 /// A real checkpoint: GPU == CPU logits on a short prompt and a pinned greedy answer.
 /// `RUSTMLX_MODEL_DIR=<Qwen3-VL-4B-Instruct-4bit> cargo test --release -p rustmlx --test model -- --ignored`
 #[test]
