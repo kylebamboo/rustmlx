@@ -204,13 +204,16 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
     let mut regions: Vec<Option<ReadyRegion>> = vec![];
     if opts.fuse {
         let (users, keep, key) = liveness(&order, roots);
+        let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let cached = plan_cache_get(&key);
         let specs: Vec<Option<Arc<RegionSpec>>> = match &cached {
             Some(specs) => specs.as_ref().clone(),
             None => {
                 let (specs, transient) = plan_regions(ctx, &order, &users, &keep);
-                if !transient {
-                    plan_cache_put(key, Arc::new(specs.clone()));
+                // cache only a plan of the whole graph as it was keyed: no node evaluated
+                // concurrently during planning (that would shrink or break regions just once)
+                if !transient && order.iter().all(|a| !a.is_evaluated()) {
+                    plan_cache_put(key, Arc::new(specs.clone()), generation);
                 }
                 specs
             }
@@ -445,7 +448,12 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], k
                 }
                 planned.push(Some((g.name, r.members.clone(), write, share, g.ext_refs, g.head, layout)));
             }
-            Err(_) => planned.push(None), // e.g. a hash collision: run per node
+            Err(_) => {
+                // a member committed concurrently, or a hash collision: run per node, and do
+                // not cache the fallback
+                transient = true;
+                planned.push(None);
+            }
         }
     }
     if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
@@ -457,8 +465,15 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], k
         .into_iter()
         .map(|p| {
             let (name, members, write, share, ext_refs, head, layout) = p?;
-            let pso = ctx.generated_pipeline(&name).ok()?;
-            Some(Arc::new(RegionSpec { members, pso, write, share, ext_refs, head, layout }))
+            match ctx.generated_pipeline(&name) {
+                Ok(pso) => Some(Arc::new(RegionSpec { members, pso, write, share, ext_refs, head, layout })),
+                Err(_) => {
+                    // failed compiles were marked above (permanent); otherwise a concurrent
+                    // clear_kernel_cache removed it: run per node this time only
+                    transient |= !ctx.generated_failed(&name);
+                    None
+                }
+            }
         })
         .collect();
     (specs, transient)
@@ -471,6 +486,11 @@ type PlanSpecs = Arc<Vec<Option<Arc<RegionSpec>>>>;
 type PlanMap = HashMap<u64, Vec<(Vec<u64>, PlanSpecs)>>;
 static PLAN_CACHE: std::sync::Mutex<Option<PlanMap>> = std::sync::Mutex::new(None);
 const PLAN_CACHE_MAX: usize = 64;
+/// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
+/// a growing KV length) never hit, so their keys must not accumulate.
+const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
+/// Bumped by every clear: a plan built before a clear is never stored after it.
+static PLAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -486,10 +506,17 @@ fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
     hit
 }
 
-fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs) {
+fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
+    if key.len() > PLAN_CACHE_MAX_WORDS / 4 {
+        return; // too large to be worth keeping
+    }
     let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
+        return; // cleared since this plan was built
+    }
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.values().map(Vec::len).sum::<usize>() >= PLAN_CACHE_MAX {
+    let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
+    if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
         map.clear();
     }
     let bucket = map.entry(key_hash(&key)).or_default();
@@ -500,7 +527,10 @@ fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs) {
 
 /// Drop every cached plan (and with it the pipelines they hold).
 pub(crate) fn clear_plan_cache() {
-    let dropped = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let dropped = guard.take();
+    drop(guard);
     drop(dropped);
 }
 
@@ -1527,5 +1557,33 @@ mod tests {
         // 2048 adds + 4 * 2048 concat dispatches = 10240 dispatches -> at least 3 buffers
         assert!(used >= 3, "only {used} command buffers for 10240 dispatches");
         assert!(cats.iter().all(|c| c.to_vec().unwrap().iter().all(|&v| v == 2.0)));
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    /// Review fix: a plan built before a clear is never stored after it, oversized keys are
+    /// not kept, and the total key size stays bounded.
+    #[test]
+    fn generation_guard_and_bounds() {
+        let has = |k: &[u64]| plan_cache_get(k).is_some();
+        let stale = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        clear_plan_cache(); // a clear lands between planning and the put
+        let key = vec![u64::MAX, 0xdead, 3];
+        plan_cache_put(key.clone(), Arc::new(vec![]), stale);
+        assert!(!has(&key), "stale plan stored after a clear");
+        let now = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        plan_cache_put(key.clone(), Arc::new(vec![]), now);
+        assert!(has(&key));
+        let big = vec![u64::MAX - 7; PLAN_CACHE_MAX_WORDS / 4 + 1];
+        plan_cache_put(big.clone(), Arc::new(vec![]), now);
+        assert!(!has(&big), "oversized key kept");
+        for i in 0..8u64 {
+            plan_cache_put(vec![i + 100; PLAN_CACHE_MAX_WORDS / 4], Arc::new(vec![]), now);
+        }
+        let words: usize = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.values().flatten().map(|(k, _)| k.len()).sum());
+        assert!(words <= PLAN_CACHE_MAX_WORDS, "{words} key words kept");
     }
 }

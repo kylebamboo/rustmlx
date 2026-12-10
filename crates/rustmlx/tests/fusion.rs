@@ -139,6 +139,8 @@ fn kernel_cache_counts_hits_and_clears() {
     rustmlx::clear_kernel_cache().unwrap();
     assert_eq!(rustmlx::fusion_cache_stats().unwrap().entries, 0);
     assert_eq!(rustmlx::plan_cache_stats().2, 0, "plans (holding pipelines) are dropped too");
+    // a clear racing an eval: every eval still gives the same bits, and nothing planned
+    // before the clear is stored after it (checked by the generation guard)
     assert_eq!(run(), first, "recompiled after a clear: same bits");
     let k2 = rustmlx::fusion_cache_stats().unwrap();
     assert_eq!(k2.misses - k1.misses, 1);
@@ -355,29 +357,39 @@ fn alias_and_source_both_needed() {
 }
 
 /// Review fix: threads racing to evaluate graphs that share a matmul head (one commits it
-/// while another has planned a region around it) all succeed with the same bits.
+/// while another has planned a region around it) all succeed with the unfused bits.
 #[test]
 fn concurrent_evals_sharing_a_head() {
     let _s = serial();
     let g = Device::Gpu;
+    let data = |round: usize| (0..64).map(|i| (i as f32 * 0.37 + round as f32).sin()).collect::<Vec<_>>();
+    let tail = |mm: &Array, t: usize| if t.is_multiple_of(2) { mm.try_relu().unwrap() } else { mm.try_neg().unwrap().try_exp().unwrap() };
     for round in 0..20 {
-        let a = Array::from_slice(&(0..64).map(|i| (i as f32 * 0.37 + round as f32).sin()).collect::<Vec<_>>(), &[8, 8], g).unwrap();
+        let want: Vec<Vec<u32>> = (0..2)
+            .map(|t| {
+                let a = Array::from_slice(&data(round), &[8, 8], g).unwrap();
+                let y = tail(&a.try_matmul(&a).unwrap(), t);
+                eval_with(&[&y], EvalOptions { fuse: false }).unwrap();
+                y.to_bits().unwrap()
+            })
+            .collect();
+        let a = Array::from_slice(&data(round), &[8, 8], g).unwrap();
         let mm = a.try_matmul(&a).unwrap(); // shared head, pending
         std::thread::scope(|s| {
             let hs: Vec<_> = (0..4)
                 .map(|t| {
                     let mm = mm.clone();
                     s.spawn(move || {
-                        let y = if t % 2 == 0 { mm.try_relu().unwrap() } else { mm.try_neg().unwrap().try_exp().unwrap() };
+                        let y = tail(&mm, t);
                         y.eval().unwrap();
-                        y.to_bits().unwrap()
+                        (t, y.to_bits().unwrap())
                     })
                 })
                 .collect();
             for h in hs {
-                h.join().unwrap();
+                let (t, bits) = h.join().unwrap();
+                assert_eq!(bits, want[t % 2], "round {round} thread {t}");
             }
         });
-        assert!(mm.is_evaluated() || mm.eval().is_ok());
     }
 }
