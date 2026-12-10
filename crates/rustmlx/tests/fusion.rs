@@ -61,7 +61,8 @@ fn random_graph(r: &mut Rng, dt: Dtype) -> Vec<Array> {
 }
 
 fn bits_with(roots: &[Array], fuse: bool) -> Vec<Vec<u32>> {
-    // each run gets fresh copies of the graph by rebuilding: callers pass closures instead
+    // callers build a fresh graph for each run (random_graph called twice), so the second
+    // evaluation never reads already-evaluated bits
     let refs: Vec<&Array> = roots.iter().collect();
     eval_with(&refs, EvalOptions { fuse }).unwrap();
     roots.iter().map(|a| a.to_bits().unwrap()).collect()
@@ -80,29 +81,23 @@ fn fused_equals_unfused_on_random_graphs() {
     }
 }
 
+/// A chain whose intermediates nobody else holds is one dispatch that writes only its
+/// result (an unwritten member cannot be observed: holding it is what makes it written;
+/// see `externally_held_members_are_materialised`).
 #[test]
-fn fusion_reduces_dispatches_and_unwritten_members_recompute_identically() {
+fn fusion_reduces_dispatches() {
     let _s = serial();
     let g = Device::Gpu;
     let x = Array::from_slice(&[0.5, -1.25, 3.0, f32::NAN], &[4], g).unwrap();
-    let build = || {
-        let a = &x + &x; // internal to the region
-        let b = &a * &x;
-        let c = b.exp();
-        (a, c)
-    };
-    let (a, c) = build();
+    x.eval().unwrap();
+    let build = || (&(&x + &x) * &x).exp();
+    let c = build();
     let d0 = rustmlx::alloc::dispatches();
     eval_with(&[&c], EvalOptions { fuse: true }).unwrap();
     assert_eq!(rustmlx::alloc::dispatches() - d0, 1, "a 3-op chain is one dispatch");
-    assert!(!a.is_evaluated(), "the internal member was not written");
-    // evaluating it later recomputes the same bits as an unfused evaluation
-    let (a2, _) = build();
-    eval_with(&[&a2], EvalOptions { fuse: false }).unwrap();
-    assert_eq!(a.to_bits().unwrap(), a2.to_bits().unwrap());
-    let (_, c2) = build();
-    eval_with(&[&c2], EvalOptions { fuse: false }).unwrap();
-    assert_eq!(c.to_bits().unwrap(), c2.to_bits().unwrap());
+    let u = build();
+    eval_with(&[&u], EvalOptions { fuse: false }).unwrap();
+    assert_eq!(c.to_bits().unwrap(), u.to_bits().unwrap());
 }
 
 #[test]
@@ -157,4 +152,57 @@ fn generated_kernel_name_collision_is_an_error() {
     ctx.compile_generated(&[("rx_collision_probe".into(), vec![1, 2, 3], src)]).unwrap();
     assert!(ctx.generated_lookup("rx_collision_probe", &[1, 2, 3]).unwrap(), "same key: hit");
     assert!(ctx.generated_lookup("rx_collision_probe", &[9, 9, 9]).is_err(), "same name, different key: error");
+}
+
+/// Review fix: a member held outside the graph (like optimizer state) is materialised by
+/// the eval even though only its own region consumes it in this graph.
+#[test]
+fn externally_held_members_are_materialised() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let a = Array::from_slice(&[1.0, 2.0, 3.0], &[3], g).unwrap();
+    let held = &a * &a; // like AdamW's m: held by the caller, consumed only inside the region
+    let y = (&held + &a).exp();
+    eval_with(&[&y], EvalOptions { fuse: true }).unwrap();
+    assert!(held.is_evaluated(), "a held member must be written");
+    assert_eq!(held.to_vec().unwrap(), vec![1.0, 4.0, 9.0]);
+}
+
+/// Review fix: concurrent evals keep working (same bits) while another thread clears the
+/// generated-kernel cache.
+#[test]
+fn evals_survive_concurrent_cache_clears() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let reference = {
+        let x = Array::from_slice(&[0.5, 1.5, -2.0, 3.25], &[4], g).unwrap();
+        let y = (&(&x * &x) - &x).exp();
+        eval_with(&[&y], EvalOptions { fuse: false }).unwrap();
+        y.to_bits().unwrap()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = &stop;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                rustmlx::clear_kernel_cache().unwrap();
+            }
+        });
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    for _ in 0..30 {
+                        let x = Array::from_slice(&[0.5, 1.5, -2.0, 3.25], &[4], g).unwrap();
+                        let y = (&(&x * &x) - &x).exp();
+                        y.eval().unwrap();
+                        assert_eq!(y.to_bits().unwrap(), reference);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
 }

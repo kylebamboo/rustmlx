@@ -231,9 +231,14 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   stored bits of their producers (external loads, or a member's bits kept in a register), loaded with the
   producer's dtype, then one op and one store with the member's dtype. There is no reassociation, no
   contraction across ops, and no change to any reduction.
-- **Only needed outputs are written.** A member's output is written only if something outside the region
-  consumes it in this eval, or it is a root. Unwritten members stay unevaluated and recompute identically
-  if evaluated later.
+- **Only needed outputs are written.** A member's output is written if something outside the region
+  consumes it in this eval, it is a root, or it is held outside the graph (its reference count exceeds
+  what the graph accounts for: optimizer state, user handles). Other members are unobservable and are not
+  materialised.
+- **Fusion never makes an eval fail.** A region whose kernel fails to compile or violates the dispatch
+  contract (remembered, not retried), whose key collides, or whose members were evaluated concurrently
+  runs per node instead. Pipelines are held from planning to dispatch, so `clear_kernel_cache` is safe
+  during evals.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,

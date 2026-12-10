@@ -204,6 +204,9 @@ pub struct Context {
     generated: Mutex<HashMap<String, GeneratedEntry>>,
     generated_hits: std::sync::atomic::AtomicUsize,
     generated_misses: std::sync::atomic::AtomicUsize,
+    /// Generated kernels that failed to compile or violate the dispatch contract: their
+    /// regions run unfused, without retrying the compile on every eval.
+    generated_failed: Mutex<std::collections::HashSet<String>>,
 }
 
 /// A cached generated kernel: its full structural key and its pipeline.
@@ -232,12 +235,14 @@ impl Context {
             generated: Mutex::new(HashMap::new()),
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
             generated_misses: std::sync::atomic::AtomicUsize::new(0),
+            generated_failed: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
     /// Look up a generated kernel by `name` (a hash of `key`): `Ok(true)` if cached with this
     /// exact key, `Ok(false)` if absent. A cached entry with a different key is a hash
-    /// collision: an `Internal` error, never a wrong kernel. Counts hits and misses.
+    /// collision: an `Internal` error, never a wrong kernel. Counts hits (misses are counted
+    /// per kernel actually compiled, in `compile_generated`).
     pub fn generated_lookup(&self, name: &str, key: &[u8]) -> Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         match self.generated.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
@@ -246,11 +251,17 @@ impl Context {
                 Ok(true)
             }
             Some(_) => Err(Error::Internal(format!("generated kernel name collision: {name}"))),
-            None => {
-                self.generated_misses.fetch_add(1, Relaxed);
-                Ok(false)
-            }
+            None => Ok(false),
         }
+    }
+
+    /// Whether `name` failed to build earlier (its regions run unfused).
+    pub fn generated_failed(&self, name: &str) -> bool {
+        self.generated_failed.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    pub fn mark_generated_failed(&self, names: impl IntoIterator<Item = String>) {
+        self.generated_failed.lock().unwrap_or_else(|e| e.into_inner()).extend(names);
     }
 
     /// Compile generated kernels `(name, key, source)` not cached yet, all in one library
@@ -259,8 +270,26 @@ impl Context {
     pub fn compile_generated(&self, kernels: &[(String, Vec<u8>, String)]) -> Result<()> {
         let missing: Vec<&(String, Vec<u8>, String)> = {
             let map = self.generated.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen = std::collections::HashSet::new();
-            kernels.iter().filter(|(n, _, _)| !map.contains_key(n) && seen.insert(n.clone())).collect()
+            let mut seen: HashMap<&str, &[u8]> = HashMap::new();
+            let mut v = vec![];
+            for k in kernels {
+                let (n, key, _) = k;
+                if let Some((stored, _)) = map.get(n) {
+                    if stored != key {
+                        return Err(Error::Internal(format!("generated kernel name collision: {n}")));
+                    }
+                    continue;
+                }
+                match seen.get(n.as_str()) {
+                    Some(&other) if other != key.as_slice() => return Err(Error::Internal(format!("generated kernel name collision: {n}"))),
+                    Some(_) => {}
+                    None => {
+                        seen.insert(n, key);
+                        v.push(k);
+                    }
+                }
+            }
+            v
         };
         if missing.is_empty() {
             return Ok(());
@@ -277,6 +306,7 @@ impl Context {
                 return Err(Error::Unsupported(format!("{name}: generated pipeline violates the dispatch contract")));
             }
             self.generated.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), (key.clone(), p));
+            self.generated_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

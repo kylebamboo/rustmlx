@@ -208,6 +208,11 @@ impl Array {
         }
     }
 
+    /// Handles to this node (fusion uses it to see holders the graph does not account for).
+    pub(crate) fn ref_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub(crate) fn view_kind(&self) -> Option<&ViewKind> {
         self.0.view_kind.as_ref()
     }

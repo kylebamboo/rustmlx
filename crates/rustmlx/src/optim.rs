@@ -69,7 +69,8 @@ impl AdamW {
     }
 
     /// One update: returns the new parameters (lazy) and advances the state. Evaluate the
-    /// returned parameters (and so the state) each step to keep graphs short.
+    /// returned parameters each step to keep graphs short (the state is evaluated with them:
+    /// arrays held outside the graph are always materialised).
     pub fn step(&mut self, params: &[Array], grads: &[Array]) -> Result<Vec<Array>> {
         check(params, grads)?;
         if params.len() != self.m.len() {
