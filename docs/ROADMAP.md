@@ -32,8 +32,21 @@ Rules for every phase:
 **Exit:** a hand-written tiny transformer forward pass gives bit-identical logits on the
 GPU and the CPU.
 
+### Phase 2.5: RoPE (next)
+- Owned trig only. The cos/sin tables are computed in `reference` by pure-Rust f64 polynomials plus
+  Cody–Waite range reduction (IEEE f64 ops only, no libm), then rounded to f32 and uploaded as input
+  data. This gives identical tables on every OS. The GPU kernel only applies the rotation.
+- One exact formula in the reference: `inv_freq_i = base^(-2i/d)` computed with owned f64 exp/ln,
+  `angle = pos * inv_freq_i`, and any NTK or dynamic scaling expressed in the same op order. The
+  rotation `(x1*c - x2*s, x2*c + x1*s)` has each product and difference as a separate primitive.
+- Tables broadcast like any elementwise op. Positions are explicit (`offset + t`); both layouts
+  ("traditional" interleaved and split-half) are spec'd and tested.
+
 ### Phase 3: attention + quantised matmul (1.5–2 weeks)
-- Deterministic attention: online softmax with a fixed block order.
+- Deterministic attention: online softmax with a fixed block order that the reference replays exactly.
+  The spec pins down `(q @ k^T) * scale`, then the mask, then softmax. The mask is `-inf` (not a large
+  negative), and the visible set is exact: causal `j <= i + offset`, sliding window `i - j < w`, with
+  off-by-one tests at the edges. A fully masked row gives NaN, as with softmax.
 - Quantised matmul (MLX format: affine 4/8-bit, group size 32/64, scale + bias). The
   dequantisation formula is fixed in the reference (for example `fma(scale, q, bias)`).
   This gives MLX *format* compatibility, not MLX *bit* compatibility.
@@ -44,7 +57,13 @@ GPU and the CPU.
 
 ### Phase 4: I/O + end-to-end model (1.5 weeks)
 - Hand-written JSON parser, shared by the safetensors header and `tokenizer.json`.
-- safetensors loader: mmap + `newBufferWithBytesNoCopy` (zero-copy).
+- safetensors loader: mmap + `newBufferWithBytesNoCopy` (zero-copy). Wrap the whole page-aligned
+  mapping as one buffer and address tensors by element offset; tensor data offsets are not page-aligned,
+  and arrays already carry offsets. Data is little-endian (assert it); check each tensor's offset is
+  aligned to its dtype size and fall back to a copy otherwise.
+- JSON parser: accept the full JSON number grammar (sign, fraction, exponent) and reject anything
+  malformed. Rejecting a valid file is acceptable; mis-parsing one is not. Test it on real
+  `tokenizer.json` and safetensors headers.
 - Byte-level BPE tokenizer (3–4 days). Until it lands, end-to-end tests feed token IDs.
 - `nn`: Linear, RMSNorm, Attention, MLP, TransformerBlock, LlamaModel. Prefill + decode.
 - Full reference logits for a 1B model stay behind `--ignored`, with short prompts.

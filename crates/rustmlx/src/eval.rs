@@ -324,6 +324,46 @@ fn encode_gpu(
             }
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
+        Prim::Concat { axis } => {
+            let out_strides = row_major_strides(shape);
+            let bits = node.dtype().size() * 8;
+            enc.set_pipeline(&*ctx.pipeline(&format!("copy_into_b{bits}"))?);
+            let mut start = 0usize;
+            for (a, s) in inputs.iter().zip(ins) {
+                let len = a.size();
+                if len > 0 {
+                    let layout = Layout2 {
+                        a_strides: strides_i64(a.strides()),
+                        b_strides: strides_i64(&out_strides),
+                        shape: dims_u32(a.shape()),
+                        a_off: a.offset() as i64,
+                        b_off: (start as isize * out_strides[axis]) as i64,
+                        ndim: a.ndim() as u32,
+                        n: len as u32,
+                    };
+                    enc.set_buffer(0, s.buffer(), 0);
+                    enc.set_buffer(1, out.buffer(), 0);
+                    enc.set_bytes(2, &layout.to_bytes());
+                    enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
+                }
+                start += a.shape()[axis];
+            }
+        }
+        Prim::TakeRows => {
+            let (t, ix) = (&inputs[0], &inputs[1]);
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("take_rows size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(&format!("take_rows_b{}", node.dtype().size() * 8))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u(t.shape()[0])?);
+            enc.set_value(4, u(t.shape()[1])?);
+            enc.set_value(5, u(t.offset())?);
+            enc.set_value(6, u(ix.offset())?);
+            enc.set_value(7, node.dtype().canonical_nan().unwrap_or(0));
+            enc.set_value(8, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
             let t = MatmulParams::TILE;
@@ -421,6 +461,30 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 }
                 _ => return Err(Error::Internal("unreachable row op".into())),
             }
+        }
+        Prim::Concat { axis } => {
+            let out_strides = row_major_strides(shape);
+            let mut y = vec![0u32; n];
+            let mut start = 0usize;
+            for (a, st) in inputs.iter().zip(ins) {
+                let xa = st.read_bits(a.dtype())?;
+                check(a.shape(), a.strides(), a.offset(), xa.len())?;
+                let base = start as isize * out_strides[axis];
+                for i in 0..a.size() {
+                    let dst = strided_offset(i, a.shape(), &out_strides, 0) as isize + base;
+                    y[dst as usize] = xa[strided_offset(i, a.shape(), a.strides(), a.offset())];
+                }
+                start += a.shape()[axis];
+            }
+            y
+        }
+        Prim::TakeRows => {
+            let (t, ix) = (&inputs[0], &inputs[1]);
+            let (tb, ib) = (ins[0].read_bits(t.dtype())?, ins[1].read_bits(ix.dtype())?);
+            check(t.shape(), t.strides(), t.offset(), tb.len())?;
+            check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
+            let (v, d) = (t.shape()[0], t.shape()[1]);
+            reference::index::take_rows(&tb[t.offset()..t.offset() + v * d], v, d, &ib[ix.offset()..ix.offset() + ix.size()], odt)
         }
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);

@@ -112,3 +112,49 @@ RX_INSTANTIATE("copy_strided_b16", copy_strided, ushort)
 kernel void layout_sizes(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) { y[0] = uint(sizeof(RxLayout1)); y[1] = uint(sizeof(RxLayout2)); }
 }
+
+// ---- indexing ----
+
+// Strided-destination bit copy (concatenate): y[out(i)] = a[in(i)], where the a_* fields of
+// the layout describe the source view and the b_* fields the destination view.
+template <typename B>
+[[kernel]] void copy_into(device const B* a [[buffer(0)]],
+                          device B*       y [[buffer(1)]],
+                          constant RxLayout2& L [[buffer(2)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    long ia = L.a_off, iy = L.b_off;
+    uint idx = i;
+    for (int d = int(L.ndim) - 1; d >= 0; --d) {
+        uint c = idx % L.shape[d]; idx /= L.shape[d];
+        ia += long(c) * L.a_strides[d];
+        iy += long(c) * L.b_strides[d];
+    }
+    y[iy] = a[ia];
+}
+
+RX_INSTANTIATE("copy_into_b32", copy_into, uint)
+RX_INSTANTIATE("copy_into_b16", copy_into, ushort)
+
+// Row gather (embedding lookup): y[r, :] = table[idx[r], :] for a row-major [V, D] table.
+// Out-of-range indices produce a row of `oob` (the dtype's canonical NaN) instead of reading
+// out of bounds. Twin of reference::index::take_rows.
+template <typename B>
+[[kernel]] void take_rows(device const B*    table [[buffer(0)]],
+                          device const uint* idx   [[buffer(1)]],
+                          device B*          y     [[buffer(2)]],
+                          constant uint&     v     [[buffer(3)]],
+                          constant uint&     d     [[buffer(4)]],
+                          constant uint&     t_off [[buffer(5)]],
+                          constant uint&     i_off [[buffer(6)]],
+                          constant uint&     oob   [[buffer(7)]],
+                          constant uint&     n     [[buffer(8)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    uint r = i / d, c = i % d;
+    uint row = idx[i_off + r];
+    y[i] = row < v ? table[t_off + ulong(row) * d + c] : B(oob);
+}
+
+RX_INSTANTIATE("take_rows_b32", take_rows, uint)
+RX_INSTANTIATE("take_rows_b16", take_rows, ushort)

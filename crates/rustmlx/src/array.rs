@@ -37,6 +37,10 @@ pub(crate) enum Prim {
     RmsNorm { eps_bits: u32 },
     /// LayerNorm over the last axis; inputs [x, weight, bias].
     LayerNorm { eps_bits: u32 },
+    /// Concatenate inputs along `axis` (bit copies into one contiguous output).
+    Concat { axis: usize },
+    /// Row gather; inputs [table [V, D] row-major, indices (u32, row-major)].
+    TakeRows,
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -169,6 +173,16 @@ impl Array {
         Array::new(dtype, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
     }
 
+    /// Copy u32 `data` (indices) into a new row-major `U32` array.
+    pub fn from_indices(data: &[u32], shape: &[usize], device: Device) -> Result<Array> {
+        if data.len() != validate_shape(shape)? {
+            return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
+        }
+        let mut s = Storage::alloc(data.len() * 4)?;
+        s.write(0, data)?;
+        Array::new(Dtype::U32, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
+    }
+
     /// Zero-copy array over page-aligned host memory (row-major f32).
     pub fn from_host_mem(mem: HostMem, shape: &[usize], device: Device) -> Result<Array> {
         if mem.len() / 4 < validate_shape(shape)? {
@@ -274,6 +288,87 @@ impl Array {
     /// If the element counts differ.
     pub fn reshape(&self, shape: &[usize]) -> Array {
         or_panic(self.try_reshape(shape))
+    }
+
+    /// View of `start..stop` along `axis` (no copy). Negative `axis` counts from the end.
+    pub fn try_slice(&self, axis: isize, start: usize, stop: usize) -> Result<Array> {
+        let n = self.ndim() as isize;
+        let ax = if axis < 0 { axis + n } else { axis };
+        if !(0..n).contains(&ax) {
+            return Err(invalid(format!("axis {axis} out of range for rank {n}")));
+        }
+        let ax = ax as usize;
+        if start > stop || stop > self.shape()[ax] {
+            return Err(invalid(format!("slice {start}..{stop} out of range for axis of length {}", self.shape()[ax])));
+        }
+        let mut shape = self.shape().to_vec();
+        shape[ax] = stop - start;
+        // an empty slice keeps offset 0-relative to avoid pointing past the storage
+        let offset = if stop == start { self.offset() } else { (self.offset() as isize + start as isize * self.strides()[ax]) as usize };
+        self.view(shape, self.strides().to_vec(), offset, self.device())
+    }
+
+    /// # Panics
+    /// If `axis` or the range is out of bounds.
+    pub fn slice(&self, axis: isize, start: usize, stop: usize) -> Array {
+        or_panic(self.try_slice(axis, start, stop))
+    }
+
+    /// Concatenate along `axis`. All inputs share dtype, device and every other dim.
+    pub fn try_concatenate(arrays: &[&Array], axis: isize) -> Result<Array> {
+        let first = arrays.first().ok_or_else(|| invalid("concatenate of no arrays".into()))?;
+        let n = first.ndim() as isize;
+        let ax = if axis < 0 { axis + n } else { axis };
+        if !(0..n).contains(&ax) {
+            return Err(invalid(format!("axis {axis} out of range for rank {n}")));
+        }
+        let ax = ax as usize;
+        let mut shape = first.shape().to_vec();
+        shape[ax] = 0;
+        for a in arrays {
+            let same_other_dims = a.ndim() == first.ndim() && (0..a.ndim()).all(|d| d == ax || a.shape()[d] == first.shape()[d]);
+            if !same_other_dims || a.dtype() != first.dtype() || a.device() != first.device() {
+                return Err(invalid(format!(
+                    "concatenate: {:?} {:?} on {:?} does not match {:?} {:?} on {:?} outside axis {ax}",
+                    a.shape(),
+                    a.dtype(),
+                    a.device(),
+                    first.shape(),
+                    first.dtype(),
+                    first.device()
+                )));
+            }
+            shape[ax] += a.shape()[ax];
+        }
+        let inputs = arrays.iter().map(|a| (*a).clone()).collect();
+        Array::op(Prim::Concat { axis: ax }, first.dtype(), shape, first.device(), inputs)
+    }
+
+    /// # Panics
+    /// As [`Array::try_concatenate`].
+    pub fn concatenate(arrays: &[&Array], axis: isize) -> Array {
+        or_panic(Array::try_concatenate(arrays, axis))
+    }
+
+    /// Embedding-style row gather: `self` is a [V, D] table, `indices` a u32 array of any
+    /// shape; the result has shape `indices.shape + [D]`. An index >= V yields a row of the
+    /// dtype's canonical NaN (kernels never read out of bounds).
+    pub fn try_take_rows(&self, indices: &Array) -> Result<Array> {
+        if self.ndim() != 2 {
+            return Err(invalid(format!("take_rows needs a [V, D] table, got {:?}", self.shape())));
+        }
+        if indices.dtype() != Dtype::U32 || indices.device() != self.device() {
+            return Err(invalid(format!("take_rows indices must be U32 on {:?}", self.device())));
+        }
+        let mut shape = indices.shape().to_vec();
+        shape.push(self.shape()[1]);
+        Array::op(Prim::TakeRows, self.dtype(), shape, self.device(), vec![self.contiguous(), indices.contiguous()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_take_rows`].
+    pub fn take_rows(&self, indices: &Array) -> Array {
+        or_panic(self.try_take_rows(indices))
     }
 
     /// Row-major version of this array (no-op if already row-major).

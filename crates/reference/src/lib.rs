@@ -11,6 +11,7 @@
 pub mod dtype;
 pub mod elementwise;
 pub mod fp;
+pub mod index;
 pub mod linalg;
 pub mod math;
 pub mod norm;
