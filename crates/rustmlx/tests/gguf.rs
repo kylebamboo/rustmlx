@@ -255,6 +255,19 @@ const V: usize = 96;
 const L: usize = 2;
 const TOKENS: [u32; 9] = [3, 17, 95, 0, 42, 42, 7, 60, 1];
 
+/// Model dimensions: the small default (above) and a wide one whose every matmul K is a
+/// multiple of 256, for the k-quants.
+#[derive(Copy, Clone, Debug)]
+struct Dims {
+    d: usize,
+    h: usize,
+    hkv: usize,
+    hd: usize,
+    f: usize,
+}
+const SMALL: Dims = Dims { d: D, h: H, hkv: HKV, hd: HD, f: F };
+const WIDE: Dims = Dims { d: 256, h: 4, hkv: 2, hd: 64, f: 512 };
+
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Arch {
     Qwen3,
@@ -264,6 +277,10 @@ enum Arch {
 
 /// Random weights by Hugging Face name (row-major shapes), rounded to `dt`: (name, bits, shape).
 fn synth(arch: Arch, seed: u64, dt: Dtype) -> Vec<(String, Vec<u32>, Vec<usize>)> {
+    synth_dims(arch, seed, dt, SMALL)
+}
+
+fn synth_dims(arch: Arch, seed: u64, dt: Dtype, Dims { d, h, hkv, hd, f }: Dims) -> Vec<(String, Vec<u32>, Vec<usize>)> {
     let mut r = Rng::new(seed);
     let mut t = vec![];
     let mut add = |name: String, shape: Vec<usize>, scale: f32, center: f32| {
@@ -272,28 +289,28 @@ fn synth(arch: Arch, seed: u64, dt: Dtype) -> Vec<(String, Vec<u32>, Vec<usize>)
         let bits = Array::from_slice(&v, &shape, Device::Cpu).unwrap().astype(dt).to_bits().unwrap();
         t.push((name, bits, shape));
     };
-    add("model.embed_tokens.weight".into(), vec![V, D], 1.0, 0.0);
+    add("model.embed_tokens.weight".into(), vec![V, d], 1.0, 0.0);
     for i in 0..L {
         let p = format!("model.layers.{i}");
-        for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+        for (n, o, k) in [("q_proj", h * hd, d), ("k_proj", hkv * hd, d), ("v_proj", hkv * hd, d), ("o_proj", d, h * hd)] {
             add(format!("{p}.self_attn.{n}.weight"), vec![o, k], 1.0 / (k as f32).sqrt(), 0.0);
             if arch == Arch::Qwen2 && n != "o_proj" {
                 add(format!("{p}.self_attn.{n}.bias"), vec![o], 0.1, 0.0);
             }
         }
         if arch == Arch::Qwen3 {
-            add(format!("{p}.self_attn.q_norm.weight"), vec![HD], 0.3, 1.0);
-            add(format!("{p}.self_attn.k_norm.weight"), vec![HD], 0.3, 1.0);
+            add(format!("{p}.self_attn.q_norm.weight"), vec![hd], 0.3, 1.0);
+            add(format!("{p}.self_attn.k_norm.weight"), vec![hd], 0.3, 1.0);
         }
-        add(format!("{p}.mlp.gate_proj.weight"), vec![F, D], 1.0 / (D as f32).sqrt(), 0.0);
-        add(format!("{p}.mlp.up_proj.weight"), vec![F, D], 1.0 / (D as f32).sqrt(), 0.0);
-        add(format!("{p}.mlp.down_proj.weight"), vec![D, F], 1.0 / (F as f32).sqrt(), 0.0);
-        add(format!("{p}.input_layernorm.weight"), vec![D], 0.3, 1.0);
-        add(format!("{p}.post_attention_layernorm.weight"), vec![D], 0.3, 1.0);
+        add(format!("{p}.mlp.gate_proj.weight"), vec![f, d], 1.0 / (d as f32).sqrt(), 0.0);
+        add(format!("{p}.mlp.up_proj.weight"), vec![f, d], 1.0 / (d as f32).sqrt(), 0.0);
+        add(format!("{p}.mlp.down_proj.weight"), vec![d, f], 1.0 / (f as f32).sqrt(), 0.0);
+        add(format!("{p}.input_layernorm.weight"), vec![d], 0.3, 1.0);
+        add(format!("{p}.post_attention_layernorm.weight"), vec![d], 0.3, 1.0);
     }
-    add("model.norm.weight".into(), vec![D], 0.3, 1.0);
+    add("model.norm.weight".into(), vec![d], 0.3, 1.0);
     if arch != Arch::Qwen3 {
-        add("lm_head.weight".into(), vec![V, D], 1.0 / (D as f32).sqrt(), 0.0);
+        add("lm_head.weight".into(), vec![V, d], 1.0 / (d as f32).sqrt(), 0.0);
     }
     t
 }
@@ -345,13 +362,15 @@ fn permute_rows(bits: &[u32], shape: &[usize], heads: usize) -> Vec<u32> {
 
 /// The same weights as a GGUF file: llama.cpp names, ggml dims, `norm_dt` for 1-D tensors.
 fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str) -> PathBuf {
-    write_gguf_with(t, arch, dt, norm_dt, align, name, &|_, _| None)
+    write_gguf_with(t, arch, dt, norm_dt, align, name, SMALL, &|_, _| None)
 }
 
 /// [`write_gguf`], with `quant(hf_name, shape)` giving (type, raw blocks in Hugging Face row
 /// order) for tensors stored quantised (Q/K rows are permuted for `llama` like the rest).
 type Quant<'a> = &'a dyn Fn(&str, &[usize]) -> Option<(GgmlType, Vec<u8>)>;
-fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str, quant: Quant) -> PathBuf {
+#[allow(clippy::too_many_arguments)] // test helper
+fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str, dims: Dims, quant: Quant) -> PathBuf {
+    let Dims { d, h, hkv, hd, f } = dims;
     let a = match arch {
         Arch::Qwen3 => "qwen3",
         Arch::Qwen2 => "qwen2",
@@ -362,12 +381,12 @@ fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, 
         ("general.architecture".into(), Md::Str(a.into())),
         (k("block_count"), Md::U32(L as u32)),
         (k("context_length"), Md::U32(4096)),
-        (k("embedding_length"), Md::U32(D as u32)),
-        (k("feed_forward_length"), Md::U32(F as u32)),
-        (k("attention.head_count"), Md::U32(H as u32)),
-        (k("attention.head_count_kv"), Md::U32(HKV as u32)),
-        (k("attention.key_length"), Md::U32(HD as u32)),
-        (k("attention.value_length"), Md::U32(HD as u32)),
+        (k("embedding_length"), Md::U32(d as u32)),
+        (k("feed_forward_length"), Md::U32(f as u32)),
+        (k("attention.head_count"), Md::U32(h as u32)),
+        (k("attention.head_count_kv"), Md::U32(hkv as u32)),
+        (k("attention.key_length"), Md::U32(hd as u32)),
+        (k("attention.value_length"), Md::U32(hd as u32)),
         (k("rope.freq_base"), Md::F32(1_000_000.0)),
         (k("attention.layer_norm_rms_epsilon"), Md::F32(1e-6)),
         (k("vocab_size"), Md::U32(V as u32)),
@@ -403,14 +422,14 @@ fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, 
     for (n, bits, shape) in t {
         if let Some((ty, mut raw)) = quant(n, shape) {
             if arch == Arch::Llama && (n.contains("q_proj") || n.contains("k_proj")) {
-                raw = permute_raw(&raw, shape[0], if n.contains("q_proj") { H } else { HKV });
+                raw = permute_raw(&raw, shape[0], if n.contains("q_proj") { h } else { hkv });
             }
             tensors.push(T { name: gname(n), ty, dims: shape.iter().rev().map(|&d| d as u64).collect(), data: raw });
             continue;
         }
         let mut bits = bits.clone();
         if arch == Arch::Llama && (n.contains("q_proj") || n.contains("k_proj")) {
-            bits = permute_rows(&bits, shape, if n.contains("q_proj") { H } else { HKV });
+            bits = permute_rows(&bits, shape, if n.contains("q_proj") { h } else { hkv });
         }
         let this_dt = if shape.len() == 1 { norm_dt } else { dt };
         let data: Vec<u8> = match (dt, this_dt) {
@@ -620,18 +639,61 @@ fn permute_raw(raw: &[u8], rows: usize, heads: usize) -> Vec<u8> {
     out
 }
 
-/// A model whose 2-D weights (embedding included) are Q8_0 in the GGUF file, and the same
-/// weights dequantised to dense f32 arrays: identical logits on both streams. Llama also
-/// exercises the un-permutation of quantised Q/K rows.
-#[test]
-fn quantised_gguf_model_equals_dequantised_dense() {
+/// Random Q4_K super-blocks for [rows, k]: f16 d and dmin in [2^-12, 2^-10], random 6-bit
+/// scales/mins and quants.
+fn q4_k_blocks(r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for _ in 0..rows * k / 256 {
+        for _ in 0..2 {
+            out.extend((Dtype::F16.store(r.uniform(1.0 / 4096.0, 1.0 / 1024.0)) as u16).to_le_bytes());
+        }
+        out.extend((0..140).map(|_| (r.next_u32() & 0xff) as u8));
+    }
+    out
+}
+
+/// Random Q6_K super-blocks for [rows, k]: random 6-bit quants, int8 scales in [-16, 16]
+/// (negative ones included), f16 d in [2^-12, 2^-10].
+fn q6_k_blocks(r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for _ in 0..rows * k / 256 {
+        out.extend((0..192).map(|_| (r.next_u32() & 0xff) as u8));
+        out.extend((0..16).map(|_| ((r.next_u32() % 33) as i32 - 16) as i8 as u8));
+        out.extend((Dtype::F16.store(r.uniform(1.0 / 4096.0, 1.0 / 1024.0)) as u16).to_le_bytes());
+    }
+    out
+}
+
+/// Builds models whose 2-D weights are stored quantised as `fmt(name)` says, and checks them
+/// against the same weights dequantised to dense f32 arrays: identical logits on both
+/// streams. Llama also exercises the un-permutation of quantised Q/K rows.
+fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) {
+    use rustmlx::GgufFormat;
     for arch in [Arch::Qwen3, Arch::Llama] {
-        let t = synth(arch, 11, Dtype::F32);
+        let t = synth_dims(arch, 11, Dtype::F32, dims);
         let mut r = Rng::new(99);
         // HF-order raw blocks for every 2-D weight
-        let blocks: Vec<Option<Vec<u8>>> = t.iter().map(|(_, _, s)| (s.len() == 2).then(|| q8_0_blocks(&mut r, s[0], s[1]))).collect();
-        let by_name: std::collections::HashMap<&str, &Vec<u8>> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
-        let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("q8-{arch:?}"), &|n, _| by_name.get(n).map(|b| (GgmlType::Q8_0, (*b).clone())));
+        let blocks: Vec<Option<(GgufFormat, Vec<u8>)>> = t
+            .iter()
+            .map(|(n, _, s)| {
+                (s.len() == 2).then(|| {
+                    let f = fmt(n);
+                    let raw = match f {
+                        GgufFormat::Q8_0 => q8_0_blocks(&mut r, s[0], s[1]),
+                        GgufFormat::Q4K => q4_k_blocks(&mut r, s[0], s[1]),
+                        GgufFormat::Q6K => q6_k_blocks(&mut r, s[0], s[1]),
+                    };
+                    (f, raw)
+                })
+            })
+            .collect();
+        let ggml = |f: GgufFormat| match f {
+            GgufFormat::Q8_0 => GgmlType::Q8_0,
+            GgufFormat::Q4K => GgmlType::Q4_K,
+            GgufFormat::Q6K => GgmlType::Q6_K,
+        };
+        let by_name: std::collections::HashMap<&str, &(GgufFormat, Vec<u8>)> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
+        let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("{tag}-{arch:?}"), dims, &|n, _| by_name.get(n).map(|(f, b)| (ggml(*f), b.clone())));
         let g = Gguf::open(&qpath, Device::Cpu).unwrap();
         let config = g.model_config().unwrap().config;
         let mut per_dev = vec![];
@@ -640,17 +702,40 @@ fn quantised_gguf_model_equals_dequantised_dense() {
             let mut map = std::collections::HashMap::new();
             for ((n, bits, shape), b) in t.iter().zip(&blocks) {
                 let a = match b {
-                    Some(raw) => rustmlx::GgufWeight::from_blocks(raw, rustmlx::GgufFormat::Q8_0, shape, dev).unwrap().dequantize(Dtype::F32),
+                    Some((f, raw)) => rustmlx::GgufWeight::from_blocks(raw, *f, shape, dev).unwrap().dequantize(Dtype::F32),
                     None => Array::from_slice(&bits.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(), shape, dev).unwrap(),
                 };
                 map.insert(n.clone(), a);
             }
             let dense = LlamaModel::from_weights(config.clone(), &rustmlx::nn::Weights::from_arrays(map), dev).unwrap();
             let want = dense.forward(&TOKENS, &mut dense.new_cache(), false).unwrap().to_bits().unwrap();
+            assert!(want.iter().all(|&b| f32::from_bits(b).is_finite()), "{tag} {arch:?}: finite logits");
             let got = gguf_logits(&qpath, dev);
-            assert_eq!(got, want, "{arch:?} {dev:?}: quantised GGUF != dequantised dense");
+            assert_eq!(got, want, "{tag} {arch:?} {dev:?}: quantised GGUF != dequantised dense");
             per_dev.push(got);
         }
-        assert_eq!(per_dev[0], per_dev[1], "{arch:?}: GPU != CPU");
+        assert_eq!(per_dev[0], per_dev[1], "{tag} {arch:?}: GPU != CPU");
     }
+}
+
+/// Every 2-D weight (embedding included) Q8_0.
+#[test]
+fn quantised_gguf_model_equals_dequantised_dense() {
+    quantised_model_case(SMALL, "q8", &|_| rustmlx::GgufFormat::Q8_0);
+}
+
+/// A Q4_K_M-like mix at D = 256: Q6_K embedding, `attn_v`, `ffn_down` and `lm_head`; Q8_0
+/// `attn_output`; Q4_K elsewhere.
+#[test]
+fn k_quant_gguf_model_equals_dequantised_dense() {
+    use rustmlx::GgufFormat;
+    quantised_model_case(WIDE, "q4km", &|n| {
+        if ["embed_tokens", "v_proj", "down_proj", "lm_head"].iter().any(|p| n.contains(p)) {
+            GgufFormat::Q6K
+        } else if n.contains("o_proj") {
+            GgufFormat::Q8_0
+        } else {
+            GgufFormat::Q4K
+        }
+    });
 }
