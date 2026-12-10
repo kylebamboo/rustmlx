@@ -50,6 +50,11 @@ impl Storage {
             let b = p.lists.as_mut().and_then(|m| m.get_mut(&size)).and_then(|v| v.pop());
             if b.is_some() {
                 p.bytes -= size;
+                if let Some(m) = p.lists.as_mut()
+                    && m.get(&size).is_some_and(Vec::is_empty)
+                {
+                    m.remove(&size);
+                }
             }
             b
         };
@@ -121,8 +126,31 @@ impl Drop for Storage {
         }
         let size = buf.len();
         let mut p = pool();
+        // Full: make room by evicting the largest idle buffers, but only ones at least as
+        // large as this one; otherwise drop this one. Large idle buffers are typically
+        // stale (e.g. a KV cache's pre-growth capacity) while the per-step intermediates
+        // that keep coming back are small; refusing the incoming buffer instead made every
+        // decode step at long context allocate ~200 fresh Metal buffers.
+        while p.bytes + size > MAX_CACHED_BYTES {
+            let Some(largest) = p.lists.as_ref().and_then(|m| m.iter().filter(|(_, v)| !v.is_empty()).map(|(&k, _)| k).max()) else { break };
+            if largest < size {
+                return; // dropped -> released to Metal
+            }
+            let lists = p.lists.get_or_insert_with(HashMap::new);
+            let evicted = lists.get_mut(&largest).and_then(Vec::pop);
+            if lists.get(&largest).is_some_and(Vec::is_empty) {
+                lists.remove(&largest);
+            }
+            match evicted {
+                Some(b) => {
+                    p.bytes -= b.len();
+                    drop(b); // released to Metal
+                }
+                None => break,
+            }
+        }
         if p.bytes + size > MAX_CACHED_BYTES {
-            return; // dropped -> released to Metal
+            return;
         }
         p.bytes += size;
         p.lists.get_or_insert_with(HashMap::new).entry(size).or_default().push(buf);
@@ -182,10 +210,14 @@ pub fn clear_cache() {
 mod tests {
     use super::*;
 
+    /// Both tests reshape the process-wide pool (clear_cache, filling it): one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     /// Review finding: the byte count lived outside the lock, so `clear_cache` racing with
     /// drops could wrap it. It must always equal the bytes actually in the free lists.
     #[test]
     fn pool_accounting_stays_exact_under_concurrency() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::scope(|s| {
             for t in 0..8 {
                 s.spawn(move || {
@@ -205,5 +237,35 @@ mod tests {
         let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
         assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
         assert!(p.bytes <= MAX_CACHED_BYTES);
+    }
+
+    /// Measured at 8k-token decode: a pool full of large stale buffers (a KV cache's
+    /// pre-growth capacities) refused every small returning buffer, so each step allocated
+    /// ~200 fresh Metal buffers. When full, the largest idle buffers (>= the incoming one)
+    /// are evicted instead; a larger incoming buffer still never evicts smaller ones.
+    #[test]
+    fn full_pool_evicts_large_idle_buffers_for_small_ones() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+        let big = MAX_CACHED_BYTES / 4;
+        let bigs: Vec<Storage> = (0..4).map(|_| Storage::alloc(big).unwrap()).collect();
+        drop(bigs); // the pool is now full of large idle buffers
+        assert_eq!(cached_bytes(), MAX_CACHED_BYTES);
+        let small = 7 * PAGE_SIZE; // a size no other test uses
+        drop(Storage::alloc(small).unwrap());
+        {
+            let p = pool();
+            let m = p.lists.as_ref().unwrap();
+            assert_eq!(m.get(&small).map(Vec::len), Some(1), "the small buffer is cached");
+            assert_eq!(m.get(&big).map(Vec::len), Some(3), "one large idle buffer was evicted");
+            assert!(p.bytes <= MAX_CACHED_BYTES);
+        }
+        // a larger-than-everything incoming buffer is dropped, evicting nothing
+        drop(Storage::alloc(big + PAGE_SIZE).unwrap());
+        let p = pool();
+        assert!(!p.lists.as_ref().unwrap().contains_key(&(big + PAGE_SIZE)));
+        assert_eq!(p.lists.as_ref().unwrap().get(&small).map(Vec::len), Some(1));
+        drop(p);
+        clear_cache();
     }
 }

@@ -118,7 +118,7 @@ capacity buffers double from 256, attention reads strided K/V views, and the con
 
 Re-measured on an idle GPU (an unrelated GPU job had been competing during the numbers above,
 which made medians swing 2-3x). Decode is 50 / 48.5 / 43.3 / 28.0 tok/s at context
-20 / 512 / 2k / 8k (medians, equal to the best steps).
+20 / 512 / 2k / 8k (medians, equal to the best steps); 30.3 at 8k after the pool-eviction fix below.
 
 Attention at 8k takes 410 us of GPU time per call. It moves data at 328 GB/s counting the 4x GQA
 re-reads, against 344 GB/s for this repo's streaming kernels, so it is bandwidth-bound on the
@@ -161,6 +161,12 @@ Next:
   - LRU-style eviction instead of the plain cap.
 
   None changes arithmetic.
+- Pool eviction (done, measured): when the pool is full it evicts its largest idle buffers
+  (only ones at least as large as the incoming buffer) instead of discarding the incoming
+  one. At 8k-context decode the pool had filled with stale pre-growth KV-cache buffers, and
+  each step allocated about 200 fresh Metal buffers. Host time per token went 3.1 -> 1.1 ms
+  and decode 28.0 -> 30.3 tok/s. Heaps are not needed for the decode path: its buffers now
+  come from the free list (0 misses per step).
 - Command-buffer batching and encoder reuse.
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
