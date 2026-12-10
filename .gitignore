@@ -30,3 +30,6 @@ docs/fp-baselines/*.fast.txt
 # scripts/fp-baseline.sh outputs
 fp-baseline-*.tar.gz
 fp-baseline-tests.log
+
+# Agent worktrees
+.claude/worktrees/
