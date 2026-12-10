@@ -18,3 +18,4 @@ pub mod norm;
 pub mod ops;
 pub mod reduce;
 pub mod rng;
+pub mod rope;

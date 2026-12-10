@@ -32,7 +32,7 @@ Rules for every phase:
 **Exit:** a hand-written tiny transformer forward pass gives bit-identical logits on the
 GPU and the CPU.
 
-### Phase 2.5: RoPE (next)
+### Phase 2.5: RoPE (done)
 - Owned trig only. The cos/sin tables are computed in `reference` by pure-Rust f64 polynomials plus
   Cody–Waite range reduction (IEEE f64 ops only, no libm), then rounded to f32 and uploaded as input
   data. This gives identical tables on every OS. The GPU kernel only applies the rotation.

@@ -119,6 +119,18 @@ separate primitive (contraction is off):
   weights, broadcast and non-collapsible batches, and K = 0, using inputs with heavy cancellation. A
   mutation check (k walked backwards inside a tile) makes the GPU and CPU streams differ.
 
+## RoPE (`reference::rope` ↔ `rope.metal`)
+
+- **Tables are input data, computed on the host:** `inv_freq_i = exp(-(2i/dims) · ln(base))`,
+  `angle = (pos · scale) · inv_freq_i`, then cos/sin rounded to f32 (RNE) and flushed. Everything is
+  computed with owned f64 `exp`/`ln`/`sin_cos` written with IEEE `+ - * /` only (no libm, no fma). The
+  range reduction uses the fdlibm 4-piece π/2 split, valid to |angle| ≤ 1.6e6. So the tables are
+  bit-identical on every IEEE-754 platform and OS. Accuracy: exp/ln ≤ 1e-14 relative, sin/cos ≤ 1e-12
+  absolute, and f32 tables within 1 ULP of libm (fewer than 64 of 524k entries differ).
+- **Rotation (GPU-mirrored):** `y1 = x1·c − x2·s`, `y2 = x2·c + x1·s`, each product rounded
+  separately. Pairs are `(i, i+dims/2)` (split-half) or `(2i, 2i+1)` (traditional). Features at index
+  ≥ dims pass through (load, then store).
+
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an
@@ -137,6 +149,10 @@ separate primitive (contraction is off):
   exhaustively (2^16 inputs); unary f32 ops get an exhaustive 2^32 sweep where it's cheap (~1–5 s), and otherwise
   dense sampling of the boundaries.
 - Every new machine or OS: run `fpcheck --full` and commit its record under `docs/fp-baselines/`.
+- Every new arithmetic kernel gets a **non-equivalent** mutation check, one that changes the number or
+  order of roundings (an `fma`, a reassociation, a reordered loop), which the GPU==CPU test must catch.
+  Commuting the operands of a single IEEE `+` or `*` is bit-identical, so it is not a valid mutation (seen
+  with RoPE: swapping `a*c + b*s` to `b*s + a*c` passes, as it should; fusing to `fma` is caught).
 
 ## Running
 

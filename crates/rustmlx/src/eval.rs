@@ -364,6 +364,25 @@ fn encode_gpu(
             enc.set_value(8, u(n)?);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
+        Prim::Rope { traditional } => {
+            let (x, c, sn) = (&inputs[0], &inputs[1], &inputs[2]);
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("rope size beyond 2^32-1".into()));
+            let nd = x.ndim();
+            enc.set_pipeline(&*ctx.pipeline(&format!("rope_{}", node.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, out.buffer(), 0);
+            enc.set_buffer(2, ins[1].buffer(), 0);
+            enc.set_buffer(3, ins[2].buffer(), 0);
+            enc.set_value(4, u(x.shape()[nd - 2])?);
+            enc.set_value(5, u(x.shape()[nd - 1])?);
+            enc.set_value(6, u(2 * c.shape()[1])?);
+            enc.set_value(7, traditional as u32);
+            enc.set_value(8, u(n)?);
+            enc.set_value(9, u(x.offset())?);
+            enc.set_value(10, u(c.offset())?);
+            enc.set_value(11, u(sn.offset())?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
             let t = MatmulParams::TILE;
@@ -485,6 +504,25 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
             let (v, d) = (t.shape()[0], t.shape()[1]);
             reference::index::take_rows(&tb[t.offset()..t.offset() + v * d], v, d, &ib[ix.offset()..ix.offset() + ix.size()], odt)
+        }
+        Prim::Rope { traditional } => {
+            let (x, c, sn) = (&inputs[0], &inputs[1], &inputs[2]);
+            let xb = ins[0].read_bits(x.dtype())?;
+            let (cb, sb) = (ins[1].read_all::<f32>()?, ins[2].read_all::<f32>()?);
+            check(x.shape(), x.strides(), x.offset(), xb.len())?;
+            check(c.shape(), c.strides(), c.offset(), cb.len())?;
+            check(sn.shape(), sn.strides(), sn.offset(), sb.len())?;
+            let nd = x.ndim();
+            let (t, d, half) = (x.shape()[nd - 2], x.shape()[nd - 1], c.shape()[1]);
+            let mut y = Vec::with_capacity(n);
+            for r in 0..n / d.max(1) {
+                let pos = r % t;
+                let row: Vec<f32> = xb[x.offset() + r * d..x.offset() + (r + 1) * d].iter().map(|&b| x.dtype().load(b)).collect();
+                let cr = &cb[c.offset() + pos * half..c.offset() + (pos + 1) * half];
+                let sr = &sb[sn.offset() + pos * half..sn.offset() + (pos + 1) * half];
+                y.extend(reference::rope::rotate(&row, cr, sr, 2 * half, traditional).into_iter().map(|v| odt.store(v)));
+            }
+            y
         }
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);

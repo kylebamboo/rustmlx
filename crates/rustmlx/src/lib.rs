@@ -32,3 +32,18 @@ static CONTEXT: OnceLock<std::result::Result<kernels::Context, Error>> = OnceLoc
 pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
+
+/// RoPE cos/sin tables for positions `offset..offset + t` and `dims` rotary features, as
+/// F32 arrays `[t, dims/2]` on `device`. Computed on the host by `reference::rope::tables`
+/// (owned f64 trig, no libm): bit-identical on every OS. `scale` multiplies positions.
+pub fn rope_tables(offset: u32, t: usize, dims: usize, base: f64, scale: f64, device: Device) -> Result<(Array, Array)> {
+    if dims == 0 || !dims.is_multiple_of(2) {
+        return Err(Error::InvalidArgument(format!("rope dims must be even and > 0, got {dims}")));
+    }
+    let last = (offset as f64 + t as f64) * scale;
+    if base.is_nan() || base <= 1.0 || !last.is_finite() || last > reference::rope::SIN_COS_MAX_ARG {
+        return Err(Error::InvalidArgument(format!("rope base {base} / positions up to {last} out of range")));
+    }
+    let (c, s) = reference::rope::tables(offset, t, dims, base, scale);
+    Ok((Array::from_slice(&c, &[t, dims / 2], device)?, Array::from_slice(&s, &[t, dims / 2], device)?))
+}

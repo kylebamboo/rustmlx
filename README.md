@@ -43,7 +43,8 @@ Phase 2 in progress. Done: f16/bf16 dtypes and casts (`astype`, `from_bits16`, `
 `softmax`, `rms_norm`, `layer_norm`; tiled T2 `matmul` (~2.4–2.7 TFLOP/s f32/bf16 at 2048–4096 on M3 Ultra,
 unoptimised; `cargo run --release -p rustmlx --example bench_matmul`); `slice`, `concatenate`, `take_rows`
 (embedding gather). Phase-2 exit test: a hand-written 2-layer transformer gives bit-identical f32/bf16 logits
-on GPU and CPU (`tests/indexing.rs`). Next: RoPE with owned trig. Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
+on GPU and CPU (`tests/indexing.rs`); RoPE (`rope`, `rope_tables`): tables from owned f64 trig (identical on every OS),
+rotation bit-exact in both layouts. Next: Phase 3 (attention, quantised matmul). Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
 transpose, broadcast and reshape views, and zero-copy host input. Its single-command-buffer `eval`
 matches the CPU stream bit for bit.
 Known Phase-1 limits: f32 only; `eval` keeps the evaluated graph's intermediates alive until it returns.

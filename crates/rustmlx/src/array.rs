@@ -41,6 +41,8 @@ pub(crate) enum Prim {
     Concat { axis: usize },
     /// Row gather; inputs [table [V, D] row-major, indices (u32, row-major)].
     TakeRows,
+    /// Rotary embedding; inputs [x row-major [.., T, D], cos [T, dims/2] f32, sin [T, dims/2] f32].
+    Rope { traditional: bool },
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -616,6 +618,41 @@ impl Array {
     /// On rank < 2, mismatched inner dims, non-broadcastable batches, or dtype/device mismatch.
     pub fn matmul(&self, other: &Array) -> Array {
         or_panic(self.try_matmul(other))
+    }
+
+    /// Rotary position embedding over the last two axes `[..., T, D]`, using f32 `cos`/`sin`
+    /// tables of shape `[T, dims/2]` (see [`crate::rope_tables`]). The first `dims` features
+    /// are rotated in pairs, `(i, i + dims/2)` or, if `traditional`, `(2i, 2i+1)`; the rest
+    /// pass through. Computes in f32, stores in `self`'s dtype.
+    pub fn try_rope(&self, cos: &Array, sin: &Array, traditional: bool) -> Result<Array> {
+        self.require_float("rope")?;
+        let nd = self.ndim();
+        if nd < 2 {
+            return Err(invalid(format!("rope needs [..., T, D], got {:?}", self.shape())));
+        }
+        let (t, d) = (self.shape()[nd - 2], self.shape()[nd - 1]);
+        for (name, tab) in [("cos", cos), ("sin", sin)] {
+            if tab.ndim() != 2 || tab.shape()[0] != t || tab.dtype() != Dtype::F32 || tab.device() != self.device() {
+                return Err(invalid(format!(
+                    "rope {name} table must be F32 [{t}, dims/2] on {:?}, got {:?} {:?} on {:?}",
+                    self.device(),
+                    tab.shape(),
+                    tab.dtype(),
+                    tab.device()
+                )));
+            }
+        }
+        if cos.shape() != sin.shape() || 2 * cos.shape()[1] > d {
+            return Err(invalid(format!("rope tables {:?}/{:?} do not fit feature dim {d}", cos.shape(), sin.shape())));
+        }
+        let x = self.contiguous();
+        Array::op(Prim::Rope { traditional }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, cos.contiguous(), sin.contiguous()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_rope`].
+    pub fn rope(&self, cos: &Array, sin: &Array, traditional: bool) -> Array {
+        or_panic(self.try_rope(cos, sin, traditional))
     }
 
     // ---- evaluation ---------------------------------------------------------------------------
