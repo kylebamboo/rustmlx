@@ -72,6 +72,23 @@ GPU and the CPU.
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
 - Kernel tuning (threadgroup sizes, occupancy).
+- **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Do this only once
+  profiling shows copies dominating, e.g. large activations consumed by the next CPU step.
+  - `Buffer` records a completion token for the last command buffer it was bound to
+    (`set_buffer` registers it). `Buffer::map(&mut self)` waits on that token before
+    handing out a view. Then "the GPU is done" is enforced by the type, not a caller
+    contract, and is never a safe fn with a "# Safety" comment. While the map is held,
+    `&mut` stops new work from being encoded against the buffer.
+  - The guard holds only `&mut Buffer` and derives the slice in `Deref`/`DerefMut`. It
+    never stores a second `&mut` alias. Views cannot outlive the buffer or be stored in
+    `Array`.
+  - `Array` side: read-only views are enough and simpler. Once a node is `Ready` its
+    storage is never written again (the pool reuses a buffer only after its last `Arc`
+    drops), so `Array::view_f32()` = eval + wait + guard holding the `Arc<Storage>`. No
+    `&mut` is needed for views of shared storage.
+  - Apple-silicon shared storage is coherent once the command buffer completes; no
+    `didModifyRange` (that is managed storage on Intel Macs).
+  - Inputs keep the existing zero-copy upload path (`newBufferWithBytesNoCopy`).
 - `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
 
 ## Later / optional: parallelism
