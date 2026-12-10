@@ -128,7 +128,6 @@ impl GpuBatch {
     }
 }
 
-
 fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
     a.storage()
         .or_else(|| resolved.get(&a.ptr_id()).cloned())
@@ -189,13 +188,17 @@ fn run(order: Vec<Array>) -> Result<()> {
                     let enc = cb.compute_encoder()?;
                     batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
                 }
+                let held = batch.keep_alive.len();
                 if let Some(open) = &batch.open {
                     batch.dispatches += encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
                 }
+                // memory this node added to the batch: its output unless donated (no new
+                // buffer), plus any scratch the encoder allocated (pushed to keep_alive)
+                let scratch: usize = batch.keep_alive[held..].iter().map(|s| s.buffer().len()).sum();
+                batch.bytes += if donate { 0 } else { out_bytes } + scratch;
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
                 batch.nodes.push(node);
-                batch.bytes += out_bytes;
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -242,15 +245,12 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
 /// parallelism over keys) instead of one threadgroup per query row. Bit-identical.
 const ATTN_DECODE_MAX_TQ: usize = 4;
 
-
-
 /// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
 const QMV_PRODUCERS: usize = 4;
 
 /// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
 /// kernels are bit-identical; this only picks the faster schedule.
 const QMV_MAX_ROWS: usize = 4;
-
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
 /// scalar array would be).
@@ -566,12 +566,15 @@ fn encode_gpu(
                 enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
                 dispatches += 2;
             }
-            enc.set_pipeline(&*ctx.pipeline(&format!("attn_pv_{dt}"))?);
+            let pv = ctx.pipeline(&format!("attn_pv_{dt}"))?;
+            enc.set_pipeline(&pv);
             enc.set_buffer(0, sc.buffer(), 0);
             enc.set_buffer(1, ins[2].buffer(), vb);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &pbytes);
-            enc.dispatch_threads(MTLSize::new(p.d as usize, rows, 1), MTLSize::new(p.d as usize, 1, 1));
+            // (pipelines are verified to allow >= 256 threads and d <= 256; clamp anyway)
+            let width = (p.d as usize).min(pv.max_total_threads_per_threadgroup());
+            enc.dispatch_threads(MTLSize::new(p.d as usize, rows, 1), MTLSize::new(width, 1, 1));
             scratch.push(sc);
         }
         Prim::Attention { scale_bits, mask } => {
@@ -604,7 +607,8 @@ fn encode_gpu(
         Prim::QMatmul { group, bits } => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // the matrix-vector kernel stages one x row in threadgroup memory (32 KiB)
+            // few rows: the producer/consumer matrix-vector kernel (fixed ~8-17 KiB of
+            // threadgroup tiles of 64-element chunks, so K is unbounded); else the tiled kernel
             let matvec = rows <= QMV_MAX_ROWS;
             let kernel = if matvec { format!("qmatvec{bits}_{group}") } else { "qmatmul".to_string() };
             enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", node.dtype().name()))?);
@@ -900,10 +904,39 @@ mod tests {
     /// Review finding: the batch cap counted nodes, not dispatches; a concatenate issues one
     /// dispatch per input. 4 concatenates of 2048 inputs = 8192 dispatches must span at least
     /// 2 command buffers (cap 4096); counting nodes would have used 1.
+    /// Tests here count process-wide command buffers: run them one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Review finding: a donated write_slice allocates nothing, but its whole output used to
+    /// count toward BATCH_MAX_BYTES, forcing commit-and-wait flushes mid-graph (a decode
+    /// step with a large KV cache). 8 donated writes into 40 MiB buffers (the old count
+    /// crossed 256 MiB at the 7th, mid-graph): one command buffer.
+    #[test]
+    fn donated_writes_do_not_force_flushes() {
+        use crate::{Array, Device};
+        use std::sync::atomic::Ordering;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = 10 << 20; // f32 elements: 40 MiB
+        let row = Array::from_slice(&[1.0; 4], &[1, 4], Device::Gpu).unwrap();
+        row.eval().unwrap();
+        let outs: Vec<Array> = (0..8)
+            .map(|_| {
+                let dest = Array::from_slice(&vec![0.0; n], &[n / 4, 4], Device::Gpu).unwrap();
+                dest.eval().unwrap();
+                Array::write_slice(&dest, &row, 0, 3) // dest dropped here: donatable
+            })
+            .collect();
+        let (before, inplace) = (COMMAND_BUFFERS.load(Ordering::Relaxed), IN_PLACE_WRITES.load(Ordering::Relaxed));
+        eval(&outs.iter().collect::<Vec<_>>()).unwrap();
+        assert!(IN_PLACE_WRITES.load(Ordering::Relaxed) - inplace >= 8);
+        assert_eq!(COMMAND_BUFFERS.load(Ordering::Relaxed) - before, 1, "donated writes forced a flush");
+    }
+
     #[test]
     fn batch_cap_counts_dispatches() {
         use crate::{Array, Device};
         use std::sync::atomic::Ordering;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let x = Array::from_slice(&[1.0], &[1], Device::Gpu).unwrap();
         let parts: Vec<Array> = (0..2048).map(|_| &x + &x).collect(); // 2048 dispatches
         let refs: Vec<&Array> = parts.iter().collect();

@@ -194,6 +194,27 @@ fn cached_decode_across_capacity_growth() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Stacked projections: for one token their outputs are row-major views (the following
+/// reshape / swiglu copy nothing); parts that cannot be stacked (bias dtypes differ) stay
+/// separate instead of failing.
+#[test]
+fn projection_stacking() {
+    use rustmlx::nn::{Linear, Projections};
+    let g = Device::Gpu;
+    let lin = |n: usize, bias_dt: Option<Dtype>| Linear::Dense {
+        w: Array::from_slice(&vec![0.5; n * 8], &[n, 8], g).unwrap().astype(Dtype::BF16),
+        bias: bias_dt.map(|dt| Array::from_slice(&vec![0.25; n], &[n], g).unwrap().astype(dt)),
+    };
+    let x = Array::from_slice(&[1.0; 8], &[1, 1, 8], g).unwrap().astype(Dtype::BF16);
+    let p = Projections::new(vec![lin(4, None), lin(6, None), lin(2, None)]).unwrap();
+    assert!(matches!(p, Projections::Fused { .. }));
+    let outs = p.forward(&x).unwrap();
+    assert_eq!(outs.iter().map(|o| o.shape()[2]).collect::<Vec<_>>(), [4, 6, 2]);
+    assert!(outs.iter().all(Array::is_row_major), "single-token slices must be views");
+    let mixed = Projections::new(vec![lin(4, Some(Dtype::F32)), lin(4, Some(Dtype::BF16))]).unwrap();
+    assert!(matches!(mixed, Projections::Separate(_)), "unstackable parts stay separate");
+}
+
 #[test]
 fn quantised_model_equals_its_dequantised_dense_twin() {
     for style in [Style::Qwen3, Style::Qwen2] {

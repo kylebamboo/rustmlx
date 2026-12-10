@@ -125,12 +125,12 @@ impl Drop for Storage {
     }
 }
 
-/// Storages currently owned by arrays (not counting free-list entries).
 /// `write_slice` evaluations so far that reused their destination's buffer in place.
 pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
 }
 
+/// Storages currently owned by arrays (not counting free-list entries).
 pub fn live_buffers() -> isize {
     LIVE.load(Ordering::Relaxed)
 }

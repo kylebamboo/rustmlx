@@ -537,7 +537,6 @@ impl Array {
         or_panic(self.try_argmax(axis))
     }
 
-    /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
     /// `dest` with `src` written at index `at` along `axis` (the rest of dest unchanged):
     /// pure bit movement. Arrays stay immutable: if at evaluation time `dest` is evaluated,
     /// row-major, unshared (no other array, view or pending op refers to it or its buffer)
@@ -605,6 +604,7 @@ impl Array {
         or_panic(Array::try_swiglu(gate, up))
     }
 
+    /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
     pub fn try_softmax(&self, axis: isize) -> Result<Array> {
         self.require_float("softmax")?;
         let (ax, src) = self.axis_last(axis)?;

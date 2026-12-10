@@ -243,6 +243,12 @@ impl Linear {
     /// dispatches. `None` if the parts differ in kind, dtype, quantisation or bias presence.
     /// The stacked weights are evaluated (materialised) here.
     pub fn fuse(parts: &[&Linear]) -> Result<Option<Linear>> {
+        // biases must be all absent or all of one dtype and device to be concatenated
+        let same_bias = |a: &Option<Array>, b: &Option<Array>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.dtype() == y.dtype() && x.device() == y.device() && x.ndim() == 1 && y.ndim() == 1,
+            _ => false,
+        };
         let cat = |xs: Vec<&Array>| Array::try_concatenate(&xs, 0);
         let fused = match parts {
             [] => return Ok(None),
@@ -251,7 +257,12 @@ impl Linear {
                 let mut bs = vec![];
                 for p in parts {
                     match p {
-                        Linear::Dense { w: w2, bias: b2 } if w2.dtype() == w.dtype() && w2.shape()[1..] == w.shape()[1..] && b2.is_some() == bias.is_some() => {
+                        Linear::Dense { w: w2, bias: b2 }
+                            if w2.dtype() == w.dtype()
+                                && w2.device() == w.device()
+                                && w2.shape()[1..] == w.shape()[1..]
+                                && same_bias(b2, bias) =>
+                        {
                             ws.push(w2);
                             bs.extend(b2.iter());
                         }
@@ -266,7 +277,15 @@ impl Linear {
                 for p in parts {
                     match p {
                         Linear::Quantized { wq: q2, scales: s2, biases: b2, group: g2, bits: n2, bias: bias2 }
-                            if g2 == group && n2 == bits && s2.dtype() == scales.dtype() && q2.shape()[1..] == wq.shape()[1..] && bias2.is_some() == bias.is_some() =>
+                            if g2 == group
+                                && n2 == bits
+                                && q2.device() == wq.device()
+                                && s2.dtype() == scales.dtype()
+                                && b2.dtype() == scales.dtype()
+                                && s2.device() == wq.device()
+                                && b2.device() == wq.device()
+                                && q2.shape()[1..] == wq.shape()[1..]
+                                && same_bias(bias2, bias) =>
                         {
                             q.push(q2);
                             s.push(s2);
@@ -370,6 +389,8 @@ impl Projections {
         match self {
             Projections::Separate(ls) => ls.iter().map(|l| l.forward(x)).collect(),
             Projections::Fused { layer, sizes } => {
+                // last-axis slices: for one token ([.., 1, N]) they are row-major views, so
+                // the reshape/swiglu that follow copy nothing; with T > 1 (prefill) they do
                 let y = layer.forward(x)?;
                 let mut out = vec![];
                 let mut start = 0;
