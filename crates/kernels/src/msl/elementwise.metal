@@ -158,3 +158,29 @@ template <typename B>
 
 RX_INSTANTIATE("take_rows_b32", take_rows, uint)
 RX_INSTANTIATE("take_rows_b16", take_rows, ushort)
+
+// Fused SwiGLU: exactly the graph astype(silu(astype(g, f32)) * astype(u, f32), T) with
+// silu(x) = x / (1 + exp(x * -1)), op for op, each intermediate stored as f32 (canonical
+// NaN). `neg_one` arrives at run time (-1.0) so the multiply cannot be rewritten as a sign
+// flip (which would differ under DAZ). Twin of reference::elementwise::swiglu_f32.
+template <typename T>
+[[kernel]] void swiglu(device const typename T::bits* g [[buffer(0)]],
+                       device const typename T::bits* u [[buffer(1)]],
+                       device typename T::bits*       y [[buffer(2)]],
+                       constant uint&  g_off   [[buffer(3)]],
+                       constant uint&  u_off   [[buffer(4)]],
+                       constant uint&  n       [[buffer(5)]],
+                       constant float& neg_one [[buffer(6)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    const float gv = canon(T::load(g[g_off + i])), uv = canon(T::load(u[u_off + i]));
+    const float neg = canon(gv * neg_one);
+    const float e = rx_exp(neg);
+    const float d = canon(1.0f + e);
+    const float sv = canon(gv / d);
+    y[i] = T::store(canon(sv * uv));
+}
+
+RX_INSTANTIATE("swiglu_f32", swiglu, RxF32)
+RX_INSTANTIATE("swiglu_f16", swiglu, RxF16)
+RX_INSTANTIATE("swiglu_bf16", swiglu, RxBF16)

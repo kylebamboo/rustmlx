@@ -38,6 +38,8 @@ pub(crate) enum Prim {
     RmsNorm { eps_bits: u32 },
     /// LayerNorm over the last axis; inputs [x, weight, bias].
     LayerNorm { eps_bits: u32 },
+    /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
+    SwiGlu,
     /// Concatenate inputs along `axis` (bit copies into one contiguous output).
     Concat { axis: usize },
     /// Row gather; inputs [table [V, D] row-major, indices (u32, row-major)].
@@ -533,6 +535,29 @@ impl Array {
     }
 
     /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
+    /// SwiGLU, `astype(silu(gate as f32) * (up as f32), dtype)` with
+    /// `silu(x) = x / (1 + exp(-x))`: one kernel, bit-identical to that graph of separate ops
+    /// (see `reference::elementwise::swiglu_f32`).
+    pub fn try_swiglu(gate: &Array, up: &Array) -> Result<Array> {
+        gate.require_float("swiglu")?;
+        if up.shape() != gate.shape() || up.dtype() != gate.dtype() || up.device() != gate.device() {
+            return Err(invalid(format!(
+                "swiglu needs gate and up of one shape, dtype and device: {:?} {:?} vs {:?} {:?}",
+                gate.shape(),
+                gate.dtype(),
+                up.shape(),
+                up.dtype()
+            )));
+        }
+        Array::op(Prim::SwiGlu, gate.dtype(), gate.shape().to_vec(), gate.device(), vec![gate.contiguous(), up.contiguous()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_swiglu`].
+    pub fn swiglu(gate: &Array, up: &Array) -> Array {
+        or_panic(Array::try_swiglu(gate, up))
+    }
+
     pub fn try_softmax(&self, axis: isize) -> Result<Array> {
         self.require_float("softmax")?;
         let (ax, src) = self.axis_last(axis)?;

@@ -226,6 +226,14 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     Ok(())
 }
 
+/// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
+const QMV_PRODUCERS: usize = 4;
+
+/// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
+/// kernels are bit-identical; this only picks the faster schedule.
+const QMV_MAX_ROWS: usize = 4;
+
+
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
 /// scalar array would be).
 fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference::attention::Mask) -> Result<AttnParams> {
@@ -439,6 +447,18 @@ fn encode_gpu(
                 start += a.shape()[axis];
             }
         }
+        Prim::SwiGlu => {
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("swiglu size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(&format!("swiglu_{}", node.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u(inputs[0].offset())?);
+            enc.set_value(4, u(inputs[1].offset())?);
+            enc.set_value(5, u(n)?);
+            enc.set_value(6, -1.0f32);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
         Prim::TakeRows => {
             let (t, ix) = (&inputs[0], &inputs[1]);
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("take_rows size beyond 2^32-1".into()));
@@ -502,8 +522,11 @@ fn encode_gpu(
         }
         Prim::QMatmul { group, bits } => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
-            let t = MatmulParams::TILE;
-            enc.set_pipeline(&*ctx.pipeline(&format!("qmatmul_{}", node.dtype().name()))?);
+            let rows = p.m as usize * p.batch as usize;
+            // the matrix-vector kernel stages one x row in threadgroup memory (32 KiB)
+            let matvec = rows <= QMV_MAX_ROWS;
+            let kernel = if matvec { format!("qmatvec{bits}_{group}") } else { "qmatmul".to_string() };
+            enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             for j in 1..4 {
                 enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
@@ -512,8 +535,15 @@ fn encode_gpu(
             enc.set_bytes(5, &p.to_bytes());
             enc.set_value(6, group);
             enc.set_value(7, bits);
-            let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-            enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+            if matvec {
+                // 1 consumer + 4 producer simdgroups per 32 output columns; group and bits
+                // are template parameters (buffers 6/7 unused)
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+            } else {
+                let t = MatmulParams::TILE;
+                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+            }
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
@@ -640,6 +670,13 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 start += a.shape()[axis];
             }
             y
+        }
+        Prim::SwiGlu => {
+            let (g, u) = (&inputs[0], &inputs[1]);
+            let (gb, ub) = (bits_of(&ins[0], g)?, bits_of(&ins[1], u)?);
+            check(g.shape(), g.strides(), g.offset(), gb.len())?;
+            check(u.shape(), u.strides(), u.offset(), ub.len())?;
+            (0..n).map(|i| odt.store(reference::elementwise::swiglu_f32(odt.load(gb[g.offset() + i]), odt.load(ub[u.offset() + i])))).collect()
         }
         Prim::TakeRows => {
             let (t, ix) = (&inputs[0], &inputs[1]);

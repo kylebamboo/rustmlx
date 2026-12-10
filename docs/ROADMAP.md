@@ -87,6 +87,21 @@ GPU and the CPU.
   (MLX is not installed); coherence checked by generation. Follow-ups: decode speed (matrix-vector
   quantised kernel, Phase 6), RoPE scaling types (llama3, yarn), sampling.
 
+### Decode speed (pulled ahead of Phase 5)
+Profiled on the 4-bit Qwen3-VL-4B (M3 Ultra): graph building ~0.2 ms/token; evaluation ~213 ms, almost
+all of it the tiled quantised matmul at M = 1 (1/32 of each tile useful). Done, all bit-identical:
+- `qmatvec` (rows <= 4). No split-K, so each output is one serial chain and small-N layers
+  (`down_proj`: 2560 outputs x 9728) had about one simdgroup per core. Producer simdgroups dequantise
+  64-element tiles into threadgroup memory, two chunks ahead in registers. The consumer lane
+  runs only load + FMA, with loads issued 16 ahead.
+- `swiglu`: one dispatch instead of 8.
+- q/k/v and gate/up weights stacked at load (`Linear::fuse`): fewer, wider dispatches; outputs split
+  as views.
+Result: 4.4 -> ~37-39 tok/s decode, prefill ~125 tok/s; generated text unchanged. Remaining per token:
+~20 ms matvecs (`down_proj` is ~5x its serial-chain floor), ~11 dependent small dispatches per layer
+at ~13 us each, and the 1 ms output projection. Next: fused q/k-norm + RoPE, residual + RMSNorm, an
+in-place KV cache (concatenation copies grow with context), and a closer look at the consumer chain.
+
 ### Phase 5: compile/fusion + autodiff (2+ weeks, parallelisable)
 - Trace the graph and fuse maximal chains of fusible primitives into one generated kernel,
   cached by (op sequence, dtypes).

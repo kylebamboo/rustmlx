@@ -138,3 +138,31 @@ fn mixed_dtypes_are_rejected_and_views_keep_dtype() {
     let s = Array::from_bits16(&x, &[3, 4], Dtype::F16, g).unwrap().t().sum(-1).to_vec().unwrap();
     assert_eq!(s, vec![12.0, 15.0, 18.0, 21.0]);
 }
+
+/// Fused SwiGLU == the graph of separate ops it is defined as, on both streams, every dtype,
+/// including NaN, infinities, exp overflow/underflow and (f32) subnormals under DAZ.
+#[test]
+fn swiglu_equals_its_unfused_graph() {
+    let mut r = Rng::new(97);
+    let mut vals: Vec<f32> = (0..4000).map(|_| r.uniform(-12.0, 12.0)).collect();
+    vals.extend([0.0, -0.0, 1.0, -1.0, 88.0, -88.0, 100.0, -100.0, 1e30, -1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+    vals.extend([f32::from_bits(1), -f32::from_bits(1), f32::from_bits(0x007f_ffff), f32::MIN_POSITIVE]);
+    let n = vals.len();
+    let gate = vals.clone();
+    let up: Vec<f32> = vals.iter().rev().copied().collect();
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let mut results = vec![];
+        for d in [Device::Gpu, Device::Cpu] {
+            let g = Array::from_slice(&gate, &[n], d).unwrap().astype(dt);
+            let u = Array::from_slice(&up, &[n], d).unwrap().astype(dt);
+            let fused = Array::swiglu(&g, &u).to_bits().unwrap();
+            let (g32, u32) = (g.astype(Dtype::F32), u.astype(Dtype::F32));
+            let one = Array::scalar(1.0, d).unwrap();
+            let neg = Array::scalar(-1.0, d).unwrap();
+            let graph = (&(&g32 / &(&one + &(&g32 * &neg).exp())) * &u32).astype(dt).to_bits().unwrap();
+            assert_eq!(fused, graph, "{dt:?} {d:?}: fused != unfused");
+            results.push(fused);
+        }
+        assert_eq!(results[0], results[1], "{dt:?}: GPU != CPU");
+    }
+}

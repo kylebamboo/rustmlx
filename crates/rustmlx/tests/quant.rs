@@ -20,7 +20,12 @@ fn fused_qmatmul_equals_unfused_and_dequantize_matches_oracle() {
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
         for bits in [4u32, 8] {
             for group in [32usize, 64, 128] {
-                for &(m, k, n) in &[(1usize, 128usize, 70usize), (33, 256, 1), (5, 128, 33)] {
+                // m <= 4 uses the matrix-vector kernel: partial last chunk (K = 96 or 160
+                // with group 32), N not a multiple of 32, several rows
+                for &(m, k, n) in &[(1usize, 128usize, 70usize), (33, 256, 1), (5, 128, 33), (1, 96, 40), (3, 160, 65), (4, 640, 33), (1, 1024, 3)] {
+                    if k % group != 0 {
+                        continue;
+                    }
                     let w: Vec<f32> = (0..n * k).map(|_| r.uniform(-0.5, 0.5)).collect();
                     let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-2.0, 2.0)).collect();
                     let tag = format!("{dt:?} bits={bits} group={group} m={m} k={k} n={n}");
@@ -65,6 +70,11 @@ fn batched_qmatmul_and_quantisation_quality() {
         Array::from_slice(&x, &[2, 3, 7, k], d).unwrap().astype(Dtype::BF16).matmul(&wd.t())
     });
     assert_eq!(fused, unfused);
+    // batched decode shape: 2 x [1, K] rows (matrix-vector kernel), strided x
+    let xb = || Array::from_slice(&x[..2 * 2 * k], &[2, 2, k], Device::Gpu).unwrap().astype(Dtype::BF16).slice(1, 1, 2);
+    let f = xb().quantized_matmul(&wq, &sc, &bi, 64, 4).to_bits().unwrap();
+    let u = xb().matmul(&Array::dequantize(&wq, &sc, &bi, 64, 4).t()).to_bits().unwrap();
+    assert_eq!(f, u);
     // 4-bit, group 64 on U(-1, 1): reconstruction error within half a step (+ bf16 rounding)
     let deq = Array::dequantize(&wq, &sc, &bi, 64, 4).to_vec().unwrap();
     let wb = wa.to_vec().unwrap();

@@ -8,7 +8,7 @@
 
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
-use crate::{Array, AttnMask, Device, Dtype, Error, Result};
+use crate::{Array, AttnMask, Device, Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -237,6 +237,55 @@ impl Linear {
         }
     }
 
+    /// One layer computing all of `parts` (same input): their weight rows stacked, outputs
+    /// concatenated along the last axis. Every output keeps its own FMA chain, so this is
+    /// bit-identical to running the parts separately; it only makes fewer, larger
+    /// dispatches. `None` if the parts differ in kind, dtype, quantisation or bias presence.
+    /// The stacked weights are evaluated (materialised) here.
+    pub fn fuse(parts: &[&Linear]) -> Result<Option<Linear>> {
+        let cat = |xs: Vec<&Array>| Array::try_concatenate(&xs, 0);
+        let fused = match parts {
+            [] => return Ok(None),
+            [Linear::Dense { w, bias }, ..] => {
+                let mut ws = vec![w];
+                let mut bs = vec![];
+                for p in parts {
+                    match p {
+                        Linear::Dense { w: w2, bias: b2 } if w2.dtype() == w.dtype() && w2.shape()[1..] == w.shape()[1..] && b2.is_some() == bias.is_some() => {
+                            ws.push(w2);
+                            bs.extend(b2.iter());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ws.remove(0);
+                Linear::Dense { w: cat(ws)?, bias: if bias.is_some() { Some(cat(bs)?) } else { None } }
+            }
+            [Linear::Quantized { wq, scales, group, bits, bias, .. }, ..] => {
+                let (mut q, mut s, mut b, mut bb) = (vec![], vec![], vec![], vec![]);
+                for p in parts {
+                    match p {
+                        Linear::Quantized { wq: q2, scales: s2, biases: b2, group: g2, bits: n2, bias: bias2 }
+                            if g2 == group && n2 == bits && s2.dtype() == scales.dtype() && q2.shape()[1..] == wq.shape()[1..] && bias2.is_some() == bias.is_some() =>
+                        {
+                            q.push(q2);
+                            s.push(s2);
+                            b.push(b2);
+                            bb.extend(bias2.iter());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Linear::Quantized { wq: cat(q)?, scales: cat(s)?, biases: cat(b)?, group: *group, bits: *bits, bias: if bias.is_some() { Some(cat(bb)?) } else { None } }
+            }
+        };
+        match &fused {
+            Linear::Dense { w, bias } => crate::eval(&[w].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
+            Linear::Quantized { wq, scales, biases, bias, .. } => crate::eval(&[wq, scales, biases].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
+        }
+        Ok(Some(fused))
+    }
+
     /// Input features.
     pub fn in_features(&self) -> usize {
         match self {
@@ -286,9 +335,8 @@ impl RmsNorm {
 }
 
 pub struct Attention {
-    pub q: Linear,
-    pub k: Linear,
-    pub v: Linear,
+    /// q, k and v projections, stacked into one layer when possible (see [`Linear::fuse`]).
+    pub qkv: Projections,
     pub o: Linear,
     /// Qwen3: RMSNorm over head_dim of q and k, before RoPE.
     pub q_norm: Option<RmsNorm>,
@@ -296,23 +344,52 @@ pub struct Attention {
 }
 
 pub struct Mlp {
-    pub gate: Linear,
-    pub up: Linear,
+    /// gate and up projections, stacked when possible.
+    pub gate_up: Projections,
     pub down: Linear,
+}
+
+/// Several projections of one input: one stacked layer (outputs split as views) or the
+/// separate layers. Both give identical bits.
+pub enum Projections {
+    Fused { layer: Linear, sizes: Vec<usize> },
+    Separate(Vec<Linear>),
+}
+
+impl Projections {
+    pub fn new(parts: Vec<Linear>) -> Result<Projections> {
+        let refs: Vec<&Linear> = parts.iter().collect();
+        Ok(match Linear::fuse(&refs)? {
+            Some(layer) => Projections::Fused { layer, sizes: parts.iter().map(Linear::out_features).collect() },
+            None => Projections::Separate(parts),
+        })
+    }
+
+    /// Each projection of `x`, in order.
+    pub fn forward(&self, x: &Array) -> Result<Vec<Array>> {
+        match self {
+            Projections::Separate(ls) => ls.iter().map(|l| l.forward(x)).collect(),
+            Projections::Fused { layer, sizes } => {
+                let y = layer.forward(x)?;
+                let mut out = vec![];
+                let mut start = 0;
+                for &n in sizes {
+                    out.push(y.try_slice(-1, start, start + n)?);
+                    start += n;
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 impl Mlp {
     /// `down(silu(gate(x)) * up(x))`; SiLU and the product in f32 (x / (1 + exp(-x))),
-    /// rounded once to the activation dtype.
+    /// rounded once to the activation dtype: one fused kernel (`Array::swiglu`).
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let dt = x.dtype();
-        let g = self.gate.forward(x)?.astype(Dtype::F32);
-        let u = self.up.forward(x)?.astype(Dtype::F32);
-        let dev = x.device();
-        let one = Array::scalar(1.0, dev)?;
-        let neg = Array::scalar(-1.0, dev)?;
-        let silu = &g / &(&one + &(&g * &neg).exp());
-        self.down.forward(&(&silu * &u).astype(dt))
+        let gu = self.gate_up.forward(x)?;
+        let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
+        self.down.forward(&Array::try_swiglu(g, u)?)
     }
 }
 
@@ -380,14 +457,19 @@ impl LlamaModel {
             let l = format!("{p}layers.{i}");
             layers.push(Block {
                 attn: Attention {
-                    q: lin(&format!("{l}.self_attn.q_proj"))?,
-                    k: lin(&format!("{l}.self_attn.k_proj"))?,
-                    v: lin(&format!("{l}.self_attn.v_proj"))?,
+                    qkv: Projections::new(vec![
+                        lin(&format!("{l}.self_attn.q_proj"))?,
+                        lin(&format!("{l}.self_attn.k_proj"))?,
+                        lin(&format!("{l}.self_attn.v_proj"))?,
+                    ])?,
                     o: lin(&format!("{l}.self_attn.o_proj"))?,
                     q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
                     k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
                 },
-                mlp: Mlp { gate: lin(&format!("{l}.mlp.gate_proj"))?, up: lin(&format!("{l}.mlp.up_proj"))?, down: lin(&format!("{l}.mlp.down_proj"))? },
+                mlp: Mlp {
+                    gate_up: Projections::new(vec![lin(&format!("{l}.mlp.gate_proj"))?, lin(&format!("{l}.mlp.up_proj"))?])?,
+                    down: lin(&format!("{l}.mlp.down_proj"))?,
+                },
                 input_norm: norm(&format!("{l}.input_layernorm"))?,
                 post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
             });
@@ -444,17 +526,19 @@ impl LlamaModel {
         for (layer, kv) in self.layers.iter().zip(&cache.layers) {
             let a = &layer.attn;
             let h = layer.input_norm.forward(&x)?;
-            let heads = |lin: &Linear, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                let y = lin.forward(&h)?.try_reshape(&[1, t, n, c.head_dim])?;
+            let qkv = a.qkv.forward(&h)?;
+            let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
+            let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+                let y = y.try_reshape(&[1, t, n, c.head_dim])?;
                 let y = match norm {
                     Some(nm) => nm.forward(&y)?,
                     None => y,
                 };
                 y.try_transpose(&[0, 2, 1, 3]) // [1, n, T, hd]
             };
-            let q = heads(&a.q, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-            let k = heads(&a.k, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-            let v = heads(&a.v, c.num_kv_heads, &None)?;
+            let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+            let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
+            let v = heads(yv, c.num_kv_heads, &None)?;
             let (k, v) = match kv {
                 Some((pk, pv)) => (Array::try_concatenate(&[pk, &k], 2)?, Array::try_concatenate(&[pv, &v], 2)?),
                 None => (k.contiguous(), v.contiguous()),
