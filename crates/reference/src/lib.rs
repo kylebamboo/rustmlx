@@ -18,6 +18,8 @@ pub mod math;
 pub mod norm;
 pub mod ops;
 pub mod quant;
+pub mod random;
 pub mod reduce;
 pub mod rng;
 pub mod rope;
+pub mod sort;
