@@ -345,6 +345,13 @@ fn permute_rows(bits: &[u32], shape: &[usize], heads: usize) -> Vec<u32> {
 
 /// The same weights as a GGUF file: llama.cpp names, ggml dims, `norm_dt` for 1-D tensors.
 fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str) -> PathBuf {
+    write_gguf_with(t, arch, dt, norm_dt, align, name, &|_, _| None)
+}
+
+/// [`write_gguf`], with `quant(hf_name, shape)` giving (type, raw blocks in Hugging Face row
+/// order) for tensors stored quantised (Q/K rows are permuted for `llama` like the rest).
+type Quant<'a> = &'a dyn Fn(&str, &[usize]) -> Option<(GgmlType, Vec<u8>)>;
+fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str, quant: Quant) -> PathBuf {
     let a = match arch {
         Arch::Qwen3 => "qwen3",
         Arch::Qwen2 => "qwen2",
@@ -394,6 +401,13 @@ fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_
     };
     let mut tensors = vec![];
     for (n, bits, shape) in t {
+        if let Some((ty, mut raw)) = quant(n, shape) {
+            if arch == Arch::Llama && (n.contains("q_proj") || n.contains("k_proj")) {
+                raw = permute_raw(&raw, shape[0], if n.contains("q_proj") { H } else { HKV });
+            }
+            tensors.push(T { name: gname(n), ty, dims: shape.iter().rev().map(|&d| d as u64).collect(), data: raw });
+            continue;
+        }
         let mut bits = bits.clone();
         if arch == Arch::Llama && (n.contains("q_proj") || n.contains("k_proj")) {
             bits = permute_rows(&bits, shape, if n.contains("q_proj") { H } else { HKV });
@@ -541,7 +555,7 @@ fn unsupported_models_are_clear_errors() {
     assert!(matches!(with(&[("qwen3.embedding_length", Md::Str("x".into()))], "badtype").model_config(), Err(Error::Format(_))));
     assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
     assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
-    // a quantised tensor: a clear Unsupported naming it, not a misread
+    // an unsupported quantised type (Q4_0): a clear Unsupported naming it, not a misread
     let g = gguf::parse_header(&bytes).unwrap();
     let mut tensors: Vec<T> = g
         .tensors
@@ -549,9 +563,9 @@ fn unsupported_models_are_clear_errors() {
         .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
         .collect();
     let q = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_up.weight").unwrap();
-    q.ty = GgmlType::Q8_0;
-    q.data = vec![0; F * D / 32 * 34];
-    let p = tmp("q8.gguf");
+    q.ty = GgmlType::Q4_0;
+    q.data = vec![0; F * D / 32 * 18];
+    let p = tmp("q4_0.gguf");
     let refs: Vec<(String, Md)> = g
         .metadata
         .iter()
@@ -568,8 +582,72 @@ fn unsupported_models_are_clear_errors() {
     let refs: Vec<(&str, Md)> = refs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
     match Gguf::open(&p, Device::Gpu).unwrap().load_model() {
-        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("Q8_0"), "{m}"),
+        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("Q4_0"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("quantised tensor accepted"),
+    }
+}
+
+// ---- quantised GGUF models == their dequantised dense twins ------------------------------
+
+/// Random Q8_0 blocks for a row-major [rows, k] weight: f16 scale in [2^-9, 2^-6], i8 quants.
+fn q8_0_blocks(r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for _ in 0..rows * k / 32 {
+        let d = reference::dtype::Dtype::F16.store(r.uniform(1.0 / 512.0, 1.0 / 64.0)) as u16;
+        out.extend(d.to_le_bytes());
+        out.extend((0..32).map(|_| (r.next_u32() & 0xff) as u8));
+    }
+    out
+}
+
+/// llama.cpp's Q/K row permutation (inverse of the loader's) on raw rows.
+fn permute_raw(raw: &[u8], rows: usize, heads: usize) -> Vec<u8> {
+    let rb = raw.len() / rows;
+    let hd = rows / heads;
+    let mut out = vec![0u8; raw.len()];
+    for h in 0..heads {
+        for j in 0..2 {
+            for i in 0..hd / 2 {
+                let (src, dst) = (h * hd + j * hd / 2 + i, h * hd + 2 * i + j);
+                out[dst * rb..(dst + 1) * rb].copy_from_slice(&raw[src * rb..(src + 1) * rb]);
+            }
+        }
+    }
+    out
+}
+
+/// A model whose 2-D weights (embedding included) are Q8_0 in the GGUF file, and the same
+/// weights dequantised to dense f32 arrays: identical logits on both streams. Llama also
+/// exercises the un-permutation of quantised Q/K rows.
+#[test]
+fn quantised_gguf_model_equals_dequantised_dense() {
+    for arch in [Arch::Qwen3, Arch::Llama] {
+        let t = synth(arch, 11, Dtype::F32);
+        let mut r = Rng::new(99);
+        // HF-order raw blocks for every 2-D weight
+        let blocks: Vec<Option<Vec<u8>>> = t.iter().map(|(_, _, s)| (s.len() == 2).then(|| q8_0_blocks(&mut r, s[0], s[1]))).collect();
+        let by_name: std::collections::HashMap<&str, &Vec<u8>> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
+        let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("q8-{arch:?}"), &|n, _| by_name.get(n).map(|b| (GgmlType::Q8_0, (*b).clone())));
+        let g = Gguf::open(&qpath, Device::Cpu).unwrap();
+        let config = g.model_config().unwrap().config;
+        let mut per_dev = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            // dense twin: HF-order blocks dequantised to f32
+            let mut map = std::collections::HashMap::new();
+            for ((n, bits, shape), b) in t.iter().zip(&blocks) {
+                let a = match b {
+                    Some(raw) => rustmlx::GgufWeight::from_blocks(raw, rustmlx::GgufFormat::Q8_0, shape, dev).unwrap().dequantize(Dtype::F32),
+                    None => Array::from_slice(&bits.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(), shape, dev).unwrap(),
+                };
+                map.insert(n.clone(), a);
+            }
+            let dense = LlamaModel::from_weights(config.clone(), &rustmlx::nn::Weights::from_arrays(map), dev).unwrap();
+            let want = dense.forward(&TOKENS, &mut dense.new_cache(), false).unwrap().to_bits().unwrap();
+            let got = gguf_logits(&qpath, dev);
+            assert_eq!(got, want, "{arch:?} {dev:?}: quantised GGUF != dequantised dense");
+            per_dev.push(got);
+        }
+        assert_eq!(per_dev[0], per_dev[1], "{arch:?}: GPU != CPU");
     }
 }

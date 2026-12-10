@@ -74,9 +74,24 @@ Done:
   two fixture vocabularies (multilingual, edge cases and fuzz;
   `scripts/gen_gguf_tokenizer_fixtures.py`).
 
+- Quantised GGUF models (part 2): Q8_0 and Q4_K tensors load as `Linear::Gguf` layers. The
+  kernels are pinned in FP_CONTRACT "GGUF quantisation", and their f32 dequantisation equals
+  llama.cpp's on real tensors, bit for bit. A quantised embedding is gathered row-wise and
+  dequantised to f32, and files with a quantised embedding use f32 activations, as llama.cpp
+  does. `llama` Q/K rows are un-permuted in the raw bytes, which is exact. Test: synthetic
+  Qwen3 and Llama models with Q8_0 weights give the same logits as their dequantised dense
+  twins, on GPU and CPU; a mutant that skips the raw un-permutation is caught. Real file: the
+  Qwen3-Embedding-0.6B Q8_0 GGUF runs end to end (`generate <file>.gguf`). With llama.cpp's
+  input (`llama-simple` appends EOS because the file sets `add_eos_token`), the greedy
+  continuation is identical to llama.cpp's for 20 tokens. Decode is about 90 tok/s with a
+  warm shader cache, measured while another agent was using the GPU.
+
 Left:
-- Quantised weights: Q8_0/Q4_K dequant and matmul (reference + MSL + `nn`), then a
-  `Linear` built from `raw_words`. `load_model` currently refuses quantised tensors by name.
+- Q6_K (Q4_K_M files mix Q6_K tensors into `token_embd`, `attn_v` and some `ffn_down`), then
+  other k-quants. Stacked q/k/v for GGUF layers (fewer dispatches; bits unchanged).
+- First-use compile cost: each new fusion pattern compiles the whole kernel library (about
+  0.4 s, or more on a cold Metal cache). Generated kernels should compile against a small
+  header instead.
 - Llama-3 RoPE frequency factors and yarn/linear scaling. Other architectures. SentencePiece
   (`llama`) and other pre-tokenizers. llama-tokenize adds EOS only for models that add BOS,
   so `add_eos_token` is covered by unit tests only.

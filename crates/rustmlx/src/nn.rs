@@ -8,7 +8,7 @@
 
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
-use crate::{Array, AttnMask, Device, Error, Result};
+use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -130,6 +130,8 @@ pub struct Weights {
     files: Vec<SafeTensors>,
     index: HashMap<String, usize>,
     arrays: HashMap<String, Array>,
+    /// GGUF block-quantised weights (Q8_0, Q4_K) by name.
+    gguf: HashMap<String, GgufWeight>,
 }
 
 impl Weights {
@@ -182,16 +184,26 @@ impl Weights {
             }
             files.push(st);
         }
-        Ok(Weights { files, index, arrays: HashMap::new() })
+        Ok(Weights { files, index, arrays: HashMap::new(), gguf: HashMap::new() })
     }
 
     /// Weights given as arrays by name (e.g. a GGUF file's tensors under Hugging Face names).
     pub fn from_arrays(arrays: HashMap<String, Array>) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf: HashMap::new() }
+    }
+
+    /// Arrays plus GGUF block-quantised weights, by name.
+    pub fn from_parts(arrays: HashMap<String, Array>, gguf: HashMap<String, GgufWeight>) -> Weights {
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf }
+    }
+
+    /// A GGUF block-quantised weight by name, if `name` is one.
+    pub fn gguf(&self, name: &str) -> Option<&GgufWeight> {
+        self.gguf.get(name)
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.index.contains_key(name) || self.arrays.contains_key(name)
+        self.index.contains_key(name) || self.arrays.contains_key(name) || self.gguf.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> Result<Array> {
@@ -203,14 +215,15 @@ impl Weights {
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().chain(self.arrays.keys()).map(String::as_str)
+        self.index.keys().chain(self.arrays.keys()).chain(self.gguf.keys()).map(String::as_str)
     }
 }
 
-/// `y = x @ W^T (+ b)`: dense `W` [out, in], or MLX-quantised.
+/// `y = x @ W^T (+ b)`: dense `W` [out, in], MLX-quantised, or GGUF block-quantised.
 pub enum Linear {
     Dense { w: Array, bias: Option<Array> },
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32, bias: Option<Array> },
+    Gguf { w: GgufWeight, bias: Option<Array> },
 }
 
 impl Linear {
@@ -218,6 +231,12 @@ impl Linear {
     /// A quantised layer must match its configured (group, bits) exactly.
     pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Linear> {
         let bias = if w.contains(&format!("{name}.bias")) { Some(w.get(&format!("{name}.bias"))?) } else { None };
+        if let Some(gw) = w.gguf(&format!("{name}.weight")) {
+            if gw.shape().len() != 2 {
+                return Err(Error::Format(format!("{name}: GGUF weight of shape {:?}", gw.shape())));
+            }
+            return Ok(Linear::Gguf { w: gw.clone(), bias });
+        }
         let weight = w.get(&format!("{name}.weight"))?;
         if !w.contains(&format!("{name}.scales")) {
             return Ok(Linear::Dense { w: weight, bias });
@@ -239,6 +258,7 @@ impl Linear {
         let (y, bias) = match self {
             Linear::Dense { w, bias } => (x.try_matmul(&w.t())?, bias),
             Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
+            Linear::Gguf { w, bias } => (x.try_gguf_matmul(w)?, bias),
         };
         match bias {
             Some(b) => y.try_binary(b, crate::BinaryOp::Add),
@@ -260,7 +280,8 @@ impl Linear {
         };
         let cat = |xs: Vec<&Array>| Array::try_concatenate(&xs, 0);
         let fused = match parts {
-            [] => return Ok(None),
+            // GGUF weights stay separate (stacking only saves dispatches, never changes bits)
+            [] | [Linear::Gguf { .. }, ..] => return Ok(None),
             [Linear::Dense { w, bias }, ..] => {
                 let mut ws = vec![w];
                 let mut bs = vec![];
@@ -310,6 +331,7 @@ impl Linear {
         match &fused {
             Linear::Dense { w, bias } => crate::eval(&[w].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
             Linear::Quantized { wq, scales, biases, bias, .. } => crate::eval(&[wq, scales, biases].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
+            Linear::Gguf { .. } => {}
         }
         Ok(Some(fused))
     }
@@ -319,6 +341,7 @@ impl Linear {
         match self {
             Linear::Dense { w, .. } => w.shape().get(1).copied().unwrap_or(0),
             Linear::Quantized { scales, group, .. } => scales.shape().get(1).copied().unwrap_or(0) * group,
+            Linear::Gguf { w, .. } => w.cols(),
         }
     }
 
@@ -327,6 +350,7 @@ impl Linear {
         match self {
             Linear::Dense { w, .. } => w.shape()[0],
             Linear::Quantized { wq, .. } => wq.shape()[0],
+            Linear::Gguf { w, .. } => w.rows(),
         }
     }
 }
@@ -347,6 +371,9 @@ impl Embedding {
             Linear::Quantized { wq, scales, biases, group, bits, .. } => {
                 Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)
             }
+            // GGUF tables: gather the quantised rows, dequantise to f32 (the activation dtype
+            // of GGUF models with a quantised embedding, as in llama.cpp)
+            Linear::Gguf { w, .. } => w.try_take_rows(&idx)?.try_dequantize(crate::Dtype::F32),
         }
     }
 }

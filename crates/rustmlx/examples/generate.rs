@@ -78,8 +78,13 @@ fn main() -> Result<()> {
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
-    let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
-    let model = LlamaModel::load(dir, device)?;
+    // a model directory (safetensors + tokenizer.json) or a single .gguf file
+    let (tok, model) = if dir.extension().is_some_and(|e| e == "gguf") {
+        let g = rustmlx::gguf::Gguf::open(dir, device)?;
+        (Tokenizer::from_gguf(&g)?, g.load_model()?)
+    } else {
+        (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
+    };
     eprintln!("loaded in {:.2?} ({} layers, {:?})", t0.elapsed(), model.config.num_layers, device);
 
     let text = if flags.iter().any(|a| a == "--raw") {
@@ -117,6 +122,9 @@ fn main() -> Result<()> {
     })?;
     println!();
     let total = t1.elapsed();
+    if std::env::var("RX_STATS").is_ok() {
+        eprintln!("fusion kernel cache: {:?}", rustmlx::fusion_cache_stats()?);
+    }
     let prefill = first.unwrap_or(total);
     let decode_n = out.len().saturating_sub(1);
     eprintln!(

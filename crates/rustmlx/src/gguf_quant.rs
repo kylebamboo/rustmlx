@@ -102,6 +102,15 @@ impl GgufWeight {
     pub fn dequantize(&self, dtype: Dtype) -> Array {
         or_panic(self.try_dequantize(dtype))
     }
+    /// Rows `indices` (U32, 1-D) of a 2-D weight, still quantised: the planes are row-wise,
+    /// so this gathers whole rows of blocks (a bit copy). Shape [indices.len(), K].
+    pub fn try_take_rows(&self, indices: &Array) -> Result<GgufWeight> {
+        if self.shape.len() != 2 || indices.ndim() != 1 {
+            return Err(invalid(format!("GGUF take_rows: weight {:?}, indices {:?}", self.shape, indices.shape())));
+        }
+        let (qs, meta) = (self.qs.try_take_rows(indices)?, self.meta.try_take_rows(indices)?);
+        Ok(GgufWeight { format: self.format, shape: vec![indices.size(), self.cols()], qs, meta })
+    }
 }
 
 impl Array {

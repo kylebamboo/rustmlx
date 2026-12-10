@@ -824,8 +824,10 @@ impl Gguf {
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Activations take
     /// the embedding's dtype; any F32/F16/BF16 tensor of another dtype (e.g. llama.cpp's
     /// F32 norms in an F16 file) is converted to it (exact when widening, rounded to
-    /// nearest even when narrowing). `llama` Q/K rows are un-permuted (exact). Quantised
-    /// tensors and RoPE scaling other than the identity are `Error::Unsupported`.
+    /// nearest even when narrowing). Q8_0 and Q4_K tensors become GGUF block-quantised
+    /// layers (a quantised embedding makes activations f32). `llama` Q/K rows are
+    /// un-permuted (exact, also for quantised rows). Other quantised types and RoPE scaling
+    /// other than the identity are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
         let mc = self.model_config()?;
         if !mc.rope_scaling.is_identity() {
@@ -833,12 +835,33 @@ impl Gguf {
         }
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;
-        let act = embd.ty.dtype().ok_or_else(|| Error::Unsupported(format!("GGUF tensor \"token_embd.weight\" is {}: quantised GGUF weights are not supported yet", embd.ty.name())))?;
+        // activations: the embedding's dtype; f32 if the embedding is quantised (llama.cpp's
+        // activation dtype)
+        let act = embd.ty.dtype().unwrap_or(Dtype::F32);
         let mut arrays = HashMap::new();
+        let mut quantised = HashMap::new();
         for t in self.tensors() {
             let hf = hf_name(&t.name, c.num_layers).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {:?} has no counterpart in LlamaModel", t.name)))?;
             if t.ty.dtype().is_none() {
-                return Err(Error::Unsupported(format!("GGUF tensor {:?} is {}: quantised GGUF weights are not supported yet", t.name, t.ty.name())));
+                let format = match t.ty {
+                    GgmlType::Q8_0 => crate::GgufFormat::Q8_0,
+                    GgmlType::Q4_K => crate::GgufFormat::Q4K,
+                    other => return Err(Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are Q8_0 and Q4_K", t.name, other.name()))),
+                };
+                let shape = t.shape();
+                if shape.len() != 2 {
+                    return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));
+                }
+                let mut raw = self.raw_bytes(&t.name)?;
+                if mc.arch == Arch::Llama {
+                    if t.name.ends_with("attn_q.weight") {
+                        raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_heads, c.head_dim)?;
+                    } else if t.name.ends_with("attn_k.weight") {
+                        raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_kv_heads, c.head_dim)?;
+                    }
+                }
+                quantised.insert(hf, crate::GgufWeight::from_blocks(&raw, format, &shape, self.device)?);
+                continue;
             }
             let mut a = self.array(&t.name)?.try_astype(act)?;
             if mc.arch == Arch::Llama {
@@ -850,8 +873,29 @@ impl Gguf {
             }
             arrays.insert(hf, a);
         }
-        LlamaModel::from_weights(mc.config, &Weights::from_arrays(arrays), self.device)
+        LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)
     }
+}
+
+/// [`unpermute_rows`] on raw rows of `row_bytes` bytes each (quantised blocks): whole rows
+/// move, so it is exact for any block format.
+fn unpermute_raw_rows(raw: &[u8], row_bytes: usize, heads: usize, head_dim: usize) -> Result<Vec<u8>> {
+    let rows = heads.checked_mul(head_dim).ok_or_else(|| Error::Format("GGUF Q/K rows overflow".into()))?;
+    if !head_dim.is_multiple_of(2) || row_bytes == 0 || rows.checked_mul(row_bytes) != Some(raw.len()) {
+        return Err(Error::Format(format!("cannot un-permute {} bytes as {heads} heads of {head_dim} rows of {row_bytes} bytes", raw.len())));
+    }
+    let half = head_dim / 2;
+    let mut out = vec![0u8; raw.len()];
+    for h in 0..heads {
+        for i in 0..half {
+            for j in 0..2 {
+                // stored row h*hd + 2i + j is Hugging Face row h*hd + j*hd/2 + i
+                let (src, dst) = (h * head_dim + 2 * i + j, h * head_dim + j * half + i);
+                out[dst * row_bytes..(dst + 1) * row_bytes].copy_from_slice(&raw[src * row_bytes..(src + 1) * row_bytes]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The Hugging Face name of a llama.cpp tensor name, for layers `0..layers`.
