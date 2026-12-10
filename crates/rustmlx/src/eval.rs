@@ -155,6 +155,51 @@ pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// (diagnostics: separates GPU time from host overhead and machine noise).
 pub(crate) static GPU_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Per-dispatch GPU profiling (diagnostics): when on, every node or fused region runs in its
+/// own command buffer and its GPU time is attributed to a kernel-class label.
+pub(crate) static PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Profile table: label -> (dispatching nodes, GPU seconds).
+pub(crate) static PROFILE_TABLE: std::sync::Mutex<Vec<(String, usize, f64)>> = std::sync::Mutex::new(Vec::new());
+
+fn profile_on() -> bool {
+    PROFILE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Flush and attribute the batch's GPU time to `label` (profile mode only).
+fn profile_flush(label: &str, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+    let t0 = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+    flush(batch, resolved)?;
+    let dt = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(t0) as f64 * 1e-9;
+    let mut tab = PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match tab.iter_mut().find(|e| e.0 == label) {
+        Some(e) => {
+            e.1 += 1;
+            e.2 += dt;
+        }
+        None => tab.push((label.to_string(), 1, dt)),
+    }
+    Ok(())
+}
+
+/// Kernel-class label of a GPU node (profile mode).
+fn prim_label(prim: Prim, inputs: &[Array]) -> String {
+    match prim {
+        Prim::QMatmul { .. } => {
+            let x = &inputs[0];
+            let rows: usize = x.shape()[..x.ndim().saturating_sub(1)].iter().product();
+            if rows <= QMV_MAX_ROWS { "qmatvec".into() } else { "qmatmul".into() }
+        }
+        Prim::Attention { .. } => {
+            if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
+        }
+        Prim::Binary(_) | Prim::Unary(_) | Prim::Compare(_) | Prim::Where | Prim::Cast | Prim::Copy => "elementwise".into(),
+        p => {
+            let d = format!("{p:?}");
+            d.split([' ', '(', '{']).next().unwrap_or("?").to_string()
+        }
+    }
+}
+
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -249,6 +294,13 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
         if let Some(r) = region_of[idx] {
             if let Some(region) = regions[r].take() {
                 run_region(ctx, &mut batch, &mut resolved, &region)?;
+                if profile_on() {
+                    let label = match region.spec.head {
+                        Some((_, h)) => format!("fused+{h:?}"),
+                        None => "fused elementwise".to_string(),
+                    };
+                    profile_flush(&label, &mut batch, &mut resolved)?;
+                }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -310,6 +362,9 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
                 batch.nodes.push(node);
+                if profile_on() {
+                    profile_flush(&prim_label(prim, &inputs), &mut batch, &mut resolved)?;
+                }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }

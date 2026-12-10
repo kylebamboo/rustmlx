@@ -240,6 +240,21 @@ pub fn gpu_seconds() -> f64 {
     crate::eval::GPU_NANOS.load(Ordering::Relaxed) as f64 * 1e-9
 }
 
+/// Turn per-dispatch GPU profiling on or off (diagnostics). While on, `eval` runs every
+/// node or fused region in its own command buffer (slower, same bits) and attributes its
+/// GPU time to a kernel-class label; see [`kernel_profile`].
+pub fn set_kernel_profile(on: bool) {
+    crate::eval::PROFILE.store(on, Ordering::Relaxed);
+}
+
+/// Take the profile collected so far: (kernel class, dispatching nodes, GPU seconds),
+/// largest time first. Clears the table.
+pub fn kernel_profile() -> Vec<(String, usize, f64)> {
+    let mut tab = std::mem::take(&mut *crate::eval::PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    tab.sort_by(|a, b| b.2.total_cmp(&a.2));
+    tab
+}
+
 /// `InvalidArgument` if `bytes` exceeds the device's largest buffer (checked before any
 /// Metal call, which would otherwise return nil).
 pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {
