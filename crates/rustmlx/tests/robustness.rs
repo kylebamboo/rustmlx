@@ -151,3 +151,53 @@ fn random_view_chains_including_empty_dims() {
         }
     }
 }
+
+/// Failure paths return `Err` (never a panic, never a Metal abort, which would kill this
+/// process): bad shapes on every `try_` op, allocations the system must refuse, and
+/// missing or malformed files.
+#[test]
+fn failures_are_results_not_panics_or_aborts() {
+    use rustmlx::{Array, AttnMask, Device, Dtype, Error};
+    let g = Device::Gpu;
+    let a = Array::from_slice(&[1.0; 6], &[2, 3], g).unwrap();
+    let b = Array::from_slice(&[1.0; 6], &[3, 2], g).unwrap();
+    let bad = |r: rustmlx::Result<Array>| matches!(r, Err(Error::InvalidArgument(_)));
+    // bad shapes
+    assert!(bad(Array::from_slice(&[1.0; 5], &[2, 3], g)), "data length");
+    assert!(bad(Array::from_slice(&[], &[1; 9], g)), "rank > 8");
+    assert!(bad(Array::from_slice(&[], &[usize::MAX, 2, 0], g)), "element count overflow");
+    assert!(bad(a.try_matmul(&a)), "matmul inner dims");
+    assert!(bad(a.try_reshape(&[4, 2])), "reshape count");
+    assert!(bad(a.try_broadcast_to(&[3, 3])), "broadcast");
+    assert!(bad(a.try_binary(&b, rustmlx::BinaryOp::Add)), "elementwise shapes");
+    assert!(bad(a.try_slice(1, 2, 5)), "slice range");
+    assert!(bad(a.try_sum(5)), "axis");
+    assert!(bad(Array::try_concatenate(&[&a, &b], 0)), "concatenate");
+    assert!(bad(a.try_take_rows(&a)), "take_rows index dtype");
+    assert!(bad(a.try_rms_norm(&a, 1e-5)), "norm weight shape");
+    assert!(bad(Array::try_attention(&a, &a, &a, 0.5, AttnMask::None)), "attention rank");
+    assert!(bad(Array::try_write_slice(&a, &b, 0, 1)), "write_slice");
+    assert!(bad(Array::try_swiglu(&a, &b)), "swiglu shapes");
+    assert!(bad(a.astype(Dtype::BF16).try_matmul(&b)), "mixed dtypes");
+    // allocations the system must refuse: Err, not abort
+    let ctx = rustmlx::context().unwrap();
+    let too_big = ctx.device.max_buffer_length().saturating_add(1 << 20);
+    assert!(matches!(ctx.device.new_buffer(too_big, kernels::metal::ResourceOptions::SHARED), Err(Error::ObjectCreation(_))));
+    assert!(matches!(kernels::metal::HostMem::zeroed(usize::MAX / 2), Err(Error::Allocation { .. })));
+    assert!(matches!(kernels::metal::HostMem::zeroed(usize::MAX), Err(Error::Allocation { .. })));
+    // the library keeps working afterwards
+    assert_eq!((&a + &a).sum(-1).to_vec().unwrap(), vec![6.0, 6.0]);
+    // missing / malformed files
+    let missing = std::env::temp_dir().join(format!("rustmlx-missing-{}", std::process::id()));
+    assert!(matches!(rustmlx::safetensors::SafeTensors::open(missing.join("x.safetensors"), g), Err(Error::Io(_))));
+    assert!(rustmlx::nn::LlamaModel::load(&missing, g).is_err());
+    assert!(matches!(rustmlx::tokenizer::Tokenizer::from_file(missing.join("tokenizer.json")), Err(Error::Io(_))));
+    assert!(rustmlx::json::parse("{\"a\":").is_err());
+}
+
+/// The contract check measures this machine and reports, never panics.
+#[test]
+fn fp_contract_verifies_on_this_machine() {
+    let r = rustmlx::verify_fp_contract().expect("the FP contract holds on the development machine");
+    assert!(r.checks >= 10 && !r.gpu.is_empty());
+}

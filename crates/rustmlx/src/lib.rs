@@ -37,6 +37,44 @@ pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
 
+/// The hardware and OS on which [`verify_fp_contract`] confirmed the FP contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractReport {
+    pub gpu: String,
+    pub macos: String,
+    pub os_build: String,
+    /// Probe checks run (all passed).
+    pub checks: usize,
+}
+
+/// Measure, on this GPU and OS, the floating-point behaviour the bit-exact contract rests
+/// on (docs/FP_CONTRACT.md): flush-to-zero with tininess before rounding, correctly
+/// rounded + - * / sqrt rsqrt fma, no contraction, conversions, the owned exp on all
+/// f16/bf16 inputs. About a second. Call it once at startup on hardware or an OS without
+/// a committed `docs/fp-baselines/` file. A divergence is reported as
+/// `Error::Unsupported`, naming each failed check; nothing is checked implicitly.
+/// (`fpcheck --full` adds the exhaustive 2^32 sweeps and writes a baseline.)
+pub fn verify_fp_contract() -> Result<ContractReport> {
+    let ctx = context()?;
+    let env = kernels::probe::environment(ctx);
+    let checks = kernels::probe::fast(ctx)?;
+    let failed: Vec<String> = checks
+        .iter()
+        .filter(|c| !c.ok())
+        .map(|c| format!("{} ({} of {} mismatched{})", c.name, c.mismatches, c.checked, c.example.as_ref().map(|e| format!("; first: {e}")).unwrap_or_default()))
+        .collect();
+    if !failed.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "FP contract does not hold on {} (macOS {} {}): {}",
+            env.gpu,
+            env.macos,
+            env.os_build,
+            failed.join("; ")
+        )));
+    }
+    Ok(ContractReport { gpu: env.gpu, macos: env.macos, os_build: env.os_build, checks: checks.len() })
+}
+
 /// RoPE cos/sin tables for positions `offset..offset + t` and `dims` rotary features, as
 /// F32 arrays `[t, dims/2]` on `device`. Computed on the host by `reference::rope::tables`
 /// (owned f64 trig, no libm): bit-identical on every OS. `scale` multiplies positions.
