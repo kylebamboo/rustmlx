@@ -26,3 +26,7 @@
 
 # Fast fpcheck records are local; only --full baselines are committed
 docs/fp-baselines/*.fast.txt
+
+# scripts/fp-baseline.sh outputs
+fp-baseline-*.tar.gz
+fp-baseline-tests.log

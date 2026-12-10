@@ -170,6 +170,24 @@ Next:
   - Inputs keep the existing zero-copy upload path (`newBufferWithBytesNoCopy`).
 - `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
 
+## Portability: M1 to M5
+Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded
+`sqrt`/`rsqrt`, the conversion behaviour) is a property of the hardware, established on an M3
+Ultra. Claim support only for chips that have a committed baseline.
+- Run `scripts/fp-baseline.sh [--tests]` on one machine per family: M1/M2 (Apple7/8), M4
+  (Apple9), M5 (Apple10). A rented cloud Mac for an hour is enough. Commit the
+  `docs/fp-baselines/*.txt` it writes.
+- If a chip diverges, `reference::ops` stays the single source of truth and that chip's
+  kernels emulate it, as the before-rounding flush already is. The contract is never forked
+  per chip.
+- Kernels already use only the common subset: plain MSL, safe math, `contract(off)`,
+  register-resident schedules, no `simdgroup_matrix`, Metal 4 or TensorOps. Pipelines verify
+  SIMD width 32 and at least 256 threads at creation, and refuse otherwise.
+- Family detection (`supportsFamily`) only if a measurably faster variant appears for a
+  family. It may change scheduling constants, never arithmetic order. Metal 4 / TensorOps,
+  if ever, is a separately contracted path.
+- GitHub's macOS arm64 runners are VMs without Metal access, so CI cannot collect baselines.
+
 ## Later: native MLA (Multi-head Latent Attention)
 Only when a concrete MLA checkpoint is wanted (DeepSeek-V2/V3/R1 and converted models; Qwen
 and Llama use GQA). MLA is an architecture, not a new primitive. It trains a low-rank
