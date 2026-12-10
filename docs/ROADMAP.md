@@ -72,8 +72,12 @@ GPU and the CPU.
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
 - Kernel tuning (threadgroup sizes, occupancy).
-- **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Do this only once
-  profiling shows copies dominating, e.g. large activations consumed by the next CPU step.
+- **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Copies make
+  "CPU view while a command buffer is in flight" bugs impossible, so start this only when
+  one of these is true:
+  1. Profiling shows host↔device copies dominating a real workload.
+  2. Large intermediates must be inspected or mutated from the CPU without copy overhead.
+  3. `eval` already has explicit completion handling (shared events, multiple queues).
   - `Buffer` records a completion token for the last command buffer it was bound to
     (`set_buffer` registers it). `Buffer::map(&mut self)` waits on that token before
     handing out a view. Then "the GPU is done" is enforced by the type, not a caller
