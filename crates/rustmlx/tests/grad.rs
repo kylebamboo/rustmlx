@@ -182,3 +182,31 @@ fn integer_primals_mean_in_16_bit_and_out_of_range_indices() {
     let v = gs[0].to_vec().unwrap();
     assert!(v[0] > 0.0 && v[1] == 0.0, "{v:?}");
 }
+
+/// Batch-shared 2-D weights (docs/FP_CONTRACT.md, autodiff): `x [B, M, K] @ w [K, N]` runs as
+/// one `[B*M, K] @ [K, N]` matmul. Forward bits equal the batched (broadcast) evaluation; the
+/// weight gradient is exactly one FMA chain over all B*M rows (`x_flat^T @ g_flat`), on both
+/// streams.
+#[test]
+fn batch_shared_weight_gradient_is_one_chain() {
+    let mut r = Rng::new(77);
+    let (xv, wv, gv) = (rand(&mut r, &[3, 5, 4], -2.0, 2.0), rand(&mut r, &[4, 6], -2.0, 2.0), rand(&mut r, &[3, 5, 6], -2.0, 2.0));
+    let mut per_device = vec![];
+    for d in [Device::Gpu, Device::Cpu] {
+        let [x, w, g] = [&xv, &wv, &gv].map(|(v, s)| Array::from_slice(v, s, d).unwrap());
+        // forward: flattened == batched broadcast path, bit for bit
+        let flat = x.try_matmul(&w).unwrap();
+        let batched = x.try_matmul(&w.try_broadcast_to(&[3, 4, 6]).unwrap()).unwrap();
+        assert_eq!(flat.to_bits().unwrap(), batched.to_bits().unwrap(), "{d:?} forward");
+        // backward: dW == x_flat^T @ g_flat exactly
+        let (_, grads) = vjp(|p| Ok(vec![p[0].try_matmul(&p[1])?]), &[x.clone(), w.clone()], std::slice::from_ref(&g)).unwrap();
+        let x_flat = x.try_reshape(&[15, 4]).unwrap();
+        let want = x_flat.try_transpose(&[1, 0]).unwrap().try_matmul(&g.try_reshape(&[15, 6]).unwrap()).unwrap();
+        assert_eq!(grads[1].to_bits().unwrap(), want.to_bits().unwrap(), "{d:?} dW");
+        // dx = g @ w^T per row, unchanged
+        let dx = g.try_matmul(&w.try_transpose(&[1, 0]).unwrap()).unwrap();
+        assert_eq!(grads[0].to_bits().unwrap(), dx.to_bits().unwrap(), "{d:?} dx");
+        per_device.push((grads[0].to_bits().unwrap(), grads[1].to_bits().unwrap()));
+    }
+    assert_eq!(per_device[0], per_device[1], "GPU == CPU");
+}

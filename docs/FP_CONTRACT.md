@@ -260,6 +260,11 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
 ## Autodiff (`rustmlx::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
   on both streams by construction, and differentiable again.
+- **Batch-shared weights accumulate in one chain.** `x [B.., M, K] @ w [K, N]` with a row-major `x` runs
+  as one `[B*M, K] @ [K, N]` matmul (forward bits unchanged: each output is the same K-order FMA chain).
+  The weight's gradient is therefore `x_flat^T @ g_flat`: one FMA chain over all B*M rows in row order.
+  This differs from the earlier per-batch matmuls + batch reduce by rounding, so weight gradients and
+  trained parameters from before this rule do not match bit for bit.
 - **Accumulation order is fixed.** A value used by several consumers gets the sum of their contributions
   in reverse topological order of the forward graph (a deterministic DFS from the outputs), then in input
   order. The same program gives the same gradient bits on every run and on either stream.

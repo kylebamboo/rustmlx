@@ -995,6 +995,15 @@ impl Array {
         if k != k2 {
             return Err(invalid(format!("matmul inner dims differ: {:?} @ {:?}", self.shape(), other.shape())));
         }
+        if bn == 2 && an > 2 && self.is_row_major() {
+            // A batch-shared 2-D weight: one [rows, K] @ [K, N] matmul over the flattened rows
+            // of a row-major activation. Forward bits are unchanged (each output is the same
+            // K-order FMA chain); the weight's gradient becomes one chain over all rows instead
+            // of per-batch matmuls + a batch reduce (docs/FP_CONTRACT.md, autodiff).
+            let rows = self.size() / k.max(1);
+            let out_shape = [&self.shape()[..an - 1], &[n]].concat();
+            return self.try_reshape(&[rows, k])?.try_matmul(other)?.try_reshape(&out_shape);
+        }
         let batch = broadcast_shapes(&self.shape()[..an - 2], &other.shape()[..bn - 2])?;
         let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
             let v = x.try_broadcast_to(&[batch.clone(), vec![r, c]].concat())?;

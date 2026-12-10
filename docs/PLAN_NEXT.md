@@ -88,6 +88,9 @@ generalises it.
   plan and codegen on repeated graphs: wall 1.86 -> 1.57 ms (-16%). The remaining gap to GPU time is
   idle GPU time while the host prepares the single command buffer, plus completion latency. Next lever:
   commit in chunks so the GPU starts while encoding continues.
+- **Weight-gradient rewrite done** (approved contract change). Batch-shared 2-D weights matmul over
+  flattened rows, so dW is one chain (FP_CONTRACT autodiff). Training step: 171 -> 155 dispatches; the
+  transposed copies and batch reduces for weight gradients are gone.
 - **Why the reach is limited (traced).** Most remaining single ops read a weight gradient through a
   transpose view of a batch `Reduce(Sum)`, or a row statistic through a broadcast. Neither is an epilogue
   (another element's value). The fix for the first is in autodiff: compute a broadcast weight's gradient
