@@ -180,6 +180,17 @@ including every intermediate rounding R = store-then-load in the dtype:
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
 
+## Rules for future ops
+- **Comparisons and boolean casts** (`==`, `<`, `where`, `any`, `astype(bool)`) flush operands by bit
+  manipulation before comparing, as max and argmax already do. Hardware may treat subnormal compare
+  operands as zero; MLX has reported `any` and `astype(bool)` doing so. The result must not depend on that.
+- **Rounding mode.** Metal cannot select the f32 arithmetic rounding mode. Round-to-nearest-even is a
+  measured property (`fpcheck`'s exhaustive and boundary sweeps), never an assumption, so every new chip
+  or OS is re-checked.
+- **Conversion rounding.** Conversion rounding is the MSL 3.2 default (ties-to-even), measured. The
+  language version is pinned, and Metal 4's conversion-rounding controls are not used. Narrowing to bf16
+  is done by bit manipulation regardless, because the hardware conversion flushes subnormals.
+
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an
