@@ -239,6 +239,13 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   contract (remembered, not retried), whose key collides, or whose members were evaluated concurrently
   runs per node instead. Pipelines are held from planning to dispatch, so `clear_kernel_cache` is safe
   during evals.
+- **Epilogues.** A region may contain one head: a matmul or a sum/mean/max row reduction. The head's
+  kernel body runs unchanged (same accumulation order, same final rounding to its dtype). It hands each
+  stored output, as bits at its row-major index, to an epilogue visitor that computes the elementwise
+  members at that index exactly as above. The head's output is written only if needed outside the region.
+- **Alias views.** A view that addresses element i exactly where its source does (both row-major
+  contiguous at offset 0, same size) joins its source's region as a bit move. Any other view (transpose,
+  broadcast, slice) stays a region boundary.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,

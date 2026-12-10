@@ -206,3 +206,57 @@ fn evals_survive_concurrent_cache_clears() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
+
+/// Epilogues: a matmul or sum/mean/max reduction heads a region; its kernel hands each
+/// stored output to the elementwise chain (through reshape aliases, broadcast externals,
+/// casts). Fused == unfused bits in three dtypes, with fewer dispatches.
+#[test]
+fn epilogue_regions_equal_unfused() {
+    let _s = serial();
+    let g = Device::Gpu;
+    for (seed, dt) in [(1u64, Dtype::F32), (2, Dtype::BF16), (3, Dtype::F16)] {
+        let build = || -> Vec<Array> {
+            let mut r = Rng::new(seed);
+            let mut r2 = Rng::new(seed ^ 0x5eed);
+            let mut leaf = |s: &[usize]| {
+                let n: usize = s.iter().product();
+                Array::from_slice(&(0..n).map(|_| special(&mut r2)).collect::<Vec<_>>(), s, g).unwrap().astype(dt)
+            };
+            let (a, b, bias) = (leaf(&[2, 5, 7]), leaf(&[7, 6]), leaf(&[6]));
+            // finite rows for the reductions (specials would make every row NaN or inf)
+            let x = Array::from_slice(&(0..132).map(|_| r.uniform(-3.0, 3.0)).collect::<Vec<_>>(), &[3, 4, 11], g).unwrap().astype(dt);
+            // matmul head (strided operand) -> bias add -> relu -> cast round trip
+            let mm = a.try_matmul(&b).unwrap();
+            let y1 = mm.try_binary(&bias, BinaryOp::Add).unwrap().try_relu().unwrap();
+            let y1 = y1.try_astype(Dtype::F32).unwrap().try_exp().unwrap();
+            // a transposed operand
+            let mm2 = a.try_matmul(&leaf(&[6, 7]).transpose(&[1, 0])).unwrap().try_neg().unwrap();
+            // reduction heads -> reshape alias -> elementwise (with a broadcast external)
+            let s = x.try_sum_axes(&[-1], false).unwrap();
+            let y2 = s.try_reshape(&[12]).unwrap().try_binary(&leaf(&[12]), BinaryOp::Mul).unwrap();
+            let m = x.try_mean_axes(&[-1], true).unwrap().try_binary(&leaf(&[1, 4, 1]), BinaryOp::Sub).unwrap();
+            let mx = x.try_max_axes(&[-1], false).unwrap().try_abs().unwrap().try_sqrt().unwrap();
+            // the head is also consumed outside the region (must be written)
+            let shared = x.try_sum_axes(&[-1], false).unwrap();
+            let z = shared.try_exp().unwrap();
+            let w = shared.try_matmul(&leaf(&[4, 2])).unwrap();
+            // a transposed (non-alias) view of a head feeds an elementwise op: not an alias
+            let tv = mm.try_transpose(&[0, 2, 1]).unwrap().try_binary(&leaf(&[2, 6, 5]), BinaryOp::Add).unwrap();
+            vec![y1, mm2, y2, m, mx, z, w, tv]
+        };
+        let unfused = build();
+        eval_with(&unfused.iter().collect::<Vec<_>>(), EvalOptions { fuse: false }).unwrap();
+        let d0 = rustmlx::alloc::dispatches();
+        let fused = build();
+        eval_with(&fused.iter().collect::<Vec<_>>(), EvalOptions { fuse: true }).unwrap();
+        let d_fused = rustmlx::alloc::dispatches() - d0;
+        let d1 = rustmlx::alloc::dispatches();
+        let again = build();
+        eval_with(&again.iter().collect::<Vec<_>>(), EvalOptions { fuse: false }).unwrap();
+        let d_unfused = rustmlx::alloc::dispatches() - d1;
+        for (k, (f, u)) in fused.iter().zip(&unfused).enumerate() {
+            assert_eq!(f.to_bits().unwrap(), u.to_bits().unwrap(), "{dt:?} output {k}");
+        }
+        assert!(d_fused + 6 <= d_unfused, "{dt:?}: {d_fused} fused vs {d_unfused} unfused dispatches");
+    }
+}

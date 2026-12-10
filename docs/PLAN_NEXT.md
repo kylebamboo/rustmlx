@@ -79,6 +79,17 @@ generalises it.
   keys, writes only the outputs needed outside a region. Training step (median of 20): 369 -> 188
   dispatches, GPU 1.62 -> 0.91 ms (-44%), wall 2.37 -> 1.74 ms (-27%). Decode unchanged (~50 tok/s), as
   measured beforehand.
+- **v2 (epilogues) done.** Matmul and sum/mean/max reductions head regions through an epilogue visitor
+  (the kernel body is unchanged); reshape aliases join their source's region; the slot budget counts only
+  outputs actually needed. Training step: 188 -> 171 dispatches; GPU time within noise of v1 (0.84-0.98
+  ms vs 0.91-0.93 ms; clock-state noise between runs is about ±0.5 ms).
+- **Why the reach is limited (traced).** Most remaining single ops read a weight gradient through a
+  transpose view of a batch `Reduce(Sum)`, or a row statistic through a broadcast. Neither is an epilogue
+  (another element's value). The fix for the first is in autodiff: compute a broadcast weight's gradient
+  as one matmul in the right orientation (`G^T A` over flattened batch) instead of per-batch matmul +
+  transposed copy + reduce. This changes the reduction order of weight gradients (one FMA chain over all
+  rows), which is a contract-level decision, not a fusion rule. The second needs a reduce-then-broadcast
+  pattern with its own gate.
 - **Next candidates**, measured on the training graph: epilogues after matmul and norms;
   `log_softmax` + `cross_entropy`; reductions that are immediately broadcast into elementwise ops;
   host-side planning cost (about 0.8 ms per step).

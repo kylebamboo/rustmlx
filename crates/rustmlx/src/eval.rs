@@ -196,32 +196,20 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
     // kernels of this eval compile together (one library). Fusion only ever changes the
     // schedule: any region that cannot run fused (compile or pipeline failure, a member
     // evaluated concurrently) falls back to per-node dispatch.
-    let mut plan = if opts.fuse { crate::fuse::plan(&order) } else { crate::fuse::Plan { region_of: vec![None; order.len()], regions: vec![] } };
+    // Liveness for fusion: `users[i]` are the in-eval consumers of node i; `keep[i]` if it is
+    // a root or held by anything the graph does not account for (optimizer state, user
+    // handles): its reference count exceeds `order`'s one plus its in-graph consumers'.
+    // Computed before planning, while no temporary handles inflate the counts.
+    let (users, keep) = if opts.fuse { liveness(&order, roots) } else { (vec![], vec![]) };
+    let mut plan = if opts.fuse { crate::fuse::plan(&order, &users, &keep) } else { crate::fuse::Plan { region_of: vec![None; order.len()], regions: vec![] } };
     let mut regions: Vec<Option<ReadyRegion>> = vec![];
     if !plan.regions.is_empty() {
-        // A member is written iff something besides its own region needs it: a consumer
-        // outside the region in this eval, a root, or any holder the graph does not account
-        // for (e.g. optimizer state, user handles): its reference count exceeds `order`'s
-        // one plus its in-graph consumers' references.
-        let pos: HashMap<*const Node, usize> = order.iter().enumerate().map(|(i, a)| (a.ptr_id(), i)).collect();
-        let mut outside: HashSet<*const Node> = roots.clone();
-        let mut uses: HashMap<*const Node, usize> = HashMap::new();
-        for (i, a) in order.iter().enumerate() {
-            if let Some((_, inputs)) = a.pending() {
-                for inp in &inputs {
-                    *uses.entry(inp.ptr_id()).or_default() += 1;
-                    let same = |p: usize| plan.region_of[p].is_some() && plan.region_of[p] == plan.region_of[i];
-                    if !pos.get(&inp.ptr_id()).is_some_and(|&p| same(p)) {
-                        outside.insert(inp.ptr_id());
-                    }
-                }
-            }
-        }
+        // a member is written iff kept or consumed by a node outside its region
+        let mut outside: HashSet<*const Node> = HashSet::new();
         for r in &plan.regions {
             for &m in &r.members {
-                let a = &order[m];
-                if a.ref_count() > 1 + uses.get(&a.ptr_id()).copied().unwrap_or(0) {
-                    outside.insert(a.ptr_id());
+                if keep[m] || users[m].iter().any(|&u| plan.region_of[u] != plan.region_of[m]) {
+                    outside.insert(order[m].ptr_id());
                 }
             }
         }
@@ -235,12 +223,12 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
             }
             let write: Vec<bool> = members.iter().map(|m| outside.contains(&m.ptr_id())).collect();
             match crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k)) {
-                Ok((name, _, _)) if ctx.generated_failed(&name) => pending.push(None),
-                Ok((name, src, externals)) => {
-                    if let Some((key, src)) = src {
-                        sources.push((name.clone(), key, src));
+                Ok(g) if ctx.generated_failed(&g.name) => pending.push(None),
+                Ok(g) => {
+                    if let Some((key, src)) = g.source {
+                        sources.push((g.name.clone(), key, src));
                     }
-                    pending.push(Some((name, members, write, externals)));
+                    pending.push(Some(RegionRun { kernel: g.name, members, write, externals: g.externals, ext_class: g.ext_class, classes: g.classes, head: g.head }));
                 }
                 Err(_) => pending.push(None), // e.g. a hash collision: run per node
             }
@@ -251,7 +239,10 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
         }
         // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
         for p in pending {
-            regions.push(p.and_then(|(name, members, write, externals)| ctx.generated_pipeline(&name).ok().map(|pso| (pso, members, write, externals))));
+            regions.push(p.and_then(|r| {
+                let pso = ctx.generated_pipeline(&r.kernel).ok()?;
+                Some(RegionRun { kernel: pso, members: r.members, write: r.write, externals: r.externals, ext_class: r.ext_class, classes: r.classes, head: r.head })
+            }));
         }
         for (r, ready) in regions.iter().enumerate() {
             if ready.is_none() {
@@ -270,8 +261,8 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
             State::Ready(_) => continue,
         };
         if let Some(r) = plan.region_of[idx] {
-            if let Some((pso, members, write, externals)) = regions[r].take() {
-                run_region(ctx, &mut batch, &mut resolved, &pso, &members, &write, &externals)?;
+            if let Some(region) = regions[r].take() {
+                run_region(ctx, &mut batch, &mut resolved, &region)?;
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
@@ -349,24 +340,53 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
     flush(&mut batch, &mut resolved)
 }
 
-/// A planned region: (kernel name, members, which members are written, externals).
-type PlannedRegion = (String, Vec<Array>, Vec<bool>, Vec<Array>);
+/// In-eval consumers of each node, and whether each node must be materialised regardless
+/// (a root, or held outside the graph).
+fn liveness(order: &[Array], roots: &HashSet<*const Node>) -> (Vec<Vec<usize>>, Vec<bool>) {
+    let pos: HashMap<*const Node, usize> = order.iter().enumerate().map(|(i, a)| (a.ptr_id(), i)).collect();
+    let mut users: Vec<Vec<usize>> = vec![vec![]; order.len()];
+    let mut uses: Vec<usize> = vec![0; order.len()];
+    for (i, a) in order.iter().enumerate() {
+        if let Some((_, inputs)) = a.pending() {
+            for inp in &inputs {
+                if let Some(&p) = pos.get(&inp.ptr_id()) {
+                    uses[p] += 1;
+                    if users[p].last() != Some(&i) {
+                        users[p].push(i);
+                    }
+                }
+            }
+        }
+    }
+    let keep = order.iter().enumerate().map(|(i, a)| roots.contains(&a.ptr_id()) || a.ref_count() > 1 + uses[i]).collect();
+    (users, keep)
+}
 
-/// A region ready to run: (pipeline, members, which members are written, externals).
-type ReadyRegion = (Arc<kernels::metal::ComputePipeline>, Vec<Array>, Vec<bool>, Vec<Array>);
+/// A region: its kernel (name when planned, pipeline when ready), members, which members
+/// are written, externals, and the head member (index, kind) if any.
+struct RegionRun<K> {
+    kernel: K,
+    members: Vec<Array>,
+    write: Vec<bool>,
+    externals: Vec<Array>,
+    ext_class: Vec<usize>,
+    classes: Vec<Vec<usize>>,
+    head: Option<(usize, crate::fuse::HeadKind)>,
+}
+type PlannedRegion = RegionRun<String>;
+type ReadyRegion = RegionRun<Arc<kernels::metal::ComputePipeline>>;
 
-/// One fused region: every member's output from one generated dispatch.
-fn run_region(
-    ctx: &kernels::Context,
-    batch: &mut GpuBatch,
-    resolved: &mut Resolved,
-    pso: &kernels::metal::ComputePipeline,
-    members: &[Array],
-    write: &[bool],
-    externals: &[Array],
-) -> Result<()> {
+/// One fused region: every member's output from one generated dispatch (the head's kernel
+/// with the region as its epilogue, or an elementwise grid).
+fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resolved, region: &ReadyRegion) -> Result<()> {
+    use crate::fuse::HeadKind;
+    let RegionRun { kernel: pso, members, write, externals, ext_class, classes, head } = region;
     let ins = externals.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
-    let shape = members[0].shape().to_vec();
+    let head_inputs: Vec<Array> = match head {
+        Some((j, _)) => members[*j].pending().map(|(_, i)| i).ok_or_else(|| Error::Internal("fused head already evaluated".into()))?,
+        None => vec![],
+    };
+    let head_ins = head_inputs.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
     let n = members[0].size();
     let written: Vec<&Array> = members.iter().zip(write).filter(|(_, w)| **w).map(|(m, _)| m).collect();
     let outs = written.iter().map(|m| Storage::alloc(m.size() * m.dtype().size()).map(Arc::new)).collect::<Result<Vec<_>>>()?;
@@ -378,14 +398,40 @@ fn run_region(
     if let Some(open) = &batch.open {
         let enc = open.encoder()?;
         enc.set_pipeline(pso);
+        let hs = head.map_or(0, |(_, h)| h.slots());
         for (k, st) in ins.iter().enumerate() {
-            enc.set_buffer(k, st.buffer(), 0);
+            enc.set_buffer(hs + k, st.buffer(), 0);
         }
         for (j, st) in outs.iter().enumerate() {
-            enc.set_buffer(ins.len() + j, st.buffer(), 0);
+            enc.set_buffer(hs + ins.len() + j, st.buffer(), 0);
         }
-        enc.set_bytes(ins.len() + outs.len(), &crate::fuse::layout(&shape, externals)?);
-        enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        enc.set_bytes(hs + ins.len() + outs.len(), &crate::fuse::layout(n, classes, externals, ext_class)?);
+        let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
+        match head {
+            None => enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP)),
+            Some((_, HeadKind::Matmul)) => {
+                // identical to the plain matmul dispatch
+                let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
+                let t = MatmulParams::TILE;
+                enc.set_buffer(0, head_ins[0].buffer(), 0);
+                enc.set_buffer(1, head_ins[1].buffer(), 0);
+                enc.set_bytes(2, &p.to_bytes());
+                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+            }
+            Some((_, h)) => {
+                // identical to the plain row-reduction dispatch: one threadgroup per output
+                let a = &head_inputs[0];
+                let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+                enc.set_buffer(0, head_ins[0].buffer(), 0);
+                enc.set_value(1, u32_of(row, "row length")?);
+                enc.set_value(2, u32_of(a.offset(), "offset")?);
+                if *h == HeadKind::Mean {
+                    enc.set_value(3, row as f32);
+                }
+                enc.dispatch_threadgroups(MTLSize::x(n), MTLSize::x(THREADGROUP));
+            }
+        }
     }
     batch.dispatches += 1;
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -395,6 +441,7 @@ fn run_region(
         batch.nodes.push(m.clone());
     }
     batch.keep_alive.extend(ins);
+    batch.keep_alive.extend(head_ins);
     Ok(())
 }
 
@@ -478,7 +525,7 @@ fn qmatmul_params(x: &Array, wq: &Array) -> Result<MatmulParams> {
 }
 
 /// Matmul operand strides from the two input views (batch dims collapse to one stride).
-fn matmul_params(a: &Array, b: &Array) -> Result<MatmulParams> {
+pub(crate) fn matmul_params(a: &Array, b: &Array) -> Result<MatmulParams> {
     let (an, bn) = (a.ndim(), b.ndim());
     let nb = an - 2;
     let bad = || Error::Internal("matmul operand batch dims do not collapse".into());

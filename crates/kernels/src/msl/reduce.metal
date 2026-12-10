@@ -26,24 +26,42 @@ static inline float rx_tg_sum(float acc, threadgroup float* partial, uint lane, 
     return w;
 }
 
-// One threadgroup per row. x is [rows, n] row-major starting at element x_off; y is [rows].
+// Row reductions are bodies with an epilogue visitor (RxStoreEpi in matmul.metal is
+// declared later, so a local one lives here): thread 0 hands each row's stored result to it.
 template <typename T>
-[[kernel]] void sum_rows(device const typename T::bits* x [[buffer(0)]],
-                         device typename T::bits*       y [[buffer(1)]],
-                         constant uint&                 n [[buffer(2)]],
-                         constant uint&             x_off [[buffer(3)]],
-                         uint row  [[threadgroup_position_in_grid]],
-                         uint t    [[thread_position_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint sg   [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float partial[RX_TG / RX_SIMD];
+struct RxRowStoreEpi {
+    device typename T::bits* y;
+    void operator()(ulong i, typename T::bits v) const thread { y[i] = v; }
+};
+
+#define RX_ROW_ARGS uint row, uint t, uint lane, uint sg, threadgroup float* partial
+#define RX_ROW_ATTRS                                    \
+    uint row  [[threadgroup_position_in_grid]],         \
+    uint t    [[thread_position_in_threadgroup]],       \
+    uint lane [[thread_index_in_simdgroup]],            \
+    uint sg   [[simdgroup_index_in_threadgroup]]
+
+// One threadgroup per row. x is [rows, n] row-major starting at element x_off; y is [rows].
+template <typename T, typename Epi>
+inline void rx_sum_rows_body(device const typename T::bits* x, uint n, uint x_off, RX_ROW_ARGS, thread const Epi& epi) {
     device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
     float acc = 0.0f;
     for (uint i = t; i < n; i += RX_TG) {
         acc = acc + T::load(xr[i]);
     }
     float w = rx_tg_sum(acc, partial, lane, sg);
-    if (t == 0) y[row] = T::store(w);
+    if (t == 0) epi(row, T::store(w));
+}
+
+template <typename T>
+[[kernel]] void sum_rows(device const typename T::bits* x [[buffer(0)]],
+                         device typename T::bits*       y [[buffer(1)]],
+                         constant uint&                 n [[buffer(2)]],
+                         constant uint&             x_off [[buffer(3)]],
+                         RX_ROW_ATTRS) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    RxRowStoreEpi<T> epi{y};
+    rx_sum_rows_body<T>(x, n, x_off, row, t, lane, sg, partial, epi);
 }
 
 RX_INSTANTIATE("sum_rows_f32", sum_rows, RxF32)
@@ -107,21 +125,24 @@ static inline void rx_butterfly_argmax(thread float& v, thread uint& i) {
     }
 }
 
+template <typename T, typename Epi>
+inline void rx_max_rows_body(device const typename T::bits* x, uint n, uint x_off, RX_ROW_ARGS, thread const Epi& epi) {
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    float acc = -INFINITY;
+    for (uint i = t; i < n; i += RX_TG) acc = rx_max(acc, rx_flush(T::load(xr[i])));
+    float w = rx_tg_max(acc, partial, lane, sg);
+    if (t == 0) epi(row, T::store(w));
+}
+
 template <typename T>
 [[kernel]] void max_rows(device const typename T::bits* x [[buffer(0)]],
                          device typename T::bits*       y [[buffer(1)]],
                          constant uint&                 n [[buffer(2)]],
                          constant uint&             x_off [[buffer(3)]],
-                         uint row  [[threadgroup_position_in_grid]],
-                         uint t    [[thread_position_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint sg   [[simdgroup_index_in_threadgroup]]) {
+                         RX_ROW_ATTRS) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
-    float acc = -INFINITY;
-    for (uint i = t; i < n; i += RX_TG) acc = rx_max(acc, rx_flush(T::load(xr[i])));
-    float w = rx_tg_max(acc, partial, lane, sg);
-    if (t == 0) y[row] = T::store(w);
+    RxRowStoreEpi<T> epi{y};
+    rx_max_rows_body<T>(x, n, x_off, row, t, lane, sg, partial, epi);
 }
 
 template <typename T>
@@ -149,22 +170,25 @@ template <typename T>
 }
 
 // mean = tree sum / nf (nf = n as f32, converted on the host with RNE); one rounding each.
+template <typename T, typename Epi>
+inline void rx_mean_rows_body(device const typename T::bits* x, uint n, uint x_off, float nf, RX_ROW_ARGS, thread const Epi& epi) {
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    float acc = 0.0f;
+    for (uint i = t; i < n; i += RX_TG) acc = acc + T::load(xr[i]);
+    float w = rx_tg_sum(acc, partial, lane, sg);
+    if (t == 0) epi(row, T::store(w / nf));
+}
+
 template <typename T>
 [[kernel]] void mean_rows(device const typename T::bits* x [[buffer(0)]],
                           device typename T::bits*       y [[buffer(1)]],
                           constant uint&                 n [[buffer(2)]],
                           constant uint&             x_off [[buffer(3)]],
                           constant float&               nf [[buffer(4)]],
-                          uint row  [[threadgroup_position_in_grid]],
-                          uint t    [[thread_position_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]],
-                          uint sg   [[simdgroup_index_in_threadgroup]]) {
+                          RX_ROW_ATTRS) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
-    float acc = 0.0f;
-    for (uint i = t; i < n; i += RX_TG) acc = acc + T::load(xr[i]);
-    float w = rx_tg_sum(acc, partial, lane, sg);
-    if (t == 0) y[row] = T::store(w / nf);
+    RxRowStoreEpi<T> epi{y};
+    rx_mean_rows_body<T>(x, n, x_off, nf, row, t, lane, sg, partial, epi);
 }
 
 #define RX_INST_REDUCE(TN, T)                                   \
