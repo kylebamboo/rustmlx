@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn q6_k_known_block() {
-        // d = 0.5; sub-block s has scale [-128, 127, -1, 1, 0, 2, ...][s]; element e has
+        // d = 0.5; sub-block s has scale [-128, 127, -1, 1, 0, 5, 6, ..., 15][s]; element e has
         // q = e % 64 (so q - 32 covers -32..31 in every sub-block pair)
         let mut sc = [0i8; 16];
         for (s, v) in sc.iter_mut().enumerate() {

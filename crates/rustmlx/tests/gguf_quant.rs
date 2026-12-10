@@ -457,8 +457,12 @@ fn real(fmt: GgufFormat, var: &str, f32_var: &str) {
     let infos = mini_gguf::read(&path);
     let mut names: Vec<&String> = infos.iter().filter(|(_, i)| i.ty == fmt.ggml_type() && i.ne.len() == 2).map(|(n, _)| n).collect();
     names.sort();
-    // two whole layers plus one more tensor of each other kind keep the CPU stream quick
-    let names: Vec<&String> = names.into_iter().filter(|n| n.starts_with("blk.0.") || n.starts_with("blk.27.") || n.starts_with("output") || n.starts_with("token_embd")).collect();
+    // two whole layers plus one more tensor of each other kind keep the CPU stream quick; for
+    // Q6_K (which has few block tensors) also the embedding
+    let names: Vec<&String> = names
+        .into_iter()
+        .filter(|n| n.starts_with("blk.0.") || n.starts_with("blk.27.") || n.starts_with("output") || (fmt == GgufFormat::Q6K && n.starts_with("token_embd")))
+        .collect();
     assert!(!names.is_empty(), "no {fmt:?} tensors in {path}");
     let mut r = Rng::new(77);
     let (mut checked, mut weights, mut llama_diff) = (0, 0usize, 0usize);

@@ -26,16 +26,19 @@ pub fn default_max_cached_bytes(ram: Option<u64>) -> usize {
     }
 }
 
-/// `usize::MAX`: not set yet (the default for this machine applies).
-static MAX_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// The cap given to [`set_max_cached_bytes`], valid once `MAX_CACHED_SET` is true; every
+/// `usize` (including `usize::MAX`, no limit) is a real cap.
+static MAX_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MAX_CACHED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUTO_MAX_CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// The current cap on idle pooled bytes: the value given to [`set_max_cached_bytes`], else
 /// [`default_max_cached_bytes`] for this machine's physical memory.
 pub fn max_cached_bytes() -> usize {
-    match MAX_CACHED.load(Ordering::Relaxed) {
-        usize::MAX => *AUTO_MAX_CACHED.get_or_init(|| default_max_cached_bytes(kernels::metal::sys::physical_memory())),
-        set => set,
+    if MAX_CACHED_SET.load(Ordering::Acquire) {
+        MAX_CACHED.load(Ordering::Relaxed)
+    } else {
+        *AUTO_MAX_CACHED.get_or_init(|| default_max_cached_bytes(kernels::metal::sys::physical_memory()))
     }
 }
 
@@ -43,6 +46,7 @@ pub fn max_cached_bytes() -> usize {
 /// now, least recently requested size classes first, until the pool fits.
 pub fn set_max_cached_bytes(bytes: usize) {
     MAX_CACHED.store(bytes, Ordering::Relaxed);
+    MAX_CACHED_SET.store(true, Ordering::Release);
     let released = pool().shrink_to(bytes);
     drop(released); // released to Metal outside the lock
 }
@@ -396,6 +400,17 @@ mod tests {
         let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
         assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
         assert!(p.bytes <= max_cached_bytes());
+    }
+
+    /// Review fix: every value is a real cap once set, including `usize::MAX` (no limit),
+    /// which used to mean "not set" and restored the machine default. Restores the default.
+    #[test]
+    fn any_set_cap_is_kept() {
+        let default = max_cached_bytes();
+        set_max_cached_bytes(usize::MAX);
+        assert_eq!(max_cached_bytes(), usize::MAX);
+        set_max_cached_bytes(default);
+        assert_eq!(max_cached_bytes(), default);
     }
 
     #[test]

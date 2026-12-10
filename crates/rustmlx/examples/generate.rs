@@ -99,8 +99,15 @@ fn main() -> Result<()> {
         eprintln!("unknown chat format: pass --raw");
         std::process::exit(2);
     };
-    // --add-special: the tokenizer's BOS/EOS rules (as llama.cpp's llama-simple applies them)
-    let ids = tok.encode(&text, flags.iter().any(|a| a == "--add-special"))?;
+    // --add-special: the tokenizer's BOS/EOS rules (as llama.cpp's llama-simple applies them,
+    // with no chat template); only with --raw: a chat wrapper already writes its own BOS, and
+    // an EOS after the assistant header would end the turn
+    let add_special = flags.iter().any(|a| a == "--add-special");
+    if add_special && !flags.iter().any(|a| a == "--raw") {
+        eprintln!("--add-special needs --raw (a chat-wrapped prompt already has its special tokens)");
+        std::process::exit(2);
+    }
+    let ids = tok.encode(&text, add_special)?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
     let t1 = Instant::now();

@@ -25,10 +25,11 @@ fn main() -> Result<()> {
         std::process::exit(2);
     };
     let profile = args.iter().any(|a| a == "--profile");
-    // --pool-gib=N: cap on idle pooled buffers (default rustmlx::alloc::DEFAULT_MAX_CACHED_BYTES)
+    // --pool-gib=N: cap on idle pooled buffers (default: rustmlx::alloc::max_cached_bytes(),
+    // min(4 GiB, RAM / 16))
     if let Some(g) = args.iter().find_map(|a| a.strip_prefix("--pool-gib=")) {
-        let gib: usize = g.parse().unwrap_or_else(|_| panic!("--pool-gib takes an integer, got {g:?}"));
-        rustmlx::alloc::set_max_cached_bytes(gib << 30);
+        let bytes = g.parse::<usize>().ok().and_then(|gib| gib.checked_mul(1 << 30)).unwrap_or_else(|| panic!("--pool-gib takes a GiB count that fits in usize, got {g:?}"));
+        rustmlx::alloc::set_max_cached_bytes(bytes);
     }
     let pos: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).collect();
     let lengths: Vec<u32> = pos.first().map_or_else(|| vec![512, 2048, 8192], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
