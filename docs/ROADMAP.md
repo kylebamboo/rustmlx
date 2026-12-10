@@ -106,3 +106,23 @@ None of this needs async runtimes (no Tokio) or external crates.
   CPU prepares the next batch while the GPU runs.
 - **Python/other bindings (if ever added):** the binding layer might want async; that sits
   outside the core library.
+
+## Much later: tensor parallelism
+
+Start only after the single-device inference path works end to end (bf16/quantised matmul,
+attention, safetensors, tokenizer, full model), and only once there is a concrete
+multi-device target. A Mac exposes one GPU (an M3 Ultra's two dies appear as one
+`MTLDevice`), so "multi-device" means several machines, e.g. over Thunderbolt or Ethernet
+with `std::net` (still zero dependencies).
+
+- **Sharded weights:** column- and row-parallel linear layers and per-head attention
+  shards, loaded zero-copy per rank.
+- **Local compute stays T2:** each rank's matmul and attention are the existing
+  single-device kernels, unchanged.
+- **Deterministic all-reduce:** a new primitive whose reduction order (e.g. a fixed binary
+  tree in rank order) is specified in `reference`. Results must not depend on message
+  arrival order: buffer the contributions, then reduce in the specified order. The bits
+  must equal the single-device reference whenever the sharding preserves the per-output
+  operation order. Otherwise the sharded order is the spec, and that must be documented.
+- **Same model:** the lazy graph plus explicit `eval`. Communication is a graph node, not
+  hidden global state.
