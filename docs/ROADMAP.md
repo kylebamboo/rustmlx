@@ -138,9 +138,18 @@ Next:
 - Reverse-mode VJP (training only; inference doesn't need it).
 
 ### Phase 6: performance (ongoing)
-- Allocator with MLX-style size classes and caching.
-- Free intermediates during `eval`; today the whole evaluated graph's buffers live until
-  `eval` returns.
+- Allocator: size-class free list with a 1 GiB idle cap, list and byte count under one lock
+  (done). Intermediates are freed during `eval`: a command buffer is flushed when the bytes
+  newly held by the open batch reach 256 MiB (done). Donated writes count zero and scratch
+  counts.
+- Optional, each only after a measurement shows the need:
+  - mark idle pooled buffers `MTLPurgeableStateVolatile` (memory footprint under pressure;
+    a purged buffer is reallocated);
+  - an `MTLHeap` for high-churn scratch, such as decode-attention scores (allocation
+    traffic);
+  - LRU-style eviction instead of the plain cap.
+
+  None changes arithmetic.
 - Command-buffer batching and encoder reuse.
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
