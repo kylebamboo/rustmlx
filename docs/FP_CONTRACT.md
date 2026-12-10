@@ -1,0 +1,95 @@
+# Floating-point contract
+
+This document is the single source of truth: `reference::ops` implements it, and every kernel must match
+the reference built on those primitives. Every rule below was **measured** on Apple M3 Ultra, macOS 27.2.1, by the tests named alongside it.
+If any of those tests fail after an OS, Xcode or hardware change, the bit-exactness
+guarantees are void until this document has been re-checked.
+
+## Tiers
+
+| Tier | Guarantee | Status |
+|---|---|---|
+| T0 | Same input, chip and OS → same bits on every run | required for every kernel |
+| T1 | Same bits across Apple GPU generations and macOS updates | goal; verified by re-running the suite on each machine and OS |
+| **T2** | GPU output == `reference` crate output, bit for bit | **the contract for every kernel** |
+
+## Compilation (enforced by `CompileOptions::bit_exact()` + `msl/prelude.metal`)
+
+- `MTLCompileOptions.mathMode = Safe`
+- `MTLCompileOptions.mathFloatingPointFunctions = Precise`
+- `languageVersion = 3.2` (pinned)
+- `#pragma METAL fp math_mode(safe)`
+- `#pragma METAL fp contract(off)` — **required**. Without it the compiler fused `x*z+x` into
+  an FMA for 35% of the inputs (`fp_probe::contraction_is_off`).
+- Shaders are compiled at runtime by the OS compiler (`newLibraryWithSource`); no Xcode toolchain is needed.
+
+## f32 arithmetic semantics (`reference::ops`)
+
+| Rule | Evidence |
+|---|---|
+| `+ - * / sqrt fma` are IEEE-754 round-to-nearest-even | `fp_probe::arithmetic_matches_reference_ops` (1M mixed inputs each) |
+| **DAZ**: subnormal inputs read as a zero of the same sign | same |
+| **FTZ, tininess detected *before* rounding**: if the exact result's magnitude is below 2^-126, the result is a signed zero, even when IEEE rounding would round it up to 2^-126 | `fp_probe::ftz_tininess_is_detected_before_rounding` (a model that rounds first and then flushes is wrong in 32 boundary cases) |
+| `sqrt` correctly rounded, all 2^32 inputs | `probe::exhaustive` (`fpcheck --full`) |
+| `/` correctly rounded: all 2^32 f16-valued pairs, plus 16M random pairs near the overflow/underflow extremes | `probe::exhaustive` (`fpcheck --full`) |
+| `rsqrt` correctly rounded, all 2^32 inputs (MSL does not promise this; it was measured) | `probe::exhaustive` (`fpcheck --full`) |
+
+Consequence: a reference op may use **only** `reference::ops::{add, sub, mul, div, sqrt, rsqrt, fma, rint}`
+plus exact operations (comparisons, bit manipulation, exact int↔float conversions). Raw f32 `+`/`*` in
+reference code is a bug, because it keeps subnormals that the GPU flushes.
+
+## NaN
+
+Every kernel stores the canonical NaN: f32 `0x7fc00000`, f16 `0x7e00`, bf16 `0x7fc0`. NaN payload propagation
+is hardware-defined, so it is never part of the contract.
+
+## Transcendentals
+
+Never use `metal::exp`, `precise::exp` and similar, or `f32::exp` and similar. Every transcendental is
+owned: written in `reference/src/math.rs` and mirrored line for line in `kernels/src/msl/math.metal`.
+- `exp_f32`: all 2^32 inputs are bit-identical between GPU and reference (`probe::exhaustive`,
+  about 5 s); accuracy is ≤ 3 ULP across the normal output range.
+
+## Conversions
+
+| Conversion | Rule |
+|---|---|
+| f16 → f32 | exact (hardware or reference) |
+| f32 → f16 | hardware `half()` is exact RNE including f16 subnormal outputs; allowed (`fp_probe::hardware_conversions_match_measured_models`) |
+| bf16 → f32 | bit shift |
+| f32 → bf16 | **bit manipulation only** (`rx_f32_to_bf16`): RNE on the bits, **keeping** subnormal bits exactly as the CPU does. Hardware `bfloat()` zeroes subnormal inputs first and is not used by kernels |
+
+## Reductions
+
+- The tree shape is part of the op's specification (see `reference/src/reduce.rs`). Fixed 256-thread threadgroups,
+  32-lane xor butterflies, no atomics, no dependence on device-reported sizes.
+- The pipeline cache rejects any device whose `threadExecutionWidth` is not 32.
+
+## Not promised
+
+- The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an
+  opt-in T1 fast path with its own empirical characterisation, never T2.
+- Any Metal math-library transcendental (`exp`, `log`, `tanh`, ...), even with precise functions enabled.
+- Behaviour under fast or relaxed math, or with contraction enabled.
+- Stability across OS, Xcode or GPU changes without re-running `fpcheck --full`.
+- NaN payloads (outputs are canonicalised).
+- f64 (Apple GPUs have none).
+
+## Test obligations
+
+- Changing a primitive in `reference::ops`, the prelude pragmas, `CompileOptions::bit_exact()`, or the pinned
+  language version requires `fpcheck --full` to report CONTRACT INTACT before the change is merged.
+- Every new kernel ships with a bit-exact test against its `reference` twin. Unary f16/bf16 ops are tested
+  exhaustively (2^16 inputs); unary f32 ops get an exhaustive 2^32 sweep where it's cheap (~1–5 s), and otherwise
+  dense sampling of the boundaries.
+- Every new machine or OS: run `fpcheck --full` and commit its record under `docs/fp-baselines/`.
+
+## Running
+
+```
+cargo run  --release -p kernels --bin fpcheck -- --full   # versioned contract check -> docs/fp-baselines/
+cargo test --release                                     # fast suite (~1 s of GPU work)
+cargo test --release -- --ignored --nocapture            # exhaustive 2^32 sweeps (~10 s total)
+```
+
+Run both on every macOS or Xcode update and on every new chip.

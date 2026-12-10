@@ -1,0 +1,90 @@
+//! Owned transcendentals. Each function is a line-for-line spec of its MSL twin in
+//! `crates/kernels/src/msl/math.metal`. Any change here MUST be mirrored there.
+
+use crate::fp::CANONICAL_NAN_F32;
+use crate::ops::{fma, mul, rint};
+
+const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b); // 1.44269502
+const LN2_HI: f32 = f32::from_bits(0x3f31_7200); // 0.693145752 (low 12 bits zero)
+const LN2_LO: f32 = f32::from_bits(0x35bf_be8e); // 1.42860677e-6
+const EXP_OVERFLOW: f32 = 89.0;
+const EXP_UNDERFLOW: f32 = -104.0;
+
+// Taylor coefficients 1/n!, n = 2..7 (rounded to f32)
+const C2: f32 = 0.5;
+const C3: f32 = f32::from_bits(0x3e2a_aaab);
+const C4: f32 = f32::from_bits(0x3d2a_aaab);
+const C5: f32 = f32::from_bits(0x3c08_8889);
+const C6: f32 = f32::from_bits(0x3ab6_0b61);
+const C7: f32 = f32::from_bits(0x3950_0d01);
+
+#[inline]
+fn pow2i(k: i32) -> f32 {
+    // valid for k in [-126, 127]
+    f32::from_bits(((k + 127) as u32) << 23)
+}
+
+/// exp(x) for f32. Spec (order matters):
+/// 1. NaN -> canonical NaN; x > 89 -> +inf; x < -104 -> +0
+/// 2. k = rint(x * LOG2E)                        (ties-to-even)
+/// 3. r = fma(-k, LN2_HI, x); r = fma(-k, LN2_LO, r)
+/// 4. p = Horner(C7..C2, 1, 1) with fma
+/// 5. k1 = k >> 1 (floor), k2 = k - k1; return (p * 2^k1) * 2^k2
+/// All arithmetic uses [`crate::ops`] (GPU FTZ semantics), so results below 2^-126 are 0.
+pub fn exp_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::from_bits(CANONICAL_NAN_F32);
+    }
+    if x > EXP_OVERFLOW {
+        return f32::INFINITY;
+    }
+    if x < EXP_UNDERFLOW {
+        return 0.0;
+    }
+    let k = rint(mul(x, LOG2E));
+    let mut r = fma(-k, LN2_HI, x);
+    r = fma(-k, LN2_LO, r);
+    let mut p = C7;
+    p = fma(p, r, C6);
+    p = fma(p, r, C5);
+    p = fma(p, r, C4);
+    p = fma(p, r, C3);
+    p = fma(p, r, C2);
+    p = fma(p, r, 1.0);
+    p = fma(p, r, 1.0);
+    let ki = k as i32;
+    let k1 = ki >> 1;
+    let k2 = ki - k1;
+    mul(mul(p, pow2i(k1)), pow2i(k2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fp::ulp_diff;
+
+    #[test]
+    fn exp_special_values() {
+        assert_eq!(exp_f32(0.0), 1.0);
+        assert_eq!(exp_f32(-0.0), 1.0);
+        assert_eq!(exp_f32(f32::INFINITY), f32::INFINITY);
+        assert_eq!(exp_f32(f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(exp_f32(f32::NAN).to_bits(), CANONICAL_NAN_F32);
+        assert!(exp_f32(88.72283172607422).is_finite());
+        assert!(exp_f32(88.72283935546875).is_infinite());
+    }
+
+    /// Accuracy is not the contract (bit-identity with the GPU is), but track it.
+    #[test]
+    fn exp_accuracy_sampled() {
+        let mut worst = 0u64;
+        let mut x = -87.3f32; // exp(-87.3) > 2^-126: stay in the normal output range
+        while x < 88.0 {
+            let got = exp_f32(x);
+            let want = (x as f64).exp() as f32;
+            worst = worst.max(ulp_diff(got, want));
+            x += 0.000_731;
+        }
+        assert!(worst <= 3, "exp_f32 worst error {worst} ulp");
+    }
+}

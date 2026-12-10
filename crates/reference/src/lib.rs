@@ -1,0 +1,13 @@
+//! Pure-Rust scalar reference implementations: the *specification* of every op.
+//!
+//! Each GPU kernel must reproduce the operation order written here exactly, so that
+//! GPU output == reference output bit-for-bit (contract tier T2, see docs/FP_CONTRACT.md).
+//! Only the primitives in [`ops`] (IEEE + Apple-GPU FTZ/DAZ semantics) are allowed,
+//! plus exact operations (comparisons, bit manipulation). Never use raw `+`/`*` on f32
+//! in a reference op, and never call `f32::exp` etc.
+
+pub mod fp;
+pub mod math;
+pub mod ops;
+pub mod reduce;
+pub mod rng;

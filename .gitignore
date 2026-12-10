@@ -1,0 +1,25 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Metal build artifacts (if offline compilation is ever used)
+*.air
+*.metallib
+
+# Profiling / debugging
+*.trace
+*.gputrace
+*.dSYM/
+*.profraw
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local tooling & secrets
+.claude/settings.local.json
+.env
+.env.*

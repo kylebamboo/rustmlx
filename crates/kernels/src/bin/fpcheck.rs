@@ -1,0 +1,52 @@
+//! Versioned FP-contract check. Run on every macOS/Xcode update and on every new chip
+//! BEFORE trusting the rest of the suite:
+//!
+//!   cargo run --release -p kernels --bin fpcheck            # fast (~1 s)
+//!   cargo run --release -p kernels --bin fpcheck -- --full  # + exhaustive 2^32 sweeps (~10 s)
+//!
+//! Writes docs/fp-baselines/<gpu>__macos-<version>-<build>.txt and exits non-zero if any
+//! measured behaviour diverges from `reference::ops` / docs/FP_CONTRACT.md.
+
+use kernels::{Context, probe};
+use std::fmt::Write as _;
+
+fn main() {
+    let full = std::env::args().any(|a| a == "--full");
+    let ctx = Context::new().expect("Metal init failed");
+    let env = probe::environment(&ctx);
+
+    let mut checks = probe::fast(&ctx);
+    if full {
+        checks.extend(probe::exhaustive(&ctx));
+    }
+    let contracted_without_pragma = probe::contraction_without_pragma(&ctx);
+
+    let mut report = String::new();
+    let _ = writeln!(report, "# FP contract check ({})", if full { "full" } else { "fast" });
+    let _ = writeln!(report, "macOS     : {} ({})", env.macos, env.os_build);
+    let _ = writeln!(report, "CPU       : {}", env.cpu);
+    let _ = writeln!(report, "GPU       : {}", env.gpu);
+    let _ = writeln!(report, "MSL       : {} (runtime-compiled, safe math, precise fns, contract(off))", env.msl_version);
+    let _ = writeln!(report, "unix time : {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let _ = writeln!(report);
+    let _ = writeln!(report, "{:<34} {:>12} {:>12}  result", "check", "checked", "mismatches");
+    for c in &checks {
+        let _ = writeln!(report, "{:<34} {:>12} {:>12}  {}", c.name, c.checked, c.mismatches, if c.ok() { "PASS" } else { "FAIL" });
+        if let (false, Some(e)) = (c.ok(), &c.example) {
+            let _ = writeln!(report, "    first: {e}");
+        }
+    }
+    let _ = writeln!(report);
+    let _ = writeln!(report, "info: without contract(off) + default options, {contracted_without_pragma}/1048576 x*z+x results were contracted");
+    let failed = checks.iter().filter(|c| !c.ok()).count();
+    let _ = writeln!(report, "{}", if failed == 0 { "CONTRACT INTACT".to_string() } else { format!("CONTRACT BROKEN: {failed} check(s) failed") });
+    print!("{report}");
+
+    let slug = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/fp-baselines");
+    let path = dir.join(format!("{}__macos-{}-{}{}.txt", slug(&env.gpu), env.macos, env.os_build, if full { "" } else { ".fast" }));
+    if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &report)).is_ok() {
+        println!("wrote {}", path.display());
+    }
+    std::process::exit(if failed == 0 { 0 } else { 1 });
+}

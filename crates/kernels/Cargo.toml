@@ -1,0 +1,9 @@
+[package]
+name = "kernels"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+metal = { path = "../metal" }
+reference = { path = "../reference" }
