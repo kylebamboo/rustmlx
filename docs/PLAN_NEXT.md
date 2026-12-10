@@ -5,6 +5,10 @@ Status: A1 and A2 done. A1: sign, selection, comparison, where, axis-set reducti
 Originally a draft for discussion. It sits between the current state (decode at 50 tok/s short /
 28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6.
 
+Priority: the four "very important" capabilities in `docs/ROADMAP.md` come first: quant
+compatibility (GGUF), LoRA/QLoRA training, long context, and decode speed vs llama.cpp. Items below
+serve them: E and D feed long context; C feeds LoRA.
+
 ## Ground rules (all five areas)
 - **T2 by construction.** Every new op has a `reference` twin. Every fused or derived kernel is
   defined as an existing graph, op for op, with each intermediate rounded to its dtype as the

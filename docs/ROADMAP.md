@@ -10,6 +10,37 @@ Rules for every phase:
 - Scope discipline: if a small Llama forward + decode doesn't need it, it waits.
 - Engineering rules: see the README (enforced by workspace lints).
 
+## Very important: from exact runtime to practical alternative
+
+These four capabilities are what make rustmlx a practical choice for real users rather than an
+interesting exact runtime. They take priority over everything below except work already in flight.
+Each stays inside the existing contract: the reference defines the bits, kernels and fusion are
+accepted only when the bit-exact gate passes, and any change of summation order is documented in
+`docs/FP_CONTRACT.md` (as the batch-shared weight-gradient rule was).
+
+| Capability | Done looks like | Why it matters vs llama.cpp |
+|------------|-----------------|-----------------------------|
+| **Quant compatibility** | Load GGUF (one popular format first, e.g. Q4_K or Q8_0, then a documented subset) and dequantise with an exact, reference-checked formula. GPU and CPU logits are bit-identical; the dequant is pinned so the result is defined by our reference, and agreement with llama.cpp is reported as a measured bound. | Removes the "re-export my model" barrier. |
+| **Training (LoRA / QLoRA)** | Quantised base weights frozen, low-rank adapters trained, gradients bit-identical GPU/CPU, loss curve reproducible across runs. | The clearest differentiator: llama.cpp is inference-first; a reproducible LoRA loop in the same engine is new. |
+| **Long context** | Paged or windowed attention and a KV cache that stay exact between GPU and CPU; usable at 32k-128k without OOM or quadratic memory blow-up. | Table stakes for real workloads; llama.cpp already has it. |
+| **Raw decode speed** | Within about 1.5-2x of llama.cpp Metal on the same quantised model and context, with the bit-exact path still available. | "Fast enough" suffices when the other guarantees are present. |
+
+Order:
+1. **Quant compatibility**: one format first. Unblocks real models.
+2. **LoRA training path** on top of that quant format, while the model is still small.
+   `QMatmul` already differentiates with respect to its input only (frozen weights).
+3. **Long-context attention**: needed before claiming parity on large prompts. This builds on plan
+   item E (paged attention) and D (KV quantisation, opt-in).
+4. **Decode-speed polish** (kernels and scheduling): continuous, always measured against llama.cpp on
+   the same machine, model and context. This includes the bit-safe kernel patterns: tiling and
+   swizzling, double-buffered tiles, register blocking with scalar FMA, and occupancy-friendly
+   threadgroup sizes. Reduction kernels keep their fixed tree.
+
+Where we start (Qwen3-VL-4B 4-bit on an M3 Ultra): weights are MLX affine 4-bit safetensors only;
+decode runs at about 50 tok/s at short context and 28-30 tok/s at 8k; prefill at about 114 tok/s
+(20 tokens); training is shown on a small decoder (AdamW, bit-identical GPU/CPU), and LoRA on
+`LlamaModel` is not started.
+
 ## Done
 
 - **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.
