@@ -1,8 +1,10 @@
 //! Metal kernels + dispatch. Every kernel here has a bit-exact twin in the `reference` crate.
 
+#![deny(unsafe_code)]
+
 use metal::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub use metal;
 
@@ -30,8 +32,8 @@ pub fn full_source() -> String {
 /// Max rank supported by the strided elementwise kernels.
 pub const MAX_DIMS: usize = 8;
 
-/// Strided layout of one input over a contiguous output. Mirrors `RxLayout1` in elementwise.metal.
-#[repr(C)]
+/// Strided layout of one input over a contiguous output. Mirrors `RxLayout1` in
+/// elementwise.metal; [`Layout1::to_bytes`] produces the exact MSL byte layout.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Layout1 {
     pub a_strides: [i64; MAX_DIMS],
@@ -42,7 +44,6 @@ pub struct Layout1 {
 }
 
 /// Strided layouts of two inputs over a contiguous output. Mirrors `RxLayout2`.
-#[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Layout2 {
     pub a_strides: [i64; MAX_DIMS],
@@ -54,9 +55,44 @@ pub struct Layout2 {
     pub n: u32,
 }
 
-// Layout must match the MSL structs byte for byte.
-const _: () = assert!(size_of::<Layout1>() == 112);
-const _: () = assert!(size_of::<Layout2>() == 184);
+/// Field-by-field native-endian serialisation (no `unsafe` struct reinterpretation).
+/// Field order and widths follow the MSL structs, which have no padding.
+struct Bytes(Vec<u8>);
+impl Bytes {
+    fn i64s(mut self, v: &[i64]) -> Self {
+        v.iter().for_each(|x| self.0.extend_from_slice(&x.to_ne_bytes()));
+        self
+    }
+    fn u32s(mut self, v: &[u32]) -> Self {
+        v.iter().for_each(|x| self.0.extend_from_slice(&x.to_ne_bytes()));
+        self
+    }
+}
+
+impl Layout1 {
+    pub const MSL_SIZE: usize = 112;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .i64s(&self.a_strides)
+            .u32s(&self.shape)
+            .i64s(&[self.a_off])
+            .u32s(&[self.ndim, self.n])
+            .0
+    }
+}
+
+impl Layout2 {
+    pub const MSL_SIZE: usize = 184;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .i64s(&self.a_strides)
+            .i64s(&self.b_strides)
+            .u32s(&self.shape)
+            .i64s(&[self.a_off, self.b_off])
+            .u32s(&[self.ndim, self.n])
+            .0
+    }
+}
 
 /// Threads per threadgroup for every dispatch (and the reduction tree's fixed width).
 pub const THREADGROUP: usize = reference::reduce::TG;
@@ -66,14 +102,14 @@ pub struct Context {
     pub device: Device,
     pub queue: CommandQueue,
     pub library: Library,
-    pipelines: Mutex<HashMap<String, std::sync::Arc<ComputePipeline>>>,
+    pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
 }
 
 impl Context {
     pub fn new() -> Result<Self> {
-        let device = Device::system_default().ok_or_else(|| Error("no Metal device".into()))?;
-        let queue = device.new_command_queue();
-        let library = device.new_library_with_source(&full_source(), &CompileOptions::bit_exact())?;
+        let device = Device::system_default()?;
+        let queue = device.new_command_queue()?;
+        let library = device.new_library_with_source(&full_source(), &CompileOptions::bit_exact()?)?;
         Ok(Context { device, queue, library, pipelines: Mutex::new(HashMap::new()) })
     }
 
@@ -82,84 +118,113 @@ impl Context {
         self.device.new_library_with_source(src, opts)
     }
 
-    pub fn pipeline(&self, name: &str) -> Result<std::sync::Arc<ComputePipeline>> {
-        let mut map = self.pipelines.lock().unwrap();
+    /// Cached pipeline for `name`. Rejects pipelines that violate the dispatch contract
+    /// (SIMD width 32, at least 256 threads per threadgroup).
+    pub fn pipeline(&self, name: &str) -> Result<Arc<ComputePipeline>> {
+        // A poisoned lock only means another thread panicked mid-insert; the map itself
+        // is always in a consistent state, so recover it.
+        let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = map.get(name) {
             return Ok(p.clone());
         }
-        let p = std::sync::Arc::new(self.device.new_compute_pipeline(&self.library.function(name)?)?);
+        let p = Arc::new(self.device.new_compute_pipeline(&self.library.function(name)?)?);
         if p.thread_execution_width() != 32 {
-            return Err(Error(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
+            return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
-        // Every dispatch uses 256-thread groups, and reductions require exactly 256.
         if p.max_total_threads_per_threadgroup() < THREADGROUP {
-            return Err(Error(format!("{name}: max {} threads/threadgroup < {THREADGROUP} required", p.max_total_threads_per_threadgroup())));
+            return Err(Error::Unsupported(format!(
+                "{name}: max {} threads/threadgroup < {THREADGROUP} required",
+                p.max_total_threads_per_threadgroup()
+            )));
         }
         map.insert(name.to_string(), p.clone());
         Ok(p)
     }
 
-    pub fn buffer<T: Copy>(&self, data: &[T]) -> Buffer {
-        self.device.new_buffer_with_data(data, resource::STORAGE_MODE_SHARED)
+    pub fn buffer<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
+        self.device.new_buffer_with_data(data, ResourceOptions::SHARED)
     }
 
-    pub fn empty<T: Copy>(&self, len: usize) -> Buffer {
-        self.device.new_buffer(len * size_of::<T>(), resource::STORAGE_MODE_SHARED)
+    pub fn empty<T: Pod>(&self, len: usize) -> Result<Buffer> {
+        self.device.new_buffer(len * size_of::<T>(), ResourceOptions::SHARED)
     }
 
-    /// Encode one 1-D elementwise dispatch: buffers bound at 0.., then `n` as a u32 constant.
+    /// Run `encode` in a fresh command buffer + compute encoder, then commit and wait.
+    pub fn run(&self, encode: impl FnOnce(&ComputeEncoder) -> Result<()>) -> Result<()> {
+        autorelease_pool(|| {
+            let cb = self.queue.command_buffer()?;
+            let enc = cb.compute_encoder()?;
+            let r = encode(&enc);
+            enc.end_encoding();
+            r?;
+            cb.commit_and_wait()
+        })
+    }
+
+    /// One 1-D elementwise dispatch: buffers bound at 0.., then `n` as a u32 constant.
     pub fn run_elementwise(&self, kernel: &str, bufs: &[&Buffer], n: usize) -> Result<()> {
         let pso = self.pipeline(kernel)?;
-        autorelease_pool(|| {
-            let cb = self.queue.command_buffer();
-            let enc = cb.compute_encoder();
+        let n32 = u32::try_from(n).map_err(|_| Error::InvalidArgument(format!("n = {n} exceeds u32")))?;
+        self.run(|enc| {
             enc.set_pipeline(&pso);
             for (i, b) in bufs.iter().enumerate() {
                 enc.set_buffer(i, b, 0);
             }
-            let n32 = u32::try_from(n).expect("n exceeds u32");
-            enc.set_bytes(bufs.len(), &n32);
+            enc.set_value(bufs.len(), n32);
             enc.dispatch_threads(MTLSize::x(n.max(1)), MTLSize::x(THREADGROUP));
-            enc.end_encoding();
-            cb.commit_and_wait()
+            Ok(())
         })
     }
 
     /// y[i] = op(a[i]) or op(a[i], b[i]) for f32 vectors of equal length.
     pub fn map_f32(&self, kernel: &str, inputs: &[&[f32]]) -> Result<Vec<f32>> {
-        let n = inputs.first().ok_or_else(|| Error("map_f32: no inputs".into()))?.len();
+        let n = inputs.first().ok_or_else(|| Error::InvalidArgument("map_f32: no inputs".into()))?.len();
         if let Some(bad) = inputs.iter().find(|x| x.len() != n) {
-            return Err(Error(format!("map_f32: input lengths differ ({} vs {n})", bad.len())));
+            return Err(Error::InvalidArgument(format!("map_f32: input lengths differ ({} vs {n})", bad.len())));
         }
-        let ins: Vec<Buffer> = inputs.iter().map(|x| self.buffer(x)).collect();
-        let out = self.empty::<f32>(n);
+        let ins = inputs.iter().map(|x| self.buffer(x)).collect::<Result<Vec<_>>>()?;
+        let out = self.empty::<f32>(n)?;
         let mut refs: Vec<&Buffer> = ins.iter().collect();
         refs.push(&out);
         self.run_elementwise(kernel, &refs, n)?;
-        Ok(unsafe { out.as_slice::<f32>() }[..n].to_vec())
+        out.to_vec(0, n)
     }
 
     /// Sum each row of a [rows, n] matrix with the fixed reduction tree.
     pub fn sum_rows_f32(&self, x: &[f32], rows: usize) -> Result<Vec<f32>> {
-        if rows == 0 || x.len() % rows != 0 {
-            return Err(Error(format!("sum_rows_f32: {} elements not divisible into {rows} rows", x.len())));
+        if rows == 0 || !x.len().is_multiple_of(rows) {
+            return Err(Error::InvalidArgument(format!("sum_rows_f32: {} elements not divisible into {rows} rows", x.len())));
         }
-        let n = u32::try_from(x.len() / rows).map_err(|_| Error("sum_rows_f32: row length exceeds u32".into()))?;
+        let n = u32::try_from(x.len() / rows).map_err(|_| Error::InvalidArgument("sum_rows_f32: row length exceeds u32".into()))?;
         let pso = self.pipeline("sum_rows_f32")?;
-        let xb = self.buffer(x);
-        let yb = self.empty::<f32>(rows);
-        autorelease_pool(|| {
-            let cb = self.queue.command_buffer();
-            let enc = cb.compute_encoder();
+        let xb = self.buffer(x)?;
+        let yb = self.empty::<f32>(rows)?;
+        self.run(|enc| {
             enc.set_pipeline(&pso);
             enc.set_buffer(0, &xb, 0);
             enc.set_buffer(1, &yb, 0);
-            enc.set_bytes(2, &n);
+            enc.set_value(2, n);
             // threadgroup size is part of the op spec: exactly reference::reduce::TG
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
-            enc.end_encoding();
-            cb.commit_and_wait()
+            Ok(())
         })?;
-        Ok(unsafe { yb.as_slice::<f32>() }[..rows].to_vec())
+        yb.to_vec(0, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Rust serialisation must match the sizes the MSL compiler assigns.
+    #[test]
+    fn layout_bytes_match_msl_struct_sizes() {
+        let ctx = Context::new().unwrap();
+        let y = ctx.empty::<u32>(2).unwrap();
+        ctx.run_elementwise("layout_sizes", &[&y], 1).unwrap();
+        let sizes: Vec<u32> = y.to_vec(0, 2).unwrap();
+        assert_eq!(sizes, vec![Layout1::MSL_SIZE as u32, Layout2::MSL_SIZE as u32]);
+        assert_eq!(Layout1::default().to_bytes().len(), Layout1::MSL_SIZE);
+        assert_eq!(Layout2::default().to_bytes().len(), Layout2::MSL_SIZE);
     }
 }

@@ -1,17 +1,19 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
+#![deny(unsafe_code)]
 //! Phase-1 exit tests: graph + dispatch + allocator + dual streams, bit-exact.
 
 use reference::elementwise::{BinaryOp, binary};
 use reference::rng::Rng;
-use rustmlx::{Array, Device, with_device};
+use rustmlx::{Array, Device};
 
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Build the same graph on each stream; both must give identical bits. Returns them.
-fn on_both(build: impl Fn() -> Array) -> Vec<f32> {
-    let g = with_device(Device::Gpu, || build().to_vec().unwrap());
-    let c = with_device(Device::Cpu, || build().to_vec().unwrap());
+fn on_both(build: impl Fn(Device) -> Array) -> Vec<f32> {
+    let g = build(Device::Gpu).to_vec().unwrap();
+    let c = build(Device::Cpu).to_vec().unwrap();
     assert_eq!(bits(&g), bits(&c), "GPU and CPU streams differ");
     g
 }
@@ -60,10 +62,10 @@ fn add_then_sum_broadcast_and_noncontiguous() {
     let mut r = Rng::new(1);
     let a_t = adversarial(&mut r, 300 * 7); // stored as [300, 7], used transposed as [7, 300]
     let b = adversarial(&mut r, 300); // [300] broadcast across rows
-    let out = on_both(|| {
-        let a = Array::from_slice(&a_t, &[300, 7]).t();
+    let out = on_both(|d| {
+        let a = Array::from_slice(&a_t, &[300, 7], d).unwrap().t();
         assert!(!a.is_row_major());
-        let b = Array::from_slice(&b, &[300]);
+        let b = Array::from_slice(&b, &[300], d).unwrap();
         (&a + &b).sum(-1)
     });
     // Oracle: materialise a^T, add, then sum each row with the reference tree.
@@ -82,14 +84,19 @@ fn binary_ops_fuzz_random_shapes_and_broadcasts() {
         // each input: random suffix of out, with random dims set to 1
         let mk = |r: &mut Rng| -> Vec<usize> {
             let drop = (r.next_u32() as usize) % (ndim + 1);
-            out[drop..].iter().map(|&d| if r.next_u32() % 3 == 0 { 1 } else { d }).collect()
+            out[drop..].iter().map(|&d| if r.next_u32().is_multiple_of(3) { 1 } else { d }).collect()
         };
         let (ash, bsh) = (mk(&mut r), mk(&mut r));
-        let full = rustmlx::layout::broadcast_shapes(&ash, &bsh).unwrap();
+        let full: Vec<usize> = {
+            // independent broadcast-shape oracle
+            let n = ash.len().max(bsh.len());
+            let pad = |s: &[usize]| [vec![1; n - s.len()], s.to_vec()].concat();
+            pad(&ash).iter().zip(pad(&bsh)).map(|(&x, y)| x.max(y)).collect()
+        };
         let a = adversarial(&mut r, ash.iter().product());
         let b = adversarial(&mut r, bsh.iter().product());
         let op = [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Div][case % 4];
-        let got = on_both(|| Array::from_slice(&a, &ash).binary(&Array::from_slice(&b, &bsh), op));
+        let got = on_both(|d| Array::from_slice(&a, &ash, d).unwrap().binary(&Array::from_slice(&b, &bsh, d).unwrap(), op));
         let want = oracle_binary(op, &a, &ash, &b, &bsh, &full);
         assert_eq!(bits(&got), bits(&want), "case {case}: {op:?} {ash:?} {bsh:?}");
     }
@@ -101,7 +108,7 @@ fn sum_over_every_axis_matches_reference() {
     let shape = [5usize, 17, 300];
     let x = adversarial(&mut r, shape.iter().product());
     for axis in [-1isize, 0, 1, 2, -2] {
-        let got = on_both(|| Array::from_slice(&x, &shape).sum(axis));
+        let got = on_both(|d| Array::from_slice(&x, &shape, d).unwrap().sum(axis));
         let ax = if axis < 0 { (axis + 3) as usize } else { axis as usize };
         // oracle: gather each reduced fibre in order, reduce with the reference tree
         let others: Vec<usize> = (0..3).filter(|&d| d != ax).collect();
@@ -130,9 +137,9 @@ fn chained_graph_with_exp_and_shared_subexpressions() {
     // small values: the graph subtracts the row sum (not the max), so keep exp in range
     let x: Vec<f32> = (0..64 * 128).map(|_| r.uniform(-0.3, 0.3)).collect();
     let w: Vec<f32> = (0..128).map(|_| r.uniform(-0.3, 0.3)).collect();
-    let got = on_both(|| {
-        let x = Array::from_slice(&x, &[64, 128]);
-        let w = Array::from_slice(&w, &[128]);
+    let got = on_both(|d| {
+        let x = Array::from_slice(&x, &[64, 128], d).unwrap();
+        let w = Array::from_slice(&w, &[128], d).unwrap();
         let h = &x * &w; // shared subexpression used twice
         let e = (&h - &h.sum(-1).reshape(&[64, 1])).exp();
         &e / &e.sum(-1).reshape(&[64, 1]) // softmax-shaped graph (not the fused softmax op)
@@ -147,27 +154,30 @@ fn mixed_device_graph() {
     let mut r = Rng::new(5);
     let a = adversarial(&mut r, 4096);
     let b = adversarial(&mut r, 4096);
+    let gpu = Device::Gpu;
     let mixed = {
-        let x = with_device(Device::Gpu, || Array::from_slice(&a, &[64, 64]) * Array::from_slice(&b, &[64, 64]));
-        let y = with_device(Device::Cpu, || &x + &x.t());
-        with_device(Device::Gpu, || y.sum(0)).to_vec().unwrap()
+        let x = Array::from_slice(&a, &[64, 64], gpu).unwrap() * Array::from_slice(&b, &[64, 64], gpu).unwrap();
+        let xc = x.on(Device::Cpu);
+        let y = &xc + &xc.t();
+        y.on(gpu).sum(0).to_vec().unwrap()
     };
-    let pure = with_device(Device::Cpu, || {
-        let x = Array::from_slice(&a, &[64, 64]) * Array::from_slice(&b, &[64, 64]);
+    let pure = {
+        let cpu = Device::Cpu;
+        let x = Array::from_slice(&a, &[64, 64], cpu).unwrap() * Array::from_slice(&b, &[64, 64], cpu).unwrap();
         (&x + &x.t()).sum(0).to_vec().unwrap()
-    });
+    };
     assert_eq!(bits(&mixed), bits(&pure));
 }
 
 #[test]
 fn zero_copy_input_and_edge_shapes() {
-    let mut mem = kernels::metal::HostMem::zeroed(1000 * 4);
+    let mut mem = kernels::metal::HostMem::zeroed(1000 * 4).unwrap();
     for (i, v) in mem.as_mut_slice::<f32>()[..1000].iter_mut().enumerate() {
         *v = i as f32 * 0.25 - 100.0;
     }
     let src: Vec<f32> = mem.as_slice::<f32>()[..1000].to_vec();
-    let x = Array::from_host_mem(mem, &[10, 100]);
-    let got = (&x + &Array::scalar(1.0)).sum(-1).to_vec().unwrap();
+    let x = Array::from_host_mem(mem, &[10, 100], Device::Gpu).unwrap();
+    let got = (&x + &Array::scalar(1.0, Device::Gpu).unwrap()).sum(-1).to_vec().unwrap();
     let want: Vec<f32> = src
         .chunks(100)
         .map(|row| reference::reduce::sum_row_f32(&row.iter().map(|&v| binary(BinaryOp::Add, v, 1.0)).collect::<Vec<_>>()))
@@ -175,21 +185,35 @@ fn zero_copy_input_and_edge_shapes() {
     assert_eq!(bits(&got), bits(&want));
 
     // empty arrays, length-1 reductions, 0-d results
-    let e = on_both(|| (&Array::from_slice(&[], &[0, 3]) + &Array::from_slice(&[1.0, 2.0, 3.0], &[3])).sum(-1));
+    let e = on_both(|d| (&Array::from_slice(&[], &[0, 3], d).unwrap() + &Array::from_slice(&[1.0, 2.0, 3.0], &[3], d).unwrap()).sum(-1));
     assert!(e.is_empty());
-    let s = on_both(|| Array::from_slice(&[2.5], &[1]).sum(-1));
+    let s = on_both(|d| Array::from_slice(&[2.5], &[1], d).unwrap().sum(-1));
     assert_eq!(s, vec![2.5]);
-    let z = on_both(|| Array::from_slice(&[], &[2, 0]).sum(-1));
+    let z = on_both(|d| Array::from_slice(&[], &[2, 0], d).unwrap().sum(-1));
     assert_eq!(bits(&z), bits(&[0.0, 0.0]));
 }
 
 #[test]
 fn eval_is_idempotent_and_results_persist() {
-    let a = Array::from_slice(&[1.0, 2.0, 3.0], &[3]);
+    let a = Array::from_slice(&[1.0, 2.0, 3.0], &[3], Device::Gpu).unwrap();
     let c = (&a + &a).sum(-1);
     assert!(!c.is_evaluated());
     c.eval().unwrap();
     assert!(c.is_evaluated());
     assert_eq!(c.to_vec().unwrap(), vec![12.0]);
     assert_eq!(c.to_vec().unwrap(), vec![12.0]);
+}
+
+#[test]
+fn errors_are_results_not_panics() {
+    let g = Device::Gpu;
+    let a = Array::from_slice(&[1.0, 2.0], &[2], g).unwrap();
+    let b = Array::from_slice(&[1.0, 2.0, 3.0], &[3], g).unwrap();
+    assert!(matches!(a.try_binary(&b, BinaryOp::Add), Err(rustmlx::Error::InvalidArgument(_))));
+    assert!(a.try_binary(&a.on(Device::Cpu), BinaryOp::Add).is_err(), "mixed devices need .on()");
+    assert!(a.try_sum(1).is_err());
+    assert!(a.try_reshape(&[3]).is_err());
+    assert!(a.try_transpose(&[0, 0]).is_err());
+    assert!(Array::from_slice(&[1.0], &[2], g).is_err());
+    assert!(Array::from_slice(&[0.0; 9], &[1; 9], g).is_err(), "rank > 8");
 }

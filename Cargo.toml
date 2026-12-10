@@ -15,3 +15,13 @@ opt-level = 3
 
 [profile.release]
 debug = 1
+
+# Engineering rules, enforced by the compiler (see README "Engineering rules").
+[workspace.lints.rust]
+unsafe_code = "deny"              # only the `metal` crate opts out (FFI boundary)
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"   # every unsafe block states its invariant
+unwrap_used = "deny"                  # library paths return Result
+expect_used = "deny"

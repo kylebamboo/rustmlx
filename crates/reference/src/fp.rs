@@ -18,8 +18,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
     let bits = match (exp, man) {
         (0, 0) => sign,
         (0, m) => {
-            // subnormal: value = m * 2^-24, exactly representable as f32
-            let v = m as f32 * f32::from_bits(0x3380_0000); // 2^-24
+            // subnormal f16: value = m * 2^-24, a normal f32 (>= 2^-24), so the product is
+            // exact. `m as f32` is an exact integer conversion (m < 1024).
+            let v = crate::ops::mul(m as f32, f32::from_bits(0x3380_0000)); // 2^-24
             return if sign != 0 { -v } else { v };
         }
         (0x1f, 0) => sign | 0x7f80_0000,
@@ -92,6 +93,12 @@ pub fn ulp_diff(a: f32, b: f32) -> u64 {
     (key(a) - key(b)).unsigned_abs()
 }
 
+/// Flush a subnormal to a same-signed zero (models Apple GPU f32 FTZ/DAZ).
+#[inline]
+pub fn flush(x: f32) -> f32 {
+    if x.is_subnormal() { f32::from_bits(x.to_bits() & 0x8000_0000) } else { x }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,10 +140,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Flush a subnormal to a same-signed zero (models Apple GPU f32 FTZ/DAZ).
-#[inline]
-pub fn flush(x: f32) -> f32 {
-    if x.is_subnormal() { f32::from_bits(x.to_bits() & 0x8000_0000) } else { x }
 }

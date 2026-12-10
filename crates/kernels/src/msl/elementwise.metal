@@ -78,3 +78,9 @@ RX_BINARY_STRIDED(add_strided_f32, x + z)
 RX_BINARY_STRIDED(sub_strided_f32, x - z)
 RX_BINARY_STRIDED(mul_strided_f32, x * z)
 RX_BINARY_STRIDED(div_strided_f32, x / z)
+
+// Reports the MSL struct sizes so tests can check the Rust serialisation against the
+// compiler, not against hand arithmetic.
+kernel void layout_sizes(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i == 0) { y[0] = uint(sizeof(RxLayout1)); y[1] = uint(sizeof(RxLayout2)); }
+}

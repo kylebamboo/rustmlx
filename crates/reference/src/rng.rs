@@ -35,8 +35,9 @@ impl Rng {
 
     /// Uniform in [lo, hi). (f32 rounding of `lo + (hi-lo)*u` can hit `hi`; clamp it out.)
     pub fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
-        let u = (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32);
-        let v = lo + (hi - lo) * u;
+        // u = k * 2^-24 for a 24-bit integer k: exact. Arithmetic goes through ops (crate rule).
+        let u = crate::ops::mul((self.next_u32() >> 8) as f32, f32::from_bits(0x3380_0000));
+        let v = crate::ops::add(lo, crate::ops::mul(crate::ops::sub(hi, lo), u));
         if v >= hi { hi.next_down().max(lo) } else { v }
     }
 

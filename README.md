@@ -3,24 +3,40 @@
 A pure-Rust, zero-dependency array framework for Apple silicon (Metal), with **bit-exact** kernels:
 every GPU kernel equals a pure-Rust scalar reference, bit for bit. Target: M3 (Apple GPU family 9).
 
-- `crates/objc-sys`: Objective-C runtime FFI (`objc_msgSend` signature casts, retain/release, autorelease pools, NSString)
-- `crates/metal`: RAII Metal wrappers (device, queue, buffers incl. zero-copy, runtime MSL compile, pipelines, encoders)
+- `crates/metal`: the FFI boundary and the only crate allowed `unsafe`. A private Objective-C runtime module, plus safe RAII wrappers (device, queue, bounds-checked buffers incl. zero-copy, runtime MSL compile, pipelines, encoders)
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree reductions
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck` binary
 - `crates/rustmlx`: lazy `Array` graph, `eval`, buffer pool, and the GPU (Metal) and CPU (`reference`) streams
 
-Start with [docs/FP_CONTRACT.md](docs/FP_CONTRACT.md).
+Start with [docs/FP_CONTRACT.md](docs/FP_CONTRACT.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ```rust
-use rustmlx::{Array, Device, with_device};
-let a = Array::from_slice(&data, &[1024, 256]).t();          // non-contiguous view
-let b = Array::from_slice(&bias, &[1024]);                     // broadcasts
-let y = (&a + &b).exp().sum(-1);                               // lazy graph
-let gpu = y.to_vec()?;                                         // eval on the GPU
-let cpu = with_device(Device::Cpu, || /* same graph */ ...);  // identical bits
+use rustmlx::{Array, Device};
+let a = Array::from_slice(&data, &[1024, 256], Device::Gpu)?.t(); // non-contiguous view
+let b = Array::from_slice(&bias, &[1024], Device::Gpu)?;          // broadcasts
+let y = (&a + &b).exp().sum(-1);                                  // lazy graph
+let gpu = y.to_vec()?;                                            // eval on the GPU
+let cpu = y.on(Device::Cpu) /* ... same graph built on Device::Cpu */;  // identical bits
 ```
 
-Status: Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
+## Engineering rules
+
+Enforced by `[workspace.lints]` in `Cargo.toml`, not just by convention:
+
+- **Zero external crates**, including macros. Small local declarative macros are fine.
+- **`unsafe` lives only in `crates/metal`** (`unsafe_code = "deny"` everywhere else). Raw `objc_msgSend` is reinterpreted in one
+  private module, and no raw object pointer reaches the public API. Every unsafe block has a `// SAFETY:` comment
+  (`clippy::undocumented_unsafe_blocks`). Each `Send`/`Sync` impl is justified in the crate-level thread-safety audit.
+- **Errors are `Result`** with `metal::Error`. There is no `unwrap`/`expect` in library code (`clippy::unwrap_used`, `expect_used`),
+  and shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do; every op has a `try_*` form.
+- **Reference arithmetic goes only through `reference::ops`.** Kernels mirror the same op sequence and are specialised at compile time.
+- **Explicit graph:** `eval()` is explicit and devices are explicit (`Device` arguments, `.on(device)`), with no hidden default-device state.
+- **Gates:** bit-exact tests for every kernel, leak tests on the eval path, `fpcheck --full` for any FP or compiler-flag change,
+  and AddressSanitizer on the host side (`cargo +nightly test` with `RUSTFLAGS=-Zsanitizer=address`).
+
+## Status
+
+Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
 transpose, broadcast and reshape views, and zero-copy host input. Its single-command-buffer `eval`
 matches the CPU stream bit for bit.
 Known Phase-1 limits: f32 only; `eval` keeps the evaluated graph's intermediates alive until it returns.

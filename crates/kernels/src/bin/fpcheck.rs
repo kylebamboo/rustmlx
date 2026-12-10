@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
 //! Versioned FP-contract check. Run on every macOS/Xcode update and on every new chip
 //! BEFORE trusting the rest of the suite:
 //!
@@ -7,19 +8,32 @@
 //! Writes docs/fp-baselines/<gpu>__macos-<version>-<build>.txt and exits non-zero if any
 //! measured behaviour diverges from `reference::ops` / docs/FP_CONTRACT.md.
 
+#![deny(unsafe_code)]
+
 use kernels::{Context, probe};
 use std::fmt::Write as _;
+use std::process::ExitCode;
 
-fn main() {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("fpcheck: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> kernels::metal::Result<ExitCode> {
     let full = std::env::args().any(|a| a == "--full");
-    let ctx = Context::new().expect("Metal init failed");
+    let ctx = Context::new()?;
     let env = probe::environment(&ctx);
 
-    let mut checks = probe::fast(&ctx);
+    let mut checks = probe::fast(&ctx)?;
     if full {
-        checks.extend(probe::exhaustive(&ctx));
+        checks.extend(probe::exhaustive(&ctx)?);
     }
-    let contracted_without_pragma = probe::contraction_without_pragma(&ctx);
+    let contracted_without_pragma = probe::contraction_without_pragma(&ctx)?;
 
     let mut report = String::new();
     let _ = writeln!(report, "# FP contract check ({})", if full { "full" } else { "fast" });
@@ -56,5 +70,5 @@ fn main() {
         }
     };
     // A --full run exists to produce the committed record, so failing to write it is a failure.
-    std::process::exit(if failed == 0 && (wrote || !full) { 0 } else { 1 });
+    Ok(if failed == 0 && (wrote || !full) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

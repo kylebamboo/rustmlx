@@ -6,4 +6,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-objc-sys = { path = "../objc-sys" }
+
+[lints]
+workspace = true

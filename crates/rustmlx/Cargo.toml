@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 kernels = { path = "../kernels" }
 reference = { path = "../reference" }
+
+[lints]
+workspace = true

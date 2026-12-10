@@ -3,7 +3,7 @@ macOS     : 27.2.1 (26B131)
 CPU       : Apple M3 Ultra
 GPU       : Apple M3 Ultra
 MSL       : 3.2 (runtime-compiled, safe math, precise fns, contract(off))
-unix time : 1796914722
+unix time : 1796915676
 
 check                                   checked   mismatches  result
 add (mixed)                             1048576            0  PASS

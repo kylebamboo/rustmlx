@@ -30,6 +30,7 @@ fn pow2i(k: i32) -> f32 {
 /// 3. r = fma(-k, LN2_HI, x); r = fma(-k, LN2_LO, r)
 /// 4. p = Horner(C7..C2, 1, 1) with fma
 /// 5. k1 = k >> 1 (floor), k2 = k - k1; return (p * 2^k1) * 2^k2
+///
 /// All arithmetic uses [`crate::ops`] (GPU FTZ semantics), so results below 2^-126 are 0.
 pub fn exp_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -70,8 +71,8 @@ mod tests {
         assert_eq!(exp_f32(f32::INFINITY), f32::INFINITY);
         assert_eq!(exp_f32(f32::NEG_INFINITY).to_bits(), 0);
         assert_eq!(exp_f32(f32::NAN).to_bits(), CANONICAL_NAN_F32);
-        assert!(exp_f32(88.72283172607422).is_finite());
-        assert!(exp_f32(88.72283935546875).is_infinite());
+        assert!(exp_f32(f32::from_bits(0x42b1_7217)).is_finite()); // largest x with finite exp
+        assert!(exp_f32(f32::from_bits(0x42b1_7218)).is_infinite());
     }
 
     /// Accuracy is not the contract (bit-identity with the GPU is), but track it.

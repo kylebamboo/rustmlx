@@ -1,0 +1,87 @@
+# Roadmap
+
+Target: a small Llama-style model running end to end on the GPU, bit-identical to the CPU
+reference (T2), with zero external crates. M3 first.
+
+Rules for every phase:
+- No new primitive without a `reference` twin and a test that fails if the bits differ.
+- The default path stays T2. Fast paths that cannot be proven exact are opt-in (T1).
+- Re-run `fpcheck --full` after every macOS/Xcode update before trusting results.
+- Scope discipline: if a small Llama forward + decode doesn't need it, it waits.
+- Engineering rules: see the README (enforced by workspace lints).
+
+## Done
+
+- **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.
+- **Phase 1: array runtime.** Lazy `Array` graph, explicit devices, single-command-buffer
+  `eval`, buffer pool, bit-identical GPU and CPU streams, leak accounting.
+
+## Next
+
+### Phase 2: core primitives (2–3 weeks)
+1. Elementwise ops with broadcasting/strides (done for `+ - * /` and `exp`; add the rest).
+2. f16/bf16 dtypes. Casts: f32↔f16 through the hardware path (exact RNE), f32↔bf16 by
+   bit manipulation.
+3. Reductions: max, argmax, mean (sum done).
+4. Softmax, RMSNorm, LayerNorm as single kernels with a fixed tree order.
+5. RoPE, slice, concatenate, transpose/contiguous, embedding/gather.
+6. Matmul v1: a tiled GEMM. The contract is one FMA chain per output, k = 0..K-1 in order;
+   tiling A and B through threadgroup memory keeps that order, so the tiled kernel is T2.
+   Split-K and `simdgroup_matrix` are opt-in only.
+
+**Exit:** a hand-written tiny transformer forward pass gives bit-identical logits on the
+GPU and the CPU.
+
+### Phase 3: attention + quantised matmul (1.5–2 weeks)
+- Deterministic attention: online softmax with a fixed block order.
+- Quantised matmul (MLX format: affine 4/8-bit, group size 32/64, scale + bias). The
+  dequantisation formula is fixed in the reference (for example `fma(scale, q, bias)`).
+  This gives MLX *format* compatibility, not MLX *bit* compatibility.
+- bf16 model path, written into the contract before this phase: weights stay bf16, are
+  widened exactly to f32, accumulate in f32, and outputs are rounded with the
+  bit-manipulation conversion.
+- Optional: characterise `simdgroup_matrix`; keep it T1-only unless its order matches.
+
+### Phase 4: I/O + end-to-end model (1.5 weeks)
+- Hand-written JSON parser, shared by the safetensors header and `tokenizer.json`.
+- safetensors loader: mmap + `newBufferWithBytesNoCopy` (zero-copy).
+- Byte-level BPE tokenizer (3–4 days). Until it lands, end-to-end tests feed token IDs.
+- `nn`: Linear, RMSNorm, Attention, MLP, TransformerBlock, LlamaModel. Prefill + decode.
+- Full reference logits for a 1B model stay behind `--ignored`, with short prompts.
+
+### Phase 5: compile/fusion + autodiff (2+ weeks, parallelisable)
+- Trace the graph and fuse maximal chains of fusible primitives into one generated kernel,
+  cached by (op sequence, dtypes).
+- Each op is declared once, in a single table holding both its `reference::ops` sequence
+  and its MSL spelling. The generator emits both the fused kernel and the reference from
+  that table, so the two cannot drift apart.
+- Fusion never reorders arithmetic. No new reduction orders, split-K, atomics or Metal
+  math-library calls. Every fused pattern is tested against the unfused graph on
+  adversarial inputs, including the 2^-126 flush boundary.
+- Ops with sign or NaN subtleties are specified exactly before they are fused (e.g. relu:
+  `x > 0 ? x : +0`, NaN canonicalised).
+- Order: elementwise chains (SiLU, GELU, residual) → matmul/attention epilogues (bias,
+  scale, mask) → full RMSNorm → quantised dequant + FMA.
+- Reverse-mode VJP (training only; inference doesn't need it).
+
+### Phase 6: performance (ongoing)
+- Allocator with MLX-style size classes and caching.
+- Free intermediates during `eval`; today the whole evaluated graph's buffers live until
+  `eval` returns.
+- Command-buffer batching and encoder reuse.
+- Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
+  `objc_msgSend` overhead has been measured.
+- Kernel tuning (threadgroup sizes, occupancy).
+- `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
+
+## Later / optional: parallelism
+
+None of this needs async runtimes (no Tokio) or external crates.
+
+- **CPU reference speed for large models:** parallelise across the output rows of matmul
+  and attention, keeping each row's operation order fixed. A tiny hand-rolled thread pool,
+  or `std::thread::scope`, is enough. This does not affect the T2 contract.
+- **Host-side overlap (very late):** double-buffering or multiple command queues, so the
+  CPU prepares the next batch while the GPU runs.
+- **Python/other bindings (if ever added):** the binding layer might want async; that sits
+  outside the core library.

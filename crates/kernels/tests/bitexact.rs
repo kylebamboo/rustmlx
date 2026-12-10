@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
 //! GPU kernel == reference, bit for bit. (Contract tier T2.)
 //! Exhaustive 2^32 sweeps (incl. exp f32) live in fp_exhaustive.rs / the fpcheck binary.
 
@@ -8,7 +9,7 @@ use reference::rng::Rng;
 
 #[test]
 fn exp_f16_bf16_exhaustive() {
-    for c in kernels::probe::exp_half_exhaustive(&Context::new().unwrap()) {
+    for c in kernels::probe::exp_half_exhaustive(&Context::new().unwrap()).unwrap() {
         assert!(c.ok(), "{}: {} mismatches, first {:?}", c.name, c.mismatches, c.example);
     }
 }

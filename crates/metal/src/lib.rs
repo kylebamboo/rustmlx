@@ -1,15 +1,38 @@
-//! Safe(ish), dependency-free RAII wrappers over the subset of Metal we need.
+//! Dependency-free RAII wrappers over the subset of Metal rustmlx needs.
 //!
-//! Ownership rules (Cocoa naming conventions):
-//! - `new*`, `alloc`, `MTLCreate*` return +1 → [`Id::from_owned`].
-//! - Everything else (`commandBuffer`, `computeCommandEncoder`, `name`, ...) is
-//!   autoreleased → we retain it with [`Id::from_retained_autoreleased`] so that
-//!   lifetimes never depend on an enclosing pool.
+//! This crate is the only one in the workspace allowed to contain `unsafe` code. All raw
+//! Objective-C interaction lives in the private [`objc`] module. The public API is safe
+//! wrapper types only, with no raw object pointers.
+//!
+//! Ownership (Cocoa naming conventions):
+//! - `new*`, `alloc`, `MTLCreate*` return +1 references, taken with `Id::from_owned`.
+//! - Everything else (`commandBuffer`, `computeCommandEncoder`, ...) is autoreleased and
+//!   retained with `Id::retain`, so lifetimes never depend on an enclosing pool.
+//!
+//! # Thread-safety audit (`Send`/`Sync` impls below)
+//! Apple's Metal documentation describes `MTLDevice`, `MTLCommandQueue`, `MTLLibrary`,
+//! `MTLFunction`, `MTLComputePipelineState` and `MTLBuffer` objects as safe to use from
+//! multiple threads: devices and queues are explicitly thread-safe, and libraries, functions
+//! and pipeline states are immutable after creation. `MTLCommandBuffer` and
+//! `MTLComputeCommandEncoder` are NOT thread-safe, so [`CommandBuffer`] and
+//! [`ComputeEncoder`] are neither `Send` nor `Sync`. Buffer *contents* are plain memory:
+//! [`Buffer::write`] takes `&mut self`, so Rust code cannot race on them. GPU writes
+//! concurrent with [`Buffer::read`] give unspecified (but always valid [`Pod`]) values.
+//! Callers synchronise by waiting on the command buffer.
+
+// The FFI boundary: the one crate permitted to use `unsafe` (workspace lint opt-out).
+// Every unsafe block carries a SAFETY comment (enforced by clippy::undocumented_unsafe_blocks).
+#![allow(unsafe_code)]
+
+mod block;
+mod objc;
+pub mod sys;
 
 use core::ffi::c_void;
-use objc_sys::{BOOL, Id, NIL, NSInteger, NSUInteger, autoreleasepool, id, msg, nserror_description};
+use core::sync::atomic::{AtomicIsize, Ordering};
+use objc::{Id, NIL, NSInteger, NSUInteger, id, msg, nserror_description};
 
-pub use objc_sys::autoreleasepool as autorelease_pool;
+pub use objc::autoreleasepool as autorelease_pool;
 
 #[link(name = "Metal", kind = "framework")]
 unsafe extern "C" {
@@ -19,254 +42,10 @@ unsafe extern "C" {
 /// Apple silicon GPU page size; no-copy buffers must be aligned to and sized in multiples of it.
 pub const PAGE_SIZE: usize = 16 * 1024;
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct MTLSize {
-    pub width: NSUInteger,
-    pub height: NSUInteger,
-    pub depth: NSUInteger,
-}
+// ---------------------------------------------------------------------------------------
+// Errors
 
-impl MTLSize {
-    pub const fn new(width: usize, height: usize, depth: usize) -> Self {
-        Self { width, height, depth }
-    }
-    pub const fn x(width: usize) -> Self {
-        Self { width, height: 1, depth: 1 }
-    }
-}
-
-/// MTLResourceOptions. Shared storage + default CPU cache + default hazard tracking = 0.
-pub mod resource {
-    pub const STORAGE_MODE_SHARED: usize = 0 << 4;
-    pub const STORAGE_MODE_PRIVATE: usize = 2 << 4;
-    pub const HAZARD_TRACKING_UNTRACKED: usize = 1 << 8;
-}
-
-/// MTLLanguageVersion values.
-pub mod lang {
-    pub const V3_2: usize = (3 << 16) + 2;
-    pub const V4_0: usize = (4 << 16) + 0;
-}
-
-#[derive(Debug)]
-pub struct Error(pub String);
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for Error {}
-pub type Result<T> = core::result::Result<T, Error>;
-
-macro_rules! handle {
-    ($name:ident) => {
-        #[derive(Debug)]
-        pub struct $name(Id);
-        impl $name {
-            pub fn as_ptr(&self) -> id {
-                self.0.as_ptr()
-            }
-        }
-    };
-}
-
-handle!(Device);
-handle!(CommandQueue);
-handle!(Buffer);
-handle!(Library);
-handle!(Function);
-handle!(ComputePipeline);
-handle!(CommandBuffer);
-handle!(ComputeEncoder);
-handle!(CompileOptions);
-
-// Metal documents device, queue, library, function and pipeline objects as thread-safe.
-unsafe impl Send for Device {}
-unsafe impl Sync for Device {}
-unsafe impl Send for CommandQueue {}
-unsafe impl Sync for CommandQueue {}
-unsafe impl Send for Library {}
-unsafe impl Sync for Library {}
-unsafe impl Send for Function {}
-unsafe impl Sync for Function {}
-unsafe impl Send for ComputePipeline {}
-unsafe impl Sync for ComputePipeline {}
-unsafe impl Send for Buffer {}
-unsafe impl Sync for Buffer {}
-
-impl Device {
-    pub fn system_default() -> Option<Device> {
-        unsafe { Id::from_owned(MTLCreateSystemDefaultDevice()) }.map(Device)
-    }
-
-    pub fn name(&self) -> String {
-        autoreleasepool(|| unsafe { objc_sys::string_from_nsstring(msg!(id; self.as_ptr(), "name")) })
-    }
-
-    pub fn max_threads_per_threadgroup(&self) -> MTLSize {
-        unsafe { msg!(MTLSize; self.as_ptr(), "maxThreadsPerThreadgroup") }
-    }
-
-    pub fn recommended_max_working_set_size(&self) -> u64 {
-        unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
-    }
-
-    pub fn new_command_queue(&self) -> CommandQueue {
-        let p = unsafe { msg!(id; self.as_ptr(), "newCommandQueue") };
-        CommandQueue(unsafe { Id::from_owned(p) }.expect("newCommandQueue returned nil"))
-    }
-
-    /// Device-allocated buffer. Contents are unspecified: treat as uninitialised.
-    pub fn new_buffer(&self, len: usize, options: usize) -> Buffer {
-        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithLength:options:",
-            len.max(1) => NSUInteger, options => NSUInteger) };
-        Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithLength returned nil"))
-    }
-
-    /// Buffer initialised with a copy of `data`.
-    pub fn new_buffer_with_data<T: Copy>(&self, data: &[T], options: usize) -> Buffer {
-        let bytes = core::mem::size_of_val(data);
-        if bytes == 0 {
-            return self.new_buffer(1, options);
-        }
-        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithBytes:length:options:",
-            data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options => NSUInteger) };
-        Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithBytes returned nil"))
-    }
-
-    /// Zero-copy wrap of page-aligned host memory. Ownership of `mem` moves to Metal: it is
-    /// freed by a deallocator block when the last reference to the buffer (including
-    /// in-flight command buffers) is released.
-    pub fn new_buffer_no_copy(&self, mem: HostMem) -> Buffer {
-        let p = unsafe { msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
-            mem.ptr as *mut c_void => *mut c_void,
-            mem.len => NSUInteger,
-            resource::STORAGE_MODE_SHARED => NSUInteger,
-            &HOSTMEM_DEALLOC_BLOCK as *const GlobalBlock as id => id) };
-        let buf = Buffer(unsafe { Id::from_owned(p) }.expect("newBufferWithBytesNoCopy returned nil"));
-        core::mem::forget(mem); // now owned by the deallocator block
-        buf
-    }
-
-    pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {
-        autoreleasepool(|| {
-            let src = objc_sys::nsstring(source);
-            let mut err: id = NIL;
-            let p = unsafe { msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
-                src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id) };
-            match unsafe { Id::from_owned(p) } {
-                Some(l) => Ok(Library(l)),
-                None => Err(Error(format!("MSL compile failed: {}", unsafe { nserror_description(err) }))),
-            }
-        })
-    }
-
-    pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
-        autoreleasepool(|| {
-            let mut err: id = NIL;
-            let p = unsafe { msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
-                f.as_ptr() => id, &mut err as *mut id => *mut id) };
-            match unsafe { Id::from_owned(p) } {
-                Some(ps) => Ok(ComputePipeline(ps)),
-                None => Err(Error(format!("pipeline creation failed: {}", unsafe { nserror_description(err) }))),
-            }
-        })
-    }
-}
-
-/// MTLMathMode
-#[derive(Copy, Clone, Debug)]
-#[repr(isize)]
-pub enum MathMode {
-    Safe = 0,
-    Relaxed = 1,
-    Fast = 2,
-}
-
-impl CompileOptions {
-    /// The project-wide FP contract (see docs/FP_CONTRACT.md):
-    /// safe math mode, precise library functions, pinned language version.
-    pub fn bit_exact() -> Self {
-        let o = Self::new();
-        o.set_math_mode(MathMode::Safe);
-        o.set_precise_fp_functions(true);
-        o.set_language_version(lang::V3_2);
-        o
-    }
-
-    pub fn new() -> Self {
-        let cls = objc_sys::class(c"MTLCompileOptions");
-        let a = unsafe { msg!(id; cls, "alloc") };
-        let p = unsafe { msg!(id; a, "init") };
-        CompileOptions(unsafe { Id::from_owned(p) }.expect("MTLCompileOptions init failed"))
-    }
-    pub fn set_math_mode(&self, m: MathMode) {
-        unsafe { msg!((); self.as_ptr(), "setMathMode:", m as NSInteger => NSInteger) };
-    }
-    pub fn set_precise_fp_functions(&self, precise: bool) {
-        unsafe { msg!((); self.as_ptr(), "setMathFloatingPointFunctions:", precise as NSInteger => NSInteger) };
-    }
-    pub fn set_language_version(&self, v: usize) {
-        unsafe { msg!((); self.as_ptr(), "setLanguageVersion:", v => NSUInteger) };
-    }
-}
-
-impl Default for CompileOptions {
-    fn default() -> Self {
-        Self::bit_exact()
-    }
-}
-
-impl Library {
-    pub fn function(&self, name: &str) -> Result<Function> {
-        autoreleasepool(|| {
-            let n = objc_sys::nsstring(name);
-            let p = unsafe { msg!(id; self.as_ptr(), "newFunctionWithName:", n.as_ptr() => id) };
-            unsafe { Id::from_owned(p) }
-                .map(Function)
-                .ok_or_else(|| Error(format!("kernel function `{name}` not found in library")))
-        })
-    }
-}
-
-impl ComputePipeline {
-    pub fn max_total_threads_per_threadgroup(&self) -> usize {
-        unsafe { msg!(NSUInteger; self.as_ptr(), "maxTotalThreadsPerThreadgroup") }
-    }
-    pub fn thread_execution_width(&self) -> usize {
-        unsafe { msg!(NSUInteger; self.as_ptr(), "threadExecutionWidth") }
-    }
-}
-
-impl Buffer {
-    pub fn contents(&self) -> *mut c_void {
-        unsafe { msg!(*mut c_void; self.as_ptr(), "contents") }
-    }
-    pub fn len(&self) -> usize {
-        unsafe { msg!(NSUInteger; self.as_ptr(), "length") }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    /// View shared-storage contents as a typed slice. Caller must ensure no GPU work is
-    /// writing the buffer concurrently.
-    pub unsafe fn as_slice<T: Copy>(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.contents() as *const T, self.len() / size_of::<T>()) }
-    }
-    pub unsafe fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.contents() as *mut T, self.len() / size_of::<T>()) }
-    }
-}
-
-impl CommandQueue {
-    pub fn command_buffer(&self) -> CommandBuffer {
-        let p = unsafe { msg!(id; self.as_ptr(), "commandBuffer") };
-        CommandBuffer(unsafe { Id::from_retained_autoreleased(p) }.expect("commandBuffer returned nil"))
-    }
-}
-
-/// MTLCommandBufferStatus
+/// MTLCommandBufferStatus.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CommandBufferStatus {
     NotEnqueued,
@@ -278,18 +57,471 @@ pub enum CommandBufferStatus {
     Unknown(usize),
 }
 
-impl CommandBuffer {
-    pub fn compute_encoder(&self) -> ComputeEncoder {
-        let p = unsafe { msg!(id; self.as_ptr(), "computeCommandEncoder") };
-        ComputeEncoder(unsafe { Id::from_retained_autoreleased(p) }.expect("computeCommandEncoder returned nil"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// No Metal device available.
+    NoDevice,
+    /// A Metal/Foundation constructor returned nil.
+    ObjectCreation(&'static str),
+    /// MSL compilation failed. `log` is the Metal compiler's diagnostic output.
+    ShaderCompile { log: String },
+    /// The compiled library has no function with this name.
+    FunctionNotFound(String),
+    /// Compute pipeline creation failed.
+    PipelineCreation { function: String, message: String },
+    /// A command buffer finished in a non-completed state.
+    CommandBuffer { status: CommandBufferStatus, message: String },
+    /// A buffer access outside `[0, len)` bytes.
+    OutOfBounds { offset: usize, len: usize, capacity: usize },
+    /// Host allocation failure.
+    Allocation { bytes: usize },
+    /// Valid request that the hardware/pipeline cannot satisfy.
+    Unsupported(String),
+    /// Caller error (shape mismatch, bad length, ...).
+    InvalidArgument(String),
+    /// A broken internal invariant (a bug in this workspace, never a caller error).
+    Internal(String),
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::NoDevice => write!(f, "no Metal device available"),
+            Error::ObjectCreation(what) => write!(f, "Metal returned nil from {what}"),
+            Error::ShaderCompile { log } => write!(f, "MSL compilation failed:\n{log}"),
+            Error::FunctionNotFound(n) => write!(f, "kernel function `{n}` not found in library"),
+            Error::PipelineCreation { function, message } => write!(f, "pipeline for `{function}` failed: {message}"),
+            Error::CommandBuffer { status, message } => write!(f, "command buffer {status:?}: {message}"),
+            Error::OutOfBounds { offset, len, capacity } => {
+                write!(f, "buffer access [{offset}, {offset}+{len}) out of bounds (capacity {capacity} bytes)")
+            }
+            Error::Allocation { bytes } => write!(f, "host allocation of {bytes} bytes failed"),
+            Error::Unsupported(m) => write!(f, "unsupported: {m}"),
+            Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Error::Internal(m) => write!(f, "internal error: {m}"),
+        }
     }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// Take a +1 reference or report which constructor returned nil.
+///
+/// # Safety
+/// `p` must be nil or a valid object whose +1 reference is transferred to us.
+unsafe fn owned(p: id, what: &'static str) -> Result<Id> {
+    // SAFETY: forwarded caller contract.
+    unsafe { Id::from_owned(p) }.ok_or(Error::ObjectCreation(what))
+}
+
+// ---------------------------------------------------------------------------------------
+// Plain-old-data marker for safe host <-> buffer copies
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Types for which every bit pattern is a valid value and that have no padding, so bytes
+/// can be copied in and out of GPU memory without `unsafe` at the call site.
+/// Sealed: implemented only for primitive numeric types.
+pub trait Pod: Copy + sealed::Sealed + 'static {}
+
+macro_rules! pod {
+    ($($t:ty),*) => { $(impl sealed::Sealed for $t {} impl Pod for $t {})* };
+}
+pod!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64, usize, isize);
+
+// ---------------------------------------------------------------------------------------
+// Handles
+
+macro_rules! handle {
+    ($(#[$m:meta])* $name:ident) => {
+        $(#[$m])*
+        #[derive(Debug)]
+        pub struct $name(Id);
+        impl $name {
+            pub(crate) fn as_ptr(&self) -> id {
+                self.0.as_ptr()
+            }
+        }
+    };
+}
+
+handle!(/// `id<MTLDevice>`
+    Device);
+handle!(/// `id<MTLCommandQueue>`
+    CommandQueue);
+handle!(/// `id<MTLBuffer>` (shared storage unless created otherwise).
+    Buffer);
+handle!(/// `id<MTLLibrary>`
+    Library);
+handle!(/// `id<MTLFunction>`
+    Function);
+handle!(/// `id<MTLComputePipelineState>`
+    ComputePipeline);
+handle!(/// `id<MTLCommandBuffer>`. Not `Send`/`Sync` (Metal: not thread-safe).
+    CommandBuffer);
+handle!(/// `id<MTLComputeCommandEncoder>`. Not `Send`/`Sync` (Metal: not thread-safe).
+    ComputeEncoder);
+handle!(/// `MTLCompileOptions`
+    CompileOptions);
+
+// SAFETY: see the crate-level thread-safety audit. Each of these Metal object types is
+// documented as usable from multiple threads; the wrappers expose no interior raw state.
+unsafe impl Send for Device {}
+// SAFETY: see crate-level audit (MTLDevice is thread-safe).
+unsafe impl Sync for Device {}
+// SAFETY: see crate-level audit (MTLCommandQueue is thread-safe).
+unsafe impl Send for CommandQueue {}
+// SAFETY: see crate-level audit (MTLCommandQueue is thread-safe).
+unsafe impl Sync for CommandQueue {}
+// SAFETY: see crate-level audit (MTLLibrary is immutable after creation).
+unsafe impl Send for Library {}
+// SAFETY: see crate-level audit (MTLLibrary is immutable after creation).
+unsafe impl Sync for Library {}
+// SAFETY: see crate-level audit (MTLFunction is immutable after creation).
+unsafe impl Send for Function {}
+// SAFETY: see crate-level audit (MTLFunction is immutable after creation).
+unsafe impl Sync for Function {}
+// SAFETY: see crate-level audit (pipeline states are immutable after creation).
+unsafe impl Send for ComputePipeline {}
+// SAFETY: see crate-level audit (pipeline states are immutable after creation).
+unsafe impl Sync for ComputePipeline {}
+// SAFETY: see crate-level audit. The MTLBuffer object is thread-safe; its contents are only
+// written through `&mut Buffer`, so Rust code cannot race on them.
+unsafe impl Send for Buffer {}
+// SAFETY: as above.
+unsafe impl Sync for Buffer {}
+
+impl Device {
+    pub fn system_default() -> Result<Device> {
+        // SAFETY: MTLCreateSystemDefaultDevice has no preconditions and returns +1 or nil.
+        unsafe { Id::from_owned(MTLCreateSystemDefaultDevice()) }.map(Device).ok_or(Error::NoDevice)
+    }
+
+    pub fn name(&self) -> String {
+        autorelease_pool(|| {
+            // SAFETY: self is a live MTLDevice; `name` returns an autoreleased NSString,
+            // consumed inside this pool.
+            unsafe { objc::string_from_nsstring(msg!(id; self.as_ptr(), "name")) }
+        })
+    }
+
+    pub fn max_threads_per_threadgroup(&self) -> MTLSize {
+        // SAFETY: live MTLDevice; property `maxThreadsPerThreadgroup` returns MTLSize by value.
+        unsafe { msg!(MTLSize; self.as_ptr(), "maxThreadsPerThreadgroup") }
+    }
+
+    pub fn recommended_max_working_set_size(&self) -> u64 {
+        // SAFETY: live MTLDevice; property returns uint64_t.
+        unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
+    }
+
+    pub fn new_command_queue(&self) -> Result<CommandQueue> {
+        // SAFETY: live MTLDevice; `newCommandQueue` returns +1 or nil.
+        unsafe { owned(msg!(id; self.as_ptr(), "newCommandQueue"), "newCommandQueue") }.map(CommandQueue)
+    }
+
+    /// Device buffer of at least one byte. Contents are unspecified: treat as uninitialised.
+    pub fn new_buffer(&self, len: usize, options: ResourceOptions) -> Result<Buffer> {
+        // SAFETY: live MTLDevice; (NSUInteger, MTLResourceOptions) -> +1 or nil.
+        unsafe {
+            owned(msg!(id; self.as_ptr(), "newBufferWithLength:options:",
+                len.max(1) => NSUInteger, options.0 => NSUInteger), "newBufferWithLength:options:")
+        }
+        .map(Buffer)
+    }
+
+    /// Buffer initialised with a copy of `data`.
+    pub fn new_buffer_with_data<T: Pod>(&self, data: &[T], options: ResourceOptions) -> Result<Buffer> {
+        let bytes = core::mem::size_of_val(data);
+        if bytes == 0 {
+            return self.new_buffer(1, options);
+        }
+        // SAFETY: live MTLDevice; `data` is valid for `bytes` bytes and Metal copies them
+        // before returning; signature (const void*, NSUInteger, MTLResourceOptions) -> +1 or nil.
+        unsafe {
+            owned(msg!(id; self.as_ptr(), "newBufferWithBytes:length:options:",
+                data.as_ptr() as *const c_void => *const c_void, bytes => NSUInteger, options.0 => NSUInteger),
+                "newBufferWithBytes:length:options:")
+        }
+        .map(Buffer)
+    }
+
+    /// Zero-copy wrap of page-aligned host memory. Ownership of `mem` moves to Metal: it is
+    /// freed by a deallocator block when the last reference to the buffer (including
+    /// in-flight command buffers) is released.
+    pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
+        let (ptr, len) = (mem.ptr, mem.len);
+        // SAFETY: live MTLDevice. `ptr` is PAGE_SIZE-aligned and `len` a multiple of PAGE_SIZE
+        // (HostMem invariant). The deallocator is a valid global block with signature
+        // void(^)(void*, NSUInteger). Returns +1 or nil.
+        let buf = unsafe {
+            owned(msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
+                ptr as *mut c_void => *mut c_void,
+                len => NSUInteger,
+                ResourceOptions::SHARED.0 => NSUInteger,
+                (&block::HOSTMEM_DEALLOC as *const block::GlobalBlock) as id => id),
+                "newBufferWithBytesNoCopy")
+        }?;
+        // Success: the deallocator block now owns the allocation. (On failure we returned
+        // above and `mem` is freed normally by its Drop.)
+        core::mem::forget(mem);
+        Ok(Buffer(buf))
+    }
+
+    /// Compile MSL source. On failure the error carries the compiler log.
+    pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {
+        autorelease_pool(|| {
+            let src = objc::nsstring(source).ok_or(Error::ObjectCreation("NSString"))?;
+            let mut err: id = NIL;
+            // SAFETY: live MTLDevice, NSString and MTLCompileOptions; `err` is a valid
+            // out-pointer for an autoreleased NSError, read inside this pool.
+            let p = unsafe {
+                msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
+                    src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id)
+            };
+            // SAFETY: +1 or nil per the method's naming convention.
+            match unsafe { Id::from_owned(p) } {
+                Some(l) => Ok(Library(l)),
+                // SAFETY: `err` is nil or the NSError Metal stored.
+                None => Err(Error::ShaderCompile { log: unsafe { nserror_description(err) } }),
+            }
+        })
+    }
+
+    pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
+        autorelease_pool(|| {
+            let mut err: id = NIL;
+            // SAFETY: live MTLDevice and MTLFunction; `err` is a valid out-pointer.
+            let p = unsafe {
+                msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
+                    f.as_ptr() => id, &mut err as *mut id => *mut id)
+            };
+            // SAFETY: +1 or nil.
+            match unsafe { Id::from_owned(p) } {
+                Some(ps) => Ok(ComputePipeline(ps)),
+                None => Err(Error::PipelineCreation {
+                    function: f.name(),
+                    // SAFETY: `err` is nil or the NSError Metal stored.
+                    message: unsafe { nserror_description(err) },
+                }),
+            }
+        })
+    }
+}
+
+/// MTLSize.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MTLSize {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
+impl MTLSize {
+    pub const fn new(width: usize, height: usize, depth: usize) -> Self {
+        Self { width, height, depth }
+    }
+    pub const fn x(width: usize) -> Self {
+        Self { width, height: 1, depth: 1 }
+    }
+}
+
+/// MTLResourceOptions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ResourceOptions(usize);
+
+impl ResourceOptions {
+    /// Shared storage, default CPU cache mode, default (tracked) hazard tracking.
+    pub const SHARED: ResourceOptions = ResourceOptions(0);
+}
+
+/// MTLLanguageVersion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LanguageVersion(usize);
+
+impl LanguageVersion {
+    pub const V3_2: LanguageVersion = LanguageVersion((3 << 16) + 2);
+}
+
+/// MTLMathMode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(isize)]
+pub enum MathMode {
+    Safe = 0,
+    Relaxed = 1,
+    Fast = 2,
+}
+
+impl CompileOptions {
+    /// The project-wide FP contract (docs/FP_CONTRACT.md): safe math mode, precise
+    /// library functions, pinned language version.
+    pub fn bit_exact() -> Result<Self> {
+        let o = Self::new()?;
+        o.set_math_mode(MathMode::Safe);
+        o.set_precise_fp_functions(true);
+        o.set_language_version(LanguageVersion::V3_2);
+        Ok(o)
+    }
+
+    /// Metal's default options (fast math on, contraction allowed). Probes only.
+    pub fn new() -> Result<Self> {
+        let cls = objc::class(c"MTLCompileOptions").ok_or(Error::ObjectCreation("MTLCompileOptions class"))?;
+        // SAFETY: `cls` is the MTLCompileOptions class; alloc -> +1 uninitialised, init
+        // consumes it and returns +1 or nil.
+        unsafe {
+            let a: id = msg!(id; cls, "alloc");
+            owned(msg!(id; a, "init"), "MTLCompileOptions init")
+        }
+        .map(CompileOptions)
+    }
+
+    pub fn set_math_mode(&self, m: MathMode) {
+        // SAFETY: live MTLCompileOptions; setter takes MTLMathMode (NSInteger).
+        unsafe { msg!((); self.as_ptr(), "setMathMode:", m as NSInteger => NSInteger) };
+    }
+
+    pub fn set_precise_fp_functions(&self, precise: bool) {
+        // SAFETY: live MTLCompileOptions; setter takes MTLMathFloatingPointFunctions (NSInteger).
+        unsafe { msg!((); self.as_ptr(), "setMathFloatingPointFunctions:", precise as NSInteger => NSInteger) };
+    }
+
+    pub fn set_language_version(&self, v: LanguageVersion) {
+        // SAFETY: live MTLCompileOptions; setter takes MTLLanguageVersion (NSUInteger).
+        unsafe { msg!((); self.as_ptr(), "setLanguageVersion:", v.0 => NSUInteger) };
+    }
+}
+
+impl Library {
+    pub fn function(&self, name: &str) -> Result<Function> {
+        autorelease_pool(|| {
+            let n = objc::nsstring(name).ok_or(Error::ObjectCreation("NSString"))?;
+            // SAFETY: live MTLLibrary and NSString; `newFunctionWithName:` returns +1 or nil.
+            let p = unsafe { msg!(id; self.as_ptr(), "newFunctionWithName:", n.as_ptr() => id) };
+            // SAFETY: +1 or nil.
+            unsafe { Id::from_owned(p) }.map(Function).ok_or_else(|| Error::FunctionNotFound(name.to_string()))
+        })
+    }
+}
+
+impl Function {
+    pub fn name(&self) -> String {
+        autorelease_pool(|| {
+            // SAFETY: live MTLFunction; `name` returns an autoreleased NSString used in-pool.
+            unsafe { objc::string_from_nsstring(msg!(id; self.as_ptr(), "name")) }
+        })
+    }
+}
+
+impl ComputePipeline {
+    pub fn max_total_threads_per_threadgroup(&self) -> usize {
+        // SAFETY: live pipeline state; property returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "maxTotalThreadsPerThreadgroup") }
+    }
+
+    pub fn thread_execution_width(&self) -> usize {
+        // SAFETY: live pipeline state; property returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "threadExecutionWidth") }
+    }
+}
+
+impl Buffer {
+    fn contents(&self) -> *mut u8 {
+        // SAFETY: live MTLBuffer; `contents` returns the CPU address of shared storage
+        // (valid for `len()` bytes while the buffer lives).
+        unsafe { msg!(*mut c_void; self.as_ptr(), "contents") as *mut u8 }
+    }
+
+    /// Size in bytes.
+    pub fn len(&self) -> usize {
+        // SAFETY: live MTLBuffer; property returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "length") }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn check(&self, byte_offset: usize, bytes: usize) -> Result<()> {
+        let cap = self.len();
+        match byte_offset.checked_add(bytes) {
+            Some(end) if end <= cap => Ok(()),
+            _ => Err(Error::OutOfBounds { offset: byte_offset, len: bytes, capacity: cap }),
+        }
+    }
+
+    /// Copy `dst.len()` elements starting at element `offset` out of the buffer.
+    /// Values written by GPU work that has not completed are unspecified.
+    pub fn read<T: Pod>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
+        let bytes = core::mem::size_of_val(dst);
+        let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;
+        self.check(off, bytes)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: [off, off+bytes) is within the buffer (checked). `T: Pod` means any bytes
+        // form a valid `T`. `dst` is an exclusive Rust slice that cannot overlap Metal's
+        // allocation. A byte copy imposes no alignment requirement on the source.
+        unsafe { core::ptr::copy_nonoverlapping(self.contents().add(off), dst.as_mut_ptr() as *mut u8, bytes) };
+        Ok(())
+    }
+
+    /// Read `len` elements starting at element `offset` into a new Vec.
+    pub fn to_vec<T: Pod + Default>(&self, offset: usize, len: usize) -> Result<Vec<T>> {
+        let mut v = vec![T::default(); len];
+        self.read(offset, &mut v)?;
+        Ok(v)
+    }
+
+    /// Copy `src` into the buffer at element `offset`. `&mut self` guarantees no other Rust
+    /// code can read or write this buffer concurrently.
+    pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
+        let bytes = core::mem::size_of_val(src);
+        let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;
+        self.check(off, bytes)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: range checked as in `read`; `src` cannot overlap Metal's allocation.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, self.contents().add(off), bytes) };
+        Ok(())
+    }
+}
+
+impl CommandQueue {
+    pub fn command_buffer(&self) -> Result<CommandBuffer> {
+        // SAFETY: live MTLCommandQueue; `commandBuffer` returns an autoreleased object or nil,
+        // which we retain.
+        unsafe { Id::retain(msg!(id; self.as_ptr(), "commandBuffer")) }
+            .map(CommandBuffer)
+            .ok_or(Error::ObjectCreation("commandBuffer"))
+    }
+}
+
+impl CommandBuffer {
+    pub fn compute_encoder(&self) -> Result<ComputeEncoder> {
+        // SAFETY: live MTLCommandBuffer; returns an autoreleased encoder or nil (retained).
+        unsafe { Id::retain(msg!(id; self.as_ptr(), "computeCommandEncoder")) }
+            .map(ComputeEncoder)
+            .ok_or(Error::ObjectCreation("computeCommandEncoder"))
+    }
+
     pub fn commit(&self) {
+        // SAFETY: live MTLCommandBuffer; `commit` takes no arguments.
         unsafe { msg!((); self.as_ptr(), "commit") };
     }
+
     pub fn wait_until_completed(&self) {
+        // SAFETY: live MTLCommandBuffer; `waitUntilCompleted` blocks and takes no arguments.
         unsafe { msg!((); self.as_ptr(), "waitUntilCompleted") };
     }
+
     pub fn status(&self) -> CommandBufferStatus {
+        // SAFETY: live MTLCommandBuffer; `status` returns MTLCommandBufferStatus (NSUInteger).
         match unsafe { msg!(NSUInteger; self.as_ptr(), "status") } {
             0 => CommandBufferStatus::NotEnqueued,
             1 => CommandBufferStatus::Enqueued,
@@ -300,15 +532,20 @@ impl CommandBuffer {
             n => CommandBufferStatus::Unknown(n),
         }
     }
+
     /// Commit, block until done, and surface GPU-side errors.
     pub fn commit_and_wait(&self) -> Result<()> {
         self.commit();
         self.wait_until_completed();
         match self.status() {
             CommandBufferStatus::Completed => Ok(()),
-            s => {
-                let e = unsafe { msg!(id; self.as_ptr(), "error") };
-                Err(Error(format!("command buffer {s:?}: {}", unsafe { nserror_description(e) })))
+            status => {
+                let message = autorelease_pool(|| {
+                    // SAFETY: live MTLCommandBuffer; `error` returns an autoreleased NSError
+                    // or nil, consumed inside this pool.
+                    unsafe { nserror_description(msg!(id; self.as_ptr(), "error")) }
+                });
+                Err(Error::CommandBuffer { status, message })
             }
         }
     }
@@ -316,125 +553,126 @@ impl CommandBuffer {
 
 impl ComputeEncoder {
     pub fn set_pipeline(&self, p: &ComputePipeline) {
+        // SAFETY: live encoder and pipeline (the encoder retains it).
         unsafe { msg!((); self.as_ptr(), "setComputePipelineState:", p.as_ptr() => id) };
     }
+
+    /// Bind `buf` at `index`, starting `offset` bytes in.
     pub fn set_buffer(&self, index: usize, buf: &Buffer, offset: usize) {
-        unsafe { msg!((); self.as_ptr(), "setBuffer:offset:atIndex:",
-            buf.as_ptr() => id, offset => NSUInteger, index => NSUInteger) };
+        // SAFETY: live encoder and buffer (the encoder retains it); (id, NSUInteger, NSUInteger).
+        unsafe {
+            msg!((); self.as_ptr(), "setBuffer:offset:atIndex:",
+                buf.as_ptr() => id, offset => NSUInteger, index => NSUInteger)
+        };
     }
-    /// Small inline constants (< 4 KiB).
-    pub fn set_bytes<T: Copy>(&self, index: usize, value: &T) {
-        unsafe { msg!((); self.as_ptr(), "setBytes:length:atIndex:",
-            value as *const T as *const c_void => *const c_void,
-            size_of::<T>() => NSUInteger, index => NSUInteger) };
+
+    /// Inline constant bytes (< 4 KiB), copied by Metal at call time.
+    pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
+        // SAFETY: live encoder; `bytes` is valid for its length and copied immediately.
+        unsafe {
+            msg!((); self.as_ptr(), "setBytes:length:atIndex:",
+                bytes.as_ptr() as *const c_void => *const c_void, bytes.len() => NSUInteger, index => NSUInteger)
+        };
     }
+
+    /// Inline a single plain value.
+    pub fn set_value<T: Pod>(&self, index: usize, value: T) {
+        let bytes = core::slice::from_ref(&value);
+        // SAFETY: as in `set_bytes`; `T: Pod` has no padding, so all bytes are initialised.
+        unsafe {
+            msg!((); self.as_ptr(), "setBytes:length:atIndex:",
+                bytes.as_ptr() as *const c_void => *const c_void, size_of::<T>() => NSUInteger, index => NSUInteger)
+        };
+    }
+
     pub fn set_threadgroup_memory_length(&self, index: usize, len: usize) {
+        // SAFETY: live encoder; (NSUInteger, NSUInteger).
         unsafe { msg!((); self.as_ptr(), "setThreadgroupMemoryLength:atIndex:", len => NSUInteger, index => NSUInteger) };
     }
+
     pub fn dispatch_threadgroups(&self, groups: MTLSize, threads_per_group: MTLSize) {
-        unsafe { msg!((); self.as_ptr(), "dispatchThreadgroups:threadsPerThreadgroup:",
-            groups => MTLSize, threads_per_group => MTLSize) };
+        // SAFETY: live encoder; (MTLSize, MTLSize) by value.
+        unsafe {
+            msg!((); self.as_ptr(), "dispatchThreadgroups:threadsPerThreadgroup:",
+                groups => MTLSize, threads_per_group => MTLSize)
+        };
     }
+
     /// Non-uniform grid dispatch (supported on all Apple silicon).
     pub fn dispatch_threads(&self, threads: MTLSize, threads_per_group: MTLSize) {
-        unsafe { msg!((); self.as_ptr(), "dispatchThreads:threadsPerThreadgroup:",
-            threads => MTLSize, threads_per_group => MTLSize) };
+        // SAFETY: live encoder; (MTLSize, MTLSize) by value.
+        unsafe {
+            msg!((); self.as_ptr(), "dispatchThreads:threadsPerThreadgroup:",
+                threads => MTLSize, threads_per_group => MTLSize)
+        };
     }
+
     pub fn end_encoding(&self) {
+        // SAFETY: live encoder; no arguments.
         unsafe { msg!((); self.as_ptr(), "endEncoding") };
     }
 }
 
-/// Page-aligned host allocation that can be wrapped zero-copy by [`Device::new_buffer_no_copy`].
+// ---------------------------------------------------------------------------------------
+// Host memory for zero-copy buffers
+
+/// Number of live [`HostMem`] allocations (including ones owned by no-copy buffers).
+pub static HOSTMEM_LIVE: AtomicIsize = AtomicIsize::new(0);
+
+/// Page-aligned, zero-initialised host allocation that can be handed to
+/// [`Device::new_buffer_no_copy`]. Invariant: `ptr` is PAGE_SIZE-aligned, `len` is a
+/// non-zero multiple of PAGE_SIZE, and the memory is uniquely owned.
 pub struct HostMem {
     ptr: *mut u8,
     len: usize,
 }
+
+// SAFETY: (Send audit) HostMem uniquely owns its allocation (no aliases exist), so moving
+// it to another thread transfers exclusive ownership.
 unsafe impl Send for HostMem {}
 
 impl HostMem {
-    /// Allocate at least `bytes`, rounded up to [`PAGE_SIZE`], zero-initialised.
-    pub fn zeroed(bytes: usize) -> Self {
-        let len = bytes.max(1).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let layout = std::alloc::Layout::from_size_align(len, PAGE_SIZE).unwrap();
+    /// Allocate at least `bytes` (rounded up to [`PAGE_SIZE`]), zero-initialised.
+    pub fn zeroed(bytes: usize) -> Result<Self> {
+        let len = bytes.max(1).div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes })?;
+        let layout = std::alloc::Layout::from_size_align(len, PAGE_SIZE).map_err(|_| Error::Allocation { bytes: len })?;
+        // SAFETY: `layout` has non-zero size.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "allocation of {len} bytes failed");
-        HOSTMEM_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        HostMem { ptr, len }
+        if ptr.is_null() {
+            return Err(Error::Allocation { bytes: len });
+        }
+        HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
+        Ok(HostMem { ptr, len })
     }
+
+    /// Size in bytes.
     pub fn len(&self) -> usize {
         self.len
     }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-    pub fn as_slice<T: Copy>(&self) -> &[T] {
+
+    pub fn as_slice<T: Pod>(&self) -> &[T] {
+        // SAFETY: `ptr` is valid for `len` initialised (zeroed) bytes, PAGE_SIZE-aligned
+        // (>= align_of::<T>() for every Pod type), any bytes are a valid `T`, and `&self`
+        // prevents concurrent mutation.
         unsafe { core::slice::from_raw_parts(self.ptr as *const T, self.len / size_of::<T>()) }
     }
-    pub fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
+
+    pub fn as_mut_slice<T: Pod>(&mut self) -> &mut [T] {
+        // SAFETY: as in `as_slice`, and `&mut self` makes this the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut T, self.len / size_of::<T>()) }
     }
 }
 
 impl Drop for HostMem {
     fn drop(&mut self) {
-        let layout = std::alloc::Layout::from_size_align(self.len, PAGE_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(self.ptr, layout) }
-        HOSTMEM_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, PAGE_SIZE) {
+            // SAFETY: allocated in `zeroed` with exactly this layout, freed once.
+            unsafe { std::alloc::dealloc(self.ptr, layout) };
+            HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
     }
-}
-
-// ---- Hand-rolled Objective-C block ABI (global, capture-free) ----------------------------
-// Layout per clang's Block ABI spec. A global block is never copied or freed by the runtime,
-// so it can live in a static. The memory pointer/length arrive as block arguments.
-
-unsafe extern "C" {
-    static _NSConcreteGlobalBlock: [*const c_void; 32];
-}
-
-#[repr(C)]
-struct BlockDescriptor {
-    reserved: usize,
-    size: usize,
-}
-
-#[repr(C)]
-struct GlobalBlock {
-    isa: *const c_void,
-    flags: i32,
-    reserved: i32,
-    invoke: unsafe extern "C" fn(*const GlobalBlock, *mut c_void, NSUInteger),
-    descriptor: *const BlockDescriptor,
-}
-unsafe impl Sync for GlobalBlock {}
-
-const BLOCK_IS_GLOBAL: i32 = 1 << 28;
-
-static HOSTMEM_DEALLOC_DESC: BlockDescriptor = BlockDescriptor { reserved: 0, size: size_of::<GlobalBlock>() };
-
-static HOSTMEM_DEALLOC_BLOCK: GlobalBlock = GlobalBlock {
-    isa: (&raw const _NSConcreteGlobalBlock) as *const c_void,
-    flags: BLOCK_IS_GLOBAL,
-    reserved: 0,
-    invoke: hostmem_dealloc,
-    descriptor: &HOSTMEM_DEALLOC_DESC,
-};
-
-unsafe extern "C" fn hostmem_dealloc(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
-    let layout = std::alloc::Layout::from_size_align(len, PAGE_SIZE).unwrap();
-    unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
-    HOSTMEM_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// Number of live [`HostMem`] allocations (including ones owned by no-copy buffers).
-/// Used by leak tests.
-pub static HOSTMEM_LIVE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
-
-/// Does the object respond to `selector`?
-///
-/// # Safety
-/// `obj` must be nil or a valid Objective-C object.
-pub unsafe fn responds_to(obj: id, selector: &core::ffi::CStr) -> bool {
-    let s = objc_sys::sel(selector);
-    unsafe { msg!(BOOL; obj, "respondsToSelector:", s => objc_sys::SEL) }
 }

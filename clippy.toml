@@ -1,0 +1,3 @@
+# Unit tests may unwrap; integration tests and examples opt in at their crate root.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
