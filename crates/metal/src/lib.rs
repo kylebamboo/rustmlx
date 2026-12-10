@@ -579,6 +579,14 @@ impl CommandBuffer {
         }
     }
 
+    /// GPU execution time of a completed command buffer, in seconds
+    /// (`GPUEndTime - GPUStartTime`); 0 before completion.
+    pub fn gpu_time(&self) -> f64 {
+        // SAFETY: live MTLCommandBuffer; both properties return CFTimeInterval (double).
+        let (start, end) = unsafe { (msg!(f64; self.as_ptr(), "GPUStartTime"), msg!(f64; self.as_ptr(), "GPUEndTime")) };
+        (end - start).max(0.0)
+    }
+
     /// Commit, block until done, and surface GPU-side errors.
     pub fn commit_and_wait(&self) -> Result<()> {
         self.commit();

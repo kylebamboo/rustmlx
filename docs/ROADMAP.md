@@ -116,6 +116,17 @@ capacity buffers double from 256, attention reads strided K/V views, and the con
 - producer/consumer P @ V;
 - 64 loads in flight.
 
+Re-measured on an idle GPU (an unrelated GPU job had been competing during the numbers above,
+which made medians swing 2-3x). Decode is 50 / 48.5 / 43.3 / 28.0 tok/s at context
+20 / 512 / 2k / 8k (medians, equal to the best steps).
+
+Attention at 8k takes 410 us of GPU time per call. It moves data at 328 GB/s counting the 4x GQA
+re-reads, against 344 GB/s for this repo's streaming kernels, so it is bandwidth-bound on the
+re-reads. Reading V once per group with staged p and 4 chains per thread was slower (560 us) even on
+the idle GPU: it loses more in parallelism than it saves in bytes. Fewer bytes per key (KV-cache
+quantisation) or better streaming kernels are the remaining levers. `rustmlx::alloc::gpu_seconds()`
+gives GPU time without host noise.
+
 Next:
 - fused q/k-norm + RoPE, and residual + RMSNorm;
 - the remaining attention cost (P @ V chains at long context);

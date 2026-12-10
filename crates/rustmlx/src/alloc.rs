@@ -125,6 +125,12 @@ impl Drop for Storage {
     }
 }
 
+/// GPU execution time of every command buffer `eval` has completed so far, in seconds
+/// (process-wide; difference two readings to time a workload on the GPU alone).
+pub fn gpu_seconds() -> f64 {
+    crate::eval::GPU_NANOS.load(Ordering::Relaxed) as f64 * 1e-9
+}
+
 /// `write_slice` evaluations so far that reused their destination's buffer in place.
 pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
