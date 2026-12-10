@@ -96,3 +96,44 @@ fn deterministic_training_on_both_streams() {
     assert_eq!(pg, pc, "trained parameters differ GPU vs CPU");
     println!("loss {:.4} -> {:.4} over {steps} AdamW steps; {} parameters bit-identical on GPU and CPU", lg[0], lg[steps - 1], pg.iter().map(Vec::len).sum::<usize>());
 }
+
+/// Profile one training step (graph composition, dispatches, GPU vs host time) to direct
+/// fusion work. `cargo test --release -p rustmlx --test train profile -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn profile_training_step() {
+    let d = Device::Gpu;
+    let mut params = init(d);
+    let (inp, tgt) = batch(d);
+    let mut opt = AdamW::new(&params, 1e-2, 0.01).unwrap();
+    for step in 0..4 {
+        let t0 = std::time::Instant::now();
+        let (l, g) = value_and_grad(|_| loss(&params, &inp, &tgt), &params).unwrap();
+        let newp = opt.step(&params, &g).unwrap();
+        let mut all: Vec<&Array> = newp.iter().collect();
+        all.push(&l);
+        all.extend(opt.state());
+        let built = t0.elapsed();
+        if step == 3 {
+            let stats = rustmlx::graph_stats(&all);
+            let total: usize = stats.iter().map(|s| s.1).sum();
+            println!("graph: {total} nodes");
+            for (k, n) in stats.iter().take(14) {
+                println!("  {k:<22} {n}");
+            }
+        }
+        let (d0, g0) = (rustmlx::alloc::dispatches(), rustmlx::alloc::gpu_seconds());
+        let t1 = std::time::Instant::now();
+        rustmlx::eval(&all).unwrap();
+        let ev = t1.elapsed();
+        if step == 3 {
+            println!(
+                "step: build {built:.2?}, eval {ev:.2?} wall, {:.2} ms GPU, {} dispatches ({:.1} us/dispatch wall)",
+                (rustmlx::alloc::gpu_seconds() - g0) * 1e3,
+                rustmlx::alloc::dispatches() - d0,
+                ev.as_secs_f64() * 1e6 / (rustmlx::alloc::dispatches() - d0) as f64
+            );
+        }
+        params = newp;
+    }
+}

@@ -25,7 +25,7 @@ pub mod safetensors;
 pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
-pub use eval::eval;
+pub use eval::{eval, graph_stats};
 pub use kernels::metal::{Error, Result};
 pub use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 

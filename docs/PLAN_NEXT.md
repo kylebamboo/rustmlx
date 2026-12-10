@@ -69,6 +69,12 @@ generalises it.
   with a single output (later multi-output). Each intermediate goes through
   `T::store`/`T::load` for its dtype exactly as the graph would store it. The pipeline cache is
   bounded and keyed by the region's canonical form.
+- **Measured baseline (tests/train.rs `profile_training_step`).** One forward + backward + AdamW step of
+  the test decoder is 614 graph nodes: 269 free views, about 250 small elementwise ops (Mul 118, Add 60,
+  Div 38, Sub 17, Sqrt 11, ...), 29 matmuls, 22 copies. That is 369 dispatches, averaging about 3.8 us of
+  GPU time each, so overhead dominates (2.2 ms wall, 1.4 ms GPU). v1 therefore fuses elementwise regions
+  at eval time into generated kernels with multiple outputs: e.g. one parameter's AdamW update writes
+  p, m and v from one dispatch.
 - **Order of targets** (by measured value):
   1. decode's ~13 small dispatches per layer: q/k-norm + RoPE, residual add + RMSNorm, and
      the logits epilogue (worth roughly 5 ms of a 20 ms token);

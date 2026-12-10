@@ -35,6 +35,27 @@ pub fn eval(roots: &[&Array]) -> Result<()> {
     autorelease_pool(|| run(order))
 }
 
+/// Unevaluated nodes reachable from `roots`, counted per primitive kind (diagnostics, e.g.
+/// to see what a graph is made of before fusing it). Sorted by count, descending.
+pub fn graph_stats(roots: &[&Array]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for a in topo_order(roots) {
+        if let Some((prim, _)) = a.pending() {
+            let name = match prim {
+                Prim::Binary(op) => format!("Binary({op:?})"),
+                Prim::Unary(op) => format!("Unary({op:?})"),
+                Prim::Reduce(op) => format!("Reduce({op:?})"),
+                Prim::Compare(_) => "Compare".into(),
+                p => format!("{p:?}").split(['{', '(']).next().unwrap_or("?").trim().to_string(),
+            };
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    let mut v: Vec<(String, usize)> = counts.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
 /// Post-order DFS over pending nodes (iterative; graphs can be deep).
 fn topo_order(roots: &[&Array]) -> Vec<Array> {
     let mut order = vec![];
@@ -106,6 +127,9 @@ impl Drop for OpenBatch {
         drop(self.cb.take());
     }
 }
+
+/// GPU dispatches encoded by eval so far (diagnostics).
+pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// GPU execution time of all command buffers eval has completed, in nanoseconds
 /// (diagnostics: separates GPU time from host overhead and machine noise).
@@ -198,7 +222,9 @@ fn run(order: Vec<Array>) -> Result<()> {
                 }
                 let held = batch.keep_alive.len();
                 if let Some(open) = &batch.open {
-                    batch.dispatches += encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                    let k = encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                    batch.dispatches += k;
+                    DISPATCHES.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
                 }
                 // memory this node added to the batch: its output unless donated (no new
                 // buffer), plus any scratch the encoder allocated (pushed to keep_alive)
