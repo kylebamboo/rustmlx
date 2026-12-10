@@ -832,7 +832,7 @@ impl Gguf {
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Activations take
     /// the embedding's dtype; any F32/F16/BF16 tensor of another dtype (e.g. llama.cpp's
     /// F32 norms in an F16 file) is converted to it (exact when widening, rounded to
-    /// nearest even when narrowing). Q8_0 and Q4_K tensors become GGUF block-quantised
+    /// nearest even when narrowing). Q8_0, Q4_K and Q6_K tensors become GGUF block-quantised
     /// layers (a quantised embedding makes activations f32). `llama` Q/K rows are
     /// un-permuted (exact, also for quantised rows). Other quantised types and RoPE scaling
     /// other than the identity are `Error::Unsupported`.
@@ -854,7 +854,8 @@ impl Gguf {
                 let format = match t.ty {
                     GgmlType::Q8_0 => crate::GgufFormat::Q8_0,
                     GgmlType::Q4_K => crate::GgufFormat::Q4K,
-                    other => return Err(Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are Q8_0 and Q4_K", t.name, other.name()))),
+                    GgmlType::Q6_K => crate::GgufFormat::Q6K,
+                    other => return Err(Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are Q8_0, Q4_K and Q6_K", t.name, other.name()))),
                 };
                 let shape = t.shape();
                 if shape.len() != 2 {

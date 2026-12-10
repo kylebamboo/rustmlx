@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
-//! Decode matvec (1 x 4096 @ 4096 x 4096) GPU time: GGUF Q8_0 and Q4_K vs MLX affine 4/8-bit.
+//! Decode matvec (1 x 4096 @ 4096 x 4096) GPU time: GGUF Q8_0, Q4_K and Q6_K vs MLX affine
+//! 4/8-bit.
 //! `rustmlx::alloc::gpu_seconds()` deltas, one dispatch per eval, variants interleaved in
 //! every repetition. The GPU may be shared, so expect noise: compare min and p25.
 //! `cargo run --release -p rustmlx --example bench_gguf`
@@ -37,6 +38,12 @@ fn raw_blocks(fmt: GgufFormat, r: &mut Rng) -> Vec<u8> {
     let mut raw = Vec::with_capacity(nb * fmt.block_bytes());
     for _ in 0..nb {
         let d: u16 = 0x2000 | (r.next_u32() & 0x3ff) as u16; // ~2^-7, finite
+        if fmt == GgufFormat::Q6K {
+            // ql, qh, int8 scales, then d last
+            raw.extend((0..208).map(|_| r.next_u32() as u8));
+            raw.extend(d.to_le_bytes());
+            continue;
+        }
         raw.extend(d.to_le_bytes());
         if fmt == GgufFormat::Q4K {
             raw.extend([0x00, 0x20]); // dmin
@@ -53,6 +60,7 @@ fn main() {
     let wv: Vec<f32> = (0..N * K).map(|_| r.uniform(-0.05, 0.05)).collect();
     let q8 = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q8_0, &mut r), GgufFormat::Q8_0, &[N, K], Device::Gpu).unwrap();
     let q4k = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q4K, &mut r), GgufFormat::Q4K, &[N, K], Device::Gpu).unwrap();
+    let q6k = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q6K, &mut r), GgufFormat::Q6K, &[N, K], Device::Gpu).unwrap();
     println!("decode matvec 1x{K} @ {K}x{N}, GPU time over {REPS} interleaved reps (shared GPU: noisy)");
     for dt in [Dtype::BF16, Dtype::F32] {
         let x = Array::from_slice(&xv, &[1, K], Device::Gpu).unwrap().astype(dt);
@@ -62,12 +70,13 @@ fn main() {
         let (q8m, s8, b8) = rustmlx::quantize(&w, 64, 8).unwrap();
         rustmlx::eval(&[&x, &q4, &s4, &b4, &q8m, &s8, &b8]).unwrap();
         // bits per weight incl. scales (16-bit scale + bias per 64 for MLX)
-        let names = [("MLX affine 4-bit g64", 4.5), ("MLX affine 8-bit g64", 8.5), ("GGUF Q8_0", 8.5), ("GGUF Q4_K", 4.5)];
+        let names = [("MLX affine 4-bit g64", 4.5), ("MLX affine 8-bit g64", 8.5), ("GGUF Q8_0", 8.5), ("GGUF Q4_K", 4.5), ("GGUF Q6_K", 6.625)];
         let t = time_us(&[
             &|| x.quantized_matmul(&q4, &s4, &b4, 64, 4),
             &|| x.quantized_matmul(&q8m, &s8, &b8, 64, 8),
             &|| x.gguf_matmul(&q8),
             &|| x.gguf_matmul(&q4k),
+            &|| x.gguf_matmul(&q6k),
         ]);
         for ((name, bpw), (min, p25, med)) in names.into_iter().zip(t) {
             let gbs = (N * K) as f64 * bpw / 8.0 / (min * 1e-6) / 1e9;

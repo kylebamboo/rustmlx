@@ -130,7 +130,7 @@ pub struct Weights {
     files: Vec<SafeTensors>,
     index: HashMap<String, usize>,
     arrays: HashMap<String, Array>,
-    /// GGUF block-quantised weights (Q8_0, Q4_K) by name.
+    /// GGUF block-quantised weights (Q8_0, Q4_K, Q6_K) by name.
     gguf: HashMap<String, GgufWeight>,
 }
 

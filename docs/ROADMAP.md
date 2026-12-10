@@ -85,10 +85,16 @@ Done:
   input (`llama-simple` appends EOS because the file sets `add_eos_token`), the greedy
   continuation is identical to llama.cpp's for 20 tokens. Decode is about 90 tok/s with a
   warm shader cache, measured while another agent was using the GPU.
+- Q6_K, so standard Q4_K_M files load (their `token_embd`, `attn_v` and some `ffn_down` are
+  Q6_K): pinned and measured in FP_CONTRACT "GGUF quantisation" (0 of 163.7M weights differ
+  from llama.cpp's dequantisation). The Qwen3-Embedding-0.6B Q4_K_M copy runs end to end at
+  about 93 tok/s; greedy 20-token continuations equal `llama-simple`'s on 2 of 3 prompts, and
+  on the third (a 0.006-logit near-tie) equal llama.cpp's on the F32 copy of the same weights.
+  Decode matvec 4096x4096 (`bench_gguf`, median): Q6_K 93 us f32 / 102 us bf16, between
+  Q4_K (80 / 88) and Q8_0 (99 / 104).
 
 Left:
-- Q6_K (Q4_K_M files mix Q6_K tensors into `token_embd`, `attn_v` and some `ffn_down`), then
-  other k-quants. Stacked q/k/v for GGUF layers (fewer dispatches; bits unchanged).
+- Other k-quants (Q5_K, Q3_K, Q2_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits unchanged).
 - First-use compile cost: each new fusion pattern compiles the whole kernel library (about
   0.4 s, or more on a cold Metal cache). Generated kernels should compile against a small
   header instead.

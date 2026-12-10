@@ -1,24 +1,32 @@
-// GGUF block quantisation (Q8_0, Q4_K) over rustmlx's aligned planes. Twin of
+// GGUF block quantisation (Q8_0, Q4_K, Q6_K) over rustmlx's aligned planes. Twin of
 // crates/reference/src/gguf.rs; see docs/FP_CONTRACT.md "GGUF quantisation".
 //   Q8_0: w = R(d * q)
 //   Q4_K: d1 = d * sc; m1 = dmin * m; w = R(d1 * q - m1)     (contract(off): separate ops)
+//   Q6_K: w = R((d * sc) * (q - 32))
 // gguf_qmatmul(x, W) := matmul(x, dequantize(W, T).T). Planes: QS = u32 quant words
-// [N, K/PER]; META = Q8_0 f16 d [N, K/32] or Q4_K header words [N, 4*K/256].
+// [N, K/PER]; META = Q8_0 f16 d [N, K/32], Q4_K header words [N, 4*K/256], or Q6_K
+// d/scale/qh words [N, 21*K/256].
 //
-// A format is a policy: `meta(...)` gives the two per-word f32 parameters (a, b) of the
-// word that holds element k (each word lies in one block / sub-block), `deq(w, e, a, b)` the
-// f32 value of element e of the word. All products are exact; only Q4_K's subtract rounds.
+// A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
+// holds element k (each word lies in one block / sub-block), `deq(w, e, m)` the f32 value of
+// element e of the word. All products are exact; only Q4_K's subtract rounds.
+
+// (a, b): Q8_0 (d, 0); Q4_K (d * sc, dmin * m)
+struct RxGgufAB {
+    float a, b;
+};
 
 struct RxGgufQ8_0 {
     static constant constexpr uint PER = 4;
-    static inline void meta(device const uint* M, uint col, uint k, uint K, thread float& a, thread float& b) {
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
         device const ushort* d = (device const ushort*)M;
-        a = float(as_type<half>(d[ulong(col) * (K / 32u) + k / 32u])); // exact widening
-        b = 0.0f;
+        return Meta{float(as_type<half>(d[ulong(col) * (K / 32u) + k / 32u])), 0.0f}; // exact widening
     }
-    static inline float deq(uint w, uint e, float a, float) {
+    static inline float deq(uint w, uint e, Meta m) {
         const float q = float(as_type<char>(uchar((w >> (8u * e)) & 0xffu))); // exact
-        return a * q;
+        return m.a * q;
     }
 };
 
@@ -28,7 +36,9 @@ struct RxGgufQ4K {
         const uint w = i < 4u ? s0 : (i < 8u ? s1 : s2);
         return (w >> (8u * (i & 3u))) & 0xffu;
     }
-    static inline void meta(device const uint* M, uint col, uint k, uint K, thread float& a, thread float& b) {
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
         const ulong h = ulong(col) * (4u * (K / 256u)) + 4u * (k / 256u);
         const uint h0 = M[h], s0 = M[h + 1], s1 = M[h + 2], s2 = M[h + 3];
         const float d = float(as_type<half>(ushort(h0 & 0xffffu)));
@@ -42,22 +52,43 @@ struct RxGgufQ4K {
             sc = (sbyte(s0, s1, s2, j + 4u) & 0xfu) | ((sbyte(s0, s1, s2, j - 4u) >> 6) << 4);
             m = (sbyte(s0, s1, s2, j + 4u) >> 4) | ((sbyte(s0, s1, s2, j) >> 6) << 4);
         }
-        a = d * float(sc);
-        b = dmin * float(m);
+        return Meta{d * float(sc), dmin * float(m)};
     }
-    static inline float deq(uint w, uint e, float a, float b) {
+    static inline float deq(uint w, uint e, Meta m) {
         const float q = float((w >> (4u * e)) & 0xfu); // exact
-        return a * q - b;
+        return m.a * q - m.b;
+    }
+};
+
+// a = d * sc (exact); h = the word's 8 high 2-bit pairs (element e at bits 2e)
+struct RxGgufQ6KMeta {
+    float a;
+    uint h;
+};
+
+struct RxGgufQ6K {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufQ6KMeta Meta;
+    static inline Meta none() { return Meta{0.0f, 0u}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const ulong h = ulong(col) * (21u * (K / 256u)) + 21u * (k / 256u);
+        const uint s = (k % 256u) / 16u;
+        const float d = float(as_type<half>(ushort(M[h] & 0xffffu)));                   // exact widening
+        const float sc = float(as_type<char>(uchar((M[h + 1u + s / 4u] >> (8u * (s % 4u))) & 0xffu))); // exact
+        return Meta{d * sc, (M[h + 5u + s] >> (2u * (k & 8u))) & 0xffffu}; // pairs of word k / 8
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
+        return m.a * float(int(q) - 32); // q - 32 exact
     }
 };
 
 // R(w[n, k]) as an f32 value.
 template <typename T, typename F>
 static inline float rx_gguf_at(device const uint* QS, device const uint* M, uint n, uint k, uint K) {
-    float a, b;
-    F::meta(M, n, k, K, a, b);
+    const typename F::Meta m = F::meta(M, n, k, K);
     const uint w = QS[ulong(n) * (K / F::PER) + k / F::PER];
-    return T::load(T::store(F::deq(w, k % F::PER, a, b)));
+    return T::load(T::store(F::deq(w, k % F::PER, m)));
 }
 
 // y [N, K] = dequantised weights in T
@@ -150,29 +181,30 @@ template <typename T, typename F>
     const uint K = P.k, wpr = K / PER;
     const uint nch = (K + CH - 1u) / CH;
 
-    uint  wA[JPL], wB[JPL];
-    float aA[JPL], bA[JPL], aB[JPL], bB[JPL];
+    typedef typename F::Meta Meta;
+    uint wA[JPL], wB[JPL];
+    Meta mA[JPL], mB[JPL];
     float xA = 0.0f, xB = 0.0f;
 
-#define RX_GQ_LOAD(W, AA, BB, XV, c)                                                        \
+#define RX_GQ_LOAD(W, MM, XV, c)                                                            \
     if (!consumer) {                                                                        \
         for (uint jj = 0; jj < JPL; ++jj) {                                                 \
             const uint j = plane + jj * NPL, o = j / WPC, w = j % WPC;                      \
             const uint col = n0 + o, k = (c) * CH + w * PER;                                \
             const bool ok = j < 32u * WPC && col < P.n && (c) < nch && k < K;               \
             W[jj] = ok ? QS[ulong(col) * wpr + k / PER] : 0u;                               \
-            if (ok) { F::meta(MT, col, k, K, AA[jj], BB[jj]); } else { AA[jj] = 0.0f; BB[jj] = 0.0f; } \
+            if (ok) { MM[jj] = F::meta(MT, col, k, K); } else { MM[jj] = F::none(); }        \
         }                                                                                   \
         const uint kx = (c) * CH + plane;                                                   \
         XV = (plane < CH && (c) < nch && kx < K) ? T::load(A[a_base + long(kx) * P.a_cs]) : 0.0f; \
     }
-#define RX_GQ_FILL(W, AA, BB, XV, slot)                                                     \
+#define RX_GQ_FILL(W, MM, XV, slot)                                                         \
     if (!consumer) {                                                                        \
         for (uint jj = 0; jj < JPL; ++jj) {                                                 \
             const uint j = plane + jj * NPL, o = j / WPC, w = j % WPC;                      \
             if (j < 32u * WPC) {                                                            \
                 for (uint e = 0; e < PER; ++e) {                                            \
-                    tile[slot][w * PER + e][o] = T::store(F::deq(W[jj], e, AA[jj], BB[jj])); \
+                    tile[slot][w * PER + e][o] = T::store(F::deq(W[jj], e, MM[jj]));      \
                 }                                                                           \
             }                                                                               \
         }                                                                                   \
@@ -198,19 +230,19 @@ template <typename T, typename F>
         }                                                                                   \
     }
 
-    RX_GQ_LOAD(wA, aA, bA, xA, 0u)
-    RX_GQ_LOAD(wB, aB, bB, xB, 1u)
-    RX_GQ_FILL(wA, aA, bA, xA, 0)
-    RX_GQ_LOAD(wA, aA, bA, xA, 2u)
+    RX_GQ_LOAD(wA, mA, xA, 0u)
+    RX_GQ_LOAD(wB, mB, xB, 1u)
+    RX_GQ_FILL(wA, mA, xA, 0)
+    RX_GQ_LOAD(wA, mA, xA, 2u)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = 0; c < nch; c += 2) {
         RX_GQ_CONSUME(0, c)
-        if (c + 1 < nch) { RX_GQ_FILL(wB, aB, bB, xB, 1) }
-        RX_GQ_LOAD(wB, aB, bB, xB, c + 3u)
+        if (c + 1 < nch) { RX_GQ_FILL(wB, mB, xB, 1) }
+        RX_GQ_LOAD(wB, mB, xB, c + 3u)
         threadgroup_barrier(mem_flags::mem_threadgroup);
         RX_GQ_CONSUME(1, c + 1)
-        if (c + 2 < nch) { RX_GQ_FILL(wA, aA, bA, xA, 0) }
-        RX_GQ_LOAD(wA, aA, bA, xA, c + 4u)
+        if (c + 2 < nch) { RX_GQ_FILL(wA, mA, xA, 0) }
+        RX_GQ_LOAD(wA, mA, xA, c + 4u)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 #undef RX_GQ_LOAD
@@ -231,3 +263,6 @@ RX_INST_GGUF(q8_0, RxGgufQ8_0, bf16, RxBF16)
 RX_INST_GGUF(q4_k, RxGgufQ4K, f32, RxF32)
 RX_INST_GGUF(q4_k, RxGgufQ4K, f16, RxF16)
 RX_INST_GGUF(q4_k, RxGgufQ4K, bf16, RxBF16)
+RX_INST_GGUF(q6_k, RxGgufQ6K, f32, RxF32)
+RX_INST_GGUF(q6_k, RxGgufQ6K, f16, RxF16)
+RX_INST_GGUF(q6_k, RxGgufQ6K, bf16, RxBF16)
