@@ -22,6 +22,7 @@ pub mod json;
 pub mod nn;
 pub mod optim;
 mod layout;
+pub mod random;
 pub mod safetensors;
 pub mod tokenizer;
 

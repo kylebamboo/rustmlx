@@ -327,9 +327,10 @@ the same tokens on both streams and on every run.
   - any NaN maps to `0xFFFFFFFF`: NaN sorts after `+inf`, and all NaNs tie (index order);
   - otherwise a negative value maps to `!bits` and a non-negative one to `bits | 0x80000000`.
   Each position's sort key `(K(x) << 32) | index` is unique, so the sorted order is unique. Any correct
-  sorting network gives these bits. The GPU uses a bitonic network in device memory, padded to a power of
-  two with `!0`; padding cannot collide, since rows are shorter than 2^32 − 1. `argsort` returns u32
-  indices. `sort(x) = gather_last(x, argsort(x))` is a bit move. A descending order is
+  sorting network gives these bits. The GPU uses a bitonic network padded to a power of two with `!0`:
+  global steps for distances of at least 2048 keys, threadgroup-memory passes below that. Padding cannot
+  collide, because rows are limited to 2^30 elements (and rows × padded length < 2^32). `argsort`
+  returns u32 indices. `sort(x) = gather_last(x, argsort(x))` is a bit move. A descending order is
   `argsort(neg(x))`: largest first, ties still by lower index, NaN still last.
 - **`argsort_ranks`** returns `(order, ranks)`, where `ranks[order[j]] = j` (the inverse permutation, a
   scatter of a permutation, so it cannot conflict).

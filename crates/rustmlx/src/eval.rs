@@ -1190,8 +1190,129 @@ fn encode_gpu(
             let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
             enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
         }
+        Prim::Random { key, uniform } => {
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(if uniform { "random_uniform" } else { "random_bits" })?);
+            enc.set_buffer(0, out.buffer(), 0);
+            enc.set_value(1, key[0]);
+            enc.set_value(2, key[1]);
+            enc.set_value(3, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n.div_ceil(4)), MTLSize::x(THREADGROUP));
+        }
+        Prim::Argsort => {
+            dispatches = encode_argsort(ctx, enc, &inputs[0], &ins[0], out, scratch)?;
+        }
+        Prim::InvertPermutation => {
+            let a = &inputs[0];
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("permutation size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline("invert_permutation")?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, out.buffer(), 0);
+            enc.set_value(2, u(a.shape()[a.ndim() - 1])?);
+            enc.set_value(3, u(a.offset())?);
+            enc.set_value(4, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::GatherLast => {
+            let (x, ix) = (&inputs[0], &inputs[1]);
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gather_last size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(&format!("gather_last_b{}", node.dtype().size() * 8))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u(x.shape()[x.ndim() - 1])?);
+            enc.set_value(4, u(ix.shape()[ix.ndim() - 1])?);
+            enc.set_value(5, u(x.offset())?);
+            enc.set_value(6, u(ix.offset())?);
+            enc.set_value(7, node.dtype().canonical_nan().unwrap_or(0));
+            enc.set_value(8, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::Cumsum => {
+            let a = &inputs[0];
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("cumsum size beyond 2^32-1".into()));
+            let row = a.shape()[a.ndim() - 1];
+            let rows = n / row; // n > 0, so row > 0
+            enc.set_pipeline(&*ctx.pipeline(&format!("cumsum_rows_{}", a.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, out.buffer(), 0);
+            enc.set_value(2, u(row)?);
+            enc.set_value(3, u(a.offset())?);
+            enc.set_value(4, u(rows)?);
+            enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
+    Ok(dispatches)
+}
+
+/// Keys per threadgroup pass of the bitonic sort (`RX_SORT_BLOCK` in sort.metal).
+const SORT_BLOCK: usize = 2048;
+/// Threads per threadgroup pass (`RX_SORT_TPG`).
+const SORT_TPG: usize = 256;
+
+/// Argsort of the last axis of row-major `a` into `out` (docs/FP_CONTRACT.md "Sampling"):
+/// unique 64-bit keys per row, a bitonic network (global steps for distances >= SORT_BLOCK,
+/// threadgroup passes below), then the low words. Returns the number of dispatches.
+fn encode_argsort(ctx: &kernels::Context, enc: &ComputeEncoder, a: &Array, x: &Arc<Storage>, out: &Storage, scratch: &mut Vec<Arc<Storage>>) -> Result<usize> {
+    let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("argsort size beyond 2^32-1".into()));
+    let n = a.size();
+    let row = a.shape()[a.ndim() - 1];
+    let rows = n / row; // n > 0, so row > 0
+    let npow2 = row.next_power_of_two();
+    let total = rows.checked_mul(npow2).ok_or_else(|| Error::Unsupported("argsort size overflows".into()))?;
+    let keys = Arc::new(Storage::alloc(total * 8)?);
+    let mut dispatches = 0;
+    enc.set_pipeline(&*ctx.pipeline(&format!("sort_keys_{}", a.dtype().name()))?);
+    enc.set_buffer(0, x.buffer(), 0);
+    enc.set_buffer(1, keys.buffer(), 0);
+    enc.set_value(2, u(row)?);
+    enc.set_value(3, u(a.offset())?);
+    enc.set_value(4, u(npow2)?);
+    enc.set_value(5, u(total)?);
+    enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
+    dispatches += 1;
+    if npow2 >= 2 {
+        let bs = npow2.min(SORT_BLOCK);
+        let local = |k_start: usize, k_end: usize| -> Result<()> {
+            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_local")?);
+            enc.set_buffer(0, keys.buffer(), 0);
+            enc.set_value(1, u(k_start)?);
+            enc.set_value(2, u(k_end)?);
+            enc.set_value(3, u(npow2)?);
+            enc.dispatch_threadgroups(MTLSize::x(total / bs), MTLSize::x(SORT_TPG));
+            Ok(())
+        };
+        local(2, bs)?;
+        dispatches += 1;
+        let mut k = bs * 2;
+        while k <= npow2 {
+            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_step")?);
+            enc.set_buffer(0, keys.buffer(), 0);
+            let mut j = k / 2;
+            while j >= bs {
+                enc.set_value(1, u(j)?);
+                enc.set_value(2, u(k)?);
+                enc.set_value(3, u(npow2)?);
+                enc.set_value(4, u(total)?);
+                enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
+                dispatches += 1;
+                j /= 2;
+            }
+            local(k, k)?;
+            dispatches += 1;
+            k *= 2;
+        }
+    }
+    enc.set_pipeline(&*ctx.pipeline("sort_emit")?);
+    enc.set_buffer(0, keys.buffer(), 0);
+    enc.set_buffer(1, out.buffer(), 0);
+    enc.set_value(2, u(row)?);
+    enc.set_value(3, u(npow2)?);
+    enc.set_value(4, u(n)?);
+    enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+    dispatches += 1;
+    scratch.push(keys);
     Ok(dispatches)
 }
 
@@ -1487,6 +1608,34 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 }
             }
             y
+        }
+        Prim::Random { key, uniform } => {
+            let b = reference::random::bits(key, n);
+            if uniform { b.into_iter().map(|w| reference::random::uniform_from_bits(w).to_bits()).collect() } else { b }
+        }
+        Prim::Argsort | Prim::InvertPermutation | Prim::Cumsum => {
+            let a = &inputs[0];
+            let xa = bits_of(&ins[0], a)?;
+            check(a.shape(), a.strides(), a.offset(), xa.len())?;
+            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+            let rows = n.checked_div(row).unwrap_or(0);
+            let raw = &xa[a.offset()..a.offset() + n];
+            let row_bits = |r: usize| &raw[r * row..(r + 1) * row];
+            let row_vals = |r: usize| -> Vec<f32> { row_bits(r).iter().map(|&b| a.dtype().load(b)).collect() };
+            match prim {
+                Prim::Argsort => (0..rows).flat_map(|r| reference::sort::argsort_row(&row_vals(r))).collect(),
+                Prim::InvertPermutation => (0..rows).flat_map(|r| reference::sort::invert_permutation(row_bits(r))).collect(),
+                _ => (0..rows).flat_map(|r| reference::sort::cumsum_row(&row_vals(r))).map(|v| odt.store(v)).collect(),
+            }
+        }
+        Prim::GatherLast => {
+            let (x, ix) = (&inputs[0], &inputs[1]);
+            let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], ix)?);
+            check(x.shape(), x.strides(), x.offset(), xb.len())?;
+            check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
+            let (nx, m) = (x.shape()[x.ndim() - 1], ix.shape()[ix.ndim() - 1]);
+            let rows = n.checked_div(m).unwrap_or(0);
+            reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
