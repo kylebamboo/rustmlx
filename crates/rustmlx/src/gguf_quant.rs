@@ -1,4 +1,4 @@
-//! GGUF block-quantised weights (Q8_0, Q4_K) as rustmlx primitives.
+//! GGUF block-quantised weights (Q8_0, Q4_K, Q6_K) as rustmlx primitives.
 //!
 //! The dequantisation is pinned in docs/FP_CONTRACT.md ("GGUF quantisation") and specified by
 //! `reference::gguf`. A [`GgufWeight`] is built from the raw GGUF block bytes of one tensor;
@@ -36,6 +36,10 @@ impl GgufWeight {
     ///   `scales: [u8; 12]` (6-bit scale/min of 8 sub-blocks of 32, llama.cpp
     ///   `get_scale_min_k4` packing), `qs: [u8; 128]`; byte `qs[32c + l]` holds element
     ///   `64c + l` (low nibble) and `64c + 32 + l` (high nibble); `w = d*sc*q - dmin*m`.
+    /// - `Q6K` (QK = 256, 210 bytes per super-block): `ql: [u8; 128]`, `qh: [u8; 64]`,
+    ///   `scales: [i8; 16]` (one per 16 weights), `d: f16`; element `128h + 32t + l` takes
+    ///   its low 4 bits from `ql[64h + 32(t & 1) + l]` (low nibble for t < 2, high otherwise)
+    ///   and its high 2 bits from `qh[32h + l] >> 2t`; `w = d * scales[e / 16] * (q - 32)`.
     ///
     /// `raw.len()` must equal `N * K / QK * block_bytes`. No alignment is required. The bytes
     /// are copied (repacked) into new device-visible storage; `raw` may be dropped afterwards.
@@ -76,7 +80,8 @@ impl GgufWeight {
     }
 
     /// The aligned planes `(qs U32 [N, K/per_word], meta)`: Q8_0 meta is F16 `d` [N, K/32];
-    /// Q4_K meta is U32 [N, 4*K/256], each super-block's first 16 bytes verbatim.
+    /// Q4_K meta is U32 [N, 4*K/256], each super-block's first 16 bytes verbatim; Q6_K meta
+    /// is U32 [N, 21*K/256] (`d`, 4 scale words, 16 words of high 2-bit pairs).
     pub fn planes(&self) -> (&Array, &Array) {
         (&self.qs, &self.meta)
     }
