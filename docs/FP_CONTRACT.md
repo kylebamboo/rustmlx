@@ -375,6 +375,66 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   - Every rule is checked against central finite differences. These are the only tolerance-based tests
     in the suite (T3).
 
+## LoRA (`rustmlx::lora`)
+LoRA is a graph of the ops above, so an adapted forward, its loss and its gradients are bit-identical
+on both streams by construction. These definitions pin the graph.
+
+- **Adapted layer.** A base linear layer (dense, MLX-quantised or GGUF; frozen) with input `x` and stored
+  output `base` (activation dtype `dt`, bias included) gets an adapter `A` [r, in], `B` [out, r] (both
+  f32) and a scale `s` (f32, > 0). Its output is
+  `y = R_dt( sub( f32(base), mul( (f32(x) @ Aᵀ) @ neg(B)ᵀ, s ) ) )`:
+  1. `x32 = f32(x)` (exact widening; shared by every adapter on the same input);
+  2. `h = x32 @ Aᵀ` [.., r] and `u = h @ neg(B)ᵀ` [.., out]: matmuls (one FMA chain per output, k
+     order; batch-shared, so over flattened rows); `neg` is the sign-bit flip;
+  3. `d = mul(u, s)`;
+  4. `y = R_dt(sub(f32(base), d))`: the only rounding to `dt`.
+  Mathematically `y = base + s·(x Aᵀ) Bᵀ` (PEFT's `base + lora_B(lora_A(x)) * scaling`); `neg(B)` and
+  `sub` only fix the signs of zeros so that the next identity holds.
+- **B = 0 identity (the reason for the form).** If every entry of B is ±0 and h is finite, then
+  `y == base` bit for bit, so a freshly initialised adapter leaves every logit unchanged. Proof: each
+  `u` chain is `acc = +0; acc = fma(h_k, ∓0, acc)`; `h_k·(±0)` is a zero and `+0 + (±0) = +0` (RNE), so
+  `u = +0`; `d = +0 · s = +0` (s > 0); `sub(v, +0) = v + (-0) = v` for every v that is not
+  f32-subnormal, including -0 (`-0 + -0 = -0`) and the canonical NaN. `f32(base)` is never subnormal:
+  f32 results of the base ops are flushed (FTZ), a bf16 store of a normal f32 is normal, and f16
+  subnormals widen to normal f32. The final `R_dt` of an exactly representable value is exact. The naive
+  form `base + s·(h Bᵀ)` fails: it gives `+0` where `base` is `-0` (a matmul output is -0 when its
+  chain flushes a tiny negative result). A non-finite h gives NaN (0·inf), as the base would.
+- **Stacked projections.** `Linear::fuse` still stacks q/k/v and gate/up: the stacked base output is
+  split into views (bits unchanged, as before), and each adapted part gets its own adapter on its slice.
+- **Frozen base.** Only A and B are parameters. Gradients reach x through quantised layers by the
+  x-only rules above; base weights are never updated.
+- **Scale (host, f64, one rounding).** `s = f32(alpha / r)`, or with `use_rslora`
+  `s = f32(alpha / sqrt(r))`. `alpha` and `r` are converted to f64 exactly (r < 2^53), `/` and
+  `sqrt` are IEEE f64 (correctly rounded, so `f64::sqrt` is exact to the spec; no libm), and the f64
+  result is rounded to f32 once (RNE). This is PEFT's `lora_alpha / r` or `lora_alpha / math.sqrt(r)`
+  in Python floats, then used as an f32 multiplier. `s` must be finite and > 0 (alpha > 0).
+  Per-module r and alpha follow PEFT's `rank_pattern` / `alpha_pattern` (first matching key, regex
+  `(.*\.)?(key)$` against the module path `model.layers.{i}.{self_attn|mlp}.{name}`).
+- **Initialisation.** `B = +0` everywhere. `A = mul(sub(mul(u, 2), 1), bound)` with
+  `u = random::uniform(key, [r, in])`, `key = Key::new(seed).fold_in(layer).fold_in(m)`, and m the
+  module's index in (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj) = 0..6.
+  `bound = f32(1 / sqrt(f64(in)))` (host f64, one rounding). `u = k·2^-24` with k odd, so `2u − 1 =
+  (k − 2^23)·2^-23` is exact and never zero: A is uniform on 2^23 symmetric nonzero points of
+  (−bound, bound), with one rounding (the product with `bound`). This is the distribution of PEFT's
+  default (`kaiming_uniform_(a=√5)`, bound `1/√in`), not its bits.
+- **Training loss.** `tokens` [T] and a target mask [T] (`mask[0]` false; at least one target).
+  The forward runs over `tokens[..T-1]` without a KV cache (the same graph as a cached prefill; attention
+  reads the keys directly). Let `t_1 < … < t_n` be the targets. Hidden rows `t_j − 1` are gathered
+  (`take_rows`, a bit move; every later op is per row, so these rows equal the full forward's), then the
+  final norm and output head give `logits` [n, V]. `nll_j = neg(take_along_last(log_softmax(f32(logits)),
+  tokens[t_j]))`, and `loss = div(sum(nll), f32(n))`: the fixed-tree f32 sum over the n values in
+  position order, then one division by n (n < 2^24, exact). Masked positions do not enter the graph.
+- **Optimizer.** AdamW (above, f32) over the adapter parameters only, in a fixed order: layer, then
+  module index m, then A before B.
+- **Evidence.** `rustmlx/tests/lora.rs`: B = 0 adapters on every module give the base logits bit for
+  bit on GPU and CPU for dense bf16, MLX 4-bit and GGUF Q8_0/Q4_K/Q6_K models, and an adapted layer
+  keeps a -0 base output; a 20-step fine-tune of a quantised model gives identical losses and adapter
+  bits on GPU, CPU and a second run; adapter gradients equal a hand-written graph bit for bit and
+  finite differences at T3 tolerance; the loss equals a host oracle built from `reference::reduce` and
+  `reference::ops`; save/load round trips are bit-identical. Mutants caught: `base + s·(h Bᵀ)` (the -0
+  test), a loss divided by T or including a prompt position, and a trainer that also updates a base
+  weight.
+
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 Sampling is integer arithmetic plus exact selections plus graphs of the ops above, so seeded sampling gives
 the same tokens on both streams and on every run.
