@@ -286,9 +286,10 @@ Remaining, in order:
 - **qmatmul is 84-90% of prefill at 512-2k and 64% at 8k**, at about 9 TFLOP/s. A larger per-thread
   block hits the register cliff. Next ideas: fewer instructions in tile staging (dequantise into
   bf16 tiles), and an MMA path behind T1 if ever.
-- **Host time at 8k** is about 0.8 s, from the 1 GiB idle-pool cap: per-layer intermediates (the
-  gate/up output alone is 318 MB) are re-allocated every layer. A 4 GiB cap removes it (wall
-  11.34 vs 12.38 s at the time of that measurement). That is a memory-footprint decision.
+- **Host time at 8k** (done): the 1 GiB idle-pool cap made per-layer intermediates (the gate/up
+  output alone is 318 MB) be reallocated every layer, costing about 0.7 s. The default cap is now
+  4 GiB (decided as a memory-footprint trade-off): an 8k prefill went from 10.95 to 10.27 s wall,
+  with the same GPU time and logits hash. It is adjustable with `alloc::set_max_cached_bytes`.
 - **Attention at 8k** (3.3 s, 33%): the window's left side could be skipped too. Better P @ V
   parallelism (N = D = 128 gives only 2 column tiles) is another lever.
 - Short prompts (20 tokens, 89 ms) are latency-bound in the K loop. A deeper prefetch, or a
@@ -311,8 +312,11 @@ Remaining, in order:
 - Reverse-mode VJP (training only; inference doesn't need it).
 
 ### Phase 6: performance (ongoing)
-- Allocator: size-class free list with a 1 GiB idle cap, list and byte count under one lock
-  (done). Intermediates are freed during `eval`: a command buffer is flushed when the bytes
+- Allocator: size-class free list with an idle cap (4 GiB by default, `alloc::set_max_cached_bytes`
+  to change it; lowering it trims the pool at once), list and byte count under one lock (done). The
+  cap was 1 GiB; at an 8k prefill, per-layer buffers of hundreds of MB were then freed and reallocated
+  every layer. 4 GiB took the 8k prefill from 10.95 to 10.27 s wall, with the same GPU time and
+  logits. Intermediates are freed during `eval`: a command buffer is flushed when the bytes
   newly held by the open batch reach 256 MiB (done). Donated writes count zero and scratch
   counts.
 - Optional, each only after a measurement shows the need:

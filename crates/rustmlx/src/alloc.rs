@@ -9,8 +9,27 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-/// Upper bound on bytes kept in the free lists.
-pub const MAX_CACHED_BYTES: usize = 1 << 30;
+/// Default upper bound on idle bytes kept in the free lists (4 GiB). Large prompts reuse
+/// per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at 1 GiB
+/// they were freed and reallocated every layer (about 0.8 s of host time at 8k). Change it
+/// with [`set_max_cached_bytes`]; eviction is by request recency, so stale buffers still go
+/// first whatever the cap.
+pub const DEFAULT_MAX_CACHED_BYTES: usize = 4 << 30;
+
+static MAX_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_CACHED_BYTES);
+
+/// The current cap on idle pooled bytes.
+pub fn max_cached_bytes() -> usize {
+    MAX_CACHED.load(Ordering::Relaxed)
+}
+
+/// Set the cap on idle pooled bytes (0 disables pooling). Lowering it releases idle buffers
+/// now, least recently requested size classes first, until the pool fits.
+pub fn set_max_cached_bytes(bytes: usize) {
+    MAX_CACHED.store(bytes, Ordering::Relaxed);
+    let released = pool().shrink_to(bytes);
+    drop(released); // released to Metal outside the lock
+}
 
 /// Free lists and their byte total, updated together under one lock so the cap check and
 /// the accounting can never interleave with another thread's push, pop or clear.
@@ -127,6 +146,28 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// Evict idle buffers, least recently requested classes first, until at most `cap`
+    /// bytes remain. Returns them for the caller to drop after unlocking.
+    #[must_use]
+    fn shrink_to(&mut self, cap: usize) -> Vec<Buffer> {
+        let mut released = vec![];
+        while self.bytes > cap {
+            let victim = self.lists.as_ref().and_then(|m| m.keys().copied().min_by_key(|&k| (self.last_request(k), k)));
+            let Some(victim) = victim else { break };
+            let lists = self.lists.get_or_insert_with(HashMap::new);
+            let Some(v) = lists.get_mut(&victim) else { break };
+            let Some(b) = v.pop_front() else { break };
+            if v.is_empty() {
+                lists.remove(&victim);
+            }
+            self.bytes -= b.len();
+            released.push(b);
+        }
+        released
+    }
+}
+
 /// Bound on remembered size classes (request recency).
 const REQUESTED_KEEP: usize = 4096;
 
@@ -223,7 +264,7 @@ impl Drop for Storage {
         if !self.pooled {
             return;
         }
-        let released = pool().put(buf, MAX_CACHED_BYTES);
+        let released = pool().put(buf, max_cached_bytes());
         drop(released); // released to Metal outside the lock
     }
 }
@@ -338,7 +379,27 @@ mod tests {
         let p = pool();
         let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
         assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
-        assert!(p.bytes <= MAX_CACHED_BYTES);
+        assert!(p.bytes <= max_cached_bytes());
+    }
+
+    /// Lowering the cap (`set_max_cached_bytes`) trims the pool now, least recently
+    /// requested size classes first, and stops as soon as it fits. Local pool.
+    #[test]
+    fn shrink_evicts_least_recently_requested_first() {
+        let dev = &crate::context().unwrap().device;
+        let big = 64 * PAGE_SIZE;
+        let alloc = |p: &mut Pool, pg: usize| p.take(pg * PAGE_SIZE).unwrap_or_else(|| dev.new_buffer(pg * PAGE_SIZE, ResourceOptions::SHARED).unwrap());
+        let mut p = Pool::new();
+        let (s3, h1, h2) = (alloc(&mut p, 3), alloc(&mut p, 1), alloc(&mut p, 2)); // 3 pages requested first
+        for b in [s3, h1, h2] {
+            assert!(p.put(b, big).is_empty());
+        }
+        let released = p.shrink_to(3 * PAGE_SIZE);
+        assert_eq!(released.iter().map(|b| b.len() / PAGE_SIZE).collect::<Vec<_>>(), [3], "the least recently requested class goes first");
+        assert_eq!(p.bytes, 3 * PAGE_SIZE, "stops once it fits");
+        assert!(p.shrink_to(usize::MAX).is_empty());
+        assert_eq!(p.shrink_to(0).len(), 2);
+        assert_eq!(p.bytes, 0);
     }
 
     /// Eviction by request recency (see `Pool`). Measured motivation: at 8k-token decode
