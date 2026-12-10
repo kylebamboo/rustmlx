@@ -6,6 +6,7 @@
 //! plus exact operations (comparisons, bit manipulation). Never use raw `+`/`*` on f32
 //! in a reference op, and never call `f32::exp` etc.
 
+pub mod elementwise;
 pub mod fp;
 pub mod math;
 pub mod ops;

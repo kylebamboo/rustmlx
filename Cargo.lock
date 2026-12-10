@@ -24,3 +24,11 @@ version = "0.0.1"
 [[package]]
 name = "reference"
 version = "0.0.1"
+
+[[package]]
+name = "rustmlx"
+version = "0.0.1"
+dependencies = [
+ "kernels",
+ "reference",
+]

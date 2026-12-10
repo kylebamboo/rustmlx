@@ -1,0 +1,10 @@
+[package]
+name = "rustmlx"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+kernels = { path = "../kernels" }
+reference = { path = "../reference" }

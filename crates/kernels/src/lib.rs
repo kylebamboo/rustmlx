@@ -14,6 +14,7 @@ pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub const SOURCES: &[(&str, &str)] = &[
     ("math.metal", include_str!("msl/math.metal")),
     ("reduce.metal", include_str!("msl/reduce.metal")),
+    ("elementwise.metal", include_str!("msl/elementwise.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 
@@ -25,6 +26,37 @@ pub fn full_source() -> String {
     }
     s
 }
+
+/// Max rank supported by the strided elementwise kernels.
+pub const MAX_DIMS: usize = 8;
+
+/// Strided layout of one input over a contiguous output. Mirrors `RxLayout1` in elementwise.metal.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Layout1 {
+    pub a_strides: [i64; MAX_DIMS],
+    pub shape: [u32; MAX_DIMS],
+    pub a_off: i64,
+    pub ndim: u32,
+    pub n: u32,
+}
+
+/// Strided layouts of two inputs over a contiguous output. Mirrors `RxLayout2`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Layout2 {
+    pub a_strides: [i64; MAX_DIMS],
+    pub b_strides: [i64; MAX_DIMS],
+    pub shape: [u32; MAX_DIMS],
+    pub a_off: i64,
+    pub b_off: i64,
+    pub ndim: u32,
+    pub n: u32,
+}
+
+// Layout must match the MSL structs byte for byte.
+const _: () = assert!(size_of::<Layout1>() == 112);
+const _: () = assert!(size_of::<Layout2>() == 184);
 
 /// Threads per threadgroup for every dispatch (and the reduction tree's fixed width).
 pub const THREADGROUP: usize = reference::reduce::TG;

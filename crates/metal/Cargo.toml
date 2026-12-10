@@ -3,6 +3,7 @@ name = "metal"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 objc-sys = { path = "../objc-sys" }
