@@ -205,9 +205,11 @@ including every intermediate rounding R = store-then-load in the dtype:
 
 ## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`)
 
-Source of the formats: llama.cpp `ggml/src/ggml-common.h` (`block_q8_0`, `block_q4_K`) and
-`ggml/src/ggml-quants.c` (`dequantize_row_q8_0`, `dequantize_row_q4_K`, `get_scale_min_k4`), read at
-commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with llama.cpp is a reported bound.
+Source of the formats: llama.cpp `ggml/src/ggml-common.h` (`block_q8_0`, `block_q4_K`, `block_q6_K`) and
+`ggml/src/ggml-quants.c` (`dequantize_row_q8_0`, `dequantize_row_q4_K`, `get_scale_min_k4`,
+`dequantize_row_q6_K`), read at commit `39e0748` (2026-12); Q6_K (and `ggml-metal.metal`'s `dequantize_q6_K`)
+read at commit `312cf03` (2026-12). **Our reference defines the bits**; agreement with llama.cpp is a reported
+bound.
 
 - **Blocks (GGUF, little-endian, packed, no padding).** A GGUF tensor with `ne = [K, N]` (K innermost) is N
   rows of K/QK blocks each, rows back to back; in rustmlx shape order it is `[N, K]` (the last axis is the
@@ -219,10 +221,16 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
     nibble. Element `e` belongs to sub-block `j = e / 32`, whose 6-bit scale and min are
     `get_scale_min_k4(j)`: for j < 4, `sc = scales[j] & 63`, `m = scales[j+4] & 63`; for j ≥ 4,
     `sc = (scales[j+4] & 0xF) | ((scales[j-4] >> 6) << 4)`, `m = (scales[j+4] >> 4) | ((scales[j] >> 6) << 4)`.
+  - **Q6_K**: QK = 256, 210 bytes: `ql[128]` (low 4 bits), `qh[64]` (high 2 bits), `scales[16]` (int8, two's
+    complement), `d` (f16, last). Element `e = 128h + 32t + l` (h in 0..2, t in 0..4, l in 0..32) has the
+    6-bit `q = lo | (hi << 4)` with `lo = ql[64h + 32(t & 1) + l]`'s low nibble for t < 2 and high nibble for
+    t ≥ 2, and `hi = (qh[32h + l] >> 2t) & 3`. Its scale is `scales[e / 16]` (16 sub-blocks of 16).
 - **Dequantisation (the spec), in f32 with `reference::ops`, then one store R in the output dtype:**
   - Q8_0: `w = R(mul(f16→f32(d), i8→f32(q)))`.
   - Q4_K: `d1 = mul(f16→f32(d), u→f32(sc))`, `m1 = mul(f16→f32(dmin), u→f32(m))`,
     `w = R(sub(mul(d1, u→f32(q)), m1))`.
+  - Q6_K: `w = R(mul(mul(f16→f32(d), i8→f32(sc)), i→f32(q - 32)))` (`q - 32` in integers, in [-32, 31]),
+    the C evaluation order of llama.cpp's `d * sc[is] * q1`.
   - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
     widens to a normal f32 ≥ 2^-24), sc and m ≤ 6, q ≤ 8 (Q8_0) or 4 (Q4_K), so no product needs more than
     21 bits and none is tiny. Hence the only f32 rounding is Q4_K's `sub` (correctly rounded; its operands
@@ -230,6 +238,12 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
     It follows that fusing `d1*q - m1` into an fma, or associating `d*sc*q` differently, gives the same bits;
     those are equivalent forms, not mutants. Non-finite d or dmin propagate by IEEE rules (inf·0 = NaN,
     inf - inf = NaN; NaN stored canonical).
+  - **Q6_K is exact in f32**: d ≤ 11 significant bits, the int8 scale ≤ 7 (|sc| ≤ 127, or 128 = one bit),
+    `q - 32` ≤ 5 (|q - 32| ≤ 31, or 32 = one bit), so `d·sc` needs ≤ 18 bits and `d·sc·(q-32)` ≤ 23 < 24;
+    every nonzero product is ≥ 2^-24 in magnitude (never tiny, FTZ never fires) and < 2^28 (no overflow).
+    R is the only rounding. The other association `mul(d, mul(sc, q-32))` is therefore an equivalent form,
+    including for non-finite d: inf times a zero `sc` or `q - 32` is NaN in either order, and the sign of a
+    product of three factors does not depend on their grouping.
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
 - **Matmul.** `gguf_matmul(x, W)` is *defined* as `matmul(x, dequantize(W, x.dtype).T)`: each output is one
   FMA chain in k order from +0 over `load(R(w))`, then one store. The decode kernel (rows ≤ 4) and the tiled
@@ -239,14 +253,19 @@ commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with l
   `d` F16 [N, K/32]. Q4_K: `qs` U32 [N, K/8] (element k in nibble k mod 8 of word k/8, the MLX order) and
   `hdr` U32 [N, 4·K/256] (each super-block's first 16 bytes verbatim: `d | dmin << 16`, then `scales` as three
   LE words). Same bits per weight as GGUF (8.5 and 4.5), 4-byte aligned word loads, and one nibble order for
-  every 4-bit kernel.
+  every 4-bit kernel. Q6_K: `ql` U32 [N, K/8] (the low 4 bits of element k in nibble k mod 8 of word k/8, the
+  Q4_K order) and `meta` U32 [N, 21·K/256]: per super-block one word `d` (zero-extended), `scales` as four LE
+  words, then 16 `qh` words with the high 2 bits of element k at bits `2(k mod 16)` of word k/16 (the MLX
+  2-bit order). 212 bytes per 256 weights against GGUF's 210 (6.625 bpw against 6.5625).
 - **Agreement with llama.cpp (a bound, not a promise).** In f32, `dequantize_row_q8_0/q4_K` round exactly
   as above (the products are exact, so its compiler's contraction choice cannot matter; its f16 conversion is
   exact): bit-identical dequantised weights. Measured: 0 of 31,457,280 Q8_0 weights (Qwen3-Embedding-0.6B
   Q8_0, 14 tensors) and 0 of 23,068,672 Q4_K weights (its `llama-quantize` Q4_K_M copy, 10 tensors) differ
   from the F32 file that `llama-quantize ... F32` (Homebrew llama.cpp 1.1.1) writes. llama.cpp's Metal
   dequantisers differ: Q4_K's high-nibble path computes `d / 16` in half precision (inexact for small or
-  subnormal d) and its f16 paths round to half. Its matmuls (`vec_dot_*` with int8-quantised activations on
+  subnormal d) and its f16 paths round to half. Its Q6_K Metal dequantiser computes `d·sc·q - d·sc·32`
+  (q unsigned): for finite d every term and the difference are exact, so its f32 values equal ours, but an
+  infinite d gives inf - inf = NaN where ours gives ±inf. Its matmuls (`vec_dot_*` with int8-quantised activations on
   the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
   tolerance.
 - Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
