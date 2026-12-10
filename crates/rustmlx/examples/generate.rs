@@ -1,13 +1,16 @@
-//! Greedy text generation with a Llama-family model directory (config.json, tokenizer.json,
-//! *.safetensors; dense or MLX-quantised).
+//! Text generation with a Llama-family model directory (config.json, tokenizer.json,
+//! *.safetensors; dense or MLX-quantised). Greedy by default; `--temperature T` (> 0) samples
+//! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
+//! (default 0). The same seed gives the same text on every run and on `--cpu`.
 //!
-//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--] <model-dir> "<prompt>" [max-tokens]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
 //! `--raw` feeds it as is. Arguments after `--` are never read as flags.
 
 use rustmlx::nn::LlamaModel;
+use rustmlx::random::{Key, SamplingParams};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
 use std::io::Write;
@@ -15,12 +18,15 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let usage = || -> ! {
-        eprintln!("usage: generate [--cpu] [--raw] [--] <model-dir> <prompt> [max-tokens]");
+        eprintln!("usage: generate [--cpu] [--raw] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> <prompt> [max-tokens]");
         std::process::exit(2)
     };
     let (mut flags, mut pos) = (vec![], vec![]);
+    let mut params = SamplingParams::default();
+    let mut seed = 0u64;
     let mut only_pos = false;
-    for a in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         if only_pos || !a.starts_with("--") {
             pos.push(a);
         } else if a == "--" {
@@ -28,9 +34,34 @@ fn main() -> Result<()> {
         } else if a == "--cpu" || a == "--raw" {
             flags.push(a);
         } else {
-            eprintln!("unknown flag {a}");
-            usage();
+            // valued flags: `--name value` or `--name=value`
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                None => (a.clone(), None),
+            };
+            let Some(value) = inline.or_else(|| args.next()) else {
+                eprintln!("{name} needs a value");
+                usage()
+            };
+            let bad = |what: &str| -> ! {
+                eprintln!("{name}: expected {what}, got {value:?}");
+                usage()
+            };
+            match name.as_str() {
+                "--temperature" | "--temp" => params.temperature = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--top-k" => params.top_k = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                _ => {
+                    eprintln!("unknown flag {name}");
+                    usage();
+                }
+            }
         }
+    }
+    if let Err(e) = params.validate() {
+        eprintln!("{e}");
+        usage();
     }
     let (Some(dir), Some(prompt)) = (pos.first(), pos.get(1)) else { usage() };
     let max_new: usize = match pos.get(2) {
@@ -68,7 +99,10 @@ fn main() -> Result<()> {
     let mut first: Option<std::time::Duration> = None;
     let mut printed = 0usize;
     let mut all = vec![];
-    let out = model.generate_greedy(&ids, max_new, &stop, |t| {
+    if params.temperature > 0.0 {
+        eprintln!("sampling: {params:?}, seed {seed}");
+    }
+    let out = model.generate_sampled(&ids, max_new, &stop, &params, Key::new(seed), |t| {
         first.get_or_insert(t1.elapsed());
         all.push(t);
         // print the newly completed text (the decoded prefix only grows once characters complete)

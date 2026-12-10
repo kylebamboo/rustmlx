@@ -58,3 +58,17 @@ pub fn take_rows(table: &[u32], v: usize, d: usize, idx: &[u32], dtype: Dtype) -
         })
         .collect()
 }
+
+/// Gather along the last axis with m indices per row: out[r, j] = x[r, idx[r, j]] for
+/// row-major x [rows, n] and idx [rows, m] (bit move). An index >= n yields the dtype's
+/// canonical NaN (u32: 0).
+pub fn gather_last(x: &[u32], n: usize, idx: &[u32], m: usize, dtype: Dtype) -> Vec<u32> {
+    let oob = dtype.canonical_nan().unwrap_or(0);
+    idx.iter()
+        .enumerate()
+        .map(|(i, &j)| {
+            let j = j as usize;
+            if j < n { x[(i / m) * n + j] } else { oob }
+        })
+        .collect()
+}

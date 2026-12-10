@@ -24,6 +24,8 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("quant.metal", include_str!("msl/quant.metal")),
     ("gguf.metal", include_str!("msl/gguf.metal")),
     ("elementwise.metal", include_str!("msl/elementwise.metal")),
+    ("random.metal", include_str!("msl/random.metal")),
+    ("sort.metal", include_str!("msl/sort.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 

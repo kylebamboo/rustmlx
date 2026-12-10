@@ -196,7 +196,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             };
             vec![Some(gx)]
         }
-        Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) => vec![None; inputs.len()],
+        Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation => vec![None; inputs.len()],
+        Prim::GatherLast | Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
         Prim::Where => {
             let z = c(0.0)?;
             let (cond, a, b) = (&inputs[0], &inputs[1], &inputs[2]);

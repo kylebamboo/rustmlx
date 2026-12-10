@@ -72,6 +72,17 @@ pub(crate) enum Prim {
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
+    /// Philox-4x32-10 words (U32) or uniforms in (0, 1) (F32); no inputs.
+    Random { key: [u32; 2], uniform: bool },
+    /// Stable ascending argsort of the last axis of a row-major float input -> U32.
+    Argsort,
+    /// Inverse of a row-wise permutation -> U32. Its input is always an `Argsort` node
+    /// (built only by `try_argsort_ranks`), so it is a permutation and the scatter is exact.
+    InvertPermutation,
+    /// Gather along the last axis; inputs [x [.., n], idx U32 [.., m]], both row-major.
+    GatherLast,
+    /// Sequential prefix sum over the last axis of a row-major input.
+    Cumsum,
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }
@@ -837,6 +848,113 @@ impl Array {
     /// As [`Array::sum`], or if the axis is empty.
     pub fn argmax(&self, axis: isize) -> Array {
         or_panic(self.try_argmax(axis))
+    }
+
+    // ---- sorting, gathers, prefix sums (docs/FP_CONTRACT.md "Sampling") ------------------
+
+    /// Philox words (`uniform == false`, U32) or uniforms in (0, 1) (F32) of `shape`.
+    pub(crate) fn random(key: [u32; 2], uniform: bool, shape: &[usize], device: Device) -> Result<Array> {
+        let dtype = if uniform { Dtype::F32 } else { Dtype::U32 };
+        Array::op(Prim::Random { key, uniform }, dtype, shape.to_vec(), device, vec![])
+    }
+
+    /// Apply a last-axis op `f` along `axis`: move the axis last (row-major), apply, and
+    /// move it back (a transpose view).
+    fn along_axis(&self, axis: isize, f: impl FnOnce(&Array) -> Result<Array>) -> Result<Array> {
+        let (ax, src) = self.axis_last(axis)?;
+        let y = f(&src)?;
+        let nd = self.ndim();
+        if ax + 1 == nd {
+            return Ok(y);
+        }
+        // y's axes are [others.., ax]; put ax back at its place
+        let mut inv: Vec<usize> = (0..nd - 1).collect();
+        inv.insert(ax, nd - 1);
+        y.try_transpose(&inv)
+    }
+
+    /// Row length and sort padding for a sort of `src`'s last axis: the GPU sorts rows of
+    /// npow2 64-bit keys, so npow2 <= 2^30 and rows * npow2 < 2^32.
+    fn check_sortable(src: &Array) -> Result<()> {
+        src.require_float("argsort")?;
+        let row = src.shape().last().copied().unwrap_or(1);
+        let rows = src.size().checked_div(row).unwrap_or(0);
+        let npow2 = row.max(1).next_power_of_two();
+        if npow2 > 1 << 30 || rows.checked_mul(npow2).is_none_or(|t| t > u32::MAX as usize) {
+            return Err(Error::Unsupported(format!("argsort of {:?}: rows too long or too many to sort", src.shape())));
+        }
+        Ok(())
+    }
+
+    /// Indices (U32) that sort `axis` ascending, stably: subnormals compare as zero,
+    /// -0 == +0, NaN after +inf; ties go to the lower index. Descending: `x.neg().argsort()`.
+    pub fn try_argsort(&self, axis: isize) -> Result<Array> {
+        if self.ndim() == 0 {
+            return Err(invalid("argsort of a 0-d array".into()));
+        }
+        self.along_axis(axis, |src| {
+            Array::check_sortable(src)?;
+            Array::op(Prim::Argsort, Dtype::U32, src.shape().to_vec(), src.device(), vec![src.clone()])
+        })
+    }
+
+    /// `(order, ranks)` along the last axis: `order = argsort(-1)` and its inverse
+    /// permutation, `ranks[.., order[.., j]] = j` (the position of each element in the order).
+    pub fn try_argsort_ranks(&self) -> Result<(Array, Array)> {
+        let order = self.try_argsort(-1)?;
+        let ranks = Array::op(Prim::InvertPermutation, Dtype::U32, order.shape().to_vec(), order.device(), vec![order.clone()])?;
+        Ok((order, ranks))
+    }
+
+    /// The values of `axis` in [`Array::try_argsort`] order (a bit move).
+    pub fn try_sort(&self, axis: isize) -> Result<Array> {
+        if self.ndim() == 0 {
+            return Err(invalid("sort of a 0-d array".into()));
+        }
+        self.along_axis(axis, |src| src.try_gather_last(&src.try_argsort(-1)?))
+    }
+
+    /// `out[.., j] = x[.., idx[.., j]]` along the last axis: `idx` is U32 with x's leading
+    /// dims and any last dim m. A bit move; an index past the axis gives the canonical NaN.
+    pub fn try_gather_last(&self, idx: &Array) -> Result<Array> {
+        let nd = self.ndim();
+        if nd == 0 || idx.dtype() != Dtype::U32 || idx.device() != self.device() || idx.ndim() != nd || idx.shape()[..nd - 1] != self.shape()[..nd - 1] {
+            return Err(invalid(format!(
+                "gather_last needs u32 indices with x's leading dims on its device: x {:?}, idx {:?} {:?}",
+                self.shape(),
+                idx.shape(),
+                idx.dtype()
+            )));
+        }
+        Array::op(Prim::GatherLast, self.dtype(), idx.shape().to_vec(), self.device(), vec![self.try_contiguous()?, idx.try_contiguous()?])
+    }
+
+    /// Inclusive prefix sum along `axis`, accumulated sequentially in f32 from +0 (one
+    /// rounding per add); each output is stored once in the dtype.
+    pub fn try_cumsum(&self, axis: isize) -> Result<Array> {
+        self.require_float("cumsum")?;
+        if self.ndim() == 0 {
+            return Err(invalid("cumsum of a 0-d array".into()));
+        }
+        self.along_axis(axis, |src| Array::op(Prim::Cumsum, src.dtype(), src.shape().to_vec(), src.device(), vec![src.clone()]))
+    }
+
+    /// # Panics
+    /// As [`Array::try_argsort`].
+    pub fn argsort(&self, axis: isize) -> Array {
+        or_panic(self.try_argsort(axis))
+    }
+
+    /// # Panics
+    /// As [`Array::try_sort`].
+    pub fn sort(&self, axis: isize) -> Array {
+        or_panic(self.try_sort(axis))
+    }
+
+    /// # Panics
+    /// As [`Array::try_cumsum`].
+    pub fn cumsum(&self, axis: isize) -> Array {
+        or_panic(self.try_cumsum(axis))
     }
 
     /// `dest` with `src` written at index `at` along `axis` (the rest of dest unchanged):
