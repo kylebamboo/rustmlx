@@ -70,6 +70,13 @@ GPU and the CPU.
   malformed. Rejecting a valid file is acceptable; mis-parsing one is not. Test it on real
   `tokenizer.json` and safetensors headers.
 - Byte-level BPE tokenizer (3–4 days). Until it lands, end-to-end tests feed token IDs.
+  *Done (4.2).* Hand-written scanners for the Qwen2/3, Llama-3 and GPT-2 pre-tokenizer patterns (any
+  other pattern is refused); `\p{L}`/`\p{N}` tables generated from Unicode 17. Checked against HF
+  `tokenizers` (fixtures from `scripts/gen_tokenizer_fixtures.py`; 0 mismatches over ~12k fuzz cases on
+  the real Qwen3 tokenizer). Follow-up: implement NFC (decompose, reorder, compose; verify against
+  Python exhaustively for single code points and on random sequences). Until then, NFC tokenizers refuse
+  text containing any code point NFC could change, which over-refuses decomposed accents and
+  combining-mark scripts.
 - `nn`: Linear, RMSNorm, Attention, MLP, TransformerBlock, LlamaModel. Prefill + decode.
 - Full reference logits for a 1B model stay behind `--ignored`, with short prompts.
 

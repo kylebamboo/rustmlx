@@ -19,6 +19,7 @@ mod eval;
 pub mod json;
 mod layout;
 pub mod safetensors;
+pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
 pub use eval::eval;

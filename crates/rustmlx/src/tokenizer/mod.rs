@@ -1,0 +1,566 @@
+//! Byte-level BPE tokenizer reading Hugging Face `tokenizer.json`.
+//!
+//! Supported (anything else is refused at load time, never approximated):
+//! - model `BPE` (no dropout, no byte fallback, no subword prefix/suffix), optional
+//!   `ignore_merges`; merges as `"a b"` strings or `["a", "b"]` pairs;
+//! - normalizer: none or `NFC`. NFC is not implemented; instead [`Tokenizer::encode`]
+//!   refuses text containing any code point NFC could change or combine (see
+//!   `unicode_tables::NFC_UNSTABLE`), so accepted text is already NFC and the result is
+//!   exact. Rejecting valid input is acceptable; mis-tokenizing it is not;
+//! - pre-tokenizer: `Split` with exactly the Qwen2/3 or Llama-3 pattern (Isolated, not
+//!   inverted) followed by `ByteLevel` without regex, or `ByteLevel` with its own GPT-2
+//!   regex. The patterns are implemented by hand-written scanners with leftmost-first
+//!   alternation, matching Oniguruma's semantics;
+//! - added tokens (matched in the raw text, leftmost-longest) without lstrip/rstrip/
+//!   single_word; post-processor none, `ByteLevel`, `TemplateProcessing` (single sequence)
+//!   or a `Sequence` of those; decoder `ByteLevel`.
+//!
+//! Character classes: `\p{L}`/`\p{N}` from generated tables (Unicode version in
+//! `unicode_tables`), `\s` = Unicode White_Space (`char::is_whitespace`).
+
+mod unicode_tables;
+
+use crate::json::{self, Json};
+use crate::{Error, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub use unicode_tables::UNICODE_VERSION;
+
+const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Pattern {
+    /// Qwen2/3: single digits.
+    Qwen,
+    /// Llama 3: digit runs of 1..=3.
+    Llama3,
+    /// GPT-2 (ByteLevel `use_regex`).
+    Gpt2,
+}
+
+#[derive(Clone, Debug)]
+struct AddedToken {
+    content: String,
+    id: u32,
+}
+
+/// A loaded tokenizer. Immutable; `encode`/`decode` take `&self`.
+pub struct Tokenizer {
+    vocab: HashMap<String, u32>,
+    /// id -> token string (model tokens in byte-level form; added tokens verbatim).
+    id_to_token: Vec<Option<String>>,
+    /// (left id, right id) -> (rank, merged id)
+    merges: HashMap<(u32, u32), (u32, u32)>,
+    /// byte -> id of its single-character byte-level token
+    byte_ids: [Option<u32>; 256],
+    ignore_merges: bool,
+    nfc: bool,
+    pattern: Pattern,
+    add_prefix_space: bool,
+    added: Vec<AddedToken>,
+    /// first byte -> indices into `added`, longest content first
+    added_by_first: HashMap<u8, Vec<usize>>,
+    special_ids: std::collections::HashSet<u32>,
+    prefix: Vec<u32>,
+    suffix: Vec<u32>,
+}
+
+fn fmt_err(m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("tokenizer.json: {m}"))
+}
+
+fn unsupported(m: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("tokenizer.json: {m}"))
+}
+
+/// GPT-2 byte <-> printable character map.
+fn byte_chars() -> [char; 256] {
+    let mut map = ['\0'; 256];
+    let mut extra = 0u32;
+    for b in 0..256u32 {
+        let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+        let cp = if printable {
+            b
+        } else {
+            extra += 1;
+            255 + extra
+        };
+        map[b as usize] = char::from_u32(cp).unwrap_or('\0');
+    }
+    map
+}
+
+fn in_table(t: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    t.binary_search_by(|&(lo, hi)| {
+        if hi < c {
+            std::cmp::Ordering::Less
+        } else if lo > c {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    })
+    .is_ok()
+}
+
+fn is_l(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphabetic()
+    } else {
+        in_table(unicode_tables::LETTER, c)
+    }
+}
+fn is_n(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_digit()
+    } else {
+        in_table(unicode_tables::NUMBER, c)
+    }
+}
+fn is_s(c: char) -> bool {
+    c.is_whitespace()
+}
+fn is_crlf(c: char) -> bool {
+    c == '\r' || c == '\n'
+}
+/// `[^\s\p{L}\p{N}]`
+fn is_other(c: char) -> bool {
+    !is_s(c) && !is_l(c) && !is_n(c)
+}
+
+/// Whether NFC could change text containing `c`.
+fn nfc_unstable(c: char) -> bool {
+    !c.is_ascii() && in_table(unicode_tables::NFC_UNSTABLE, c)
+}
+
+/// Pre-tokenize `text` into pieces (byte ranges) with leftmost-first alternation.
+fn split(text: &str, pattern: Pattern) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| cs[i].1;
+    let run = |from: usize, f: &dyn Fn(char) -> bool| {
+        let mut j = from;
+        while j < n && f(at(j)) {
+            j += 1;
+        }
+        j
+    };
+    // contraction after an apostrophe at i; `fold` = case-insensitive (Unicode folding:
+    // only U+017F LONG S folds onto one of these ASCII letters)
+    let contraction = |i: usize, fold: bool| -> Option<usize> {
+        if at(i) != '\'' {
+            return None;
+        }
+        let eq = |j: usize, want: char| {
+            j < n && {
+                let c = at(j);
+                c == want || (fold && (c.to_ascii_lowercase() == want || (want == 's' && c == '\u{17f}')))
+            }
+        };
+        for alt in ["s", "t", "re", "ve", "m", "ll", "d"] {
+            if alt.chars().enumerate().all(|(k, w)| eq(i + 1 + k, w)) {
+                return Some(i + 1 + alt.len());
+            }
+        }
+        None
+    };
+    let byte = |i: usize| if i < n { cs[i].0 } else { text.len() };
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        let c = at(i);
+        let end = match pattern {
+            Pattern::Qwen | Pattern::Llama3 => (|| {
+                if let Some(e) = contraction(i, true) {
+                    return e;
+                }
+                // [^\r\n\p{L}\p{N}]?\p{L}+
+                if !is_crlf(c) && !is_l(c) && !is_n(c) && i + 1 < n && is_l(at(i + 1)) {
+                    return run(i + 1, &is_l);
+                }
+                if is_l(c) {
+                    return run(i, &is_l);
+                }
+                // \p{N} or \p{N}{1,3}
+                if is_n(c) {
+                    let max = if pattern == Pattern::Qwen { 1 } else { 3 };
+                    let mut j = i + 1;
+                    while j < n && j - i < max && is_n(at(j)) {
+                        j += 1;
+                    }
+                    return j;
+                }
+                // ' '?[^\s\p{L}\p{N}]+[\r\n]*
+                if c == ' ' && i + 1 < n && is_other(at(i + 1)) {
+                    return run(run(i + 1, &is_other), &is_crlf);
+                }
+                if is_other(c) {
+                    return run(run(i, &is_other), &is_crlf);
+                }
+                // whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+                let r = run(i, &is_s);
+                if let Some(p) = (i..r).rev().find(|&p| is_crlf(at(p))) {
+                    return p + 1;
+                }
+                if r == n || r - i < 2 { r } else { r - 1 }
+            })(),
+            Pattern::Gpt2 => (|| {
+                if let Some(e) = contraction(i, false) {
+                    return e;
+                }
+                for f in [&is_l as &dyn Fn(char) -> bool, &is_n, &is_other] {
+                    if c == ' ' && i + 1 < n && f(at(i + 1)) {
+                        return run(i + 1, f);
+                    }
+                    if f(c) {
+                        return run(i, f);
+                    }
+                }
+                let r = run(i, &is_s);
+                if r == n || r - i < 2 { r } else { r - 1 }
+            })(),
+        };
+        out.push(&text[byte(i)..byte(end)]);
+        i = end;
+    }
+    out
+}
+
+impl Tokenizer {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        Tokenizer::from_json(&json::parse_bytes(&bytes)?)
+    }
+
+    pub fn from_json(j: &Json) -> Result<Tokenizer> {
+        let get = |k: &str| j.get(k).unwrap_or(&Json::Null);
+        // normalizer
+        let nfc = match get("normalizer") {
+            Json::Null => false,
+            n if n.get("type").and_then(Json::as_str) == Some("NFC") => true,
+            n if n.get("type").and_then(Json::as_str) == Some("Sequence") && n.get("normalizers").and_then(Json::as_array).is_some_and(|a| a.is_empty()) => false,
+            n => return Err(unsupported(format!("normalizer {}", n.to_json()))),
+        };
+        // pre-tokenizer
+        let pt = get("pre_tokenizer");
+        let ty = |x: &Json| x.get("type").and_then(Json::as_str).unwrap_or("").to_string();
+        let flag = |x: &Json, k: &str| x.get(k).and_then(Json::as_bool).unwrap_or(false);
+        let (pattern, add_prefix_space) = match ty(pt).as_str() {
+            "ByteLevel" if flag(pt, "use_regex") => (Pattern::Gpt2, flag(pt, "add_prefix_space")),
+            "Sequence" => {
+                let items = pt.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]);
+                let [split_cfg, bl] = items else { return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))) };
+                let pat = split_cfg.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
+                let pattern = match pat {
+                    Some(QWEN_PATTERN) => Pattern::Qwen,
+                    Some(LLAMA3_PATTERN) => Pattern::Llama3,
+                    _ => return Err(unsupported(format!("split pattern {pat:?}"))),
+                };
+                let ok = ty(split_cfg) == "Split"
+                    && split_cfg.get("behavior").and_then(Json::as_str) == Some("Isolated")
+                    && !flag(split_cfg, "invert")
+                    && ty(bl) == "ByteLevel"
+                    && !flag(bl, "use_regex");
+                if !ok {
+                    return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
+                }
+                (pattern, flag(bl, "add_prefix_space"))
+            }
+            _ => return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))),
+        };
+        if ty(get("decoder")) != "ByteLevel" {
+            return Err(unsupported(format!("decoder {}", get("decoder").to_json())));
+        }
+        // model
+        let m = get("model");
+        let empty_or_null = |k: &str| m.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some(""));
+        let model_ok = ty(m) == "BPE"
+            && m.get("dropout").is_none_or(Json::is_null)
+            && !flag(m, "byte_fallback")
+            && empty_or_null("continuing_subword_prefix")
+            && empty_or_null("end_of_word_suffix");
+        if !model_ok {
+            return Err(unsupported("model must be byte-level BPE without dropout, byte fallback or affixes"));
+        }
+        let mut vocab = HashMap::new();
+        let mut id_to_token: Vec<Option<String>> = vec![];
+        let put = |id_to_token: &mut Vec<Option<String>>, id: u32, s: &str| -> Result<()> {
+            let i = id as usize;
+            if id_to_token.len() <= i {
+                id_to_token.resize(i + 1, None);
+            }
+            if id_to_token[i].as_deref().is_some_and(|old| old != s) {
+                return Err(fmt_err(format!("id {id} assigned to two tokens")));
+            }
+            id_to_token[i] = Some(s.to_string());
+            Ok(())
+        };
+        for (tok, id) in m.get("vocab").and_then(Json::as_object).ok_or_else(|| fmt_err("model.vocab missing"))? {
+            let id = id.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| fmt_err(format!("vocab id of {tok:?}")))?;
+            put(&mut id_to_token, id, tok)?;
+            vocab.insert(tok.clone(), id);
+        }
+        let mut merges = HashMap::new();
+        for (rank, mj) in m.get("merges").and_then(Json::as_array).ok_or_else(|| fmt_err("model.merges missing"))?.iter().enumerate() {
+            let (a, b) = match mj {
+                Json::String(s) => {
+                    let mut it = s.split(' ');
+                    match (it.next(), it.next(), it.next()) {
+                        (Some(a), Some(b), None) => (a.to_string(), b.to_string()),
+                        _ => return Err(fmt_err(format!("merge {s:?}"))),
+                    }
+                }
+                Json::Array(p) => match p.as_slice() {
+                    [Json::String(a), Json::String(b)] => (a.clone(), b.clone()),
+                    _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
+                },
+                _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
+            };
+            let id = |s: &str| vocab.get(s).copied().ok_or_else(|| fmt_err(format!("merge token {s:?} not in vocab")));
+            let (ia, ib, im) = (id(&a)?, id(&b)?, id(&format!("{a}{b}"))?);
+            merges.entry((ia, ib)).or_insert((rank as u32, im));
+        }
+        let bc = byte_chars();
+        let mut byte_ids = [None; 256];
+        for (b, c) in bc.iter().enumerate() {
+            byte_ids[b] = vocab.get(&c.to_string()).copied();
+        }
+        // added tokens
+        let mut added = vec![];
+        let mut special_ids = std::collections::HashSet::new();
+        for t in get("added_tokens").as_array().unwrap_or(&[]) {
+            let content = t.get("content").and_then(Json::as_str).ok_or_else(|| fmt_err("added token without content"))?.to_string();
+            let id = t.get("id").and_then(Json::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| fmt_err("added token id"))?;
+            if ["single_word", "lstrip", "rstrip"].iter().any(|k| flag(t, k)) {
+                return Err(unsupported(format!("added token {content:?} uses single_word/lstrip/rstrip")));
+            }
+            if content.is_empty() {
+                return Err(fmt_err("empty added token"));
+            }
+            let special = flag(t, "special");
+            put(&mut id_to_token, id, &content)?;
+            if special {
+                special_ids.insert(id);
+            }
+            added.push(AddedToken { content, id });
+        }
+        let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
+        for (i, t) in added.iter().enumerate() {
+            added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
+        }
+        for v in added_by_first.values_mut() {
+            v.sort_by_key(|&i| std::cmp::Reverse(added[i].content.len()));
+        }
+        let (prefix, suffix) = post_processor(get("post_processor"), &added)?;
+        Ok(Tokenizer {
+            vocab,
+            id_to_token,
+            merges,
+            byte_ids,
+            ignore_merges: flag(m, "ignore_merges"),
+            nfc,
+            pattern,
+            add_prefix_space,
+            added,
+            added_by_first,
+            special_ids,
+            prefix,
+            suffix,
+        })
+    }
+
+    /// Largest id + 1.
+    pub fn vocab_size(&self) -> usize {
+        self.id_to_token.len()
+    }
+
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.added.iter().find(|t| t.content == token).map(|t| t.id).or_else(|| self.vocab.get(token).copied())
+    }
+
+    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+        self.id_to_token.get(id as usize).and_then(|t| t.as_deref())
+    }
+
+    /// Token ids of `text`. With `add_special_tokens`, the post-processor's template
+    /// (e.g. a BOS token) is applied. Errors (`Unsupported`) on text that NFC could change
+    /// when the tokenizer normalises with NFC.
+    pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        let mut ids = if add_special_tokens { self.prefix.clone() } else { vec![] };
+        let bytes = text.as_bytes();
+        let (mut start, mut i) = (0, 0);
+        while i < bytes.len() {
+            let hit = self.added_by_first.get(&bytes[i]).and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.content.as_bytes())));
+            match hit {
+                Some(t) => {
+                    self.encode_plain(&text[start..i], &mut ids)?;
+                    ids.push(t.id);
+                    i += t.content.len();
+                    start = i;
+                }
+                None => i += 1,
+            }
+        }
+        self.encode_plain(&text[start..], &mut ids)?;
+        if add_special_tokens {
+            ids.extend_from_slice(&self.suffix);
+        }
+        Ok(ids)
+    }
+
+    /// Text without added tokens: normalise (check), pre-tokenize, byte-level BPE.
+    fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.nfc
+            && let Some(c) = text.chars().find(|&c| nfc_unstable(c))
+        {
+            return Err(Error::Unsupported(format!("text contains U+{:04X}, which NFC normalisation could change (not implemented)", c as u32)));
+        }
+        let owned;
+        let text = if self.add_prefix_space && !text.starts_with(' ') {
+            owned = format!(" {text}");
+            &owned
+        } else {
+            text
+        };
+        for piece in split(text, self.pattern) {
+            self.bpe(piece.as_bytes(), ids)?;
+        }
+        Ok(())
+    }
+
+    fn bpe(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<()> {
+        let mut sym: Vec<u32> = piece
+            .iter()
+            .map(|&b| self.byte_ids[b as usize].ok_or_else(|| Error::Unsupported(format!("byte 0x{b:02x} has no token"))))
+            .collect::<Result<_>>()?;
+        if self.ignore_merges && sym.len() > 1 {
+            let bc = byte_chars();
+            let word: String = piece.iter().map(|&b| bc[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&word) {
+                ids.push(id);
+                return Ok(());
+            }
+        }
+        // repeatedly apply the lowest-ranked merge, leftmost first (HF's BPE order)
+        loop {
+            let best = sym
+                .windows(2)
+                .enumerate()
+                .filter_map(|(p, w)| self.merges.get(&(w[0], w[1])).map(|&(rank, id)| (rank, p, id)))
+                .min_by_key(|&(rank, p, _)| (rank, p));
+            let Some((_, p, id)) = best else { break };
+            sym[p] = id;
+            sym.remove(p + 1);
+        }
+        ids.extend_from_slice(&sym);
+        Ok(())
+    }
+
+    /// Bytes of `ids` (byte-level tokens mapped back to bytes; added tokens verbatim).
+    pub fn decode_bytes(&self, ids: &[u32], skip_special_tokens: bool) -> Result<Vec<u8>> {
+        let bc = byte_chars();
+        let mut inv: HashMap<char, u8> = HashMap::with_capacity(256);
+        for (b, &c) in bc.iter().enumerate() {
+            inv.insert(c, b as u8);
+        }
+        let mut out = vec![];
+        for &id in ids {
+            if skip_special_tokens && self.special_ids.contains(&id) {
+                continue;
+            }
+            let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
+            if self.added.iter().any(|t| t.id == id) {
+                out.extend_from_slice(tok.as_bytes());
+                continue;
+            }
+            for c in tok.chars() {
+                match inv.get(&c) {
+                    Some(&b) => out.push(b),
+                    None => out.extend_from_slice(c.to_string().as_bytes()),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Text of `ids`; invalid UTF-8 (e.g. a split multi-byte character) becomes U+FFFD.
+    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.decode_bytes(ids, skip_special_tokens)?).into_owned())
+    }
+}
+
+/// (prefix ids, suffix ids) of the single-sequence template.
+fn post_processor(p: &Json, added: &[AddedToken]) -> Result<(Vec<u32>, Vec<u32>)> {
+    match p.get("type").and_then(Json::as_str) {
+        None if p.is_null() => Ok((vec![], vec![])),
+        Some("ByteLevel") => Ok((vec![], vec![])),
+        Some("Sequence") => {
+            let (mut pre, mut suf) = (vec![], vec![]);
+            for q in p.get("processors").and_then(Json::as_array).unwrap_or(&[]) {
+                let (a, b) = post_processor(q, added)?;
+                pre.extend(a);
+                suf.extend(b);
+            }
+            Ok((pre, suf))
+        }
+        Some("TemplateProcessing") => {
+            let specials = p.get("special_tokens");
+            let ids_of = |name: &str| -> Result<Vec<u32>> {
+                let ids = specials.and_then(|s| s.get(name)).and_then(|s| s.get("ids")).and_then(Json::as_array).ok_or_else(|| fmt_err(format!("template token {name:?}")))?;
+                ids.iter().map(|i| i.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| fmt_err("template id"))).collect()
+            };
+            let (mut pre, mut suf, mut seen_a) = (vec![], vec![], false);
+            for item in p.get("single").and_then(Json::as_array).ok_or_else(|| fmt_err("template without `single`"))? {
+                if let Some(s) = item.get("SpecialToken") {
+                    let ids = ids_of(s.get("id").and_then(Json::as_str).unwrap_or(""))?;
+                    if seen_a { suf.extend(ids) } else { pre.extend(ids) }
+                } else if item.get("Sequence").and_then(|s| s.get("id")).and_then(Json::as_str) == Some("A") && !seen_a {
+                    seen_a = true;
+                } else {
+                    return Err(unsupported(format!("template item {}", item.to_json())));
+                }
+            }
+            let _ = added;
+            Ok((pre, suf))
+        }
+        _ => Err(unsupported(format!("post_processor {}", p.to_json()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn byte_map_is_a_bijection() {
+        let m = byte_chars();
+        let set: std::collections::HashSet<char> = m.iter().copied().collect();
+        assert_eq!(set.len(), 256);
+        assert_eq!((m[b'A' as usize], m[b' ' as usize], m[b'\n' as usize]), ('A', 'Ġ', 'Ċ'));
+    }
+
+    #[test]
+    fn splits() {
+        fn s(t: &str, p: Pattern) -> Vec<&str> {
+            split(t, p)
+        }
+        assert_eq!(s("Hello world", Pattern::Qwen), ["Hello", " world"]);
+        assert_eq!(s("I'm  here's", Pattern::Qwen), ["I", "'m", " ", " here", "'s"]);
+        assert_eq!(s("x 12345", Pattern::Qwen), ["x", " ", "1", "2", "3", "4", "5"]);
+        assert_eq!(s("x 12345", Pattern::Llama3), ["x", " ", "123", "45"]);
+        assert_eq!(s("a\n\n  b", Pattern::Qwen), ["a", "\n\n", " ", " b"]);
+        assert_eq!(s("hi!!\n", Pattern::Qwen), ["hi", "!!\n"]);
+        assert_eq!(s("x   ", Pattern::Qwen), ["x", "   "]);
+        assert_eq!(s("I'M", Pattern::Qwen), ["I", "'M"]);
+        assert_eq!(s("I'M", Pattern::Gpt2), ["I", "'", "M"]);
+        assert_eq!(s(" hello  world", Pattern::Gpt2), [" hello", " ", " world"]);
+    }
+}
