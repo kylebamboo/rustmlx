@@ -5,7 +5,7 @@
 use crate::Context;
 use metal::{MTLSize, Result};
 use reference::fp::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, flush};
-use reference::math::exp_f32;
+use reference::math::{exp_f32, log_f32};
 use reference::ops;
 use reference::rng::Rng;
 
@@ -299,6 +299,8 @@ pub fn exp_half_exhaustive(ctx: &Context) -> Result<Vec<Check>> {
     Ok(vec![
         exhaustive_u16(ctx, "exp_f16", "exp f16 (all 2^16)", |h| f32_to_f16(exp_f32(f16_to_f32(h))))?,
         exhaustive_u16(ctx, "exp_bf16", "exp bf16 (all 2^16)", |h| f32_to_bf16(exp_f32(bf16_to_f32(h))))?,
+        exhaustive_u16(ctx, "log_f16", "log f16 (all 2^16)", |h| f32_to_f16(log_f32(f16_to_f32(h))))?,
+        exhaustive_u16(ctx, "log_bf16", "log bf16 (all 2^16)", |h| f32_to_bf16(log_f32(bf16_to_f32(h))))?,
     ])
 }
 
@@ -392,6 +394,7 @@ pub fn exhaustive(ctx: &Context) -> Result<Vec<Check>> {
         })?,
         // Owned kernel: exact bits, including the canonical NaN (no NaN-class leniency).
         sweep_u32(ctx, "exp_f32_bits_from_index", "exp f32 (all 2^32, exact bits)", |i, g| g == exp_f32(f32::from_bits(i)).to_bits())?,
+        sweep_u32(ctx, "log_f32_bits_from_index", "log f32 (all 2^32, exact bits)", |i, g| g == log_f32(f32::from_bits(i)).to_bits())?,
         div_dense_extremes(ctx)?,
     ])
 }

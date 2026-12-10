@@ -361,6 +361,9 @@ fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<String> {
                 UnaryOp::Neg => "neg",
                 UnaryOp::Abs => "abs",
                 UnaryOp::Relu => "relu",
+                UnaryOp::Log => "log",
+                UnaryOp::Sqrt => "sqrt",
+                UnaryOp::Rsqrt => "rsqrt",
             };
             Ok(format!("{name}_strided_{}", out.name()))
         }

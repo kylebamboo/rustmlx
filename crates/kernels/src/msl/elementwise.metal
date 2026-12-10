@@ -64,6 +64,9 @@ struct RxMinimum { static float apply(float x, float z) { return rx_min(rx_flush
 struct RxNeg  { static float apply(float x) { return as_type<float>(as_type<uint>(x) ^ 0x80000000u); } };
 struct RxAbs  { static float apply(float x) { return as_type<float>(as_type<uint>(x) & 0x7fffffffu); } };
 struct RxRelu { static float apply(float x) { return rx_max(rx_flush(x), 0.0f); } };
+struct RxLog   { static float apply(float x) { return rx_log(x); } };
+struct RxSqrt  { static float apply(float x) { return sqrt(x); } };  // measured CR (fpcheck)
+struct RxRsqrt { static float apply(float x) { return rsqrt(x); } }; // measured CR (fpcheck)
 struct RxEq { static bool apply(float a, float b) { return a == b; } };
 struct RxNe { static bool apply(float a, float b) { return a != b; } };
 struct RxLt { static bool apply(float a, float b) { return a < b; } };
@@ -168,6 +171,9 @@ template <typename B>
     RX_INSTANTIATE("neg_strided_" #TN, unary_strided, T, RxNeg)    \
     RX_INSTANTIATE("abs_strided_" #TN, unary_strided, T, RxAbs)    \
     RX_INSTANTIATE("relu_strided_" #TN, unary_strided, T, RxRelu)  \
+    RX_INSTANTIATE("log_strided_" #TN, unary_strided, T, RxLog)    \
+    RX_INSTANTIATE("sqrt_strided_" #TN, unary_strided, T, RxSqrt)  \
+    RX_INSTANTIATE("rsqrt_strided_" #TN, unary_strided, T, RxRsqrt) \
     RX_INSTANTIATE("eq_strided_" #TN, compare_strided, T, RxEq)    \
     RX_INSTANTIATE("ne_strided_" #TN, compare_strided, T, RxNe)    \
     RX_INSTANTIATE("lt_strided_" #TN, compare_strided, T, RxLt)    \

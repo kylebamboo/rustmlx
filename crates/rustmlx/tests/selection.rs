@@ -169,5 +169,86 @@ fn reductions_over_axis_sets() {
     assert_eq!(s, direct);
     assert!(y(Device::Gpu).try_sum_to_shape(&[d1, 2, d3]).is_err(), "not a broadcast source");
     assert!(y(Device::Gpu).try_sum_axes(&[1, 1], false).is_err(), "repeated axis");
+    let sub = Array::from_slice(&[f32::from_bits(1), -0.0], &[2], Device::Gpu).unwrap();
+    assert_eq!(sub.try_max_axes(&[], false).unwrap().to_bits().unwrap(), [1, 0x8000_0000], "no axes: identity");
     assert!(y(Device::Gpu).try_sum_axes(&[4], false).is_err(), "axis out of range");
+}
+
+/// A2: log, sqrt, rsqrt elementwise over every f16 / bf16 input and f32 specials; the
+/// definition is reference::math::log_f32 / the measured hardware sqrt and rsqrt.
+#[test]
+fn log_sqrt_rsqrt_exhaustive_16_bit() {
+    use reference::elementwise::{UnaryOp, unary};
+    for dt in [Dtype::F16, Dtype::BF16] {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let x = |d| Array::from_bits16(&all, &[all.len()], dt, d).unwrap();
+        for (op, f) in [
+            (UnaryOp::Log, (|a: &Array| a.try_log()) as fn(&Array) -> rustmlx::Result<Array>),
+            (UnaryOp::Sqrt, |a: &Array| a.try_sqrt()),
+            (UnaryOp::Rsqrt, |a: &Array| a.try_rsqrt()),
+        ] {
+            let got = on_both(|d| f(&x(d)).unwrap());
+            for (i, &b) in all.iter().enumerate() {
+                assert_eq!(got[i], dt.store(unary(op, dt.load(u32::from(b)))), "{dt:?} {op:?} {b:#06x}");
+            }
+        }
+    }
+    let s = specials();
+    let got = on_both(|d| arr(&s, &[s.len()], Dtype::F32, d).try_log().unwrap());
+    for (i, &v) in s.iter().enumerate() {
+        assert_eq!(got[i], reference::math::log_f32(v).to_bits(), "log {v:e}");
+    }
+}
+
+#[test]
+fn logsumexp_and_log_softmax() {
+    let ninf = f32::NEG_INFINITY;
+    let rows: Vec<[f32; 4]> = vec![
+        [1.0, 2.0, 3.0, 4.0],
+        [-1000.0, -1000.0, 0.0, 5.0],     // large spread: the shift avoids underflow everywhere
+        [ninf, ninf, ninf, ninf],         // all -inf -> -inf
+        [1.0, f32::INFINITY, 2.0, 3.0],   // +inf -> +inf
+        [1.0, f32::NAN, 2.0, 3.0],        // NaN -> NaN
+        [88.0, 88.5, 87.0, 89.0],         // exp(x) alone would overflow
+    ];
+    let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+    for dt in [Dtype::F32, Dtype::BF16] {
+        let x = |d| arr(&flat, &[rows.len(), 4], dt, d);
+        let lse = on_both(|d| x(d).try_logsumexp(-1).unwrap());
+        let ls = on_both(|d| x(d).try_log_softmax(-1).unwrap());
+        // the same graph built by hand from primitive ops
+        let by_hand = on_both(|d| {
+            let x = x(d);
+            let m = x.try_max_axes(&[-1], true).unwrap();
+            let inf = Array::scalar(f32::INFINITY, d).unwrap().astype(dt);
+            let zero = Array::scalar(0.0, d).unwrap().astype(dt);
+            let m = Array::try_where(&m.try_abs().unwrap().try_compare(&inf, CompareOp::Eq).unwrap(), &zero, &m).unwrap();
+            let y = &x - &m;
+            let l = y.exp().try_sum_axes(&[-1], true).unwrap().try_log().unwrap();
+            &y - &l
+        });
+        assert_eq!(ls, by_hand, "{dt:?} log_softmax == its defining graph");
+        let v: Vec<f32> = lse.iter().map(|&b| dt.load(b)).collect();
+        assert_eq!(v[2], ninf, "all -inf");
+        assert_eq!(v[3], f32::INFINITY, "+inf");
+        assert!(v[4].is_nan(), "NaN");
+        for (r, row) in rows.iter().enumerate().filter(|&(r, _)| [0, 1, 5].contains(&r)) {
+            let lr: Vec<f64> = row.iter().map(|&e| f64::from(dt.load(dt.store(e)))).collect();
+            let m = lr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let want = m + lr.iter().map(|e| (e - m).exp()).sum::<f64>().ln();
+            assert!((f64::from(v[r]) - want).abs() <= want.abs() * if dt == Dtype::F32 { 1e-6 } else { 1e-2 }, "{dt:?} row {r}: {} vs {want}", v[r]);
+        }
+    }
+}
+
+/// Dense f32 sample for the owned log (the 16-bit checks above cannot see a 1-ulp f32
+/// change after rounding); the full 2^32 sweep is in `fpcheck --full`.
+#[test]
+fn log_f32_dense_sample_matches_reference() {
+    let mut r = Rng::new(63);
+    let x: Vec<f32> = (0..1 << 20).map(|i| if i % 2 == 0 { f32::from_bits(r.next_u32() & 0x7fff_ffff) } else { r.uniform(0.0, 4.0) }).collect();
+    let got = on_both(|d| Array::from_slice(&x, &[x.len()], d).unwrap().try_log().unwrap());
+    for (i, &v) in x.iter().enumerate() {
+        assert_eq!(got[i], reference::math::log_f32(v).to_bits(), "log {v:e} ({:#010x})", v.to_bits());
+    }
 }

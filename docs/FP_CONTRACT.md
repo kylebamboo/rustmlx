@@ -49,6 +49,16 @@ Never use `metal::exp`, `precise::exp` and similar, or `f32::exp` and similar. E
 owned: written in `reference/src/math.rs` and mirrored line for line in `kernels/src/msl/math.metal`.
 - `exp_f32`: all 2^32 inputs are bit-identical between GPU and reference (`probe::exhaustive`,
   about 5 s); accuracy is ≤ 3 ULP across the normal output range.
+- `log_f32`: the musl/fdlibm `logf` reduction and polynomial as an exact op sequence (separate
+  roundings, no fma; see `reference/src/math.rs`). Subnormal inputs flush to ±0 (as GPU arithmetic
+  does), so they give -inf; x < 0 gives NaN. All 2^32 inputs are bit-identical GPU vs reference
+  (fpcheck --full; all f16 and bf16 inputs in the fast check). Accuracy is ≤ 1 ULP for every normal
+  positive input (checked exhaustively).
+- `sqrt`, `rsqrt` elementwise are the hardware instructions, correctly rounded under the FTZ model:
+  measured over all 2^32 inputs. They are not owned code, so any chip or OS change shows up in fpcheck.
+- `logsumexp(x)` = `m + log(sum(exp(x - m)))` and `log_softmax(x)` = `(x - m) - log(sum(exp(x - m)))`,
+  graphs of the ops above, with `m = where(|max(x)| == inf, 0, max(x))`. All -inf rows give -inf and
+  rows containing +inf give +inf, never inf - inf.
 
 ## Conversions
 

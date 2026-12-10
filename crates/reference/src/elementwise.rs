@@ -26,6 +26,12 @@ pub enum UnaryOp {
     Abs,
     /// `maximum(x, +0)`.
     Relu,
+    /// Owned natural log (`math::log_f32`).
+    Log,
+    /// Hardware sqrt: correctly rounded under the FTZ model (measured exhaustively).
+    Sqrt,
+    /// Hardware rsqrt: correctly rounded under the FTZ model (measured exhaustively).
+    Rsqrt,
 }
 
 /// Comparisons on bit-flushed operands (IEEE: -0 == +0, NaN unordered); u32 0/1 result.
@@ -102,5 +108,8 @@ pub fn unary(op: UnaryOp, a: f32) -> f32 {
         UnaryOp::Neg => canon(f32::from_bits(a.to_bits() ^ 0x8000_0000)),
         UnaryOp::Abs => canon(f32::from_bits(a.to_bits() & 0x7fff_ffff)),
         UnaryOp::Relu => max_combine(flush(a), 0.0),
+        UnaryOp::Log => crate::math::log_f32(a),
+        UnaryOp::Sqrt => canon(ops::sqrt(a)),
+        UnaryOp::Rsqrt => canon(ops::rsqrt(a)),
     }
 }
