@@ -43,10 +43,14 @@ impl Pool {
         let clock = self.clock;
         let req = self.requested.get_or_insert_with(HashMap::new);
         req.insert(size, clock);
-        if req.len() > REQUESTED_KEEP {
-            // bounded memory: keep classes that hold idle buffers or were asked for recently
+        if req.len() > 2 * REQUESTED_KEEP {
+            // bounded memory, amortised (runs once per REQUESTED_KEEP new classes): keep the
+            // REQUESTED_KEEP most recently requested classes and every class with idle buffers
+            let mut times: Vec<u64> = req.values().copied().collect();
+            times.sort_unstable_by(|a, b| b.cmp(a));
+            let cutoff = times[REQUESTED_KEEP - 1];
             let lists = &self.lists;
-            req.retain(|k, t| clock - *t < REQUESTED_KEEP as u64 || lists.as_ref().is_some_and(|m| m.contains_key(k)));
+            req.retain(|k, t| *t >= cutoff || lists.as_ref().is_some_and(|m| m.contains_key(k)));
         }
         let m = self.lists.as_mut()?;
         let b = m.get_mut(&size)?.pop_back()?;
@@ -74,10 +78,20 @@ impl Pool {
         if self.bytes + size > cap {
             // evict only if the classes requested less recently than this one free enough
             // room; otherwise keep everything idle and let this buffer go
+            // the same rule as the loop below: classes requested before this one, or as
+            // recently but of another size
             let older: usize = self
                 .lists
                 .as_ref()
-                .map(|m| m.iter().filter(|(k, _)| self.last_request(**k) < mine).map(|(k, v)| *k * v.len()).sum())
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| {
+                            let t = self.last_request(**k);
+                            t < mine || (t == mine && **k != size)
+                        })
+                        .map(|(k, v)| *k * v.len())
+                        .sum()
+                })
                 .unwrap_or(0);
             if self.bytes - older + size > cap {
                 return vec![buf];

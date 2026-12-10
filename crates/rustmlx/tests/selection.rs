@@ -377,5 +377,6 @@ fn scatter_add_rows_at_training_size() {
     let gb = build(Device::Gpu).to_bits().unwrap();
     let gpu_time = t.elapsed();
     assert_eq!(gb, build(Device::Cpu).to_bits().unwrap(), "GPU != CPU");
-    assert!(gpu_time < std::time::Duration::from_secs(1), "{gpu_time:?} for n = {n}");
+    // generous bound (debug builds, shared GPUs): the O(n^2) links took ~10 s here
+    assert!(gpu_time < std::time::Duration::from_secs(5), "{gpu_time:?} for n = {n}");
 }

@@ -151,3 +151,34 @@ fn bf16_gradients_match_across_streams() {
     };
     assert_eq!(f(Device::Gpu), f(Device::Cpu));
 }
+
+/// Review fixes: u32 primals get u32 zeros; mean gradients in 16-bit dtypes divide in f32;
+/// scatter gradients are 0 (not NaN) for out-of-range indices.
+#[test]
+fn integer_primals_mean_in_16_bit_and_out_of_range_indices() {
+    let g = Device::Gpu;
+    let logits = Array::from_slice(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &[2, 3], g).unwrap();
+    let t = Array::from_indices(&[2, 0], &[2], g).unwrap();
+    let gs = grad(|p| Array::try_cross_entropy(&p[0], &p[1]), &[logits, t]).unwrap();
+    assert_eq!(gs[1].dtype(), Dtype::U32);
+    assert_eq!(gs[1].to_bits().unwrap(), [0, 0]);
+    // f16 mean over n = 70000 > f16 max: gradient 1/n, not 0
+    let n = 70_000;
+    let x = Array::from_slice(&vec![0.5; n], &[n], g).unwrap().astype(Dtype::F16);
+    let gx = grad(|p| Ok(p[0].try_mean_axes(&[0], false)?.astype(Dtype::F32)), &[x]).unwrap();
+    let want = Dtype::F16.load(Dtype::F16.store(1.0 / n as f32));
+    assert!(gx[0].to_vec().unwrap().iter().all(|&v| v == want && v > 0.0), "mean gradient in f16");
+    // scatter_add_rows: src rows with out-of-range indices get 0
+    let base = Array::from_slice(&[0.0; 12], &[4, 3], g).unwrap();
+    let src = Array::from_slice(&[1.0; 6], &[2, 3], g).unwrap();
+    let idx = Array::from_indices(&[1, 7], &[2], g).unwrap();
+    let gs = grad(|p| sum_all(&Array::try_scatter_add_rows(&p[0], &idx, &p[1])?.exp()), &[base, src]).unwrap();
+    let gsrc = gs[1].to_vec().unwrap();
+    assert!(gsrc[3..].iter().all(|&v| v == 0.0) && gsrc[..3].iter().all(|v| v.is_finite() && *v > 0.0), "{gsrc:?}");
+    // scatter_along_last: out-of-range positions get 0
+    let gg = Array::from_slice(&[1.0, 2.0], &[2], g).unwrap();
+    let idx = Array::from_indices(&[1, 9], &[2], g).unwrap();
+    let gs = grad(|p| sum_all(&Array::try_scatter_along_last(&p[0], &idx, 3)?.exp()), &[gg]).unwrap();
+    let v = gs[0].to_vec().unwrap();
+    assert!(v[0] > 0.0 && v[1] == 0.0, "{v:?}");
+}

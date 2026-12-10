@@ -127,7 +127,9 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
         .iter()
         .map(|p| match grads.get(&p.ptr_id()) {
             Some(g) => Ok(g.clone()),
-            None => zeros(p.shape(), p.dtype(), p.device()),
+            None if p.dtype().is_float() => zeros(p.shape(), p.dtype(), p.device()),
+            // integer primals (indices) have no gradient: u32 zeros
+            None => Array::from_indices(&vec![0; p.size()], p.shape(), p.device()),
         })
         .collect()
 }
@@ -208,8 +210,10 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             match op {
                 ReduceOp::Sum => vec![Some(gb)],
                 ReduceOp::Mean => {
+                    // divide in f32: n need not be representable in a 16-bit dtype
                     let n = x.shape().last().copied().unwrap_or(1) as f32;
-                    vec![Some(gb.try_binary(&c(n)?, BinaryOp::Div)?)]
+                    let g32 = gb.try_astype(Dtype::F32)?.try_binary(&constant(n, Dtype::F32, dev)?, BinaryOp::Div)?;
+                    vec![Some(g32.try_astype(dt)?)]
                 }
                 ReduceOp::Max => {
                     // every position equal to the max receives the gradient (flushed compare)
@@ -266,10 +270,22 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             let v = x.shape()[x.ndim() - 1];
             vec![Some(Array::try_scatter_along_last(g, idx, v)?), None]
         }
-        Prim::ScatterAlongLast { .. } => vec![Some(g.try_take_along_last(&inputs[1])?), None],
+        Prim::ScatterAlongLast { v } => {
+            // out-of-range indices placed nothing: their gradient is 0, not the NaN a gather gives
+            let idx = &inputs[1];
+            let ones = constant(1.0, dt, dev)?.try_broadcast_to(&[idx.size().max(1), v])?.try_slice(0, 0, idx.size())?;
+            let hit = ones.try_reshape(&[idx.shape(), &[v]].concat())?.try_take_along_last(idx)?;
+            let mask = hit.try_compare(&hit, CompareOp::Eq)?; // NaN (out of range) != itself
+            vec![Some(Array::try_where(&mask, &g.try_take_along_last(idx)?, &c(0.0)?)?), None]
+        }
         Prim::ScatterAddRows => {
-            let (idx, src) = (&inputs[1], &inputs[2]);
-            vec![Some(g.clone()), None, Some(g.try_take_rows(idx)?.try_reshape(src.shape())?)]
+            let (base, idx, src) = (&inputs[0], &inputs[1], &inputs[2]);
+            // out-of-range indices were skipped: their gradient is 0, not the NaN a gather gives
+            let ones = constant(1.0, dt, dev)?.try_broadcast_to(&[base.shape()[0], 1])?;
+            let hit = ones.try_take_rows(idx)?; // [.., 1]: 1, or NaN where out of range
+            let mask = hit.try_compare(&hit, CompareOp::Eq)?;
+            let gsrc = Array::try_where(&mask, &g.try_take_rows(idx)?, &c(0.0)?)?;
+            vec![Some(g.clone()), None, Some(gsrc.try_reshape(src.shape())?)]
         }
         Prim::Rope { traditional } => {
             // the transpose of a rotation is the rotation by -angle: rope(g, cos, -sin)
