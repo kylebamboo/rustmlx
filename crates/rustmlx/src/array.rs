@@ -65,6 +65,10 @@ pub(crate) enum Prim {
     Dequantize { group: u32, bits: u32 },
     /// x [.., M, K] @ dequantize(w).T; inputs [x view (batch collapsible), wq, scales, biases].
     QMatmul { group: u32, bits: u32 },
+    /// GGUF dequantise; inputs [qs U32 [N, K/per_word], meta [N, ..]] -> [N, K] (node dtype).
+    GgufDequantize(reference::gguf::GgufFormat),
+    /// x [.., M, K] @ gguf_dequantize(w, x.dtype).T; inputs [x view (batch collapsible), qs, meta].
+    GgufMatmul(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -154,13 +158,13 @@ impl std::fmt::Debug for Array {
     }
 }
 
-fn invalid(msg: String) -> Error {
+pub(crate) fn invalid(msg: String) -> Error {
     Error::InvalidArgument(msg)
 }
 
 /// Operator sugar (`&a + &b`, `.sum(-1)`, ...) cannot return `Result`; on invalid input it
 /// panics with the error from the corresponding `try_*` method, like std's operators do.
-fn or_panic<T>(r: Result<T>) -> T {
+pub(crate) fn or_panic<T>(r: Result<T>) -> T {
     r.unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -179,7 +183,7 @@ impl Array {
     }
 
     /// Contiguous pending result of `prim` with `dtype`, on `device`.
-    fn op(prim: Prim, dtype: Dtype, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
+    pub(crate) fn op(prim: Prim, dtype: Dtype, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
         // an op allocates its output: reject a size no buffer can hold now, not at eval
         crate::alloc::check_buffer_bytes(crate::alloc::bucket(validate_shape(&shape)?.saturating_mul(dtype.size())))?;
         let strides = row_major_strides(&shape);
@@ -753,7 +757,7 @@ impl Array {
         or_panic(self.try_exp())
     }
 
-    fn require_float(&self, what: &str) -> Result<()> {
+    pub(crate) fn require_float(&self, what: &str) -> Result<()> {
         if self.dtype().is_float() {
             Ok(())
         } else {

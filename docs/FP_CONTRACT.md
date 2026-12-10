@@ -194,6 +194,63 @@ including every intermediate rounding R = store-then-load in the dtype:
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
 
+## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`)
+
+Source of the formats: llama.cpp `ggml/src/ggml-common.h` (`block_q8_0`, `block_q4_K`) and
+`ggml/src/ggml-quants.c` (`dequantize_row_q8_0`, `dequantize_row_q4_K`, `get_scale_min_k4`), read at
+commit `39e0748` (2026-12). **Our reference defines the bits**; agreement with llama.cpp is a reported bound.
+
+- **Blocks (GGUF, little-endian, packed, no padding).** A GGUF tensor with `ne = [K, N]` (K innermost) is N
+  rows of K/QK blocks each, rows back to back; in rustmlx shape order it is `[N, K]` (the last axis is the
+  quantised one, K a multiple of QK).
+  - **Q8_0**: QK = 32, 34 bytes: `d` (f16), then `qs[32]` (int8, two's complement). Element `i` of the block
+    is `qs[i]`.
+  - **Q4_K**: QK = 256, 144 bytes: `d` (f16), `dmin` (f16), `scales[12]`, `qs[128]`. Byte `qs[32c + l]`
+    (c in 0..4, l in 0..32) holds element `64c + l` in its low nibble and element `64c + 32 + l` in its high
+    nibble. Element `e` belongs to sub-block `j = e / 32`, whose 6-bit scale and min are
+    `get_scale_min_k4(j)`: for j < 4, `sc = scales[j] & 63`, `m = scales[j+4] & 63`; for j ≥ 4,
+    `sc = (scales[j+4] & 0xF) | ((scales[j-4] >> 6) << 4)`, `m = (scales[j+4] >> 4) | ((scales[j] >> 6) << 4)`.
+- **Dequantisation (the spec), in f32 with `reference::ops`, then one store R in the output dtype:**
+  - Q8_0: `w = R(mul(f16→f32(d), i8→f32(q)))`.
+  - Q4_K: `d1 = mul(f16→f32(d), u→f32(sc))`, `m1 = mul(f16→f32(dmin), u→f32(m))`,
+    `w = R(sub(mul(d1, u→f32(q)), m1))`.
+  - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
+    widens to a normal f32 ≥ 2^-24), sc and m ≤ 6, q ≤ 8 (Q8_0) or 4 (Q4_K), so no product needs more than
+    21 bits and none is tiny. Hence the only f32 rounding is Q4_K's `sub` (correctly rounded; its operands
+    are multiples of 2^-24, so the result is never subnormal and FTZ never fires), and Q8_0 is exact in f32.
+    It follows that fusing `d1*q - m1` into an fma, or associating `d*sc*q` differently, gives the same bits;
+    those are equivalent forms, not mutants. Non-finite d or dmin propagate by IEEE rules (inf·0 = NaN,
+    inf - inf = NaN; NaN stored canonical).
+  - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
+- **Matmul.** `gguf_matmul(x, W)` is *defined* as `matmul(x, dequantize(W, x.dtype).T)`: each output is one
+  FMA chain in k order from +0 over `load(R(w))`, then one store. The decode kernel (rows ≤ 4) and the tiled
+  prefill kernel are two schedules of the same chains; neither splits K.
+- **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
+  planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
+  `d` F16 [N, K/32]. Q4_K: `qs` U32 [N, K/8] (element k in nibble k mod 8 of word k/8, the MLX order) and
+  `hdr` U32 [N, 4·K/256] (each super-block's first 16 bytes verbatim: `d | dmin << 16`, then `scales` as three
+  LE words). Same bits per weight as GGUF (8.5 and 4.5), 4-byte aligned word loads, and one nibble order for
+  every 4-bit kernel.
+- **Agreement with llama.cpp (a bound, not a promise).** In f32, `dequantize_row_q8_0/q4_K` round exactly
+  as above (the products are exact, so its compiler's contraction choice cannot matter; its f16 conversion is
+  exact): bit-identical dequantised weights. Measured: 0 of 31,457,280 Q8_0 weights (Qwen3-Embedding-0.6B
+  Q8_0, 14 tensors) and 0 of 23,068,672 Q4_K weights (its `llama-quantize` Q4_K_M copy, 10 tensors) differ
+  from the F32 file that `llama-quantize ... F32` (Homebrew llama.cpp 1.1.1) writes. llama.cpp's Metal
+  dequantisers differ: Q4_K's high-nibble path computes `d / 16` in half precision (inexact for small or
+  subnormal d) and its f16 paths round to half. Its matmuls (`vec_dot_*` with int8-quantised activations on
+  the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
+  tolerance.
+- Evidence: `rustmlx/tests/gguf.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
+  f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
+  127; 6-bit scale/min extremes 0 and 63 in every sub-block slot); the reference against an independent
+  decoder of the raw bytes written in the test and against hand-worked blocks; `gguf_matmul` == the unfused
+  graph; the x-gradient. Real tensors (ignored tests, `RUSTMLX_GGUF`, `RUSTMLX_GGUF_Q4K`, and optionally
+  `RUSTMLX_GGUF_F32`/`RUSTMLX_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec == dequantised
+  dense matmul bit for bit. Mutants caught: Q8_0 product rounded to f16 (kernel; and reference), q read
+  unsigned; Q4_K `d·sc` rounded to half (kernel), min high bits from the wrong byte, `d·(sc·q - m1/d)`
+  (reference); the matvec chain or a tiled K walk reordered. The equivalent form `fma(d1, q, -m1)` passes,
+  as the exact products predict.
+
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:
 - **`neg`, `abs`.** Flip or clear the sign bit by bit manipulation, never `0 - x`. A subnormal stays
