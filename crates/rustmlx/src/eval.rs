@@ -214,9 +214,9 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
         for r in &plan.regions {
             let members: Vec<Array> = r.members.iter().map(|&m| order[m].clone()).collect();
             let write: Vec<bool> = members.iter().map(|m| outside.contains(&m.ptr_id())).collect();
-            let (name, src, externals) = crate::fuse::codegen(&members, &write, |n| !ctx.has_pipeline(n))?;
-            if let Some(src) = src {
-                sources.push((name.clone(), src));
+            let (name, src, externals) = crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k))?;
+            if let Some((key, src)) = src {
+                sources.push((name.clone(), key, src));
             }
             regions.push(Some((name, members, write, externals)));
         }
@@ -337,7 +337,7 @@ fn run_region(
     }
     if let Some(open) = &batch.open {
         let enc = open.encoder()?;
-        enc.set_pipeline(&*ctx.pipeline(name)?);
+        enc.set_pipeline(&*ctx.generated_pipeline(name)?);
         for (k, st) in ins.iter().enumerate() {
             enc.set_buffer(k, st.buffer(), 0);
         }

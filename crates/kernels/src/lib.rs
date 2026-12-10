@@ -199,6 +199,22 @@ pub struct Context {
     /// The device's largest buffer in bytes (`maxBufferLength`), read once.
     pub max_buffer_length: usize,
     pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
+    /// Generated (fused) kernels: name -> (full structural key, pipeline). Context-global;
+    /// dropped only by `clear_generated`.
+    generated: Mutex<HashMap<String, GeneratedEntry>>,
+    generated_hits: std::sync::atomic::AtomicUsize,
+    generated_misses: std::sync::atomic::AtomicUsize,
+}
+
+/// A cached generated kernel: its full structural key and its pipeline.
+type GeneratedEntry = (Vec<u8>, Arc<ComputePipeline>);
+
+/// Statistics of the generated-kernel cache.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub entries: usize,
 }
 
 impl Context {
@@ -207,40 +223,87 @@ impl Context {
         let queue = device.new_command_queue()?;
         let library = device.new_library_with_source(&full_source(), &CompileOptions::bit_exact()?)?;
         let max_buffer_length = device.max_buffer_length();
-        Ok(Context { device, queue, library, max_buffer_length, pipelines: Mutex::new(HashMap::new()) })
+        Ok(Context {
+            device,
+            queue,
+            library,
+            max_buffer_length,
+            pipelines: Mutex::new(HashMap::new()),
+            generated: Mutex::new(HashMap::new()),
+            generated_hits: std::sync::atomic::AtomicUsize::new(0),
+            generated_misses: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
-    /// Whether a pipeline named `name` is cached (e.g. a generated kernel compiled earlier).
-    pub fn has_pipeline(&self, name: &str) -> bool {
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+    /// Look up a generated kernel by `name` (a hash of `key`): `Ok(true)` if cached with this
+    /// exact key, `Ok(false)` if absent. A cached entry with a different key is a hash
+    /// collision: an `Internal` error, never a wrong kernel. Counts hits and misses.
+    pub fn generated_lookup(&self, name: &str, key: &[u8]) -> Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.generated.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+            Some((k, _)) if k == key => {
+                self.generated_hits.fetch_add(1, Relaxed);
+                Ok(true)
+            }
+            Some(_) => Err(Error::Internal(format!("generated kernel name collision: {name}"))),
+            None => {
+                self.generated_misses.fetch_add(1, Relaxed);
+                Ok(false)
+            }
+        }
     }
 
-    /// Compile generated kernels `(name, source)` that are not cached yet, all in one library
-    /// (the full kernel source, so generated code can use every helper, plus each
-    /// generated source), and cache their pipelines under `name`. Bit-exact options.
-    pub fn compile_generated(&self, kernels: &[(String, String)]) -> Result<()> {
-        let missing: Vec<&(String, String)> = {
-            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+    /// Compile generated kernels `(name, key, source)` not cached yet, all in one library
+    /// (the full kernel source, so generated code can use every helper, plus each generated
+    /// source); bit-exact options.
+    pub fn compile_generated(&self, kernels: &[(String, Vec<u8>, String)]) -> Result<()> {
+        let missing: Vec<&(String, Vec<u8>, String)> = {
+            let map = self.generated.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen = std::collections::HashSet::new();
-            kernels.iter().filter(|(n, _)| !map.contains_key(n) && seen.insert(n.clone())).collect()
+            kernels.iter().filter(|(n, _, _)| !map.contains_key(n) && seen.insert(n.clone())).collect()
         };
         if missing.is_empty() {
             return Ok(());
         }
         let mut src = full_source();
-        for (_, k) in &missing {
+        for (_, _, k) in &missing {
             src.push('\n');
             src.push_str(k);
         }
         let lib = self.device.new_library_with_source(&src, &CompileOptions::bit_exact()?)?;
-        for (name, _) in missing {
+        for (name, key, _) in missing {
             let p = Arc::new(self.device.new_compute_pipeline(&lib.function(name)?)?);
             if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < THREADGROUP {
                 return Err(Error::Unsupported(format!("{name}: generated pipeline violates the dispatch contract")));
             }
-            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), p);
+            self.generated.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), (key.clone(), p));
         }
         Ok(())
+    }
+
+    /// A compiled generated kernel.
+    pub fn generated_pipeline(&self, name: &str) -> Result<Arc<ComputePipeline>> {
+        self.generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| Error::Internal(format!("generated kernel {name} not compiled")))
+    }
+
+    /// Drop every generated kernel (built-in pipelines stay). Later evals recompile as needed.
+    pub fn clear_generated(&self) {
+        let dropped = std::mem::take(&mut *self.generated.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(dropped);
+    }
+
+    pub fn generated_stats(&self) -> GeneratedStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        GeneratedStats {
+            hits: self.generated_hits.load(Relaxed),
+            misses: self.generated_misses.load(Relaxed),
+            entries: self.generated.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        }
     }
 
     /// Compile an ad-hoc source with explicit options (used by probes).

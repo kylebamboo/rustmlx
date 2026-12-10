@@ -124,3 +124,37 @@ fn no_region_across_a_non_fusible_dependency() {
     eval_with(&[&u], EvalOptions { fuse: false }).unwrap();
     assert_eq!(f.to_bits().unwrap(), u.to_bits().unwrap());
 }
+
+#[test]
+fn kernel_cache_counts_hits_and_clears() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let run = || {
+        let x = Array::from_slice(&[1.0, 2.0], &[2], g).unwrap();
+        let y = (&(&x * &x) + &x).exp();
+        eval_with(&[&y], EvalOptions { fuse: true }).unwrap();
+        y.to_bits().unwrap()
+    };
+    let first = run();
+    let s0 = rustmlx::fusion_cache_stats().unwrap();
+    assert_eq!(run(), first);
+    let s1 = rustmlx::fusion_cache_stats().unwrap();
+    assert_eq!((s1.hits - s0.hits, s1.misses - s0.misses), (1, 0), "the same pattern is a hit");
+    rustmlx::clear_kernel_cache().unwrap();
+    assert_eq!(rustmlx::fusion_cache_stats().unwrap().entries, 0);
+    assert_eq!(run(), first, "recompiled after a clear: same bits");
+    let s2 = rustmlx::fusion_cache_stats().unwrap();
+    assert_eq!(s2.misses - s1.misses, 1);
+}
+
+/// A cached name whose stored key differs (a 64-bit hash collision) is an error, never a
+/// silently wrong kernel.
+#[test]
+fn generated_kernel_name_collision_is_an_error() {
+    let _s = serial();
+    let ctx = rustmlx::context().unwrap();
+    let src = "kernel void rx_collision_probe(device uint* y [[buffer(0)]]) { y[0] = 1u; }".to_string();
+    ctx.compile_generated(&[("rx_collision_probe".into(), vec![1, 2, 3], src)]).unwrap();
+    assert!(ctx.generated_lookup("rx_collision_probe", &[1, 2, 3]).unwrap(), "same key: hit");
+    assert!(ctx.generated_lookup("rx_collision_probe", &[9, 9, 9]).is_err(), "same name, different key: error");
+}

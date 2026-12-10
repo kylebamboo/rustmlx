@@ -40,6 +40,18 @@ pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
 
+/// Generated (fused) kernel cache statistics: hits, misses, cached entries.
+pub fn fusion_cache_stats() -> Result<kernels::GeneratedStats> {
+    Ok(context()?.generated_stats())
+}
+
+/// Drop every generated (fused) kernel; later evals recompile what they need. The cache is
+/// context-global and otherwise unbounded (patterns are few in practice).
+pub fn clear_kernel_cache() -> Result<()> {
+    context()?.clear_generated();
+    Ok(())
+}
+
 /// The device rustmlx runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {

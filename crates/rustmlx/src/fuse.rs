@@ -132,7 +132,17 @@ enum Src {
 }
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
-pub(crate) fn codegen(members: &[Array], write: &[bool], need_source: impl Fn(&str) -> bool) -> Result<(String, Option<String>, Vec<Array>)> {
+/// Bumped whenever the generator's output changes, so old cache entries can never match.
+const GENERATOR_VERSION: u8 = 1;
+
+/// `(name, Some((key, source)) if not cached, externals)`. `cached(name, key)` consults the
+/// generated-kernel cache (and reports hash collisions as errors).
+#[allow(clippy::type_complexity)]
+pub(crate) fn codegen(
+    members: &[Array],
+    write: &[bool],
+    cached: impl Fn(&str, &[u8]) -> Result<bool>,
+) -> Result<(String, Option<(Vec<u8>, String)>, Vec<Array>)> {
     let mut externals: Vec<Array> = vec![];
     let ids: HashMap<*const crate::array::Node, usize> = members.iter().enumerate().map(|(j, m)| (m.ptr_id(), j)).collect();
     let mut body: Vec<Member> = vec![];
@@ -166,6 +176,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], need_source: impl Fn(&s
         Dtype::U32 => 3,
     };
     let mut key: Vec<u8> = Vec::with_capacity(16 * (body.len() + externals.len()));
+    key.extend([0xd0, GENERATOR_VERSION]);
     for e in &externals {
         key.extend([0xe0, dcode(e.dtype())]);
     }
@@ -182,7 +193,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], need_source: impl Fn(&s
     }
     key.extend(write.iter().map(|&w| w as u8));
     let name = format!("rx_fused_{:016x}", fnv1a(&key));
-    if !need_source(&name) {
+    if cached(&name, &key)? {
         return Ok((name, None, externals));
     }
     let bits = |dt: Dtype| if dt.size() == 2 { "ushort" } else { "uint" };
@@ -243,7 +254,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], need_source: impl Fn(&s
         }
     }
     let _ = writeln!(s, "}}");
-    Ok((name, Some(s), externals))
+    Ok((name, Some((key, s)), externals))
 }
 
 /// Compact structural code of a fusible primitive (for the kernel key).
