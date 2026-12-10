@@ -17,6 +17,7 @@ pub mod alloc;
 mod array;
 mod eval;
 pub mod json;
+pub mod nn;
 mod layout;
 pub mod safetensors;
 pub mod tokenizer;

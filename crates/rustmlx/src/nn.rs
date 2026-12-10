@@ -1,0 +1,389 @@
+//! Transformer building blocks and a Llama-family decoder (Llama, Qwen2, Qwen3) loaded from
+//! a Hugging Face / MLX model directory (`config.json` + `*.safetensors`), dense or
+//! MLX-quantised (4/8-bit affine).
+//!
+//! Every forward is a lazy graph of the bit-exact ops, so a model's logits are identical
+//! on the GPU and CPU streams. Activations stay in the weights' dtype (e.g. bf16); the
+//! SiLU gate is computed in f32 and rounded once.
+
+use crate::json::{self, Json};
+use crate::safetensors::SafeTensors;
+use crate::{Array, AttnMask, Device, Dtype, Error, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+fn cfg_err(m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("config.json: {m}"))
+}
+
+/// Decoder hyper-parameters (`config.json`, or its `text_config` for multimodal models).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub hidden_size: usize,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    pub vocab_size: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub tie_word_embeddings: bool,
+    /// MLX quantisation group size, if the checkpoint is quantised.
+    pub group_size: Option<usize>,
+}
+
+impl Config {
+    pub fn from_json(root: &Json) -> Result<Config> {
+        let t = root.get("text_config").unwrap_or(root);
+        let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
+        let need = |k: &str| int(k).ok_or_else(|| cfg_err(format!("missing integer {k}")));
+        let (hidden_size, num_heads) = (need("hidden_size")?, need("num_attention_heads")?);
+        if num_heads == 0 {
+            return Err(cfg_err("num_attention_heads is 0"));
+        }
+        // rope: plain (or multimodal sections, which reduce to plain RoPE for text) only
+        if let Some(rs) = t.get("rope_scaling").filter(|r| !r.is_null()) {
+            let ty = rs.get("rope_type").or_else(|| rs.get("type")).and_then(Json::as_str).unwrap_or("default");
+            if ty != "default" {
+                return Err(Error::Unsupported(format!("rope_scaling type {ty:?}")));
+            }
+        }
+        let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool).unwrap_or(false);
+        let group_size = root.get("quantization").and_then(|q| q.get("group_size")).and_then(Json::as_u64).map(|g| g as usize);
+        if let Some(mode) = root.get("quantization").and_then(|q| q.get("mode")).and_then(Json::as_str)
+            && mode != "affine"
+        {
+            return Err(Error::Unsupported(format!("quantization mode {mode:?}")));
+        }
+        Ok(Config {
+            hidden_size,
+            num_layers: need("num_hidden_layers")?,
+            num_heads,
+            num_kv_heads: int("num_key_value_heads").unwrap_or(num_heads),
+            head_dim: int("head_dim").unwrap_or(hidden_size / num_heads),
+            intermediate_size: need("intermediate_size")?,
+            vocab_size: need("vocab_size")?,
+            rms_norm_eps: t.get("rms_norm_eps").and_then(Json::as_f64).ok_or_else(|| cfg_err("missing rms_norm_eps"))? as f32,
+            rope_theta: t.get("rope_theta").and_then(Json::as_f64).unwrap_or(10_000.0),
+            tie_word_embeddings: tie,
+            group_size,
+        })
+    }
+}
+
+/// All tensors of a model directory (one or more safetensors files).
+pub struct Weights {
+    files: Vec<SafeTensors>,
+    index: HashMap<String, usize>,
+}
+
+impl Weights {
+    pub fn open_dir(dir: &Path, device: Device) -> Result<Weights> {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Err(Error::InvalidArgument(format!("no .safetensors files in {}", dir.display())));
+        }
+        let mut files = vec![];
+        let mut index = HashMap::new();
+        for p in paths {
+            let st = SafeTensors::open(&p, device)?;
+            for name in st.names() {
+                if index.insert(name.to_string(), files.len()).is_some() {
+                    return Err(Error::Format(format!("tensor {name:?} appears in more than one file")));
+                }
+            }
+            files.push(st);
+        }
+        Ok(Weights { files, index })
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    pub fn get(&self, name: &str) -> Result<Array> {
+        let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing tensor {name:?}")))?;
+        self.files[f].get(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+}
+
+/// `y = x @ W^T (+ b)`: dense `W` [out, in], or MLX-quantised.
+pub enum Linear {
+    Dense { w: Array, bias: Option<Array> },
+    Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32, bias: Option<Array> },
+}
+
+impl Linear {
+    /// `{name}.weight` (+ `{name}.scales`/`{name}.biases` if quantised, `{name}.bias` if any).
+    pub fn load(w: &Weights, name: &str, group: Option<usize>) -> Result<Linear> {
+        let bias = if w.contains(&format!("{name}.bias")) { Some(w.get(&format!("{name}.bias"))?) } else { None };
+        let weight = w.get(&format!("{name}.weight"))?;
+        if !w.contains(&format!("{name}.scales")) {
+            return Ok(Linear::Dense { w: weight, bias });
+        }
+        let group = group.ok_or_else(|| Error::Format(format!("{name} is quantised but config.json has no quantization.group_size")))?;
+        let (scales, biases) = (w.get(&format!("{name}.scales"))?, w.get(&format!("{name}.biases"))?);
+        // bits from the packed width: words = K * bits / 32 with K = groups * group
+        let k = scales.shape().get(1).copied().unwrap_or(0) * group;
+        let words = weight.shape().get(1).copied().unwrap_or(0);
+        let bits = if k > 0 && (words * 32).is_multiple_of(k) { (words * 32 / k) as u32 } else { 0 };
+        reference::quant::check(k, group, bits).map_err(|m| Error::Format(format!("{name}: {m}")))?;
+        Ok(Linear::Quantized { wq: weight, scales, biases, group, bits, bias })
+    }
+
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        let (y, bias) = match self {
+            Linear::Dense { w, bias } => (x.try_matmul(&w.t())?, bias),
+            Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
+        };
+        match bias {
+            Some(b) => y.try_binary(b, crate::BinaryOp::Add),
+            None => Ok(y),
+        }
+    }
+
+    /// Output features.
+    pub fn out_features(&self) -> usize {
+        match self {
+            Linear::Dense { w, .. } => w.shape()[0],
+            Linear::Quantized { wq, .. } => wq.shape()[0],
+        }
+    }
+}
+
+/// Token embedding table (dense or quantised); can serve as a tied output projection.
+pub struct Embedding(Linear);
+
+impl Embedding {
+    /// Rows for `tokens` (all must be < vocab size), shape [T, D].
+    pub fn forward(&self, tokens: &[u32], device: Device) -> Result<Array> {
+        let v = self.0.out_features();
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= v) {
+            return Err(Error::InvalidArgument(format!("token id {t} >= vocabulary size {v}")));
+        }
+        let idx = Array::from_indices(tokens, &[tokens.len()], device)?;
+        match &self.0 {
+            Linear::Dense { w, .. } => w.try_take_rows(&idx),
+            Linear::Quantized { wq, scales, biases, group, bits, .. } => {
+                Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)
+            }
+        }
+    }
+}
+
+pub struct RmsNorm {
+    pub weight: Array,
+    pub eps: f32,
+}
+
+impl RmsNorm {
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        x.try_rms_norm(&self.weight, self.eps)
+    }
+}
+
+pub struct Attention {
+    pub q: Linear,
+    pub k: Linear,
+    pub v: Linear,
+    pub o: Linear,
+    /// Qwen3: RMSNorm over head_dim of q and k, before RoPE.
+    pub q_norm: Option<RmsNorm>,
+    pub k_norm: Option<RmsNorm>,
+}
+
+pub struct Mlp {
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
+}
+
+impl Mlp {
+    /// `down(silu(gate(x)) * up(x))`; SiLU and the product in f32 (x / (1 + exp(-x))),
+    /// rounded once to the activation dtype.
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        let dt = x.dtype();
+        let g = self.gate.forward(x)?.astype(Dtype::F32);
+        let u = self.up.forward(x)?.astype(Dtype::F32);
+        let dev = x.device();
+        let one = Array::scalar(1.0, dev)?;
+        let neg = Array::scalar(-1.0, dev)?;
+        let silu = &g / &(&one + &(&g * &neg).exp());
+        self.down.forward(&(&silu * &u).astype(dt))
+    }
+}
+
+pub struct Block {
+    pub attn: Attention,
+    pub mlp: Mlp,
+    pub input_norm: RmsNorm,
+    pub post_attn_norm: RmsNorm,
+}
+
+/// Per-layer keys and values of the tokens processed so far, [1, Hkv, T, head_dim].
+pub struct KvCache {
+    layers: Vec<Option<(Array, Array)>>,
+    len: usize,
+}
+
+impl KvCache {
+    /// Tokens cached.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Llama-family decoder: Llama, Qwen2 (q/k/v biases), Qwen3 (q/k norms); tied or separate
+/// output projection.
+pub struct LlamaModel {
+    pub config: Config,
+    pub embed: Embedding,
+    pub layers: Vec<Block>,
+    pub norm: RmsNorm,
+    /// `None`: tied to the embedding.
+    pub lm_head: Option<Linear>,
+    pub device: Device,
+}
+
+impl LlamaModel {
+    /// Load `config.json` and the safetensors weights of `dir`.
+    pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<LlamaModel> {
+        let dir = dir.as_ref();
+        let cfg_path = dir.join("config.json");
+        let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
+        let config = Config::from_json(&json::parse_bytes(&text)?)?;
+        let w = Weights::open_dir(dir, device)?;
+        LlamaModel::from_weights(config, &w, device)
+    }
+
+    pub fn from_weights(config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
+        // locate the decoder: "<prefix>embed_tokens.weight" (e.g. "model." or "language_model.model.")
+        let embed_name = w
+            .names()
+            .filter(|n| n.ends_with("embed_tokens.weight"))
+            .min_by_key(|n| n.len())
+            .ok_or_else(|| Error::Format("no embed_tokens.weight tensor".into()))?
+            .to_string();
+        let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
+        let g = config.group_size;
+        let norm = |name: &str| -> Result<RmsNorm> { Ok(RmsNorm { weight: w.get(&format!("{name}.weight"))?, eps: config.rms_norm_eps }) };
+        let lin = |name: &str| Linear::load(w, name, g);
+        let opt_norm = |name: &str| if w.contains(&format!("{name}.weight")) { norm(name).map(Some) } else { Ok(None) };
+        let mut layers = vec![];
+        for i in 0..config.num_layers {
+            let l = format!("{p}layers.{i}");
+            layers.push(Block {
+                attn: Attention {
+                    q: lin(&format!("{l}.self_attn.q_proj"))?,
+                    k: lin(&format!("{l}.self_attn.k_proj"))?,
+                    v: lin(&format!("{l}.self_attn.v_proj"))?,
+                    o: lin(&format!("{l}.self_attn.o_proj"))?,
+                    q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
+                    k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
+                },
+                mlp: Mlp { gate: lin(&format!("{l}.mlp.gate_proj"))?, up: lin(&format!("{l}.mlp.up_proj"))?, down: lin(&format!("{l}.mlp.down_proj"))? },
+                input_norm: norm(&format!("{l}.input_layernorm"))?,
+                post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
+            });
+        }
+        // "<root>lm_head" next to "<root>model."
+        let root = p.strip_suffix("model.").unwrap_or("");
+        let head = format!("{root}lm_head");
+        let lm_head = if !config.tie_word_embeddings && w.contains(&format!("{head}.weight")) { Some(lin(&head)?) } else { None };
+        if lm_head.is_none() && !config.tie_word_embeddings {
+            return Err(Error::Format(format!("untied model without {head}.weight")));
+        }
+        let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?);
+        if embed.0.out_features() != config.vocab_size {
+            return Err(Error::Format(format!("embedding has {} rows, config vocab_size {}", embed.0.out_features(), config.vocab_size)));
+        }
+        let final_norm = norm(&format!("{p}norm"))?;
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device })
+    }
+
+    pub fn new_cache(&self) -> KvCache {
+        KvCache { layers: (0..self.layers.len()).map(|_| None).collect(), len: 0 }
+    }
+
+    /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
+    /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
+    /// arrays are evaluated together with the logits).
+    pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
+        let c = &self.config;
+        let t = tokens.len();
+        if t == 0 {
+            return Err(Error::InvalidArgument("forward needs at least one token".into()));
+        }
+        let dev = self.device;
+        let offset = cache.len;
+        let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+        let (cos, sin) = crate::rope_tables(off32, t, c.head_dim, c.rope_theta, 1.0, dev)?;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let mask = AttnMask::Causal { offset: off32, window: 0 };
+        let mut x = self.embed.forward(tokens, dev)?.reshape(&[1, t, c.hidden_size]);
+        for (layer, kv) in self.layers.iter().zip(cache.layers.iter_mut()) {
+            let a = &layer.attn;
+            let h = layer.input_norm.forward(&x)?;
+            let heads = |lin: &Linear, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+                let y = lin.forward(&h)?.try_reshape(&[1, t, n, c.head_dim])?;
+                let y = match norm {
+                    Some(nm) => nm.forward(&y)?,
+                    None => y,
+                };
+                y.try_transpose(&[0, 2, 1, 3]) // [1, n, T, hd]
+            };
+            let q = heads(&a.q, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+            let k = heads(&a.k, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
+            let v = heads(&a.v, c.num_kv_heads, &None)?;
+            let (k, v) = match kv.take() {
+                Some((pk, pv)) => (Array::try_concatenate(&[&pk, &k], 2)?, Array::try_concatenate(&[&pv, &v], 2)?),
+                None => (k.contiguous(), v.contiguous()),
+            };
+            let o = Array::try_attention(&q, &k, &v, scale, mask)?;
+            *kv = Some((k, v));
+            let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
+            x = &x + &a.o.forward(&o)?;
+            let h = layer.post_attn_norm.forward(&x)?;
+            x = &x + &layer.mlp.forward(&h)?;
+        }
+        cache.len += t;
+        let x = x.try_reshape(&[t, c.hidden_size])?;
+        let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
+        let x = self.norm.forward(&x)?;
+        match &self.lm_head {
+            Some(h) => h.forward(&x),
+            None => self.embed.0.forward(&x),
+        }
+    }
+
+    /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or
+    /// `max_new` tokens. Calls `on_token` with each new token as soon as it is known.
+    pub fn generate_greedy(&self, prompt: &[u32], max_new: usize, stop: &[u32], mut on_token: impl FnMut(u32)) -> Result<Vec<u32>> {
+        let mut cache = self.new_cache();
+        let mut out = vec![];
+        let mut next = self.forward(prompt, &mut cache, true)?;
+        for _ in 0..max_new {
+            let tok = next.try_argmax(-1)?.to_bits()?[0];
+            out.push(tok);
+            on_token(tok);
+            if stop.contains(&tok) {
+                break;
+            }
+            next = self.forward(&[tok], &mut cache, true)?;
+        }
+        Ok(out)
+    }
+}

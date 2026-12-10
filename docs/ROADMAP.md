@@ -79,6 +79,13 @@ GPU and the CPU.
   combining-mark scripts.
 - `nn`: Linear, RMSNorm, Attention, MLP, TransformerBlock, LlamaModel. Prefill + decode.
 - Full reference logits for a 1B model stay behind `--ignored`, with short prompts.
+  *Done (4.3).* `nn` + `LlamaModel` (Llama/Qwen2/Qwen3; dense or MLX 4/8-bit; tied or separate head).
+  Synthetic checkpoints check bit for bit: GPU == CPU, cached decode == full prefill (every op is
+  row-independent), quantised == its dequantised dense twin, and the model == an independent
+  hand-written forward with unfused attention. Real model (ignored test): a 4-bit Qwen3-VL-4B text
+  decoder gives bit-identical GPU/CPU logits and a pinned greedy answer. No MLX reference logits
+  (MLX is not installed); coherence checked by generation. Follow-ups: decode speed (matrix-vector
+  quantised kernel, Phase 6), RoPE scaling types (llama3, yarn), sampling.
 
 ### Phase 5: compile/fusion + autodiff (2+ weeks, parallelisable)
 - Trace the graph and fuse maximal chains of fusible primitives into one generated kernel,
