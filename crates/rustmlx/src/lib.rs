@@ -16,6 +16,7 @@
 pub mod alloc;
 mod array;
 mod eval;
+mod filemap;
 mod fuse;
 pub mod grad;
 pub mod json;
