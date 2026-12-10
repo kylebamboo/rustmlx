@@ -90,6 +90,19 @@ pub(crate) fn broadcast_strides(shape: &[usize], strides: &[isize], out: &[usize
         .collect()
 }
 
+/// If the leading `batch` dims of a strided view enumerate (in row-major order) with a
+/// single stride, return it. Size-1 dims are ignored; all-zero strides (broadcast) give 0.
+pub(crate) fn collapse_batch(shape: &[usize], strides: &[isize]) -> Option<isize> {
+    let dims: Vec<(usize, isize)> = shape.iter().copied().zip(strides.iter().copied()).filter(|&(d, _)| d != 1).collect();
+    let Some(&(_, last)) = dims.last() else { return Some(0) };
+    for w in dims.windows(2) {
+        if w[0].1 != w[1].1 * w[1].0 as isize {
+            return None;
+        }
+    }
+    Some(last)
+}
+
 /// Element offset of the `i`-th element (row-major order over `shape`) of a strided view.
 /// Same decomposition as the MSL kernels.
 #[inline]
@@ -132,6 +145,15 @@ mod tests {
         assert!(validate_shape(&[1 << 16, 1 << 16]).is_err());
         assert_eq!(validate_shape(&[3, 0, 5]).unwrap(), 0);
         assert_eq!(validate_shape(&[]).unwrap(), 1);
+    }
+
+    #[test]
+    fn batch_collapse() {
+        assert_eq!(collapse_batch(&[2, 3], &[30, 10]), Some(10));
+        assert_eq!(collapse_batch(&[2, 3], &[0, 0]), Some(0));
+        assert_eq!(collapse_batch(&[2, 1, 3], &[30, 7, 10]), Some(10));
+        assert_eq!(collapse_batch(&[2, 3], &[0, 10]), None);
+        assert_eq!(collapse_batch(&[], &[]), Some(0));
     }
 
     #[test]

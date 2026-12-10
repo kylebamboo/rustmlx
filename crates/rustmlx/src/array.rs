@@ -37,6 +37,9 @@ pub(crate) enum Prim {
     RmsNorm { eps_bits: u32 },
     /// LayerNorm over the last axis; inputs [x, weight, bias].
     LayerNorm { eps_bits: u32 },
+    /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
+    /// collapse to one stride. Output [batch.., M, N].
+    Matmul,
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }
@@ -478,6 +481,46 @@ impl Array {
     /// As [`Array::rms_norm`], for both `weight` and `bias`.
     pub fn layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Array {
         or_panic(self.try_layer_norm(weight, bias, eps))
+    }
+
+    /// Matrix product `[..., M, K] @ [..., K, N] -> [..., M, N]` (batch dims broadcast).
+    /// Each output is one FMA chain in k order (T2); transposed/strided operands are used in
+    /// place (e.g. `x.matmul(&w.t())` does not copy `w`).
+    pub fn try_matmul(&self, other: &Array) -> Result<Array> {
+        self.require_float("matmul")?;
+        if self.dtype() != other.dtype() || self.device() != other.device() {
+            return Err(invalid(format!(
+                "matmul inputs are {:?} on {:?} and {:?} on {:?}",
+                self.dtype(),
+                self.device(),
+                other.dtype(),
+                other.device()
+            )));
+        }
+        let (an, bn) = (self.ndim(), other.ndim());
+        if an < 2 || bn < 2 {
+            return Err(invalid(format!("matmul needs rank >= 2 operands, got {:?} and {:?}", self.shape(), other.shape())));
+        }
+        let (m, k) = (self.shape()[an - 2], self.shape()[an - 1]);
+        let (k2, n) = (other.shape()[bn - 2], other.shape()[bn - 1]);
+        if k != k2 {
+            return Err(invalid(format!("matmul inner dims differ: {:?} @ {:?}", self.shape(), other.shape())));
+        }
+        let batch = broadcast_shapes(&self.shape()[..an - 2], &other.shape()[..bn - 2])?;
+        let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
+            let v = x.try_broadcast_to(&[batch.clone(), vec![r, c]].concat())?;
+            let nb = batch.len();
+            if collapse_batch(&v.shape()[..nb], &v.strides()[..nb]).is_some() { Ok(v) } else { Ok(v.contiguous()) }
+        };
+        let (a, b) = (operand(self, m, k)?, operand(other, k, n)?);
+        let out_shape = [batch.clone(), vec![m, n]].concat();
+        Array::op(Prim::Matmul, self.dtype(), out_shape, self.device(), vec![a, b])
+    }
+
+    /// # Panics
+    /// On rank < 2, mismatched inner dims, non-broadcastable batches, or dtype/device mismatch.
+    pub fn matmul(&self, other: &Array) -> Array {
+        or_panic(self.try_matmul(other))
     }
 
     // ---- evaluation ---------------------------------------------------------------------------

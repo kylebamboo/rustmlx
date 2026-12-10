@@ -105,6 +105,20 @@ separate primitive (contraction is off):
   256/32 tree boundaries, with NaN, ±0, subnormals, ±inf and ties. A mutation check (reordering one
   multiply in GPU RMSNorm) makes the GPU and CPU streams differ, so the test does detect order changes.
 
+## Matmul (`reference::linalg` ↔ `matmul.metal`)
+
+- C[i, j] = one FMA chain in k order: `acc = +0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }` with
+  `ops::fma` semantics, then a single store in the output dtype. K = 0 gives +0.
+- The kernel stages 32×32 tiles of exactly widened values through threadgroup memory. Each thread walks k
+  strictly in order across tiles, and in a partial tile it stops at K rather than running `fma` against
+  padding (0 × inf would give NaN). So tiling never changes bits.
+- Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
+  dims are used in place when they collapse to one stride, and copied otherwise.
+- Split-K and `simdgroup_matrix` are not part of T2.
+- Evidence: `rustmlx/tests/matmul.rs`, run on shapes across tile edges in every dtype, with transposed
+  weights, broadcast and non-collapsible batches, and K = 0, using inputs with heavy cancellation. A
+  mutation check (k walked backwards inside a tile) makes the GPU and CPU streams differ.
+
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an

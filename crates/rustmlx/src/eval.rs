@@ -18,7 +18,7 @@ use crate::alloc::Storage;
 use crate::array::{Array, Device, Node, Prim, ReduceOp, State};
 use crate::layout::*;
 use kernels::metal::{CommandBuffer, ComputeEncoder, Error, MTLSize, Result, autorelease_pool};
-use kernels::{Layout1, Layout2, MAX_DIMS, THREADGROUP};
+use kernels::{Layout1, Layout2, MAX_DIMS, MatmulParams, THREADGROUP};
 use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
@@ -180,6 +180,28 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     Ok(())
 }
 
+/// Matmul operand strides from the two input views (batch dims collapse to one stride).
+fn matmul_params(a: &Array, b: &Array) -> Result<MatmulParams> {
+    let (an, bn) = (a.ndim(), b.ndim());
+    let nb = an - 2;
+    let bad = || Error::Internal("matmul operand batch dims do not collapse".into());
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("matmul dim beyond 2^32-1".into()));
+    Ok(MatmulParams {
+        a_rs: a.strides()[an - 2] as i64,
+        a_cs: a.strides()[an - 1] as i64,
+        a_bs: collapse_batch(&a.shape()[..nb], &a.strides()[..nb]).ok_or_else(bad)? as i64,
+        a_off: a.offset() as i64,
+        b_rs: b.strides()[bn - 2] as i64,
+        b_cs: b.strides()[bn - 1] as i64,
+        b_bs: collapse_batch(&b.shape()[..nb], &b.strides()[..nb]).ok_or_else(bad)? as i64,
+        b_off: b.offset() as i64,
+        m: to_u32(a.shape()[an - 2])?,
+        n: to_u32(b.shape()[bn - 1])?,
+        k: to_u32(a.shape()[an - 1])?,
+        batch: to_u32(a.shape()[..nb].iter().product())?,
+    })
+}
+
 fn dims_u32(shape: &[usize]) -> [u32; MAX_DIMS] {
     let mut s = [1u32; MAX_DIMS];
     for (d, &x) in shape.iter().enumerate() {
@@ -302,6 +324,17 @@ fn encode_gpu(
             }
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
+        Prim::Matmul => {
+            let p = matmul_params(&inputs[0], &inputs[1])?;
+            let t = MatmulParams::TILE;
+            enc.set_pipeline(&*ctx.pipeline(&format!("matmul_{}", node.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_bytes(3, &p.to_bytes());
+            let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
+            enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(())
@@ -388,6 +421,29 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 }
                 _ => return Err(Error::Internal("unreachable row op".into())),
             }
+        }
+        Prim::Matmul => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let p = matmul_params(a, b)?;
+            let (xa, xb) = (ins[0].read_bits(a.dtype())?, ins[1].read_bits(b.dtype())?);
+            check(a.shape(), a.strides(), a.offset(), xa.len())?;
+            check(b.shape(), b.strides(), b.offset(), xb.len())?;
+            let (m, nn, k) = (p.m as usize, p.n as usize, p.k as usize);
+            let at = |bz: usize, i: usize, kk: usize| {
+                a.dtype().load(xa[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize])
+            };
+            let bt = |bz: usize, kk: usize, j: usize| {
+                b.dtype().load(xb[(p.b_off + bz as i64 * p.b_bs + kk as i64 * p.b_rs + j as i64 * p.b_cs) as usize])
+            };
+            let mut y = Vec::with_capacity(n);
+            for bz in 0..p.batch as usize {
+                for i in 0..m {
+                    for j in 0..nn {
+                        y.push(odt.store(reference::linalg::dot_chain(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))));
+                    }
+                }
+            }
+            y
         }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };

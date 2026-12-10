@@ -71,7 +71,9 @@ GPU and the CPU.
 - Command-buffer batching and encoder reuse.
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
-- Kernel tuning (threadgroup sizes, occupancy).
+- Kernel tuning (threadgroup sizes, occupancy). Matmul baseline (Phase 2.3, T2 tiled kernel, M3 Ultra):
+  1.8–2.7 TFLOP/s for 1024–4096³ f32/bf16 (`examples/bench_matmul.rs`). Measure MLX on the same machine
+  before claiming any ratio.
 - **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Copies make
   "CPU view while a command buffer is in flight" bugs impossible, so start this only when
   one of these is true:

@@ -18,6 +18,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("math.metal", include_str!("msl/math.metal")),
     ("reduce.metal", include_str!("msl/reduce.metal")),
     ("norm.metal", include_str!("msl/norm.metal")),
+    ("matmul.metal", include_str!("msl/matmul.metal")),
     ("elementwise.metal", include_str!("msl/elementwise.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
@@ -92,6 +93,35 @@ impl Layout2 {
             .u32s(&self.shape)
             .i64s(&[self.a_off, self.b_off])
             .u32s(&[self.ndim, self.n])
+            .0
+    }
+}
+
+/// Matmul operand layout. Mirrors `RxMatmulParams` in matmul.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MatmulParams {
+    pub a_rs: i64,
+    pub a_cs: i64,
+    pub a_bs: i64,
+    pub a_off: i64,
+    pub b_rs: i64,
+    pub b_cs: i64,
+    pub b_bs: i64,
+    pub b_off: i64,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub batch: u32,
+}
+
+impl MatmulParams {
+    pub const MSL_SIZE: usize = 80;
+    /// Output tile edge (threadgroups cover 32x32 outputs; 16x16 threads).
+    pub const TILE: usize = 32;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .i64s(&[self.a_rs, self.a_cs, self.a_bs, self.a_off, self.b_rs, self.b_cs, self.b_bs, self.b_off])
+            .u32s(&[self.m, self.n, self.k, self.batch])
             .0
     }
 }
@@ -229,5 +259,9 @@ mod tests {
         assert_eq!(sizes, vec![Layout1::MSL_SIZE as u32, Layout2::MSL_SIZE as u32]);
         assert_eq!(Layout1::default().to_bytes().len(), Layout1::MSL_SIZE);
         assert_eq!(Layout2::default().to_bytes().len(), Layout2::MSL_SIZE);
+        let y = ctx.empty::<u32>(1).unwrap();
+        ctx.run_elementwise("matmul_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![MatmulParams::MSL_SIZE as u32]);
+        assert_eq!(MatmulParams::default().to_bytes().len(), MatmulParams::MSL_SIZE);
     }
 }
