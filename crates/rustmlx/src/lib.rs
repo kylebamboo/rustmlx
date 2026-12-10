@@ -16,6 +16,7 @@
 pub mod alloc;
 mod array;
 mod eval;
+pub mod grad;
 pub mod json;
 pub mod nn;
 mod layout;

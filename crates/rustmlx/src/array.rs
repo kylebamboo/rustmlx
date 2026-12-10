@@ -46,6 +46,8 @@ pub(crate) enum Prim {
     TakeAlongLast,
     /// Row scatter-add; inputs [base [v, d], idx u32 [n], src [n, d]], all row-major.
     ScatterAddRows,
+    /// VJP placement of take_along_last; inputs [g [rows], idx u32 [rows]] -> [rows, v].
+    ScatterAlongLast { v: usize },
     /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
     SwiGlu,
     /// `dest` with `src` written at `at` along `axis`; inputs [dest, src]. May reuse dest's
@@ -92,6 +94,18 @@ pub(crate) struct Node {
     offset: usize,
     device: Device,
     state: Mutex<State>,
+    /// For `Prim::View` nodes: which view op made it (what autodiff needs to invert it).
+    view_kind: Option<ViewKind>,
+}
+
+/// The view op behind a `Prim::View` node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ViewKind {
+    Transpose(Vec<usize>),
+    Broadcast,
+    Reshape,
+    Slice { axis: usize, start: usize },
+    Device,
 }
 
 impl Node {
@@ -161,7 +175,7 @@ impl Array {
             return Err(Error::Internal(format!("strides {strides:?} for shape {shape:?}: negative or mismatched")));
         }
         LIVE_NODES.fetch_add(1, Ordering::Relaxed);
-        Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state) })))
+        Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state), view_kind: None })))
     }
 
     /// Contiguous pending result of `prim` with `dtype`, on `device`.
@@ -175,9 +189,27 @@ impl Array {
     /// The single constructor for every view (transpose, broadcast, reshape, slice, `on`).
     /// Central rule: a view with zero elements keeps the source offset, so no view can ever
     /// point past its storage (empty arrays get minimal storage).
-    fn view(&self, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device) -> Result<Array> {
+    fn view(&self, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device, kind: ViewKind) -> Result<Array> {
         let offset = if shape.contains(&0) { self.offset() } else { offset };
-        Array::new(self.dtype(), shape, strides, offset, device, State::Pending { prim: Prim::View, inputs: vec![self.clone()] })
+        let a = Array::new(self.dtype(), shape, strides, offset, device, State::Pending { prim: Prim::View, inputs: vec![self.clone()] })?;
+        // fresh node: no other reference exists yet
+        let mut a = a;
+        if let Some(n) = Arc::get_mut(&mut a.0) {
+            n.view_kind = Some(kind);
+        }
+        Ok(a)
+    }
+
+    /// The primitive and inputs of a not-yet-evaluated node (autodiff walks these).
+    pub(crate) fn pending(&self) -> Option<(Prim, Vec<Array>)> {
+        match &*self.0.state() {
+            State::Pending { prim, inputs } => Some((*prim, inputs.clone())),
+            State::Ready(_) => None,
+        }
+    }
+
+    pub(crate) fn view_kind(&self) -> Option<&ViewKind> {
+        self.0.view_kind.as_ref()
     }
 
     // ---- construction -----------------------------------------------------------------
@@ -278,7 +310,7 @@ impl Array {
             return self.clone();
         }
         // Same shape/strides as an existing node: cannot fail validation.
-        or_panic(self.view(self.shape().to_vec(), self.strides().to_vec(), self.offset(), device))
+        or_panic(self.view(self.shape().to_vec(), self.strides().to_vec(), self.offset(), device, ViewKind::Device))
     }
 
     // ---- views ----------------------------------------------------------------------------
@@ -292,7 +324,7 @@ impl Array {
         }
         let shape = perm.iter().map(|&p| self.0.shape[p]).collect();
         let strides = perm.iter().map(|&p| self.0.strides[p]).collect();
-        self.view(shape, strides, self.0.offset, self.device())
+        self.view(shape, strides, self.0.offset, self.device(), ViewKind::Transpose(perm.to_vec()))
     }
 
     /// # Panics
@@ -309,7 +341,7 @@ impl Array {
 
     pub fn try_broadcast_to(&self, shape: &[usize]) -> Result<Array> {
         let strides = broadcast_strides(&self.0.shape, &self.0.strides, shape)?;
-        self.view(shape.to_vec(), strides, self.0.offset, self.device())
+        self.view(shape.to_vec(), strides, self.0.offset, self.device(), ViewKind::Broadcast)
     }
 
     /// # Panics
@@ -324,7 +356,7 @@ impl Array {
             return Err(invalid(format!("cannot reshape {:?} to {shape:?}", self.shape())));
         }
         let src = self.try_contiguous()?;
-        src.view(shape.to_vec(), row_major_strides(shape), src.0.offset, src.device())
+        src.view(shape.to_vec(), row_major_strides(shape), src.0.offset, src.device(), ViewKind::Reshape)
     }
 
     /// # Panics
@@ -348,7 +380,7 @@ impl Array {
         shape[ax] = stop - start;
         // `view` applies the zero-element offset rule
         let offset = (self.offset() as isize + start as isize * self.strides()[ax]) as usize;
-        self.view(shape, self.strides().to_vec(), offset, self.device())
+        self.view(shape, self.strides().to_vec(), offset, self.device(), ViewKind::Slice { axis: ax, start })
     }
 
     /// # Panics
@@ -592,6 +624,17 @@ impl Array {
             )));
         }
         Array::op(Prim::TakeAlongLast, self.dtype(), idx.shape().to_vec(), self.device(), vec![self.try_contiguous()?, idx.try_contiguous()?])
+    }
+
+    /// The VJP placement of [`Array::try_take_along_last`]: an array shaped like `idx` plus
+    /// a last axis of length `v`, zero except `out[..., idx[...]] = g[...]`.
+    pub fn try_scatter_along_last(g: &Array, idx: &Array, v: usize) -> Result<Array> {
+        if idx.dtype() != Dtype::U32 || g.shape() != idx.shape() || g.device() != idx.device() {
+            return Err(invalid(format!("scatter_along_last: g {:?}, idx {:?} {:?}", g.shape(), idx.shape(), idx.dtype())));
+        }
+        let mut shape = idx.shape().to_vec();
+        shape.push(v);
+        Array::op(Prim::ScatterAlongLast { v }, g.dtype(), shape, g.device(), vec![g.try_contiguous()?, idx.try_contiguous()?])
     }
 
     /// `base` with `src` rows added into the rows named by `idx` (the VJP of `take_rows`):

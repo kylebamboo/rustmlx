@@ -440,6 +440,19 @@ fn encode_gpu(
             enc.set_value(7, u(n)?);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
+        Prim::ScatterAlongLast { v } => {
+            let (g, ix) = (&inputs[0], &inputs[1]);
+            let u = |x: usize| u32::try_from(x).map_err(|_| Error::Unsupported("scatter_along_last size beyond 2^32-1".into()));
+            enc.set_pipeline(&*ctx.pipeline(&format!("scatter_along_last_b{}", node.dtype().size() * 8))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u(v)?);
+            enc.set_value(4, u(g.offset())?);
+            enc.set_value(5, u(ix.offset())?);
+            enc.set_value(6, u(n)?);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
         Prim::ScatterAddRows => {
             let (base, ix, src) = (&inputs[0], &inputs[1], &inputs[2]);
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("scatter_add_rows size beyond 2^32-1".into()));
@@ -452,13 +465,39 @@ fn encode_gpu(
             enc.set_bytes(2, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
             if ni > 0 && d > 0 {
+                // scatter threads index n * d in uint
+                u(ni.checked_mul(d).ok_or_else(|| Error::Unsupported("scatter_add_rows size overflows".into()))?)?;
+                let npow2 = ni.next_power_of_two();
+                let keys = Arc::new(Storage::alloc(npow2 * 8)?);
                 let links = Arc::new(Storage::alloc(2 * ni * 4)?); // next | first
-                enc.set_pipeline(&*ctx.pipeline("scatter_links")?);
+                enc.set_pipeline(&*ctx.pipeline("scatter_keys")?);
                 enc.set_buffer(0, ins[1].buffer(), 0);
+                enc.set_buffer(1, keys.buffer(), 0);
+                enc.set_value(2, u(ix.offset())?);
+                enc.set_value(3, u(ni)?);
+                enc.set_value(4, u(npow2)?);
+                enc.dispatch_threads(MTLSize::x(npow2), MTLSize::x(THREADGROUP));
+                dispatches += 1;
+                enc.set_pipeline(&*ctx.pipeline("bitonic_step")?);
+                enc.set_buffer(0, keys.buffer(), 0);
+                let mut k = 2usize;
+                while k <= npow2 {
+                    let mut j = k / 2;
+                    while j > 0 {
+                        enc.set_value(1, u(j)?);
+                        enc.set_value(2, u(k)?);
+                        enc.set_value(3, u(npow2)?);
+                        enc.dispatch_threads(MTLSize::x(npow2), MTLSize::x(THREADGROUP));
+                        dispatches += 1;
+                        j /= 2;
+                    }
+                    k *= 2;
+                }
+                enc.set_pipeline(&*ctx.pipeline("scatter_links")?);
+                enc.set_buffer(0, keys.buffer(), 0);
                 enc.set_buffer(1, links.buffer(), 0);
                 enc.set_buffer(2, links.buffer(), ni * 4);
-                enc.set_value(3, u(ix.offset())?);
-                enc.set_value(4, u(ni)?);
+                enc.set_value(3, u(ni)?);
                 enc.dispatch_threads(MTLSize::x(ni), MTLSize::x(THREADGROUP));
                 enc.set_pipeline(&*ctx.pipeline(&format!("scatter_add_rows_{}", node.dtype().name()))?);
                 enc.set_buffer(0, ins[2].buffer(), 0);
@@ -473,6 +512,7 @@ fn encode_gpu(
                 enc.set_value(9, u(ix.offset())?);
                 enc.dispatch_threads(MTLSize::x(ni * d), MTLSize::x(THREADGROUP));
                 dispatches += 2;
+                scratch.push(keys);
                 scratch.push(links);
             }
         }
@@ -821,6 +861,14 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
             let v = x.shape()[x.ndim() - 1];
             reference::index::take_along_last(&xb[x.offset()..x.offset() + n * v], n, v, &ib[ix.offset()..ix.offset() + n], odt)
+        }
+        Prim::ScatterAlongLast { v } => {
+            let (g, ix) = (&inputs[0], &inputs[1]);
+            let (gb, ib) = (bits_of(&ins[0], g)?, bits_of(&ins[1], ix)?);
+            let rows = g.size();
+            check(g.shape(), g.strides(), g.offset(), gb.len())?;
+            check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
+            reference::index::scatter_along_last(&gb[g.offset()..g.offset() + rows], rows, v, &ib[ix.offset()..ix.offset() + rows])
         }
         Prim::ScatterAddRows => {
             let (base, ix, src) = (&inputs[0], &inputs[1], &inputs[2]);

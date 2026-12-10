@@ -1,0 +1,153 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! Autodiff. Exact: gradients are identical on both streams and across runs, and equal to
+//! hand-built formula graphs bit for bit. T3 (the suite's only tolerance checks): every
+//! rule agrees with central finite differences.
+
+use reference::dtype::Dtype;
+use reference::rng::Rng;
+use rustmlx::grad::{grad, value_and_grad, vjp};
+use rustmlx::{Array, AttnMask, Device, Result};
+
+type F = fn(&[Array]) -> Result<Array>;
+
+fn arrays(vals: &[(Vec<f32>, Vec<usize>)], d: Device) -> Vec<Array> {
+    vals.iter().map(|(v, s)| Array::from_slice(v, s, d).unwrap()).collect()
+}
+
+/// Gradients of scalar `f` at `vals`: identical on GPU and CPU (bits), and within
+/// tolerance of central finite differences (f evaluated in f32 at x +- h).
+fn check(name: &str, f: F, vals: &[(Vec<f32>, Vec<usize>)], h: f32, tol: f32) {
+    let gpu: Vec<Vec<u32>> = grad(f, &arrays(vals, Device::Gpu)).unwrap().iter().map(|g| g.to_bits().unwrap()).collect();
+    let cpu: Vec<Vec<u32>> = grad(f, &arrays(vals, Device::Cpu)).unwrap().iter().map(|g| g.to_bits().unwrap()).collect();
+    assert_eq!(gpu, cpu, "{name}: GPU and CPU gradients differ");
+    let again: Vec<Vec<u32>> = grad(f, &arrays(vals, Device::Gpu)).unwrap().iter().map(|g| g.to_bits().unwrap()).collect();
+    assert_eq!(gpu, again, "{name}: gradients differ between runs");
+    let eval = |v: &[(Vec<f32>, Vec<usize>)]| f(&arrays(v, Device::Gpu)).unwrap().to_vec().unwrap()[0];
+    for (p, (vals_p, _)) in vals.iter().enumerate() {
+        for (e, &ad_bits) in gpu[p].iter().enumerate().take(vals_p.len()) {
+            let mut up = vals.to_vec();
+            let mut dn = vals.to_vec();
+            up[p].0[e] += h;
+            dn[p].0[e] -= h;
+            let fd = (eval(&up) - eval(&dn)) / (2.0 * h);
+            let ad = f32::from_bits(ad_bits);
+            assert!((ad - fd).abs() <= tol * (1.0 + fd.abs()), "{name}: d/dx[{p}][{e}] autodiff {ad} vs finite difference {fd}");
+        }
+    }
+}
+
+fn rand(r: &mut Rng, shape: &[usize], lo: f32, hi: f32) -> (Vec<f32>, Vec<usize>) {
+    ((0..shape.iter().product()).map(|_| r.uniform(lo, hi)).collect(), shape.to_vec())
+}
+
+fn sum_all(x: &Array) -> Result<Array> {
+    let axes: Vec<isize> = (0..x.ndim() as isize).collect();
+    x.try_sum_axes(&axes, false)
+}
+
+#[test]
+fn elementwise_and_broadcasting_rules() {
+    let mut r = Rng::new(71);
+    let a = rand(&mut r, &[3, 4], 0.5, 2.0);
+    let b = rand(&mut r, &[4], 0.5, 2.0);
+    check("add/mul/div/sub broadcast", |p| sum_all(&(&(&(&p[0] * &p[1]) / &p[1].exp()) - &(&p[0] + &p[1]))), &[a.clone(), b.clone()], 1e-2, 2e-2);
+    check("exp log sqrt rsqrt", |p| sum_all(&(&(&p[0].try_log()? * &p[0].try_sqrt()?) + &(&p[0].exp() * &p[0].try_rsqrt()?))), std::slice::from_ref(&a), 1e-2, 2e-2);
+    let c = rand(&mut r, &[3, 4], -2.0, 2.0);
+    check("neg abs relu", |p| sum_all(&(&(&p[0].try_neg()? * &p[0].try_abs()?) + &p[0].try_relu()?)), std::slice::from_ref(&c), 1e-3, 3e-2);
+    check("maximum minimum", |p| sum_all(&(&p[0].try_maximum(&p[1])? * &p[1].try_minimum(&p[0])?)), &[c.clone(), rand(&mut r, &[3, 4], -2.0, 2.0)], 1e-3, 3e-2);
+}
+
+#[test]
+fn view_reduction_and_selection_rules() {
+    let mut r = Rng::new(72);
+    let x = rand(&mut r, &[2, 3, 4], -1.0, 1.0);
+    check("transpose reshape slice", |p| sum_all(&(&p[0].try_transpose(&[2, 0, 1])?.try_reshape(&[4, 6])?.try_slice(1, 1, 5)?.exp() * &p[0].try_slice(2, 0, 1)?.try_reshape(&[6])?.try_slice(0, 1, 5)?.try_broadcast_to(&[4, 4])?)), std::slice::from_ref(&x), 1e-2, 2e-2);
+    check("sum mean max over axes", |p| {
+        let s = p[0].try_sum_axes(&[0, 2], false)?;
+        let m = p[0].try_mean_axes(&[1], true)?;
+        sum_all(&(&(&s * &s).try_sum_axes(&[0], false)? + &sum_all(&(&p[0].try_max_axes(&[2], true)? * &m))?))
+    }, std::slice::from_ref(&x), 1e-2, 2e-2);
+    check("softmax log_softmax logsumexp", |p| sum_all(&(&(&p[0].try_softmax(-1)? * &p[0]) + &(&p[0].try_log_softmax(1)? + &p[0].try_logsumexp(-1)?.try_reshape(&[2, 3, 1])?))), std::slice::from_ref(&x), 1e-2, 2e-2);
+    check("where concat write_slice", |p| {
+        let m = p[0].try_compare(&p[1], rustmlx::CompareOp::Gt)?;
+        let w = Array::try_where(&m, &p[0], &p[1].exp())?;
+        let cat = Array::try_concatenate(&[&w, &p[1]], 0)?;
+        let ws = Array::try_write_slice(&cat, &p[0].try_slice(0, 0, 1)?, 0, 2)?;
+        sum_all(&(&ws * &ws))
+    }, &[rand(&mut r, &[3, 4], -1.0, 1.0), rand(&mut r, &[3, 4], -1.0, 1.0)], 1e-3, 3e-2);
+}
+
+#[test]
+fn matmul_norms_and_losses() {
+    let mut r = Rng::new(73);
+    check("batched matmul (broadcast batch)", |p| sum_all(&p[0].try_matmul(&p[1])?.exp()), &[rand(&mut r, &[2, 3, 4], -0.5, 0.5), rand(&mut r, &[4, 5], -0.5, 0.5)], 1e-2, 2e-2);
+    check("rms_norm", |p| sum_all(&(&p[0].try_rms_norm(&p[1], 1e-5)? * &p[2])), &[rand(&mut r, &[3, 8], -2.0, 2.0), rand(&mut r, &[8], 0.5, 1.5), rand(&mut r, &[3, 8], -1.0, 1.0)], 1e-2, 3e-2);
+    check("layer_norm", |p| sum_all(&(&p[0].try_layer_norm(&p[1], &p[2], 1e-5)? * &p[3])), &[rand(&mut r, &[3, 8], -2.0, 2.0), rand(&mut r, &[8], 0.5, 1.5), rand(&mut r, &[8], -0.5, 0.5), rand(&mut r, &[3, 8], -1.0, 1.0)], 1e-2, 3e-2);
+    check("cross_entropy (take_along_last)", |p| {
+        let t = Array::from_indices(&[2, 0, 4, 1], &[4], p[0].device())?;
+        Array::try_cross_entropy(&p[0], &t)
+    }, &[rand(&mut r, &[4, 6], -2.0, 2.0)], 1e-2, 2e-2);
+    check("take_rows (scatter_add_rows) with repeats", |p| {
+        let i = Array::from_indices(&[1, 3, 1, 0, 1], &[5], p[0].device())?;
+        sum_all(&p[0].try_take_rows(&i)?.exp())
+    }, &[rand(&mut r, &[4, 3], -1.0, 1.0)], 1e-2, 2e-2);
+}
+
+#[test]
+fn fused_ops_differentiate_through_their_definitions() {
+    let mut r = Rng::new(74);
+    let (tq, tk, d) = (3, 5, 8);
+    check("attention (GQA, causal + offset)", |p| {
+        let o = Array::try_attention(&p[0], &p[1], &p[2], 0.35, AttnMask::Causal { offset: 2, window: 0 })?;
+        sum_all(&(&o * &o))
+    }, &[rand(&mut r, &[1, 4, tq, d], -1.0, 1.0), rand(&mut r, &[1, 2, tk, d], -1.0, 1.0), rand(&mut r, &[1, 2, tk, d], -1.0, 1.0)], 1e-2, 3e-2);
+    check("swiglu", |p| sum_all(&Array::try_swiglu(&p[0], &p[1])?), &[rand(&mut r, &[2, 6], -3.0, 3.0), rand(&mut r, &[2, 6], -2.0, 2.0)], 1e-2, 2e-2);
+    check("rope", |p| {
+        let (cos, sin) = rustmlx::rope_tables(0, 3, 4, 10_000.0, 1.0, p[0].device())?;
+        sum_all(&(&p[0].try_rope(&cos, &sin, false)? * &p[1]))
+    }, &[rand(&mut r, &[2, 3, 6], -1.0, 1.0), rand(&mut r, &[2, 3, 6], -1.0, 1.0)], 1e-2, 2e-2);
+    // quantised matmul: gradient w.r.t. x only (weights frozen); equals that of the dense twin
+    let w = Array::from_slice(&rand(&mut r, &[6, 64], -0.5, 0.5).0, &[6, 64], Device::Gpu).unwrap();
+    let (wq, sc, bi) = rustmlx::quantize(&w, 32, 4).unwrap();
+    let x = rand(&mut r, &[2, 64], -1.0, 1.0);
+    let xq = Array::from_slice(&x.0, &x.1, Device::Gpu).unwrap();
+    let gq = grad(|p| sum_all(&p[0].try_quantized_matmul(&wq, &sc, &bi, 32, 4)?.exp()), std::slice::from_ref(&xq)).unwrap();
+    let wd = Array::dequantize(&wq, &sc, &bi, 32, 4);
+    let gd = grad(|p| sum_all(&p[0].try_matmul(&wd.t())?.exp()), &[xq]).unwrap();
+    assert_eq!(gq[0].to_bits().unwrap(), gd[0].to_bits().unwrap(), "qmatmul gradient == dense-twin gradient");
+}
+
+#[test]
+fn exact_against_hand_built_formulas() {
+    // d/dx sum(exp(x) * w) = w * exp(x): the same ops, bit for bit
+    let mut r = Rng::new(75);
+    let (x, w) = (rand(&mut r, &[5, 7], -2.0, 2.0), rand(&mut r, &[7], -2.0, 2.0));
+    for d in [Device::Gpu, Device::Cpu] {
+        let p = arrays(&[x.clone(), w.clone()], d);
+        let (val, g) = value_and_grad(|p| sum_all(&(&p[0].exp() * &p[1])), &p).unwrap();
+        assert_eq!(val.shape(), &[] as &[usize]);
+        let want = (&p[1].broadcast_to(&[5, 7]) * &p[0].exp()).to_bits().unwrap();
+        assert_eq!(g[0].to_bits().unwrap(), want, "{d:?}");
+    }
+    // vjp with a non-scalar cotangent; an unused primal gets zeros
+    let p = arrays(&[x, w], Device::Gpu);
+    let ct = Array::from_slice(&[2.0; 35], &[5, 7], Device::Gpu).unwrap();
+    let (outs, g) = vjp(|p| Ok(vec![&p[0] * &p[0]]), &p, &[ct]).unwrap();
+    assert_eq!(outs[0].shape(), [5, 7]);
+    let xx = p[0].to_vec().unwrap();
+    assert!(g[0].to_vec().unwrap().iter().zip(&xx).all(|(g, x)| *g == 4.0 * x), "2 * (x + x) == 4x exactly");
+    assert!(g[1].to_vec().unwrap().iter().all(|&v| v == 0.0));
+    assert!(vjp(|p| Ok(vec![p[0].clone()]), &p, &[]).is_err(), "cotangent count");
+}
+
+#[test]
+fn bf16_gradients_match_across_streams() {
+    let mut r = Rng::new(76);
+    let x = rand(&mut r, &[4, 16], -1.0, 1.0);
+    let w = rand(&mut r, &[16], 0.5, 1.5);
+    let f = |d: Device| {
+        let p: Vec<Array> = arrays(&[x.clone(), w.clone()], d).iter().map(|a| a.astype(Dtype::BF16)).collect();
+        grad(|p| Ok(sum_all(&p[0].try_rms_norm(&p[1], 1e-5)?.try_softmax(-1)?.try_log()?)?.astype(Dtype::F32)), &p).unwrap().iter().map(|g| g.to_bits().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(f(Device::Gpu), f(Device::Cpu));
+}

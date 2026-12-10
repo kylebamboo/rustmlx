@@ -360,3 +360,22 @@ fn sqrt_rsqrt_f32_match_reference() {
         }
     }
 }
+
+/// Training-sized scatter (embedding VJP over a 64 x 2048 token batch): the links pass
+/// sorts (row, index) keys with a bitonic network, so this is O(n log^2 n), not O(n^2).
+#[test]
+fn scatter_add_rows_at_training_size() {
+    let mut r = Rng::new(68);
+    let (v, d, n) = (5000, 8, 64 * 2048);
+    let idx: Vec<u32> = (0..n).map(|_| r.next_u32() % v as u32).collect();
+    let src: Vec<f32> = (0..n * d).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let base = vec![0.0f32; v * d];
+    let build = |dev| Array::try_scatter_add_rows(&Array::from_slice(&base, &[v, d], dev).unwrap(), &Array::from_indices(&idx, &[n], dev).unwrap(), &Array::from_slice(&src, &[n, d], dev).unwrap()).unwrap();
+    let g = build(Device::Gpu);
+    g.eval().unwrap();
+    let t = std::time::Instant::now();
+    let gb = build(Device::Gpu).to_bits().unwrap();
+    let gpu_time = t.elapsed();
+    assert_eq!(gb, build(Device::Cpu).to_bits().unwrap(), "GPU != CPU");
+    assert!(gpu_time < std::time::Duration::from_secs(1), "{gpu_time:?} for n = {n}");
+}

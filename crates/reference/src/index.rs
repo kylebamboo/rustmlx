@@ -2,8 +2,6 @@
 
 use crate::dtype::Dtype;
 
-/// Row gather: out[r] = table[idx[r]] for a row-major [v, d] table of stored bits.
-/// An index >= v yields a row of the dtype's canonical NaN (never an out-of-bounds read).
 /// Gather along the last axis: out[r] = x[r, idx[r]] for row-major [rows, v] stored bits.
 /// An index >= v yields the dtype's canonical NaN (u32: 0).
 pub fn take_along_last(x: &[u32], rows: usize, v: usize, idx: &[u32], dtype: Dtype) -> Vec<u32> {
@@ -14,6 +12,19 @@ pub fn take_along_last(x: &[u32], rows: usize, v: usize, idx: &[u32], dtype: Dty
             if j < v { x[r * v + j] } else { oob }
         })
         .collect()
+}
+
+/// The VJP placement of `take_along_last`: out [rows, v] is zero except out[r, idx[r]] =
+/// g[r] (a bit move; out-of-range indices place nothing).
+pub fn scatter_along_last(g: &[u32], rows: usize, v: usize, idx: &[u32]) -> Vec<u32> {
+    let mut out = vec![0u32; rows * v];
+    for r in 0..rows {
+        let j = idx[r] as usize;
+        if j < v {
+            out[r * v + j] = g[r];
+        }
+    }
+    out
 }
 
 /// Row scatter-add (the VJP of `take_rows`): `out = base`, then for every i in index order
@@ -36,6 +47,8 @@ pub fn scatter_add_rows(base: &[u32], v: usize, d: usize, idx: &[u32], src: &[u3
     acc.iter().zip(base).map(|(a, &b)| a.map_or(b, |x| dtype.store(x))).collect()
 }
 
+/// Row gather: out[r] = table[idx[r]] for a row-major [v, d] table of stored bits.
+/// An index >= v yields a row of the dtype's canonical NaN (never an out-of-bounds read).
 pub fn take_rows(table: &[u32], v: usize, d: usize, idx: &[u32], dtype: Dtype) -> Vec<u32> {
     let oob = dtype.canonical_nan().unwrap_or(0);
     idx.iter()

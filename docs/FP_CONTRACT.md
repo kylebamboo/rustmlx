@@ -224,6 +224,26 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   stay in order. `sum_to_shape(target)` (the broadcast VJP) is `sum_axes` over every broadcast axis
   at once.
 
+## Autodiff (`rustmlx::grad`)
+- **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
+  on both streams by construction, and differentiable again.
+- **Accumulation order is fixed.** A value used by several consumers gets the sum of their contributions
+  in reverse topological order of the forward graph (a deterministic DFS from the outputs), then in input
+  order. The same program gives the same gradient bits on every run and on either stream.
+- **Rules:**
+  - fused ops are differentiated through their defining graphs (attention, SwiGLU);
+  - `maximum`/`minimum` send the gradient to the selected operand, with ties going to the first;
+  - `max` reductions send it to every position equal to the max (flushed compare);
+  - `abs` at 0 and `relu` at 0 use the `x < 0` and `x > 0` branches;
+  - norm backward passes compute in f32 and round once to the input dtype;
+  - u32 inputs, `compare`, `dequantize` and quantised weights have no gradient (`quantized_matmul`
+    differentiates w.r.t. x only).
+- **Evidence.**
+  - GPU == CPU gradient bits, and identical across runs, for every rule.
+  - Hand-built formula graphs are matched bit for bit.
+  - Every rule is checked against central finite differences. These are the only tolerance-based tests
+    in the suite (T3).
+
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit
   manipulation before comparing, as max, argmax and the comparison ops above already do. Hardware may

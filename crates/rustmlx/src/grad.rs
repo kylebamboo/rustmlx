@@ -1,0 +1,352 @@
+//! Reverse-mode autodiff over the lazy graph: function transforms in the style of MLX.
+//!
+//! [`vjp`] runs `f` on the primals, walks the resulting (unevaluated) graph back from the
+//! outputs, and builds the cotangent of every primal as another lazy graph. Gradients are
+//! therefore ordinary arrays: exact on both streams by construction, and differentiable
+//! again (higher-order gradients).
+//!
+//! **Determinism.** When a value feeds several consumers, its cotangent is the sum of their
+//! contributions in a fixed order: consumers are visited in reverse topological order of
+//! the forward graph (a deterministic DFS from the outputs), and each consumer's input
+//! contributions are added in input order. The same program therefore produces the same
+//! gradient bits every run, on the GPU and the CPU alike (docs/FP_CONTRACT.md).
+//!
+//! **Rules.** Fused primitives are differentiated through the graphs that define them
+//! (attention, SwiGLU), so fused and unfused forms have identical gradients. Index inputs
+//! (u32) and quantised weights have no gradient. The graph must be unevaluated when `vjp`
+//! walks it: an array evaluated inside `f` has dropped the record of how it was computed,
+//! so it acts as a constant, and no gradient flows through it (undetectable afterwards;
+//! do not evaluate inside `f`).
+
+use crate::array::{Prim, ReduceOp, ViewKind};
+use crate::{Array, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
+use std::collections::{HashMap, HashSet};
+
+type Id = *const crate::array::Node;
+
+/// `(f(primals), cotangents of the primals)` given output cotangents (one per output, same
+/// shape and dtype). A primal that does not influence any output gets a zero cotangent.
+pub fn vjp(f: impl FnOnce(&[Array]) -> Result<Vec<Array>>, primals: &[Array], cotangents: &[Array]) -> Result<(Vec<Array>, Vec<Array>)> {
+    let outs = f(primals)?;
+    if outs.len() != cotangents.len() {
+        return Err(Error::InvalidArgument(format!("vjp: {} outputs but {} cotangents", outs.len(), cotangents.len())));
+    }
+    for (o, c) in outs.iter().zip(cotangents) {
+        if o.shape() != c.shape() || o.dtype() != c.dtype() {
+            return Err(Error::InvalidArgument(format!("vjp: cotangent {:?} {:?} for output {:?} {:?}", c.shape(), c.dtype(), o.shape(), o.dtype())));
+        }
+    }
+    let grads = backward(&outs, cotangents, primals)?;
+    Ok((outs, grads))
+}
+
+/// `(f(primals), d f / d primals)` for a scalar-valued (0-d, or single-element) `f`.
+pub fn value_and_grad(f: impl FnOnce(&[Array]) -> Result<Array>, primals: &[Array]) -> Result<(Array, Vec<Array>)> {
+    let out = f(primals)?;
+    if out.size() != 1 || !out.dtype().is_float() {
+        return Err(Error::InvalidArgument(format!("value_and_grad needs a single float output, got {:?} {:?}", out.shape(), out.dtype())));
+    }
+    let one = constant(1.0, out.dtype(), out.device())?.try_broadcast_to(out.shape())?;
+    let grads = backward(std::slice::from_ref(&out), &[one], primals)?;
+    Ok((out, grads))
+}
+
+/// `d f / d primals` for a scalar-valued `f`.
+pub fn grad(f: impl FnOnce(&[Array]) -> Result<Array>, primals: &[Array]) -> Result<Vec<Array>> {
+    value_and_grad(f, primals).map(|(_, g)| g)
+}
+
+fn constant(v: f32, dtype: Dtype, device: crate::Device) -> Result<Array> {
+    Array::scalar(v, device)?.try_astype(dtype)
+}
+
+fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Result<Array> {
+    constant(0.0, dtype, device)?.try_broadcast_to(shape)
+}
+
+fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<Vec<Array>> {
+    let primal_ids: HashSet<Id> = primals.iter().map(Array::ptr_id).collect();
+    // deterministic post-order DFS from the outputs; stops at primals and evaluated leaves
+    let mut order: Vec<Array> = vec![];
+    let mut seen: HashSet<Id> = HashSet::new();
+    let mut stack: Vec<(Array, bool)> = outs.iter().rev().map(|o| (o.clone(), false)).collect();
+    while let Some((a, expanded)) = stack.pop() {
+        if expanded {
+            order.push(a);
+            continue;
+        }
+        if !seen.insert(a.ptr_id()) {
+            continue;
+        }
+        let inputs = if primal_ids.contains(&a.ptr_id()) { None } else { a.pending().map(|(_, i)| i) };
+        stack.push((a, true));
+        if let Some(inputs) = inputs {
+            for i in inputs.into_iter().rev() {
+                if !seen.contains(&i.ptr_id()) {
+                    stack.push((i, false));
+                }
+            }
+        }
+    }
+    let mut grads: HashMap<Id, Array> = HashMap::new();
+    let add = |grads: &mut HashMap<Id, Array>, a: &Array, c: Array| -> Result<()> {
+        let c = if c.dtype() == a.dtype() { c } else { c.try_astype(a.dtype())? };
+        match grads.remove(&a.ptr_id()) {
+            Some(prev) => {
+                grads.insert(a.ptr_id(), prev.try_binary(&c, BinaryOp::Add)?);
+            }
+            None => {
+                grads.insert(a.ptr_id(), c);
+            }
+        }
+        Ok(())
+    };
+    for (o, c) in outs.iter().zip(cotangents) {
+        if o.dtype().is_float() {
+            add(&mut grads, o, c.clone())?;
+        }
+    }
+    // consumers before their inputs
+    for node in order.iter().rev() {
+        if primal_ids.contains(&node.ptr_id()) {
+            continue;
+        }
+        let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
+        let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
+        let contribs = rule(prim, node, &inputs, &g)?;
+        for (inp, c) in inputs.iter().zip(contribs) {
+            if let Some(c) = c
+                && inp.dtype().is_float()
+            {
+                add(&mut grads, inp, c)?;
+            }
+        }
+    }
+    // a primal reached only through an evaluated array has no recorded path
+    primals
+        .iter()
+        .map(|p| match grads.get(&p.ptr_id()) {
+            Some(g) => Ok(g.clone()),
+            None => zeros(p.shape(), p.dtype(), p.device()),
+        })
+        .collect()
+}
+
+/// Input cotangents of one node (None: no gradient flows to that input).
+fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Option<Array>>> {
+    let dev = node.device();
+    let dt = node.dtype();
+    let c = |v: f32| constant(v, dt, dev);
+    let sum_to = |x: Array, like: &Array| x.try_sum_to_shape(like.shape());
+    Ok(match prim {
+        Prim::Binary(op) => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let (ga, gb) = match op {
+                BinaryOp::Add => (g.clone(), g.clone()),
+                BinaryOp::Sub => (g.clone(), g.try_neg()?),
+                BinaryOp::Mul => (g.try_binary(b, BinaryOp::Mul)?, g.try_binary(a, BinaryOp::Mul)?),
+                BinaryOp::Div => {
+                    // d(a/b)/db = -(a/b)/b = -y/b
+                    (g.try_binary(b, BinaryOp::Div)?, g.try_binary(node, BinaryOp::Mul)?.try_binary(b, BinaryOp::Div)?.try_neg()?)
+                }
+                BinaryOp::Maximum | BinaryOp::Minimum => {
+                    // the gradient follows the selected operand; ties go to `a`
+                    let sel = a.try_compare(b, if op == BinaryOp::Maximum { CompareOp::Ge } else { CompareOp::Le })?;
+                    let z = c(0.0)?;
+                    (Array::try_where(&sel, g, &z)?, Array::try_where(&sel, &z, g)?)
+                }
+            };
+            vec![Some(sum_to(ga, a)?), Some(sum_to(gb, b)?)]
+        }
+        Prim::Unary(op) => {
+            let x = &inputs[0];
+            let gx = match op {
+                UnaryOp::Exp => g.try_binary(node, BinaryOp::Mul)?,
+                UnaryOp::Log => g.try_binary(x, BinaryOp::Div)?,
+                UnaryOp::Neg => g.try_neg()?,
+                UnaryOp::Abs => Array::try_where(&x.try_compare(&c(0.0)?, CompareOp::Lt)?, &g.try_neg()?, g)?,
+                UnaryOp::Relu => Array::try_where(&x.try_compare(&c(0.0)?, CompareOp::Gt)?, g, &c(0.0)?)?,
+                UnaryOp::Sqrt => g.try_binary(&c(0.5)?, BinaryOp::Mul)?.try_binary(node, BinaryOp::Div)?,
+                UnaryOp::Rsqrt => {
+                    // d x^-1/2 = -1/2 y^3
+                    let y3 = node.try_binary(node, BinaryOp::Mul)?.try_binary(node, BinaryOp::Mul)?;
+                    g.try_binary(&c(-0.5)?, BinaryOp::Mul)?.try_binary(&y3, BinaryOp::Mul)?
+                }
+            };
+            vec![Some(gx)]
+        }
+        Prim::Copy => vec![Some(g.clone())],
+        Prim::Cast => vec![Some(g.try_astype(inputs[0].dtype())?)],
+        Prim::View => {
+            let x = &inputs[0];
+            let gx = match node.view_kind().ok_or_else(|| Error::Internal("view node without a kind".into()))? {
+                ViewKind::Transpose(perm) => {
+                    let mut inv = vec![0; perm.len()];
+                    for (i, &p) in perm.iter().enumerate() {
+                        inv[p] = i;
+                    }
+                    g.try_transpose(&inv)?
+                }
+                ViewKind::Broadcast => g.try_sum_to_shape(x.shape())?,
+                ViewKind::Reshape => g.try_reshape(x.shape())?,
+                ViewKind::Slice { axis, start } => Array::try_write_slice(&zeros(x.shape(), dt, dev)?, g, *axis as isize, *start)?,
+                ViewKind::Device => g.on(x.device()),
+            };
+            vec![Some(gx)]
+        }
+        Prim::Compare(_) | Prim::Dequantize { .. } => vec![None; inputs.len()],
+        Prim::Where => {
+            let z = c(0.0)?;
+            let (cond, a, b) = (&inputs[0], &inputs[1], &inputs[2]);
+            vec![None, Some(sum_to(Array::try_where(cond, g, &z)?, a)?), Some(sum_to(Array::try_where(cond, &z, g)?, b)?)]
+        }
+        Prim::Reduce(op) => {
+            let x = &inputs[0]; // row-major, reduced over its last axis
+            let mut kept = node.shape().to_vec();
+            kept.push(1);
+            let gb = g.try_reshape(&kept)?.try_broadcast_to(x.shape())?;
+            match op {
+                ReduceOp::Sum => vec![Some(gb)],
+                ReduceOp::Mean => {
+                    let n = x.shape().last().copied().unwrap_or(1) as f32;
+                    vec![Some(gb.try_binary(&c(n)?, BinaryOp::Div)?)]
+                }
+                ReduceOp::Max => {
+                    // every position equal to the max receives the gradient (flushed compare)
+                    let m = node.try_reshape(&kept)?.try_broadcast_to(x.shape())?;
+                    vec![Some(Array::try_where(&x.try_compare(&m, CompareOp::Eq)?, &gb, &c(0.0)?)?)]
+                }
+                ReduceOp::Argmax => vec![None],
+            }
+        }
+        Prim::Softmax => {
+            // y * (g - sum(g * y))
+            let gy = g.try_binary(node, BinaryOp::Mul)?;
+            let s = gy.try_sum_axes(&[-1], true)?;
+            vec![Some(node.try_binary(&g.try_binary(&s, BinaryOp::Sub)?, BinaryOp::Mul)?)]
+        }
+        Prim::RmsNorm { eps_bits } => rms_norm_vjp(&inputs[0], &inputs[1], f32::from_bits(eps_bits), g)?,
+        Prim::LayerNorm { eps_bits } => layer_norm_vjp(&inputs[0], &inputs[1], &inputs[2], f32::from_bits(eps_bits), g)?,
+        Prim::Matmul => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let swap = |x: &Array| -> Result<Array> {
+                let n = x.ndim();
+                let mut p: Vec<usize> = (0..n).collect();
+                p.swap(n - 2, n - 1);
+                x.try_transpose(&p)
+            };
+            vec![Some(sum_to(g.try_matmul(&swap(b)?)?, a)?), Some(sum_to(swap(a)?.try_matmul(g)?, b)?)]
+        }
+        Prim::QMatmul { group, bits } => {
+            // y = x @ W^T with W = dequantize(...): dx = g @ W; the quantised weights are frozen
+            let w = Array::try_dequantize(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
+            vec![Some(sum_to(g.try_matmul(&w)?, &inputs[0])?), None, None, None]
+        }
+        Prim::Concat { axis } => {
+            let mut start = 0;
+            let mut v = vec![];
+            for x in inputs {
+                let len = x.shape()[axis];
+                v.push(Some(g.try_slice(axis as isize, start, start + len)?));
+                start += len;
+            }
+            v
+        }
+        Prim::WriteSlice { axis, at } => {
+            let src = &inputs[1];
+            let len = src.shape()[axis];
+            vec![Some(Array::try_write_slice(g, &zeros(src.shape(), dt, dev)?, axis as isize, at)?), Some(g.try_slice(axis as isize, at, at + len)?)]
+        }
+        Prim::TakeRows => {
+            let (table, idx) = (&inputs[0], &inputs[1]);
+            vec![Some(Array::try_scatter_add_rows(&zeros(table.shape(), dt, dev)?, idx, g)?), None]
+        }
+        Prim::TakeAlongLast => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let v = x.shape()[x.ndim() - 1];
+            vec![Some(Array::try_scatter_along_last(g, idx, v)?), None]
+        }
+        Prim::ScatterAlongLast { .. } => vec![Some(g.try_take_along_last(&inputs[1])?), None],
+        Prim::ScatterAddRows => {
+            let (idx, src) = (&inputs[1], &inputs[2]);
+            vec![Some(g.clone()), None, Some(g.try_take_rows(idx)?.try_reshape(src.shape())?)]
+        }
+        Prim::Rope { traditional } => {
+            // the transpose of a rotation is the rotation by -angle: rope(g, cos, -sin)
+            vec![Some(g.try_rope(&inputs[1], &inputs[2].try_neg()?, traditional)?), None, None]
+        }
+        Prim::Attention { scale_bits, mask } => {
+            let scale = f32::from_bits(scale_bits);
+            let (_, gs) = vjp(|p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]), &inputs[..3], std::slice::from_ref(g))?;
+            gs.into_iter().map(Some).collect()
+        }
+        Prim::SwiGlu => {
+            let (_, gs) = vjp(|p| Ok(vec![unfused_swiglu(&p[0], &p[1])?]), &inputs[..2], std::slice::from_ref(g))?;
+            gs.into_iter().map(Some).collect()
+        }
+    })
+}
+
+/// y = (x * r) * w with r = rsqrt(mean(x^2) + eps) per row (last axis); computed in f32.
+fn rms_norm_vjp(x: &Array, w: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
+    let f = Dtype::F32;
+    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
+    let dev = x.device();
+    let r = x32.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
+    let gw_ = g32.try_binary(&w32, BinaryOp::Mul)?; // g * w
+    // dx = r * (g w) - x * r^3 * mean(g w x)
+    let m = gw_.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
+    let r3 = r.try_binary(&r, BinaryOp::Mul)?.try_binary(&r, BinaryOp::Mul)?;
+    let gx = r.try_binary(&gw_, BinaryOp::Mul)?.try_binary(&x32.try_binary(&r3, BinaryOp::Mul)?.try_binary(&m, BinaryOp::Mul)?, BinaryOp::Sub)?;
+    // dw = sum over rows of g * x * r
+    let gw = g32.try_binary(&x32.try_binary(&r, BinaryOp::Mul)?, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
+    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?)])
+}
+
+/// y = xhat * w + b, xhat = (x - mean) * rsqrt(var + eps); computed in f32.
+fn layer_norm_vjp(x: &Array, w: &Array, b: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
+    let f = Dtype::F32;
+    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
+    let dev = x.device();
+    let mu = x32.try_mean_axes(&[-1], true)?;
+    let xc = x32.try_binary(&mu, BinaryOp::Sub)?;
+    let var = xc.try_binary(&xc, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
+    let r = var.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
+    let xhat = xc.try_binary(&r, BinaryOp::Mul)?;
+    let gxh = g32.try_binary(&w32, BinaryOp::Mul)?;
+    let t = gxh
+        .try_binary(&gxh.try_mean_axes(&[-1], true)?, BinaryOp::Sub)?
+        .try_binary(&xhat.try_binary(&gxh.try_binary(&xhat, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?, BinaryOp::Mul)?, BinaryOp::Sub)?;
+    let gx = r.try_binary(&t, BinaryOp::Mul)?;
+    let gw = g32.try_binary(&xhat, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
+    let gb = g32.try_sum_to_shape(b.shape())?;
+    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?), Some(gb.try_astype(b.dtype())?)])
+}
+
+/// The graph that defines fused attention (docs/FP_CONTRACT.md): softmax((q @ k^T) * scale +
+/// mask) @ v with grouped-query broadcasting; bit-identical to `Array::attention`.
+pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+    let (hkv, tk) = (k.shape()[1], k.shape()[2]);
+    let gq = h / hkv;
+    let (dt, dev) = (q.dtype(), q.device());
+    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
+    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
+    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
+    let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&constant(scale, dt, dev)?, BinaryOp::Mul)?;
+    if let AttnMask::Causal { .. } = mask {
+        let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
+        s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
+    }
+    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+}
+
+/// The graph that defines fused SwiGLU: astype(silu(g32) * u32, dt), silu(x) = x / (1 + exp(x * -1)).
+pub(crate) fn unfused_swiglu(gate: &Array, up: &Array) -> Result<Array> {
+    let (dt, dev) = (gate.dtype(), gate.device());
+    let f = Dtype::F32;
+    let (g32, u32_) = (gate.try_astype(f)?, up.try_astype(f)?);
+    let e = g32.try_binary(&constant(-1.0, f, dev)?, BinaryOp::Mul)?.try_exp()?;
+    let d = constant(1.0, f, dev)?.try_binary(&e, BinaryOp::Add)?;
+    g32.try_binary(&d, BinaryOp::Div)?.try_binary(&u32_, BinaryOp::Mul)?.try_astype(dt)
+}

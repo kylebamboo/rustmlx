@@ -8,7 +8,7 @@ use reference::reduce::sum_row_f32;
 use reference::rng::Rng;
 
 #[test]
-fn exp_f16_bf16_exhaustive() {
+fn owned_f16_bf16_exhaustive() {
     for c in kernels::probe::owned_half_exhaustive(&Context::new().unwrap()).unwrap() {
         assert!(c.ok(), "{}: {} mismatches, first {:?}", c.name, c.mismatches, c.example);
     }

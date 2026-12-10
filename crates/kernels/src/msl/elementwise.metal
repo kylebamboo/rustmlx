@@ -266,27 +266,63 @@ template <typename B>
 RX_INSTANTIATE("take_along_last_b32", take_along_last, uint)
 RX_INSTANTIATE("take_along_last_b16", take_along_last, ushort)
 
+// The VJP placement of take_along_last: y [rows, v] = 0 except y[r, idx[r]] = g[r].
+template <typename B>
+[[kernel]] void scatter_along_last(device const B*    g     [[buffer(0)]],
+                                   device const uint* idx   [[buffer(1)]],
+                                   device B*          y     [[buffer(2)]],
+                                   constant uint&     v     [[buffer(3)]],
+                                   constant uint&     g_off [[buffer(4)]],
+                                   constant uint&     i_off [[buffer(5)]],
+                                   constant uint&     n     [[buffer(6)]],
+                                   uint t [[thread_position_in_grid]]) {
+    if (t >= n) return;
+    const uint r = t / v, c = t % v;
+    y[t] = idx[i_off + r] == c ? g[g_off + r] : B(0);
+}
+RX_INSTANTIATE("scatter_along_last_b32", scatter_along_last, uint)
+RX_INSTANTIATE("scatter_along_last_b16", scatter_along_last, ushort)
+
 // Row scatter-add, deterministic without atomics (twin of reference::index::scatter_add_rows).
-// Pass 1: for each index i, next[i] = the next j > i with the same row (n if none), and
-// first[i] = 1 if no j < i has it. O(n^2) integer compares over the indices only.
-kernel void scatter_links(device const uint* idx   [[buffer(0)]],
-                          device uint*       next  [[buffer(1)]],
-                          device uint*       first [[buffer(2)]],
-                          constant uint&     i_off [[buffer(3)]],
-                          constant uint&     n     [[buffer(4)]],
-                          uint i [[thread_position_in_grid]]) {
-    if (i >= n) return;
-    const uint r = idx[i_off + i];
-    uint nx = n;
-    for (uint j = i + 1; j < n; ++j) {
-        if (idx[i_off + j] == r) { nx = j; break; }
+// Links: sort the 64-bit keys (row << 32 | index) with a bitonic network (a fixed
+// compare-exchange pattern: deterministic, O(n log^2 n)); the index in the key makes ties
+// impossible, so each row's entries end up in index order. Then next[i] / first[i] come
+// from adjacent sorted entries.
+kernel void scatter_keys(device const uint* idx   [[buffer(0)]],
+                         device ulong*      keys  [[buffer(1)]],
+                         constant uint&     i_off [[buffer(2)]],
+                         constant uint&     n     [[buffer(3)]],
+                         constant uint&     npow2 [[buffer(4)]],
+                         uint p [[thread_position_in_grid]]) {
+    if (p >= npow2) return;
+    keys[p] = p < n ? ((ulong(idx[i_off + p]) << 32) | ulong(p)) : ~ulong(0);
+}
+
+kernel void bitonic_step(device ulong*  keys [[buffer(0)]],
+                         constant uint& j    [[buffer(1)]],
+                         constant uint& k    [[buffer(2)]],
+                         constant uint& npow2 [[buffer(3)]],
+                         uint t [[thread_position_in_grid]]) {
+    if (t >= npow2) return;
+    const uint l = t ^ j;
+    if (l <= t) return;
+    const ulong a = keys[t], b = keys[l];
+    const bool ascending = (t & k) == 0u;
+    if (ascending ? (a > b) : (a < b)) {
+        keys[t] = b;
+        keys[l] = a;
     }
-    uint f = 1u;
-    for (uint j = 0; j < i; ++j) {
-        if (idx[i_off + j] == r) { f = 0u; break; }
-    }
-    next[i] = nx;
-    first[i] = f;
+}
+
+kernel void scatter_links(device const ulong* keys  [[buffer(0)]],
+                          device uint*        next  [[buffer(1)]],
+                          device uint*        first [[buffer(2)]],
+                          constant uint&      n     [[buffer(3)]],
+                          uint p [[thread_position_in_grid]]) {
+    if (p >= n) return;
+    const uint row = uint(keys[p] >> 32), i = uint(keys[p]);
+    next[i] = (p + 1 < n && uint(keys[p + 1] >> 32) == row) ? uint(keys[p + 1]) : n;
+    first[i] = (p == 0u || uint(keys[p - 1] >> 32) != row) ? 1u : 0u;
 }
 
 // Pass 2 (after `out` holds a bit copy of base): one thread per (first occurrence i, column
@@ -304,7 +340,7 @@ template <typename T>
                                  constant uint& s_off [[buffer(8)]],
                                  constant uint& i_off [[buffer(9)]],
                                  uint t [[thread_position_in_grid]]) {
-    if (t >= n * d) return;
+    if (ulong(t) >= ulong(n) * d) return;
     const uint i = t / d, c = t % d;
     const uint r = idx[i_off + i];
     if (first[i] == 0u || r >= v) return;

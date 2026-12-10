@@ -1,6 +1,6 @@
 # Plan: operators, fusion, autodiff, KV quantisation, paged attention
 
-Status: A1 and A2 done. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Next: B (fusion), C (autodiff).
+Status: A1 and A2 done. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Reordered by measurement: C (autodiff) before B (fusion). On an idle GPU a small dependent dispatch costs 5.6 us (4.4 us GPU); decode's fusible patterns (residual add + RMSNorm, q/k-norm + RoPE) would save about 4 dispatches per layer, roughly 0.8 ms of a 20 ms token (~4%). Fusion pays where graphs are long chains of small ops, i.e. training (backward and optimizer), so B's codegen is designed and measured against C's graphs. C core done: vjp/grad/value_and_grad with rules for every primitive; next in C: optimizers and the deterministic-training demo.
 
 Originally a draft for discussion. It sits between the current state (decode at 50 tok/s short /
 28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6.

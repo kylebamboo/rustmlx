@@ -40,7 +40,14 @@ impl Pool {
     /// Records the request either way.
     fn take(&mut self, size: usize) -> Option<Buffer> {
         self.clock += 1;
-        self.requested.get_or_insert_with(HashMap::new).insert(size, self.clock);
+        let clock = self.clock;
+        let req = self.requested.get_or_insert_with(HashMap::new);
+        req.insert(size, clock);
+        if req.len() > REQUESTED_KEEP {
+            // bounded memory: keep classes that hold idle buffers or were asked for recently
+            let lists = &self.lists;
+            req.retain(|k, t| clock - *t < REQUESTED_KEEP as u64 || lists.as_ref().is_some_and(|m| m.contains_key(k)));
+        }
         let m = self.lists.as_mut()?;
         let b = m.get_mut(&size)?.pop_back()?;
         if m.get(&size).is_some_and(VecDeque::is_empty) {
@@ -64,6 +71,18 @@ impl Pool {
             return vec![buf];
         }
         let mine = self.last_request(size);
+        if self.bytes + size > cap {
+            // evict only if the classes requested less recently than this one free enough
+            // room; otherwise keep everything idle and let this buffer go
+            let older: usize = self
+                .lists
+                .as_ref()
+                .map(|m| m.iter().filter(|(k, _)| self.last_request(**k) < mine).map(|(k, v)| *k * v.len()).sum())
+                .unwrap_or(0);
+            if self.bytes - older + size > cap {
+                return vec![buf];
+            }
+        }
         let mut released = vec![];
         while self.bytes + size > cap {
             // the least recently requested size class that holds idle buffers
@@ -93,6 +112,9 @@ impl Pool {
         released
     }
 }
+
+/// Bound on remembered size classes (request recency).
+const REQUESTED_KEEP: usize = 4096;
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -239,6 +261,7 @@ pub fn clear_cache() {
     let lists = {
         let mut p = pool();
         p.bytes = 0;
+        p.requested = None;
         p.lists.take()
     };
     drop(lists); // released outside the lock
@@ -321,6 +344,15 @@ mod tests {
         drop(alloc(&mut p, 1)); // the small class stays hot
         assert_eq!(pages(&p.put(old, cap)), [3], "the stale incoming buffer is not kept");
         assert_eq!(held(&p), [1, 1, 1, 1]);
+        // 5. eviction never happens unless it makes room (no loss of both)
+        let mut p = Pool::new();
+        let a = alloc(&mut p, 1); // class A, requested first (oldest)
+        let mid = alloc(&mut p, 3); // the incoming class, requested in between
+        let c = alloc(&mut p, 4); // class C, requested last
+        assert!(p.put(a, cap).is_empty());
+        assert!(p.put(c, cap).is_empty()); // 5 pages idle
+        assert_eq!(pages(&p.put(mid, cap)), [3], "evicting A alone cannot make room: keep A, drop the incoming");
+        assert_eq!(held(&p), [1, 4]);
         // 4. a recurring large buffer stays across steps
         let mut p = Pool::new();
         for _ in 0..3 {
