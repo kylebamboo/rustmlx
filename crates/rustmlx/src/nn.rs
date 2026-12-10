@@ -28,9 +28,57 @@ pub struct Config {
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
-    pub tie_word_embeddings: bool,
-    /// MLX quantisation group size, if the checkpoint is quantised.
-    pub group_size: Option<usize>,
+    /// `None` if config.json does not say: tied exactly when the checkpoint has no
+    /// separate output projection (as mlx-lm does).
+    pub tie_word_embeddings: Option<bool>,
+    /// MLX affine quantisation, if the checkpoint is quantised.
+    pub quantization: Option<Quantization>,
+}
+
+/// MLX `quantization` config: default (group, bits) plus per-module overrides
+/// (`"<module>": {group_size, bits}`, or `false` for a module left unquantised).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quantization {
+    pub group_size: usize,
+    pub bits: u32,
+    pub overrides: HashMap<String, Option<(usize, u32)>>,
+}
+
+impl Quantization {
+    fn from_json(q: &Json) -> Result<Quantization> {
+        let gb = |o: &Json, what: &str| -> Result<(usize, u32)> {
+            let g = o.get("group_size").and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
+            let b = o.get("bits").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok());
+            g.zip(b).ok_or_else(|| cfg_err(format!("quantization{what} needs integer group_size and bits")))
+        };
+        if let Some(mode) = q.get("mode").and_then(Json::as_str)
+            && mode != "affine"
+        {
+            return Err(Error::Unsupported(format!("quantization mode {mode:?}")));
+        }
+        let (group_size, bits) = gb(q, "")?;
+        let mut overrides = HashMap::new();
+        for (k, v) in q.as_object().unwrap_or(&[]) {
+            match v {
+                Json::Object(_) => {
+                    overrides.insert(k.clone(), Some(gb(v, &format!(".{k}"))?));
+                }
+                Json::Bool(false) => {
+                    overrides.insert(k.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        Ok(Quantization { group_size, bits, overrides })
+    }
+
+    /// (group, bits) for `module`, or `None` if it is configured unquantised.
+    pub fn for_module(&self, module: &str) -> Option<(usize, u32)> {
+        match self.overrides.get(module) {
+            Some(o) => *o,
+            None => Some((self.group_size, self.bits)),
+        }
+    }
 }
 
 impl Config {
@@ -42,20 +90,25 @@ impl Config {
         if num_heads == 0 {
             return Err(cfg_err("num_attention_heads is 0"));
         }
-        // rope: plain (or multimodal sections, which reduce to plain RoPE for text) only
-        if let Some(rs) = t.get("rope_scaling").filter(|r| !r.is_null()) {
+        // rope: plain (or multimodal sections, which reduce to plain RoPE for text) only.
+        // Older configs: rope_theta + rope_scaling; newer (transformers v5): rope_parameters.
+        let rp = t.get("rope_parameters").filter(|r| !r.is_null());
+        for rs in [t.get("rope_scaling").filter(|r| !r.is_null()), rp].into_iter().flatten() {
             let ty = rs.get("rope_type").or_else(|| rs.get("type")).and_then(Json::as_str).unwrap_or("default");
             if ty != "default" {
-                return Err(Error::Unsupported(format!("rope_scaling type {ty:?}")));
+                return Err(Error::Unsupported(format!("rope type {ty:?}")));
             }
         }
-        let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool).unwrap_or(false);
-        let group_size = root.get("quantization").and_then(|q| q.get("group_size")).and_then(Json::as_u64).map(|g| g as usize);
-        if let Some(mode) = root.get("quantization").and_then(|q| q.get("mode")).and_then(Json::as_str)
-            && mode != "affine"
-        {
-            return Err(Error::Unsupported(format!("quantization mode {mode:?}")));
-        }
+        let rope_theta = t
+            .get("rope_theta")
+            .or_else(|| rp.and_then(|r| r.get("rope_theta")))
+            .and_then(Json::as_f64)
+            .ok_or_else(|| cfg_err("missing rope_theta (top level or rope_parameters)"))?;
+        let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool);
+        let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
+            Some(q) => Some(Quantization::from_json(q)?),
+            None => None,
+        };
         Ok(Config {
             hidden_size,
             num_layers: need("num_hidden_layers")?,
@@ -65,9 +118,9 @@ impl Config {
             intermediate_size: need("intermediate_size")?,
             vocab_size: need("vocab_size")?,
             rms_norm_eps: t.get("rms_norm_eps").and_then(Json::as_f64).ok_or_else(|| cfg_err("missing rms_norm_eps"))? as f32,
-            rope_theta: t.get("rope_theta").and_then(Json::as_f64).unwrap_or(10_000.0),
+            rope_theta,
             tie_word_embeddings: tie,
-            group_size,
+            quantization,
         })
     }
 }
@@ -79,12 +132,40 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// Which files: those named by `model.safetensors.index.json` (its `weight_map`) if it
+    /// exists and every file it names exists (published indexes can be stale); else
+    /// `model.safetensors`; else every `model*.safetensors` (as mlx-lm). Other files
+    /// (adapters, consolidated copies) are never mixed in.
     pub fn open_dir(dir: &Path, device: Device) -> Result<Weights> {
-        let mut paths: Vec<_> = std::fs::read_dir(dir)
-            .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-            .collect();
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut from_index = None;
+        if index_path.exists() {
+            let text = std::fs::read(&index_path).map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+            let j = json::parse_bytes(&text)?;
+            let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| Error::Format("index without weight_map".into()))?;
+            let mut names: Vec<&str> = map.iter().map(|(_, f)| f.as_str().ok_or_else(|| Error::Format("weight_map value".into()))).collect::<Result<_>>()?;
+            names.sort_unstable();
+            names.dedup();
+            if let Some(bad) = names.iter().find(|n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
+                return Err(Error::Format(format!("weight_map file name {bad:?}")));
+            }
+            let paths: Vec<_> = names.into_iter().map(|n| dir.join(n)).collect();
+            if paths.iter().all(|p| p.exists()) {
+                from_index = Some(paths);
+            }
+        }
+        let mut paths = match from_index {
+            Some(p) => p,
+            None if dir.join("model.safetensors").exists() => vec![dir.join("model.safetensors")],
+            None => std::fs::read_dir(dir)
+                .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    n.starts_with("model") && n.ends_with(".safetensors")
+                })
+                .collect(),
+        };
         paths.sort();
         if paths.is_empty() {
             return Err(Error::InvalidArgument(format!("no .safetensors files in {}", dir.display())));
@@ -125,19 +206,23 @@ pub enum Linear {
 
 impl Linear {
     /// `{name}.weight` (+ `{name}.scales`/`{name}.biases` if quantised, `{name}.bias` if any).
-    pub fn load(w: &Weights, name: &str, group: Option<usize>) -> Result<Linear> {
+    /// A quantised layer must match its configured (group, bits) exactly.
+    pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Linear> {
         let bias = if w.contains(&format!("{name}.bias")) { Some(w.get(&format!("{name}.bias"))?) } else { None };
         let weight = w.get(&format!("{name}.weight"))?;
         if !w.contains(&format!("{name}.scales")) {
             return Ok(Linear::Dense { w: weight, bias });
         }
-        let group = group.ok_or_else(|| Error::Format(format!("{name} is quantised but config.json has no quantization.group_size")))?;
+        let q = quant.ok_or_else(|| Error::Format(format!("{name} is quantised but config.json has no quantization")))?;
+        let (group, bits) = q.for_module(name).ok_or_else(|| Error::Format(format!("{name} is quantised but configured unquantised")))?;
         let (scales, biases) = (w.get(&format!("{name}.scales"))?, w.get(&format!("{name}.biases"))?);
-        // bits from the packed width: words = K * bits / 32 with K = groups * group
-        let k = scales.shape().get(1).copied().unwrap_or(0) * group;
+        // the packed width must agree: words = K * bits / 32 with K = groups * group
+        let k = scales.shape().get(1).copied().unwrap_or(0).checked_mul(group).ok_or_else(|| Error::Format(format!("{name}: size overflow")))?;
         let words = weight.shape().get(1).copied().unwrap_or(0);
-        let bits = if k > 0 && (words * 32).is_multiple_of(k) { (words * 32 / k) as u32 } else { 0 };
         reference::quant::check(k, group, bits).map_err(|m| Error::Format(format!("{name}: {m}")))?;
+        if words != reference::quant::words_per_row(k, bits) {
+            return Err(Error::Format(format!("{name}: {words} packed words per row, but group {group} / {bits} bits needs {}", reference::quant::words_per_row(k, bits))));
+        }
         Ok(Linear::Quantized { wq: weight, scales, biases, group, bits, bias })
     }
 
@@ -149,6 +234,14 @@ impl Linear {
         match bias {
             Some(b) => y.try_binary(b, crate::BinaryOp::Add),
             None => Ok(y),
+        }
+    }
+
+    /// Input features.
+    pub fn in_features(&self) -> usize {
+        match self {
+            Linear::Dense { w, .. } => w.shape().get(1).copied().unwrap_or(0),
+            Linear::Quantized { scales, group, .. } => scales.shape().get(1).copied().unwrap_or(0) * group,
         }
     }
 
@@ -278,7 +371,7 @@ impl LlamaModel {
             .ok_or_else(|| Error::Format("no embed_tokens.weight tensor".into()))?
             .to_string();
         let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
-        let g = config.group_size;
+        let g = config.quantization.as_ref();
         let norm = |name: &str| -> Result<RmsNorm> { Ok(RmsNorm { weight: w.get(&format!("{name}.weight"))?, eps: config.rms_norm_eps }) };
         let lin = |name: &str| Linear::load(w, name, g);
         let opt_norm = |name: &str| if w.contains(&format!("{name}.weight")) { norm(name).map(Some) } else { Ok(None) };
@@ -299,16 +392,24 @@ impl LlamaModel {
                 post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
             });
         }
-        // "<root>lm_head" next to "<root>model."
-        let root = p.strip_suffix("model.").unwrap_or("");
-        let head = format!("{root}lm_head");
-        let lm_head = if !config.tie_word_embeddings && w.contains(&format!("{head}.weight")) { Some(lin(&head)?) } else { None };
-        if lm_head.is_none() && !config.tie_word_embeddings {
-            return Err(Error::Format(format!("untied model without {head}.weight")));
-        }
+        // output projection: "<root>lm_head" next to "<root>model." (a whole dotted
+        // component), else a top-level "lm_head"
+        let root = if p == "model." { Some("") } else { p.strip_suffix(".model.").map(|r| &p[..r.len() + 1]) };
+        let head = root.map(|r| format!("{r}lm_head")).into_iter().chain([String::from("lm_head")]).find(|h| w.contains(&format!("{h}.weight")));
+        let lm_head = match (config.tie_word_embeddings, head) {
+            (Some(true), _) | (None, None) => None,
+            (_, Some(h)) => Some(lin(&h)?),
+            (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
+        };
         let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?);
-        if embed.0.out_features() != config.vocab_size {
-            return Err(Error::Format(format!("embedding has {} rows, config vocab_size {}", embed.0.out_features(), config.vocab_size)));
+        if embed.0.out_features() != config.vocab_size || embed.0.in_features() != config.hidden_size {
+            return Err(Error::Format(format!(
+                "embedding is [{}, {}], config has vocab_size {} and hidden_size {}",
+                embed.0.out_features(),
+                embed.0.in_features(),
+                config.vocab_size,
+                config.hidden_size
+            )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
         Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device })
@@ -327,14 +428,20 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
+        if cache.layers.len() != self.layers.len() {
+            return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.layers.len(), self.layers.len())));
+        }
         let dev = self.device;
         let offset = cache.len;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let (cos, sin) = crate::rope_tables(off32, t, c.head_dim, c.rope_theta, 1.0, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
-        let mut x = self.embed.forward(tokens, dev)?.reshape(&[1, t, c.hidden_size]);
-        for (layer, kv) in self.layers.iter().zip(cache.layers.iter_mut()) {
+        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
+        // new per-layer keys/values, committed to `cache` only if the whole forward succeeds
+        let mut new_kv = Vec::with_capacity(self.layers.len());
+        let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
+        for (layer, kv) in self.layers.iter().zip(&cache.layers) {
             let a = &layer.attn;
             let h = layer.input_norm.forward(&x)?;
             let heads = |lin: &Linear, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
@@ -348,25 +455,27 @@ impl LlamaModel {
             let q = heads(&a.q, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
             let k = heads(&a.k, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(&a.v, c.num_kv_heads, &None)?;
-            let (k, v) = match kv.take() {
-                Some((pk, pv)) => (Array::try_concatenate(&[&pk, &k], 2)?, Array::try_concatenate(&[&pv, &v], 2)?),
+            let (k, v) = match kv {
+                Some((pk, pv)) => (Array::try_concatenate(&[pk, &k], 2)?, Array::try_concatenate(&[pv, &v], 2)?),
                 None => (k.contiguous(), v.contiguous()),
             };
             let o = Array::try_attention(&q, &k, &v, scale, mask)?;
-            *kv = Some((k, v));
+            new_kv.push(Some((k, v)));
             let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
-            x = &x + &a.o.forward(&o)?;
+            x = add(&x, &a.o.forward(&o)?)?;
             let h = layer.post_attn_norm.forward(&x)?;
-            x = &x + &layer.mlp.forward(&h)?;
+            x = add(&x, &layer.mlp.forward(&h)?)?;
         }
-        cache.len += t;
         let x = x.try_reshape(&[t, c.hidden_size])?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
         let x = self.norm.forward(&x)?;
-        match &self.lm_head {
-            Some(h) => h.forward(&x),
-            None => self.embed.0.forward(&x),
-        }
+        let logits = match &self.lm_head {
+            Some(h) => h.forward(&x)?,
+            None => self.embed.0.forward(&x)?,
+        };
+        cache.layers = new_kv;
+        cache.len += t;
+        Ok(logits)
     }
 
     /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or

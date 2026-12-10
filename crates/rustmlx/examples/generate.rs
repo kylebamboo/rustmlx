@@ -1,9 +1,11 @@
 //! Greedy text generation with a Llama-family model directory (config.json, tokenizer.json,
 //! *.safetensors; dense or MLX-quantised).
 //!
-//! cargo run --release -p rustmlx --example generate -- <model-dir> "<prompt>" [max-tokens] [--cpu] [--raw]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--] <model-dir> "<prompt>" [max-tokens]
 //!
-//! By default the prompt is wrapped in a ChatML user turn (Qwen); `--raw` feeds it as is.
+//! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
+//! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
+//! `--raw` feeds it as is. Arguments after `--` are never read as flags.
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
@@ -12,14 +14,36 @@ use std::io::Write;
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let (Some(dir), Some(prompt)) = (pos.first(), pos.get(1)) else {
-        eprintln!("usage: generate <model-dir> <prompt> [max-tokens] [--cpu] [--raw]");
-        std::process::exit(2);
+    let usage = || -> ! {
+        eprintln!("usage: generate [--cpu] [--raw] [--] <model-dir> <prompt> [max-tokens]");
+        std::process::exit(2)
     };
-    let max_new: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(64);
-    let device = if args.iter().any(|a| a == "--cpu") { Device::Cpu } else { Device::Gpu };
+    let (mut flags, mut pos) = (vec![], vec![]);
+    let mut only_pos = false;
+    for a in std::env::args().skip(1) {
+        if only_pos || !a.starts_with("--") {
+            pos.push(a);
+        } else if a == "--" {
+            only_pos = true;
+        } else if a == "--cpu" || a == "--raw" {
+            flags.push(a);
+        } else {
+            eprintln!("unknown flag {a}");
+            usage();
+        }
+    }
+    let (Some(dir), Some(prompt)) = (pos.first(), pos.get(1)) else { usage() };
+    let max_new: usize = match pos.get(2) {
+        None => 64,
+        Some(s) => s.parse().unwrap_or_else(|_| {
+            eprintln!("max-tokens must be a non-negative integer, got {s:?}");
+            usage()
+        }),
+    };
+    if pos.len() > 3 {
+        usage();
+    }
+    let device = if flags.iter().any(|a| a == "--cpu") { Device::Cpu } else { Device::Gpu };
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
@@ -27,7 +51,16 @@ fn main() -> Result<()> {
     let model = LlamaModel::load(dir, device)?;
     eprintln!("loaded in {:.2?} ({} layers, {:?})", t0.elapsed(), model.config.num_layers, device);
 
-    let text = if args.iter().any(|a| a == "--raw") { prompt.to_string() } else { format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n") };
+    let text = if flags.iter().any(|a| a == "--raw") {
+        prompt.to_string()
+    } else if tok.token_to_id("<|im_start|>").is_some() {
+        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+    } else if tok.token_to_id("<|start_header_id|>").is_some() {
+        format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+    } else {
+        eprintln!("unknown chat format: pass --raw");
+        std::process::exit(2);
+    };
     let ids = tok.encode(&text, false)?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 

@@ -84,23 +84,46 @@ fn dir(name: &str) -> PathBuf {
 /// Write the checkpoint: dense bf16, or 4-bit (matrices) with `dense_dequant` storing the
 /// dequantised matrices densely instead.
 fn write(s: &Synth, style: Style, quant: bool, dense_dequant: bool, name: &str) -> PathBuf {
+    write_with(s, &Opts { quant, dense_dequant, cfg: config(style, quant && !dense_dequant), ..Opts::default() }, name)
+}
+
+#[derive(Default)]
+struct Opts {
+    quant: bool,
+    dense_dequant: bool,
+    cfg: String,
+    /// tensor-name prefix replacing "model." (e.g. "model.language_model."); lm_head unchanged
+    prefix: Option<&'static str>,
+    /// (module, group, bits) quantised differently from the default (32, 4)
+    special: Option<(&'static str, usize, u32)>,
+}
+
+fn write_with(s: &Synth, o: &Opts, name: &str) -> PathBuf {
     let d = dir(name);
-    std::fs::write(d.join("config.json"), config(style, quant && !dense_dequant)).unwrap();
+    std::fs::write(d.join("config.json"), &o.cfg).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];
     for (n, v, shape) in &s.t {
         let a = Array::from_slice(v, shape, Device::Gpu).unwrap().astype(Dtype::BF16);
-        if quant && shape.len() == 2 {
-            let (wq, sc, bi) = quantize(&a, 32, 4).unwrap();
-            let base = n.trim_end_matches(".weight");
-            if dense_dequant {
-                arrays.push((n.clone(), Array::dequantize(&wq, &sc, &bi, 32, 4)));
+        let n = match o.prefix {
+            Some(p) => n.strip_prefix("model.").map_or(n.clone(), |r| format!("{p}{r}")),
+            None => n.clone(),
+        };
+        let base = n.trim_end_matches(".weight").to_string();
+        if o.quant && shape.len() == 2 {
+            let (g, b) = match o.special {
+                Some((m, g, b)) if m == base => (g, b),
+                _ => (32, 4),
+            };
+            let (wq, sc, bi) = quantize(&a, g, b).unwrap();
+            if o.dense_dequant {
+                arrays.push((n.clone(), Array::dequantize(&wq, &sc, &bi, g, b)));
             } else {
                 arrays.push((n.clone(), wq));
                 arrays.push((format!("{base}.scales"), sc));
                 arrays.push((format!("{base}.biases"), bi));
             }
         } else {
-            arrays.push((n.clone(), a));
+            arrays.push((n, a));
         }
     }
     let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
@@ -221,6 +244,116 @@ fn bad_inputs_are_errors() {
     assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "vocab mismatch");
     std::fs::write(d.join("config.json"), config(Style::Qwen3, false).replace("\"rope_theta\"", "\"rope_scaling\":{\"rope_type\":\"yarn\"},\"rope_theta\"")).unwrap();
     assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "unsupported rope scaling");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn mixed_precision_quantisation_uses_per_module_overrides() {
+    let s = synth(Style::Qwen3, 340);
+    let special = Some(("model.layers.0.mlp.down_proj", 64, 8));
+    let with_override = config(Style::Qwen3, true).replace(
+        r#""mode":"affine"}"#,
+        r#""mode":"affine","model.layers.0.mlp.down_proj":{"group_size":64,"bits":8},"model.layers.1.mlp.up_proj":false}"#,
+    );
+    // up_proj of layer 1 marked unquantised in the config: store it dense
+    let q = write_with(&s, &Opts { quant: true, cfg: with_override.clone(), special, ..Opts::default() }, "mixq");
+    let dd = write_with(&s, &Opts { quant: true, dense_dequant: true, cfg: config(Style::Qwen3, false), special, ..Opts::default() }, "mixd");
+    // replace layer 1 up_proj in the quantised checkpoint by its dense dequantised twin
+    let st_q = safetensors::SafeTensors::open(q.join("model.safetensors"), Device::Gpu).unwrap();
+    let st_d = safetensors::SafeTensors::open(dd.join("model.safetensors"), Device::Gpu).unwrap();
+    let mut arrays: Vec<(String, Array)> = vec![];
+    for n in st_q.names() {
+        if n.starts_with("model.layers.1.mlp.up_proj") {
+            continue;
+        }
+        arrays.push((n.to_string(), st_q.get(n).unwrap()));
+    }
+    arrays.push(("model.layers.1.mlp.up_proj.weight".into(), st_d.get("model.layers.1.mlp.up_proj.weight").unwrap()));
+    drop((st_q, st_d));
+    let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    safetensors::save(q.join("model.safetensors"), &refs, &[]).unwrap();
+    drop(arrays);
+    assert_eq!(logits(&q, Device::Gpu, &TOKENS), logits(&dd, Device::Gpu, &TOKENS));
+    // without the overrides the 8-bit layer does not match the default (32, 4): an error,
+    // never a silent misread
+    std::fs::write(q.join("config.json"), config(Style::Qwen3, true)).unwrap();
+    assert!(LlamaModel::load(&q, Device::Gpu).is_err());
+    std::fs::remove_dir_all(&q).ok();
+    std::fs::remove_dir_all(&dd).ok();
+}
+
+#[test]
+fn config_variants() {
+    let s = synth(Style::Qwen3, 350);
+    let d = write(&s, Style::Qwen3, false, false, "cfg");
+    let base = logits(&d, Device::Gpu, &TOKENS);
+    let cfg = config(Style::Qwen3, false);
+    let set = |c: String| std::fs::write(d.join("config.json"), c).unwrap();
+    // transformers v5: rope_parameters
+    set(cfg.replace(r#""rope_theta":1000000.0"#, r#""rope_parameters":{"rope_theta":1000000.0,"rope_type":"default"}"#));
+    assert_eq!(logits(&d, Device::Gpu, &TOKENS), base);
+    set(cfg.replace(r#""rope_theta":1000000.0"#, r#""rope_parameters":{"rope_theta":1000000.0,"rope_type":"llama3"}"#));
+    assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "scaled RoPE is refused");
+    set(cfg.replace(r#","rope_theta":1000000.0"#, ""));
+    assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "missing rope_theta is an error, not a default");
+    // tie_word_embeddings absent and no lm_head: tied
+    set(cfg.replace(r#","tie_word_embeddings":true"#, ""));
+    assert_eq!(logits(&d, Device::Gpu, &TOKENS), base);
+    // config hidden_size disagreeing with the weights: an error, not a panic
+    set(cfg.replace(r#""hidden_size":64"#, r#""hidden_size":32"#));
+    assert!(LlamaModel::load(&d, Device::Gpu).is_err());
+    std::fs::remove_dir_all(&d).ok();
+
+    // untied, tie key absent, HF multimodal layout: "model.language_model." + top-level lm_head
+    let s = synth(Style::Qwen2, 351);
+    let plain = write(&s, Style::Qwen2, false, false, "cfg2");
+    let cfg2 = config(Style::Qwen2, false).replace(r#","tie_word_embeddings":false"#, "");
+    let hf = write_with(&s, &Opts { cfg: cfg2, prefix: Some("model.language_model."), ..Opts::default() }, "cfg3");
+    assert_eq!(logits(&hf, Device::Gpu, &TOKENS), logits(&plain, Device::Gpu, &TOKENS));
+    std::fs::remove_dir_all(&plain).ok();
+    std::fs::remove_dir_all(&hf).ok();
+}
+
+#[test]
+fn weight_files_follow_the_index() {
+    let s = synth(Style::Qwen3, 360);
+    let d = write(&s, Style::Qwen3, false, false, "idx");
+    let base = logits(&d, Device::Gpu, &TOKENS);
+    // an extra file with a clashing tensor name, and an index that names only the model
+    std::fs::rename(d.join("model.safetensors"), d.join("model-00001-of-00001.safetensors")).unwrap();
+    let junk = Array::from_slice(&[0.0; 4], &[4], Device::Gpu).unwrap();
+    safetensors::save(d.join("adapters.safetensors"), &[("model.norm.weight", &junk)], &[]).unwrap();
+    let names: Vec<String> = safetensors::SafeTensors::open(d.join("model-00001-of-00001.safetensors"), Device::Gpu).unwrap().names().map(String::from).collect();
+    let map: Vec<String> = names.iter().map(|n| format!(r#""{n}":"model-00001-of-00001.safetensors""#)).collect();
+    std::fs::write(d.join("model.safetensors.index.json"), format!(r#"{{"metadata":{{}},"weight_map":{{{}}}}}"#, map.join(","))).unwrap();
+    assert_eq!(logits(&d, Device::Gpu, &TOKENS), base);
+    std::fs::write(d.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"../x.safetensors"}}"#).unwrap();
+    assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "index may not point outside the directory");
+    // a stale index naming missing shards (as published checkpoints sometimes ship) is
+    // ignored; model*.safetensors is used, the adapter file is not
+    std::fs::write(d.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#).unwrap();
+    assert_eq!(logits(&d, Device::Gpu, &TOKENS), base);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn failed_forwards_leave_the_cache_intact() {
+    let s = synth(Style::Qwen3, 370);
+    let d = write(&s, Style::Qwen3, false, false, "cache");
+    let full = logits(&d, Device::Cpu, &TOKENS);
+    let (mg, mc) = (LlamaModel::load(&d, Device::Gpu).unwrap(), LlamaModel::load(&d, Device::Cpu).unwrap());
+    let mut cache = mc.new_cache();
+    let mut rows = mc.forward(&TOKENS[..5], &mut cache, false).unwrap().to_bits().unwrap();
+    // a CPU cache given to the GPU model fails (device mismatch) ...
+    assert!(mg.forward(&TOKENS[5..6], &mut cache, false).is_err());
+    assert_eq!(cache.len(), 5);
+    // ... and the cache still continues correctly on its own model
+    rows.extend(mc.forward(&TOKENS[5..], &mut cache, false).unwrap().to_bits().unwrap());
+    assert_eq!(rows, full);
+    // a cache with the wrong number of layers is refused
+    std::fs::write(d.join("config.json"), config(Style::Qwen3, false).replace(r#""num_hidden_layers":2"#, r#""num_hidden_layers":1"#)).unwrap();
+    let one = LlamaModel::load(&d, Device::Cpu).unwrap();
+    assert!(mc.forward(&TOKENS[..1], &mut one.new_cache(), false).is_err());
     std::fs::remove_dir_all(&d).ok();
 }
 
