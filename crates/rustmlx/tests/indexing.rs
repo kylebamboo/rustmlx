@@ -172,3 +172,56 @@ fn tiny_transformer_logits_are_bit_identical_across_streams() {
         assert_eq!(forward(&w, &tokens, dt, Device::Gpu).to_bits().unwrap(), logits);
     }
 }
+
+/// write_slice: values on both streams; an array still referenced (directly or through a
+/// view) is never modified, whether or not the buffer could have been reused.
+#[test]
+fn write_slice_values_and_immutability() {
+    let mut r = Rng::new(53);
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let base = vals(&mut r, 2 * 3 * 8 * 4, 2.0);
+        let src = vals(&mut r, 2 * 3 * 2 * 4, 2.0);
+        let got = on_both(|d| {
+            let dest = Array::from_slice(&base, &[2, 3, 8, 4], d).unwrap().astype(dt);
+            let s = Array::from_slice(&src, &[2, 3, 2, 4], d).unwrap().astype(dt);
+            Array::write_slice(&dest, &s, 2, 5)
+        });
+        let mut want: Vec<u32> = base.iter().map(|&x| dt.store(x)).collect();
+        for (i, &x) in src.iter().enumerate() {
+            let (b, h, t, c) = (i / 24, (i / 8) % 3, (i / 4) % 2, i % 4);
+            want[((b * 3 + h) * 8 + 5 + t) * 4 + c] = dt.store(x);
+        }
+        assert_eq!(got, want, "{dt:?}");
+    }
+    for d in [Device::Gpu, Device::Cpu] {
+        let dest = Array::from_slice(&[0.0; 16], &[1, 1, 4, 4], d).unwrap();
+        dest.eval().unwrap();
+        let row = Array::from_slice(&[1.0; 4], &[1, 1, 1, 4], d).unwrap();
+        // still held by `dest`: must be copied, never written in place
+        let y = Array::write_slice(&dest, &row, 2, 1);
+        assert_eq!(y.to_vec().unwrap()[4..8], [1.0; 4]);
+        assert!(dest.to_vec().unwrap().iter().all(|&x| x == 0.0), "{d:?}: dest changed");
+        // held only through an evaluated view: also never modified
+        let view = y.slice(2, 1, 2);
+        view.eval().unwrap();
+        let z = Array::write_slice(&y, &Array::from_slice(&[2.0; 4], &[1, 1, 1, 4], d).unwrap(), 2, 1);
+        drop(y);
+        assert_eq!(z.to_vec().unwrap()[4..8], [2.0; 4]);
+        assert_eq!(view.to_vec().unwrap(), [1.0; 4], "{d:?}: a live view saw the write");
+    }
+    let a = Array::from_slice(&[0.0; 8], &[2, 4], Device::Gpu).unwrap();
+    assert!(Array::try_write_slice(&a, &Array::from_slice(&[0.0; 4], &[1, 4], Device::Gpu).unwrap(), 0, 2).is_err(), "out of range");
+    assert!(Array::try_write_slice(&a, &Array::from_slice(&[0.0; 3], &[1, 3], Device::Gpu).unwrap(), 0, 0).is_err(), "shape");
+}
+
+/// The unshared case does reuse the buffer (the point of the op).
+#[test]
+fn write_slice_reuses_an_unshared_buffer() {
+    let dest = Array::from_slice(&[0.0; 4096], &[1, 1, 1024, 4], Device::Gpu).unwrap();
+    dest.eval().unwrap();
+    let before = rustmlx::alloc::in_place_writes();
+    let y = Array::write_slice(&dest, &Array::from_slice(&[3.0; 4], &[1, 1, 1, 4], Device::Gpu).unwrap(), 2, 7);
+    drop(dest); // only the pending op refers to it now
+    assert_eq!(y.to_vec().unwrap()[28..32], [3.0; 4]);
+    assert!(rustmlx::alloc::in_place_writes() > before);
+}

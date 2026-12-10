@@ -143,15 +143,19 @@ pub struct AttnParams {
     pub masked: u32,
     /// Already rounded to the dtype (R(scale)).
     pub scale: f32,
+    /// Elements between consecutive KV heads of K and V (>= tk * d; > when K/V are views of
+    /// a larger cache buffer). Batch stride is hkv * kv_hs.
+    pub kv_hs: u32,
 }
 
 impl AttnParams {
-    pub const MSL_SIZE: usize = 40;
+    pub const MSL_SIZE: usize = 44;
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .u32s(&[self.b, self.h, self.hkv, self.tq, self.tk, self.d, self.offset, self.window, self.masked])
             .0;
         b.extend_from_slice(&self.scale.to_ne_bytes());
+        b.extend_from_slice(&self.kv_hs.to_ne_bytes());
         b
     }
 }

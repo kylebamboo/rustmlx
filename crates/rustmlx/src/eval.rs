@@ -103,6 +103,9 @@ impl Drop for OpenBatch {
     }
 }
 
+/// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
+pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Command buffers committed by eval so far (process-wide; tests and diagnostics).
 pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -171,7 +174,16 @@ fn run(order: Vec<Array>) -> Result<()> {
         let out_bytes = node.size() * node.dtype().size();
         match node.device() {
             Device::Gpu => {
-                let out = Arc::new(Storage::alloc(out_bytes)?);
+                // write_slice may take over dest's buffer if nothing else can observe it:
+                // holders = the op's input list + `inputs` here; storage holders = dest's
+                // Ready state + `ins` here (any view, other array or pending GPU use adds more)
+                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.keep_alive.iter().any(|k| Arc::ptr_eq(k, &ins[0]));
+                let out = if donate {
+                    IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ins[0].clone()
+                } else {
+                    Arc::new(Storage::alloc(out_bytes)?)
+                };
                 if batch.open.is_none() {
                     let cb = ctx.queue.command_buffer()?;
                     let enc = cb.compute_encoder()?;
@@ -260,6 +272,7 @@ fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference
         window,
         masked,
         scale: dt.load(dt.store(f32::from_bits(scale_bits))),
+        kv_hs: u(crate::layout::kv_head_stride(k.shape(), k.strides()).ok_or_else(|| Error::Internal("attention k is not head-strided".into()))?)?,
     })
 }
 
@@ -451,6 +464,36 @@ fn encode_gpu(
                     dispatches += 1;
                 }
                 start += a.shape()[axis];
+            }
+        }
+        Prim::WriteSlice { axis, at } => {
+            // [copy dest unless its buffer was donated (out is dest's storage)], then src
+            let out_strides = row_major_strides(shape);
+            let bits = node.dtype().size() * 8;
+            enc.set_pipeline(&*ctx.pipeline(&format!("copy_into_b{bits}"))?);
+            let donated = std::ptr::eq(out, &*ins[0]);
+            dispatches = 0;
+            let parts: &[(usize, isize)] = if donated { &[(1, at as isize)] } else { &[(0, 0), (1, at as isize)] };
+            for &(k, start) in parts {
+                let a = &inputs[k];
+                let len = a.size();
+                if len == 0 {
+                    continue;
+                }
+                let layout = Layout2 {
+                    a_strides: strides_i64(a.strides()),
+                    b_strides: strides_i64(&out_strides),
+                    shape: dims_u32(a.shape()),
+                    a_off: a.offset() as i64,
+                    b_off: (start * out_strides[axis]) as i64,
+                    ndim: a.ndim() as u32,
+                    n: u32::try_from(len).map_err(|_| Error::Unsupported("write_slice size".into()))?,
+                };
+                enc.set_buffer(0, ins[k].buffer(), 0);
+                enc.set_buffer(1, out.buffer(), 0);
+                enc.set_bytes(2, &layout.to_bytes());
+                enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
+                dispatches += 1;
             }
         }
         Prim::SwiGlu => {
@@ -709,6 +752,19 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             }
             y
         }
+        Prim::WriteSlice { axis, at } => {
+            let (dst, src) = (&inputs[0], &inputs[1]);
+            let (db, sb) = (bits_of(&ins[0], dst)?, bits_of(&ins[1], src)?);
+            check(dst.shape(), dst.strides(), dst.offset(), db.len())?;
+            check(src.shape(), src.strides(), src.offset(), sb.len())?;
+            let out_strides = row_major_strides(shape);
+            let mut y: Vec<u32> = (0..n).map(|i| db[strided_offset(i, shape, dst.strides(), dst.offset())]).collect();
+            for i in 0..src.size() {
+                let o = strided_offset(i, src.shape(), &out_strides, 0) as isize + at as isize * out_strides[axis];
+                y[o as usize] = sb[strided_offset(i, src.shape(), src.strides(), src.offset())];
+            }
+            y
+        }
         Prim::SwiGlu => {
             let (g, u) = (&inputs[0], &inputs[1]);
             let (gb, ub) = (bits_of(&ins[0], g)?, bits_of(&ins[1], u)?);
@@ -750,7 +806,8 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 let a = &inputs[k];
                 let bits = bits_of(&ins[k], a)?;
                 check(a.shape(), a.strides(), a.offset(), bits.len())?;
-                Ok(bits[a.offset()..a.offset() + a.size()].iter().map(|&b| dt.load(b)).collect())
+                // k/v may be head-strided views of a cache buffer: gather row-major
+                Ok((0..a.size()).map(|e| dt.load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
             };
             let (q, k, v) = (load(0)?, load(1)?, load(2)?);
             let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);

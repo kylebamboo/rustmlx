@@ -400,10 +400,24 @@ pub struct Block {
     pub post_attn_norm: RmsNorm,
 }
 
-/// Per-layer keys and values of the tokens processed so far, [1, Hkv, T, head_dim].
+/// Per-layer keys and values of the tokens processed so far. Each layer keeps K and V in
+/// capacity buffers [1, Hkv, cap, head_dim] (positions >= len unused); a step writes its
+/// new rows with `Array::write_slice`, which reuses the buffer in place because the cache
+/// is its only holder, and attention reads a [.., 0..len, ..] view (no copy). Capacity
+/// doubles (from 256) when exhausted.
 pub struct KvCache {
     layers: Vec<Option<(Array, Array)>>,
     len: usize,
+}
+
+/// Smallest cache capacity, in tokens.
+const KV_MIN_CAPACITY: usize = 256;
+
+impl KvCache {
+    /// Tokens of storage currently reserved per layer.
+    pub fn capacity(&self) -> usize {
+        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
+    }
 }
 
 impl KvCache {
@@ -539,12 +553,28 @@ impl LlamaModel {
             let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
-            let (k, v) = match kv {
-                Some((pk, pv)) => (Array::try_concatenate(&[pk, &k], 2)?, Array::try_concatenate(&[pv, &v], 2)?),
-                None => (k.contiguous(), v.contiguous()),
+            let need = offset + t;
+            let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
+                match buf {
+                    Some(b) if b.shape()[2] >= need => Array::try_write_slice(b, new, 2, offset),
+                    _ => {
+                        // (re)allocate: zeros of the new capacity, old rows, then the new ones
+                        let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
+                        let zeros = Array::scalar(0.0, dev)?.astype(new.dtype()).try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.contiguous();
+                        let grown = match buf {
+                            Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
+                            _ => zeros,
+                        };
+                        Array::try_write_slice(&grown, new, 2, offset)
+                    }
+                }
             };
-            let o = Array::try_attention(&q, &k, &v, scale, mask)?;
-            new_kv.push(Some((k, v)));
+            let (kb, vb) = match kv {
+                Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
+                None => (append(None, &k)?, append(None, &v)?),
+            };
+            let o = Array::try_attention(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
+            new_kv.push(Some((kb, vb)));
             let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
             x = add(&x, &a.o.forward(&o)?)?;
             let h = layer.post_attn_norm.forward(&x)?;

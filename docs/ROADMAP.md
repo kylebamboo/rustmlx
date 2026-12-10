@@ -99,8 +99,28 @@ all of it the tiled quantised matmul at M = 1 (1/32 of each tile useful). Done, 
   as views.
 Result: 4.4 -> ~37-39 tok/s decode, prefill ~125 tok/s; generated text unchanged. Remaining per token:
 ~20 ms matvecs (`down_proj` is ~5x its serial-chain floor), ~11 dependent small dispatches per layer
-at ~13 us each, and the 1 ms output projection. Next: fused q/k-norm + RoPE, residual + RMSNorm, an
-in-place KV cache (concatenation copies grow with context), and a closer look at the consumer chain.
+at ~13 us each, and the 1 ms output projection.
+
+Long context (measured on the same model):
+
+| Context | Fused attention + concatenation | Three-stage attention + in-place cache |
+|---|---|---|
+| 512 | 38 ms | 28 ms |
+| 2048 | 76 ms | 31 ms |
+| 8192 | 293 ms | 45 ms |
+
+At 8k, attention fell from 7 ms to 0.47 ms per call. The cache is written in place by `write_slice`:
+capacity buffers double from 256, attention reads strided K/V views, and the concatenation copies
+(24 ms/token at 8k) are gone. Tried and rejected, slower (register spills, lower parallelism):
+- GQA key sharing per thread;
+- producer/consumer P @ V;
+- 64 loads in flight.
+
+Next:
+- fused q/k-norm + RoPE, and residual + RMSNorm;
+- the remaining attention cost (P @ V chains at long context);
+- prefill (8k prompt = 145 s: tiled matmuls and the one-threadgroup-per-row attention), Phase 6;
+- optional KV-cache quantisation as a model variant.
 
 ### Phase 5: compile/fusion + autodiff (2+ weeks, parallelisable)
 - Trace the graph and fuse maximal chains of fusible primitives into one generated kernel,

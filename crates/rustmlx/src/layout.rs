@@ -125,6 +125,29 @@ pub(crate) fn extent(shape: &[usize], strides: &[isize], offset: usize) -> usize
     (offset as isize + max + 1) as usize
 }
 
+/// For a rank-4 [B, H, T, D] view whose rows (T, D) are contiguous and whose heads are
+/// evenly spaced without overlap (a contiguous array, or a T-slice of a larger cache
+/// buffer): the element stride between consecutive heads (>= T * D). Batch stride must be
+/// H times that. `None` otherwise.
+pub(crate) fn kv_head_stride(shape: &[usize], strides: &[isize]) -> Option<usize> {
+    let [b, h, t, d] = *shape else { return None };
+    let [sb, sh, st, sd] = *strides else { return None };
+    if (d > 1 && sd != 1) || (t > 1 && st != d as isize) {
+        return None;
+    }
+    let hs = if h > 1 {
+        sh
+    } else if b > 1 {
+        sb
+    } else {
+        (t * d) as isize
+    };
+    if hs < (t * d) as isize || (b > 1 && h > 1 && sb != h as isize * hs) {
+        return None;
+    }
+    usize::try_from(hs).ok()
+}
+
 /// Half-open element range `[lo, hi)` a view can address (`hi` = [`extent`]); `(offset,
 /// offset)` for an empty view.
 pub(crate) fn span(shape: &[usize], strides: &[isize], offset: usize) -> (usize, usize) {

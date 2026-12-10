@@ -167,6 +167,33 @@ fn streams_agree_and_cached_decode_equals_prefill() {
     }
 }
 
+/// Decoding across the cache's capacity growth (256 -> 512 tokens) still equals one full
+/// prefill, and steady-state steps write the cache in place.
+#[test]
+fn cached_decode_across_capacity_growth() {
+    let s = synth(Style::Qwen3, 305);
+    let d = write(&s, Style::Qwen3, true, false, "grow");
+    let toks: Vec<u32> = (0..262).map(|i| (i * 7 + 3) % V as u32).collect();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = LlamaModel::load(&d, dev).unwrap();
+        let full = m.forward(&toks, &mut m.new_cache(), false).unwrap().to_bits().unwrap();
+        let mut cache = m.new_cache();
+        let mut rows = m.forward(&toks[..250], &mut cache, false).unwrap().to_bits().unwrap();
+        assert_eq!(cache.capacity(), 256);
+        let before = rustmlx::alloc::in_place_writes();
+        for &t in &toks[250..] {
+            rows.extend(m.forward(&[t], &mut cache, false).unwrap().to_bits().unwrap());
+        }
+        assert_eq!(cache.capacity(), 512);
+        assert_eq!(rows, full, "{dev:?}");
+        if dev == Device::Gpu {
+            // 6 steps before the growth write in place (2 layers x K and V each)
+            assert!(rustmlx::alloc::in_place_writes() - before >= 6 * 2 * L, "cache was copied instead of written in place");
+        }
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn quantised_model_equals_its_dequantised_dense_twin() {
     for style in [Style::Qwen3, Style::Qwen2] {

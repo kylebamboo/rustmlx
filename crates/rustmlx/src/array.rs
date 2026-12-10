@@ -40,6 +40,9 @@ pub(crate) enum Prim {
     LayerNorm { eps_bits: u32 },
     /// Fused SwiGLU; inputs [gate, up], same shape and dtype, row-major.
     SwiGlu,
+    /// `dest` with `src` written at `at` along `axis`; inputs [dest, src]. May reuse dest's
+    /// buffer in place when nothing else can observe it (see `Array::write_slice`).
+    WriteSlice { axis: usize, at: usize },
     /// Concatenate inputs along `axis` (bit copies into one contiguous output).
     Concat { axis: usize },
     /// Row gather; inputs [table [V, D] row-major, indices (u32, row-major)].
@@ -535,6 +538,50 @@ impl Array {
     }
 
     /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
+    /// `dest` with `src` written at index `at` along `axis` (the rest of dest unchanged):
+    /// pure bit movement. Arrays stay immutable: if at evaluation time `dest` is evaluated,
+    /// row-major, unshared (no other array, view or pending op refers to it or its buffer)
+    /// and on the GPU, the result takes over dest's buffer and only `src` is written (no
+    /// copy of dest). Otherwise dest is copied first. This is how a preallocated KV cache
+    /// grows by one token per step without copying the cache.
+    pub fn try_write_slice(dest: &Array, src: &Array, axis: isize, at: usize) -> Result<Array> {
+        let n = dest.ndim() as isize;
+        let ax = if axis < 0 { axis + n } else { axis };
+        if !(0..n).contains(&ax) {
+            return Err(invalid(format!("axis {axis} out of range for rank {n}")));
+        }
+        let ax = ax as usize;
+        let fits = src.ndim() == dest.ndim()
+            && (0..dest.ndim()).all(|d| d == ax || src.shape()[d] == dest.shape()[d])
+            && at.checked_add(src.shape()[ax]).is_some_and(|end| end <= dest.shape()[ax]);
+        if !fits || src.dtype() != dest.dtype() || src.device() != dest.device() {
+            return Err(invalid(format!(
+                "write_slice: {:?} {:?} at {at} along axis {ax} does not fit {:?} {:?}",
+                src.shape(),
+                src.dtype(),
+                dest.shape(),
+                dest.dtype()
+            )));
+        }
+        Array::op(Prim::WriteSlice { axis: ax, at }, dest.dtype(), dest.shape().to_vec(), dest.device(), vec![dest.clone(), src.clone()])
+    }
+
+    /// # Panics
+    /// As [`Array::try_write_slice`].
+    pub fn write_slice(dest: &Array, src: &Array, axis: isize, at: usize) -> Array {
+        or_panic(Array::try_write_slice(dest, src, axis, at))
+    }
+
+    /// Whether this array could donate its buffer to an op consuming it now: evaluated,
+    /// row-major from offset 0, and referenced only by `holders` handles (the consuming
+    /// op's input list plus the evaluator's copy) with a buffer nobody else shares.
+    pub(crate) fn donatable(&self, holders: usize, storage_holders: usize) -> bool {
+        self.offset() == 0
+            && self.is_row_major()
+            && Arc::strong_count(&self.0) == holders
+            && matches!(&*self.0.state(), State::Ready(st) if Arc::strong_count(st) == storage_holders)
+    }
+
     /// SwiGLU, `astype(silu(gate as f32) * (up as f32), dtype)` with
     /// `silu(x) = x / (1 + exp(-x))`: one kernel, bit-identical to that graph of separate ops
     /// (see `reference::elementwise::swiglu_f32`).
@@ -738,7 +785,15 @@ impl Array {
             q.dtype(),
             qs.to_vec(),
             q.device(),
-            vec![q.contiguous(), k.contiguous(), v.contiguous()],
+            {
+                // K/V may stay views of a cache buffer (heads spaced apart, rows contiguous)
+                let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
+                let (k, v) = match (hs(k), hs(v)) {
+                    (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
+                    _ => (k.contiguous(), v.contiguous()),
+                };
+                vec![q.contiguous(), k, v]
+            },
         )
     }
 

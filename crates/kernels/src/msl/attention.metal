@@ -1,7 +1,8 @@
 // Fused scaled dot-product attention. Twin of crates/reference/src/attention.rs: equal, op for
 // op, to softmax((q @ k^T) * scale + mask) @ v built from the unfused kernels, including
 // the dtype rounding of every intermediate (R = T::load(T::store(.))).
-// One threadgroup (256 threads) per query row; q/k/v/o row-major [B, H(kv), T, D], D <= 256.
+// One threadgroup (256 threads) per query row; q/o row-major [B, H, Tq, D]; k/v [B, Hkv, Tk, D]
+// with rows contiguous and heads kv_hs elements apart (views of a cache buffer); D <= 256.
 // Three passes over keys (max, sum, output) recompute scores: same inputs and ops -> same
 // bits, so there is no context-length limit from threadgroup memory.
 
@@ -9,6 +10,7 @@
 struct RxAttnParams {
     uint b, h, hkv, tq, tk, d, offset, window, masked;
     float scale; // already rounded to the dtype on the host
+    uint kv_hs;  // elements between KV heads (>= tk * d: K/V may be views of a cache buffer)
 };
 
 template <typename T>
@@ -46,8 +48,8 @@ template <typename T>
     const uint b = row / (P.tq * P.h);
     const uint hk = h / (P.h / P.hkv);
     device const typename T::bits* q = Q + ulong(row) * P.d;
-    device const typename T::bits* k = K + (ulong(b) * P.hkv + hk) * ulong(P.tk) * P.d;
-    device const typename T::bits* v = V + (ulong(b) * P.hkv + hk) * ulong(P.tk) * P.d;
+    device const typename T::bits* k = K + (ulong(b) * P.hkv + hk) * ulong(P.kv_hs);
+    device const typename T::bits* v = V + (ulong(b) * P.hkv + hk) * ulong(P.kv_hs);
 
     float m = -INFINITY;
     for (uint j = t; j < P.tk; j += RX_TG) m = rx_max(m, rx_flush(rx_attn_score<T>(q, k, j, i, P)));
@@ -102,7 +104,7 @@ template <typename T>
     if (j >= P.tk) return;
     const uint i = row % P.tq, h = (row / P.tq) % P.h, b = row / (P.tq * P.h);
     const uint hk = h / (P.h / P.hkv);
-    device const typename T::bits* k = K + ((ulong(b) * P.hkv + hk) * ulong(P.tk) + j) * P.d;
+    device const typename T::bits* k = K + (ulong(b) * P.hkv + hk) * ulong(P.kv_hs) + ulong(j) * P.d;
     float acc = 0.0f;
     for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(qs[dd]), T::load(k[dd]), acc);
     float s = rx_round<T>(acc);
@@ -151,7 +153,7 @@ template <typename T>
     const uint h = (row / P.tq) % P.h, b = row / (P.tq * P.h);
     const uint hk = h / (P.h / P.hkv);
     device const typename T::bits* p = S + ulong(row) * P.tk;
-    device const typename T::bits* v = V + (ulong(b) * P.hkv + hk) * ulong(P.tk) * P.d + dd;
+    device const typename T::bits* v = V + (ulong(b) * P.hkv + hk) * ulong(P.kv_hs) + dd;
     float acc = 0.0f;
     uint j = 0;
     for (; j + RX_PV_U <= P.tk; j += RX_PV_U) {
