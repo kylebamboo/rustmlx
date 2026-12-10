@@ -19,6 +19,7 @@ mod eval;
 pub mod grad;
 pub mod json;
 pub mod nn;
+pub mod optim;
 mod layout;
 pub mod safetensors;
 pub mod tokenizer;
