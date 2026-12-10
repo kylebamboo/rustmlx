@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod dtype;
 pub mod elementwise;
 pub mod fp;
 pub mod math;

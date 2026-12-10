@@ -1,10 +1,11 @@
 // General strided elementwise kernels. Twin of crates/reference/src/elementwise.rs.
 // Output is always contiguous; inputs carry arbitrary (incl. zero = broadcast) strides.
-// Index decomposition is integer-exact; the only FP op per element is the primitive itself.
+// Index decomposition is integer-exact; per element: load (exact) -> one f32 primitive
+// with GPU semantics -> store (RNE + canonical NaN).
 
 #define RX_MAX_DIMS 8
 
-// Must match `kernels::Layout1` (repr(C)).
+// Must match `kernels::Layout1::to_bytes`.
 struct RxLayout1 {
     long a_strides[RX_MAX_DIMS];
     uint shape[RX_MAX_DIMS];
@@ -13,7 +14,7 @@ struct RxLayout1 {
     uint n;
 };
 
-// Must match `kernels::Layout2` (repr(C)).
+// Must match `kernels::Layout2::to_bytes`.
 struct RxLayout2 {
     long a_strides[RX_MAX_DIMS];
     long b_strides[RX_MAX_DIMS];
@@ -24,60 +25,87 @@ struct RxLayout2 {
     uint n;
 };
 
-#define RX_UNARY(NAME, EXPR)                                                        \
-kernel void NAME(device const float* a [[buffer(0)]],                              \
-                 device float*       y [[buffer(1)]],                              \
-                 constant RxLayout1& L [[buffer(2)]],                              \
-                 uint i [[thread_position_in_grid]]) {                             \
-    if (i >= L.n) return;                                                          \
-    long ia = L.a_off;                                                             \
-    uint idx = i;                                                                  \
-    for (int d = int(L.ndim) - 1; d >= 0; --d) {                                   \
-        uint c = idx % L.shape[d]; idx /= L.shape[d];                              \
-        ia += long(c) * L.a_strides[d];                                            \
-    }                                                                              \
-    float x = a[ia];                                                               \
-    y[i] = (EXPR);                                                                 \
-}
-
-#define RX_BINARY_STRIDED(NAME, EXPR)                                               \
-kernel void NAME(device const float* a [[buffer(0)]],                              \
-                 device const float* b [[buffer(1)]],                              \
-                 device float*       y [[buffer(2)]],                              \
-                 constant RxLayout2& L [[buffer(3)]],                              \
-                 uint i [[thread_position_in_grid]]) {                             \
-    if (i >= L.n) return;                                                          \
-    long ia = L.a_off, ib = L.b_off;                                               \
-    uint idx = i;                                                                  \
-    for (int d = int(L.ndim) - 1; d >= 0; --d) {                                   \
-        uint c = idx % L.shape[d]; idx /= L.shape[d];                              \
-        ia += long(c) * L.a_strides[d];                                            \
-        ib += long(c) * L.b_strides[d];                                            \
-    }                                                                              \
-    float x = a[ia]; float z = b[ib];                                              \
-    y[i] = canon(EXPR);                                                            \
-}
-
-// copy: raw bit move (no arithmetic, so no DAZ): matches the CPU, which copies bits.
-kernel void copy_strided_f32(device const uint* a [[buffer(0)]],
-                             device uint*       y [[buffer(1)]],
-                             constant RxLayout1& L [[buffer(2)]],
-                             uint i [[thread_position_in_grid]]) {
-    if (i >= L.n) return;
+static inline long rx_offset1(uint i, constant RxLayout1& L) {
     long ia = L.a_off;
+    for (int d = int(L.ndim) - 1; d >= 0; --d) {
+        uint c = i % L.shape[d]; i /= L.shape[d];
+        ia += long(c) * L.a_strides[d];
+    }
+    return ia;
+}
+
+struct RxAdd { static float apply(float x, float z) { return x + z; } };
+struct RxSub { static float apply(float x, float z) { return x - z; } };
+struct RxMul { static float apply(float x, float z) { return x * z; } };
+struct RxDiv { static float apply(float x, float z) { return x / z; } };
+struct RxExp { static float apply(float x) { return rx_exp(x); } };
+
+template <typename T, typename Op>
+[[kernel]] void binary_strided(device const typename T::bits* a [[buffer(0)]],
+                               device const typename T::bits* b [[buffer(1)]],
+                               device typename T::bits*       y [[buffer(2)]],
+                               constant RxLayout2&            L [[buffer(3)]],
+                               uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    long ia = L.a_off, ib = L.b_off;
     uint idx = i;
     for (int d = int(L.ndim) - 1; d >= 0; --d) {
         uint c = idx % L.shape[d]; idx /= L.shape[d];
         ia += long(c) * L.a_strides[d];
+        ib += long(c) * L.b_strides[d];
     }
-    y[i] = a[ia];
+    y[i] = T::store(Op::apply(T::load(a[ia]), T::load(b[ib])));
 }
 
-RX_UNARY(exp_strided_f32, rx_exp(x))
-RX_BINARY_STRIDED(add_strided_f32, x + z)
-RX_BINARY_STRIDED(sub_strided_f32, x - z)
-RX_BINARY_STRIDED(mul_strided_f32, x * z)
-RX_BINARY_STRIDED(div_strided_f32, x / z)
+template <typename T, typename Op>
+[[kernel]] void unary_strided(device const typename T::bits* a [[buffer(0)]],
+                              device typename T::bits*       y [[buffer(1)]],
+                              constant RxLayout1&            L [[buffer(2)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    y[i] = T::store(Op::apply(T::load(a[rx_offset1(i, L)])));
+}
+
+// dtype conversion: exact load, RNE store. No arithmetic, so no DAZ on the way.
+template <typename TIn, typename TOut>
+[[kernel]] void cast_strided(device const typename TIn::bits* a [[buffer(0)]],
+                             device typename TOut::bits*      y [[buffer(1)]],
+                             constant RxLayout1&              L [[buffer(2)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    y[i] = TOut::store(TIn::load(a[rx_offset1(i, L)]));
+}
+
+// Materialise a strided view: raw bit move, by element width.
+template <typename B>
+[[kernel]] void copy_strided(device const B* a [[buffer(0)]],
+                             device B*       y [[buffer(1)]],
+                             constant RxLayout1& L [[buffer(2)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= L.n) return;
+    y[i] = a[rx_offset1(i, L)];
+}
+
+#define RX_INST_FLOAT_OPS(TN, T)                                    \
+    RX_INSTANTIATE("add_strided_" #TN, binary_strided, T, RxAdd)    \
+    RX_INSTANTIATE("sub_strided_" #TN, binary_strided, T, RxSub)    \
+    RX_INSTANTIATE("mul_strided_" #TN, binary_strided, T, RxMul)    \
+    RX_INSTANTIATE("div_strided_" #TN, binary_strided, T, RxDiv)    \
+    RX_INSTANTIATE("exp_strided_" #TN, unary_strided, T, RxExp)
+
+RX_INST_FLOAT_OPS(f32, RxF32)
+RX_INST_FLOAT_OPS(f16, RxF16)
+RX_INST_FLOAT_OPS(bf16, RxBF16)
+
+RX_INSTANTIATE("cast_strided_f32_f16", cast_strided, RxF32, RxF16)
+RX_INSTANTIATE("cast_strided_f32_bf16", cast_strided, RxF32, RxBF16)
+RX_INSTANTIATE("cast_strided_f16_f32", cast_strided, RxF16, RxF32)
+RX_INSTANTIATE("cast_strided_bf16_f32", cast_strided, RxBF16, RxF32)
+RX_INSTANTIATE("cast_strided_f16_bf16", cast_strided, RxF16, RxBF16)
+RX_INSTANTIATE("cast_strided_bf16_f16", cast_strided, RxBF16, RxF16)
+
+RX_INSTANTIATE("copy_strided_b32", copy_strided, uint)
+RX_INSTANTIATE("copy_strided_b16", copy_strided, ushort)
 
 // Reports the MSL struct sizes so tests can check the Rust serialisation against the
 // compiler, not against hand arithmetic.

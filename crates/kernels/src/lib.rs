@@ -14,6 +14,7 @@ pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
 pub const SOURCES: &[(&str, &str)] = &[
+    ("dtype.metal", include_str!("msl/dtype.metal")),
     ("math.metal", include_str!("msl/math.metal")),
     ("reduce.metal", include_str!("msl/reduce.metal")),
     ("elementwise.metal", include_str!("msl/elementwise.metal")),
@@ -204,6 +205,7 @@ impl Context {
             enc.set_buffer(0, &xb, 0);
             enc.set_buffer(1, &yb, 0);
             enc.set_value(2, n);
+            enc.set_value(3, 0u32); // x_off
             // threadgroup size is part of the op spec: exactly reference::reduce::TG
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
             Ok(())

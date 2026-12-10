@@ -37,23 +37,7 @@ static inline float rx_exp(float x) {
     return (p * rx_pow2i(k1)) * rx_pow2i(k2);
 }
 
-// ---- f16 / bf16 conversions (manual RNE: twin of reference/src/fp.rs) ----
-
-static inline float rx_f16_to_f32(ushort h) {
-    float f = float(as_type<half>(h)); // widening is exact
-    return canon(f);
-}
-
-static inline ushort rx_f32_to_bf16(float x) {
-    uint b = as_type<uint>(x);
-    if ((b & 0x7fffffffu) > 0x7f800000u) return ushort(0x7fc0);
-    uint lsb = (b >> 16) & 1u;
-    return ushort((b + 0x7fffu + lsb) >> 16);
-}
-
-static inline float rx_bf16_to_f32(ushort h) {
-    return canon(as_type<float>(uint(h) << 16));
-}
+// f16/bf16 conversions live in dtype.metal (loaded before this file).
 
 // ---- elementwise kernels ----
 

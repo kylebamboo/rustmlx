@@ -7,26 +7,10 @@
 use crate::alloc::Storage;
 use crate::layout::*;
 use kernels::metal::{Error, HostMem, Result};
+pub use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Dtype {
-    F32,
-    F16,
-    BF16,
-    U32,
-}
-
-impl Dtype {
-    pub fn size(self) -> usize {
-        match self {
-            Dtype::F32 | Dtype::U32 => 4,
-            Dtype::F16 | Dtype::BF16 => 2,
-        }
-    }
-}
 
 /// Where a node's primitive runs. Both streams read/write the same unified-memory buffers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +27,8 @@ pub(crate) enum Prim {
     Unary(UnaryOp),
     /// Materialise a strided input as a contiguous array (bit copy).
     Copy,
+    /// Convert the input to the node's dtype (exact widen, RNE narrow).
+    Cast,
     /// Sum over the last axis of a row-major input (fixed reduction tree).
     SumLastAxis,
     /// Same storage as the single input, different shape/strides/offset/device.
@@ -100,7 +86,8 @@ impl Drop for Node {
     }
 }
 
-/// A lazily evaluated n-dimensional array (f32 in Phase 1).
+/// A lazily evaluated n-dimensional array of f32, f16 or bf16. Every op computes in f32
+/// ("widen, compute, round"; see docs/FP_CONTRACT.md) and stores in the array's dtype.
 #[derive(Clone)]
 pub struct Array(pub(crate) Arc<Node>);
 
@@ -121,7 +108,7 @@ fn or_panic(r: Result<Array>) -> Array {
 }
 
 impl Array {
-    fn new(shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device, state: State) -> Result<Array> {
+    fn new(dtype: Dtype, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device, state: State) -> Result<Array> {
         if shape.len() > kernels::MAX_DIMS {
             return Err(invalid(format!("rank {} exceeds the maximum of {}", shape.len(), kernels::MAX_DIMS)));
         }
@@ -129,29 +116,42 @@ impl Array {
             return Err(invalid(format!("{shape:?} has more than 2^32-1 elements")));
         }
         LIVE_NODES.fetch_add(1, Ordering::Relaxed);
-        Ok(Array(Arc::new(Node { dtype: Dtype::F32, shape, strides, offset, device, state: Mutex::new(state) })))
+        Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state) })))
     }
 
-    /// Contiguous pending result of `prim`, on `device`.
-    fn op(prim: Prim, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
+    /// Contiguous pending result of `prim` with `dtype`, on `device`.
+    fn op(prim: Prim, dtype: Dtype, shape: Vec<usize>, device: Device, inputs: Vec<Array>) -> Result<Array> {
         let strides = row_major_strides(&shape);
-        Array::new(shape, strides, 0, device, State::Pending { prim, inputs })
+        Array::new(dtype, shape, strides, 0, device, State::Pending { prim, inputs })
     }
 
     fn view(&self, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device) -> Result<Array> {
-        Array::new(shape, strides, offset, device, State::Pending { prim: Prim::View, inputs: vec![self.clone()] })
+        Array::new(self.dtype(), shape, strides, offset, device, State::Pending { prim: Prim::View, inputs: vec![self.clone()] })
     }
 
     // ---- construction -----------------------------------------------------------------
 
-    /// Copy `data` into a new row-major array of `shape` on `device`.
+    /// Copy f32 `data` into a new row-major f32 array of `shape` on `device`.
     pub fn from_slice(data: &[f32], shape: &[usize], device: Device) -> Result<Array> {
         if data.len() != numel(shape) {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
         let mut s = Storage::alloc(data.len() * 4)?;
         s.write(0, data)?;
-        Array::new(shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
+        Array::new(Dtype::F32, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
+    }
+
+    /// Copy raw 16-bit element bits into a new row-major f16 or bf16 array.
+    pub fn from_bits16(data: &[u16], shape: &[usize], dtype: Dtype, device: Device) -> Result<Array> {
+        if dtype.size() != 2 {
+            return Err(invalid(format!("from_bits16 needs a 16-bit dtype, got {dtype:?}")));
+        }
+        if data.len() != numel(shape) {
+            return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
+        }
+        let mut s = Storage::alloc(data.len() * 2)?;
+        s.write(0, data)?;
+        Array::new(dtype, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
     }
 
     /// Zero-copy array over page-aligned host memory (row-major f32).
@@ -160,7 +160,7 @@ impl Array {
             return Err(invalid(format!("host memory ({} bytes) too small for {shape:?}", mem.len())));
         }
         let s = Storage::from_host_mem(mem)?;
-        Array::new(shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
+        Array::new(Dtype::F32, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
     }
 
     /// 0-d array.
@@ -266,7 +266,15 @@ impl Array {
         if self.is_row_major() {
             return self.clone();
         }
-        or_panic(Array::op(Prim::Copy, self.shape().to_vec(), self.device(), vec![self.clone()]))
+        or_panic(Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()]))
+    }
+
+    /// Convert to `dtype` (exact widening; round-to-nearest-even narrowing; canonical NaN).
+    pub fn astype(&self, dtype: Dtype) -> Array {
+        if dtype == self.dtype() {
+            return self.clone();
+        }
+        or_panic(Array::op(Prim::Cast, dtype, self.shape().to_vec(), self.device(), vec![self.clone()]))
     }
 
     // ---- compute ops ------------------------------------------------------------------------
@@ -279,18 +287,25 @@ impl Array {
                 other.device()
             )));
         }
+        if self.dtype() != other.dtype() {
+            return Err(invalid(format!(
+                "{op:?} inputs are {:?} and {:?}; convert one with .astype(dtype)",
+                self.dtype(),
+                other.dtype()
+            )));
+        }
         let shape = broadcast_shapes(self.shape(), other.shape())?;
-        Array::op(Prim::Binary(op), shape, self.device(), vec![self.clone(), other.clone()])
+        Array::op(Prim::Binary(op), self.dtype(), shape, self.device(), vec![self.clone(), other.clone()])
     }
 
     /// # Panics
-    /// If the shapes do not broadcast or the inputs are on different devices.
+    /// If the shapes do not broadcast, or the inputs differ in device or dtype.
     pub fn binary(&self, other: &Array, op: BinaryOp) -> Array {
         or_panic(self.try_binary(other, op))
     }
 
     pub fn exp(&self) -> Array {
-        or_panic(Array::op(Prim::Unary(UnaryOp::Exp), self.shape().to_vec(), self.device(), vec![self.clone()]))
+        or_panic(Array::op(Prim::Unary(UnaryOp::Exp), self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()]))
     }
 
     /// Sum over `axis` (negative counts from the end) with the fixed reduction tree.
@@ -310,7 +325,7 @@ impl Array {
         };
         let src = moved.contiguous();
         let out_shape = src.shape()[..src.ndim() - 1].to_vec();
-        Array::op(Prim::SumLastAxis, out_shape, src.device(), vec![src])
+        Array::op(Prim::SumLastAxis, src.dtype(), out_shape, src.device(), vec![src])
     }
 
     /// # Panics
@@ -325,16 +340,23 @@ impl Array {
         crate::eval::eval(&[self])
     }
 
-    /// Evaluate and copy out in logical row-major order.
-    pub fn to_vec(&self) -> Result<Vec<f32>> {
+    /// Evaluate and return the raw stored bits in logical row-major order
+    /// (f16/bf16 bits zero-extended to u32).
+    pub fn to_bits(&self) -> Result<Vec<u32>> {
         self.eval()?;
         let storage = self.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
-        let data: Vec<f32> = storage.read_all()?;
+        let data = storage.read_bits(self.dtype())?;
         let needed = extent(self.shape(), self.strides(), self.offset());
         if needed > data.len() {
             return Err(Error::Internal(format!("view needs {needed} elements, storage has {}", data.len())));
         }
         Ok((0..self.size()).map(|i| data[strided_offset(i, self.shape(), self.strides(), self.offset())]).collect())
+    }
+
+    /// Evaluate and return the values as f32 (exact widening for f16/bf16).
+    pub fn to_vec(&self) -> Result<Vec<f32>> {
+        let dt = self.dtype();
+        Ok(self.to_bits()?.into_iter().map(|b| dt.load(b)).collect())
     }
 
     pub(crate) fn storage(&self) -> Option<Arc<Storage>> {
@@ -352,7 +374,7 @@ impl Array {
 macro_rules! binop_trait {
     ($tr:ident, $m:ident, $op:expr) => {
         /// # Panics
-        /// If the shapes do not broadcast or the inputs are on different devices.
+        /// If the shapes do not broadcast, or the inputs differ in device or dtype.
         impl std::ops::$tr<&Array> for &Array {
             type Output = Array;
             fn $m(self, rhs: &Array) -> Array {
@@ -360,7 +382,7 @@ macro_rules! binop_trait {
             }
         }
         /// # Panics
-        /// If the shapes do not broadcast or the inputs are on different devices.
+        /// If the shapes do not broadcast, or the inputs differ in device or dtype.
         impl std::ops::$tr<Array> for Array {
             type Output = Array;
             fn $m(self, rhs: Array) -> Array {

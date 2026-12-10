@@ -59,6 +59,23 @@ owned: written in `reference/src/math.rs` and mirrored line for line in `kernels
 | bf16 → f32 | bit shift |
 | f32 → bf16 | **bit manipulation only** (`rx_f32_to_bf16`): RNE on the bits, **keeping** subnormal bits exactly as the CPU does. Hardware `bfloat()` zeroes subnormal inputs first and is not used by kernels |
 
+## Dtypes (f32, f16, bf16): "widen, compute, round"
+
+Every op loads its inputs **exactly** into f32 and computes in f32 with the `reference::ops` semantics
+above (DAZ, FTZ, correctly rounded). It stores the result in the output dtype with round-to-nearest-even
+and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`).
+
+- For `+ - * / sqrt` this gives the correctly rounded f16/bf16 result. f32 has p = 24 ≥ 2p + 2 bits for
+  f16 (p = 11) and bf16 (p = 8), so double rounding is harmless. The one exception is the f32 flush:
+  bf16 values below 2^-126 are flushed, not rounded to bf16 subnormals.
+- Reductions accumulate in f32 through the fixed tree and round once, at the end.
+- Casts are load then store: exact widening, RNE narrowing, no arithmetic (so no DAZ). Raw subnormal
+  bits survive f32↔bf16, as on the CPU.
+- Binary ops require equal dtypes. There is no implicit promotion; use `astype`.
+- Evidence: `rustmlx/tests/dtypes.rs`. It tests every f16 and bf16 value for widen, round-trip,
+  cross-casts and `exp`, plus tie-point and random f32→f16/bf16 narrowing, broadcast `+ - * /` over
+  random bit patterns, and `sum`, all on both streams against an oracle built from `reference::fp`.
+
 ## Reductions
 
 - The tree shape is part of the op's specification (see `reference/src/reduce.rs`). Fixed 256-thread threadgroups,

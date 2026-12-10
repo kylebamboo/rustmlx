@@ -17,15 +17,21 @@ pub enum UnaryOp {
     Exp,
 }
 
-/// y = canon(op(a, b)) with GPU primitive semantics.
+/// op(a, b) in f32 with GPU primitive semantics (no NaN canonicalisation: the store does it).
 #[inline]
-pub fn binary(op: BinaryOp, a: f32, b: f32) -> f32 {
-    canon(match op {
+pub fn binary_f32(op: BinaryOp, a: f32, b: f32) -> f32 {
+    match op {
         BinaryOp::Add => ops::add(a, b),
         BinaryOp::Sub => ops::sub(a, b),
         BinaryOp::Mul => ops::mul(a, b),
         BinaryOp::Div => ops::div(a, b),
-    })
+    }
+}
+
+/// y = canon(op(a, b)): the f32 kernel's per-element result.
+#[inline]
+pub fn binary(op: BinaryOp, a: f32, b: f32) -> f32 {
+    canon(binary_f32(op, a, b))
 }
 
 #[inline]

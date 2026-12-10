@@ -16,6 +16,7 @@ use crate::array::{Array, Device, Node, Prim, State};
 use crate::layout::*;
 use kernels::metal::{CommandBuffer, ComputeEncoder, Error, MTLSize, Result, autorelease_pool};
 use kernels::{Layout1, Layout2, MAX_DIMS, THREADGROUP};
+use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -97,7 +98,7 @@ fn run(order: &[Array]) -> Result<()> {
         let ins = inputs.iter().map(|i| storage_of(i, &resolved)).collect::<Result<Vec<_>>>()?;
         match node.device() {
             Device::Gpu => {
-                let out = Arc::new(Storage::alloc(node.size() * 4)?);
+                let out = Arc::new(Storage::alloc(node.size() * node.dtype().size())?);
                 if batch.cb.is_none() {
                     let cb = ctx.queue.command_buffer()?;
                     let enc = cb.compute_encoder()?;
@@ -111,7 +112,7 @@ fn run(order: &[Array]) -> Result<()> {
             }
             Device::Cpu => {
                 flush(&mut batch, &mut resolved)?;
-                let mut out = Storage::alloc(node.size() * 4)?;
+                let mut out = Storage::alloc(node.size() * node.dtype().size())?;
                 run_cpu(prim, node, &inputs, &ins, &mut out)?;
                 resolved.insert(node.ptr_id(), Arc::new(out));
                 commit(node, &mut resolved)?;
@@ -155,20 +156,23 @@ fn strides_i64(strides: &[isize]) -> [i64; MAX_DIMS] {
     s
 }
 
-fn binary_kernel(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "add_strided_f32",
-        BinaryOp::Sub => "sub_strided_f32",
-        BinaryOp::Mul => "mul_strided_f32",
-        BinaryOp::Div => "div_strided_f32",
-    }
+fn binary_kernel(op: BinaryOp, dt: Dtype) -> String {
+    let name = match op {
+        BinaryOp::Add => "add",
+        BinaryOp::Sub => "sub",
+        BinaryOp::Mul => "mul",
+        BinaryOp::Div => "div",
+    };
+    format!("{name}_strided_{}", dt.name())
 }
 
-fn unary_kernel(prim: Prim) -> Result<&'static str> {
+/// Kernel for a one-input elementwise prim producing `node` from `input`.
+fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<String> {
     match prim {
-        Prim::Unary(UnaryOp::Exp) => Ok("exp_strided_f32"),
-        Prim::Copy => Ok("copy_strided_f32"),
-        p => Err(Error::Internal(format!("{p:?} is not a unary kernel"))),
+        Prim::Unary(UnaryOp::Exp) => Ok(format!("exp_strided_{}", out.name())),
+        Prim::Copy => Ok(format!("copy_strided_b{}", out.size() * 8)),
+        Prim::Cast => Ok(format!("cast_strided_{}_{}", input.name(), out.name())),
+        p => Err(Error::Internal(format!("{p:?} is not a one-input elementwise kernel"))),
     }
 }
 
@@ -198,14 +202,14 @@ fn encode_gpu(
                 ndim: shape.len() as u32,
                 n: n as u32,
             };
-            enc.set_pipeline(&*ctx.pipeline(binary_kernel(op))?);
+            enc.set_pipeline(&*ctx.pipeline(&binary_kernel(op, node.dtype()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
-        Prim::Unary(_) | Prim::Copy => {
+        Prim::Unary(_) | Prim::Copy | Prim::Cast => {
             let a = &inputs[0];
             let layout = Layout1 {
                 a_strides: strides_i64(a.strides()),
@@ -214,7 +218,7 @@ fn encode_gpu(
                 ndim: shape.len() as u32,
                 n: n as u32,
             };
-            enc.set_pipeline(&*ctx.pipeline(unary_kernel(prim)?)?);
+            enc.set_pipeline(&*ctx.pipeline(&unary_kernel(prim, a.dtype(), node.dtype())?)?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, out.buffer(), 0);
             enc.set_bytes(2, &layout.to_bytes());
@@ -224,10 +228,12 @@ fn encode_gpu(
             let a = &inputs[0];
             let row = a.shape().last().copied().ok_or_else(|| Error::Internal("sum of a 0-d array".into()))?;
             let row = u32::try_from(row).map_err(|_| Error::Unsupported("row longer than 2^32-1".into()))?;
-            enc.set_pipeline(&*ctx.pipeline("sum_rows_f32")?);
-            enc.set_buffer(0, ins[0].buffer(), a.offset() * 4);
+            let off = u32::try_from(a.offset()).map_err(|_| Error::Unsupported("offset beyond 2^32-1".into()))?;
+            enc.set_pipeline(&*ctx.pipeline(&format!("sum_rows_{}", a.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, out.buffer(), 0);
             enc.set_value(2, row);
+            enc.set_value(3, off);
             enc.dispatch_threadgroups(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
@@ -235,10 +241,12 @@ fn encode_gpu(
     Ok(())
 }
 
-/// CPU stream: the reference implementation, applied with the same index decomposition.
+/// CPU stream: the reference implementation, applied with the same index decomposition
+/// and the same load (exact) / compute (f32, `reference::ops`) / store (RNE) steps.
 fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out: &mut Storage) -> Result<()> {
     let n = node.size();
     let shape = node.shape();
+    let odt = node.dtype();
     let check = |sh: &[usize], st: &[isize], off: usize, len: usize| -> Result<()> {
         let needed = extent(sh, st, off);
         if needed > len {
@@ -246,47 +254,42 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         }
         Ok(())
     };
-    match prim {
+    let y: Vec<u32> = match prim {
         Prim::Binary(op) => {
             let (a, b) = (&inputs[0], &inputs[1]);
-            let (xa, xb): (Vec<f32>, Vec<f32>) = (ins[0].read_all()?, ins[1].read_all()?);
+            let (xa, xb) = (ins[0].read_bits(a.dtype())?, ins[1].read_bits(b.dtype())?);
             let sa = broadcast_strides(a.shape(), a.strides(), shape)?;
             let sb = broadcast_strides(b.shape(), b.strides(), shape)?;
             check(shape, &sa, a.offset(), xa.len())?;
             check(shape, &sb, b.offset(), xb.len())?;
-            let y: Vec<f32> = (0..n)
+            (0..n)
                 .map(|i| {
-                    let x = xa[strided_offset(i, shape, &sa, a.offset())];
-                    let z = xb[strided_offset(i, shape, &sb, b.offset())];
-                    reference::elementwise::binary(op, x, z)
+                    let x = a.dtype().load(xa[strided_offset(i, shape, &sa, a.offset())]);
+                    let z = b.dtype().load(xb[strided_offset(i, shape, &sb, b.offset())]);
+                    odt.store(reference::elementwise::binary_f32(op, x, z))
                 })
-                .collect();
-            out.write(0, &y)
+                .collect()
         }
-        Prim::Unary(op) => {
+        Prim::Unary(_) | Prim::Copy | Prim::Cast => {
             let a = &inputs[0];
-            let xa: Vec<f32> = ins[0].read_all()?;
+            let xa = ins[0].read_bits(a.dtype())?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
-            let y: Vec<f32> =
-                (0..n).map(|i| reference::elementwise::unary(op, xa[strided_offset(i, shape, a.strides(), a.offset())])).collect();
-            out.write(0, &y)
-        }
-        Prim::Copy => {
-            let a = &inputs[0];
-            let xa: Vec<u32> = ins[0].read_all()?; // bit copy
-            check(a.shape(), a.strides(), a.offset(), xa.len())?;
-            let y: Vec<u32> = (0..n).map(|i| xa[strided_offset(i, shape, a.strides(), a.offset())]).collect();
-            out.write(0, &y)
+            let src = |i: usize| xa[strided_offset(i, shape, a.strides(), a.offset())];
+            match prim {
+                Prim::Unary(op) => (0..n).map(|i| odt.store(reference::elementwise::unary(op, a.dtype().load(src(i))))).collect(),
+                Prim::Copy => (0..n).map(src).collect(), // bit copy
+                _ => (0..n).map(|i| odt.store(a.dtype().load(src(i)))).collect(), // Cast
+            }
         }
         Prim::SumLastAxis => {
             let a = &inputs[0];
             let row = a.shape().last().copied().ok_or_else(|| Error::Internal("sum of a 0-d array".into()))?;
-            let xa: Vec<f32> = ins[0].read_all()?;
+            let xa = ins[0].read_bits(a.dtype())?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
-            let base = &xa[a.offset()..];
-            let y: Vec<f32> = (0..n).map(|r| reference::reduce::sum_row_f32(&base[r * row..(r + 1) * row])).collect();
-            out.write(0, &y)
+            let vals: Vec<f32> = xa[a.offset()..a.offset() + n * row].iter().map(|&b| a.dtype().load(b)).collect();
+            (0..n).map(|r| odt.store(reference::reduce::sum_row_f32(&vals[r * row..(r + 1) * row]))).collect()
         }
-        Prim::View => Err(Error::Internal("views are not computed".into())),
-    }
+        Prim::View => return Err(Error::Internal("views are not computed".into())),
+    };
+    out.write_bits(odt, &y)
 }

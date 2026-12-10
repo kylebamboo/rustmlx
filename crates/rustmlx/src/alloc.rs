@@ -4,6 +4,7 @@
 
 use crate::context;
 use kernels::metal::{Buffer, HostMem, PAGE_SIZE, Pod, ResourceOptions, Result};
+use reference::dtype::Dtype;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -75,6 +76,22 @@ impl Storage {
     pub(crate) fn read_all<T: Pod + Default>(&self) -> Result<Vec<T>> {
         let b = self.buffer();
         b.to_vec(0, b.len() / size_of::<T>())
+    }
+
+    /// Every element's stored bits for `dtype`, widened to u32 (16-bit dtypes zero-extended).
+    pub(crate) fn read_bits(&self, dtype: Dtype) -> Result<Vec<u32>> {
+        match dtype.size() {
+            4 => self.read_all::<u32>(),
+            _ => Ok(self.read_all::<u16>()?.into_iter().map(u32::from).collect()),
+        }
+    }
+
+    /// Write `bits` (one u32 per element) as `dtype` elements starting at element 0.
+    pub(crate) fn write_bits(&mut self, dtype: Dtype, bits: &[u32]) -> Result<()> {
+        match dtype.size() {
+            4 => self.write(0, bits),
+            _ => self.write(0, &bits.iter().map(|&b| b as u16).collect::<Vec<u16>>()),
+        }
     }
 }
 

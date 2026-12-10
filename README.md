@@ -39,7 +39,7 @@ no Metal math-library calls in MSL, reference math only through `ops`).
 
 ## Status
 
-Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
+Phase 2 in progress. Done: f16/bf16 dtypes and casts (`astype`, `from_bits16`, `to_bits`). Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
 transpose, broadcast and reshape views, and zero-copy host input. Its single-command-buffer `eval`
 matches the CPU stream bit for bit.
 Known Phase-1 limits: f32 only; `eval` keeps the evaluated graph's intermediates alive until it returns.
