@@ -1,0 +1,12 @@
+[package]
+name = "policy"
+description = "Source-level checks for the workspace engineering rules (std only)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

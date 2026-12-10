@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enforce the engineering rules and the bit-exact suite before every commit.
+# Enable with `make hooks`; bypass a single commit with `git commit --no-verify`.
+exec make check

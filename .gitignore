@@ -23,3 +23,6 @@
 .claude/settings.local.json
 .env
 .env.*
+
+# Fast fpcheck records are local; only --full baselines are committed
+docs/fp-baselines/*.fast.txt

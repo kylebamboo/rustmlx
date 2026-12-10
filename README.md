@@ -6,6 +6,7 @@ every GPU kernel equals a pure-Rust scalar reference, bit for bit. Target: M3 (A
 - `crates/metal`: the FFI boundary and the only crate allowed `unsafe`. A private Objective-C runtime module, plus safe RAII wrappers (device, queue, bounds-checked buffers incl. zero-copy, runtime MSL compile, pipelines, encoders)
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree reductions
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck` binary
+- `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`)
 - `crates/rustmlx`: lazy `Array` graph, `eval`, buffer pool, and the GPU (Metal) and CPU (`reference`) streams
 
 Start with [docs/FP_CONTRACT.md](docs/FP_CONTRACT.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -21,7 +22,9 @@ let cpu = y.on(Device::Cpu) /* ... same graph built on Device::Cpu */;  // ident
 
 ## Engineering rules
 
-Enforced by `[workspace.lints]` in `Cargo.toml`, not just by convention:
+Enforced mechanically, not just by convention: `[workspace.lints]` in `Cargo.toml` (compiler + clippy) and
+`crates/policy` (source checks clippy can't express: path-only dependencies, `objc_msgSend` confined to one file,
+no Metal math-library calls in MSL, reference math only through `ops`).
 
 - **Zero external crates**, including macros. Small local declarative macros are fine.
 - **`unsafe` lives only in `crates/metal`** (`unsafe_code = "deny"` everywhere else). Raw `objc_msgSend` is reinterpreted in one
@@ -42,6 +45,8 @@ matches the CPU stream bit for bit.
 Known Phase-1 limits: f32 only; `eval` keeps the evaluated graph's intermediates alive until it returns.
 
 ```
+make check          # clippy (all rules denied) + policy + full test suite; the pre-commit hook (`make hooks`)
+make all            # + fpcheck --full, 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p metal --example vadd             # week-1 smoke test
 cargo run --release -p rustmlx --example phase1         # array runtime smoke test
 cargo run --release -p kernels --bin fpcheck -- --full  # FP contract check

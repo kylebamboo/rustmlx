@@ -1,0 +1,21 @@
+# Rules that don't need a real Apple GPU: clippy with every rule denied, the source policy
+# checks, and the pure-Rust reference crate. The GPU bit-exact suite and fpcheck need
+# Apple silicon hardware (the FP contract is measured on a real M3) and run locally:
+# `make check` / the pre-commit hook.
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Lint (clippy, all rules denied) + policy checks
+        run: make lint
+      - name: Reference crate tests (CPU only)
+        run: cargo test -q -p reference

@@ -1,0 +1,48 @@
+# Local enforcement of the engineering rules and the FP contract. Zero dependencies:
+# only cargo/rustup and the macOS `leaks` tool.
+
+CLIPPY_DENY := -D warnings -D clippy::undocumented_unsafe_blocks -D clippy::unwrap_used -D clippy::expect_used
+ASAN_DIR    := target/asan
+
+.PHONY: check lint test fpcheck fpcheck-full exhaustive asan leaks hooks all
+
+## check: lint + full test suite (what the pre-commit hook runs)
+check: lint test
+
+## lint: clippy with every rule denied + source policy checks (no GPU needed)
+lint:
+	cargo clippy --workspace --all-targets --all-features -- $(CLIPPY_DENY)
+	cargo test -q -p policy
+
+## test: all tests incl. bit-exact GPU-vs-reference (needs Apple silicon)
+test:
+	cargo test --workspace --release -q
+
+## fpcheck: fast FP-contract check; fpcheck-full also writes docs/fp-baselines/
+fpcheck:
+	cargo run --release -q -p kernels --bin fpcheck
+fpcheck-full:
+	cargo run --release -q -p kernels --bin fpcheck -- --full
+
+## exhaustive: 2^32 sweeps (~10 s on M3 Ultra)
+exhaustive:
+	cargo test --workspace --release -q -- --ignored
+
+## asan: AddressSanitizer over the host-side code (needs a nightly toolchain)
+asan:
+	RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=$(ASAN_DIR) \
+	  cargo +nightly test -q --target aarch64-apple-darwin -p metal -p rustmlx -p reference
+
+## leaks: macOS `leaks` over the example binaries
+leaks:
+	cargo build --release -q -p metal --example vadd
+	cargo build --release -q -p rustmlx --example phase1
+	leaks --atExit -- ./target/release/examples/vadd 100 | grep "leaks for"
+	leaks --atExit -- ./target/release/examples/phase1 200 | grep "leaks for"
+
+## hooks: run `make check` before every commit (undo: git config --unset core.hooksPath)
+hooks:
+	git config core.hooksPath scripts/hooks
+
+## all: everything, e.g. after a macOS/Xcode update
+all: check fpcheck-full exhaustive asan leaks
