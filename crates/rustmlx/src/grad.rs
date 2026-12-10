@@ -196,7 +196,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             };
             vec![Some(gx)]
         }
-        Prim::Compare(_) | Prim::Dequantize { .. } => vec![None; inputs.len()],
+        Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) => vec![None; inputs.len()],
         Prim::Where => {
             let z = c(0.0)?;
             let (cond, a, b) = (&inputs[0], &inputs[1], &inputs[2]);
@@ -245,6 +245,13 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             // y = x @ W^T with W = dequantize(...): dx = g @ W; the quantised weights are frozen
             let w = Array::try_dequantize(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
             vec![Some(sum_to(g.try_matmul(&w)?, &inputs[0])?), None, None, None]
+        }
+        Prim::GgufMatmul(fmt) => {
+            // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W; W is frozen
+            let (qs, meta) = (&inputs[1], &inputs[2]);
+            let shape = vec![qs.shape()[0], qs.shape()[1] * fmt.per_word()];
+            let w = Array::op(Prim::GgufDequantize(fmt), inputs[0].dtype(), shape, qs.device(), vec![qs.clone(), meta.clone()])?;
+            vec![Some(sum_to(g.try_matmul(&w)?, &inputs[0])?), None, None]
         }
         Prim::Concat { axis } => {
             let mut start = 0;

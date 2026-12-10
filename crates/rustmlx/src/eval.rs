@@ -1179,6 +1179,40 @@ fn encode_gpu(
                 enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
             }
         }
+        Prim::GgufDequantize(fmt) => {
+            let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gguf dequantize size beyond 2^32-1".into()));
+            u(n)?; // the kernel's bounds guard computes rows * K in uint
+            let (rows, k) = (u(shape[0])?, u(shape[1])?);
+            enc.set_pipeline(&*ctx.pipeline(&format!("gguf_dequantize_{}_{}", fmt.name(), node.dtype().name()))?);
+            for j in 0..2 {
+                enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, rows);
+            enc.set_value(4, k);
+            enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
+        }
+        Prim::GgufMatmul(fmt) => {
+            let p = qmatmul_params(&inputs[0], &inputs[1])?;
+            let rows = p.m as usize * p.batch as usize;
+            // same chains either way; the matrix-vector schedule only for few rows (decode)
+            let matvec = rows <= QMV_MAX_ROWS;
+            let kind = if matvec { "qmatvec" } else { "qmatmul" };
+            enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for j in 1..3 {
+                enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(3, out.buffer(), 0);
+            enc.set_bytes(4, &p.to_bytes());
+            if matvec {
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+            } else {
+                let t = MatmulParams::TILE;
+                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+            }
+        }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
             let t = MatmulParams::TILE;
@@ -1193,6 +1227,27 @@ fn encode_gpu(
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
+}
+
+/// CPU stream of `x [batch.., M, K] @ W.T` for a dequantised W [nrows, K] (values already
+/// rounded to `odt`): one `dot_chain` per output, stored once.
+fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usize, k: usize, odt: Dtype) -> Result<Vec<u32>> {
+    let p = qmatmul_params(x, w_rows)?;
+    let xb = bits_of(xs, x)?;
+    let needed = extent(x.shape(), x.strides(), x.offset());
+    if needed > xb.len() {
+        return Err(Error::Internal(format!("input view needs {needed} elements, storage has {}", xb.len())));
+    }
+    let mut y = Vec::with_capacity(p.batch as usize * p.m as usize * nrows);
+    for bz in 0..p.batch as usize {
+        for i in 0..p.m as usize {
+            for j in 0..nrows {
+                let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
+                y.push(odt.store(reference::linalg::dot_chain(k, xa, |kk| w[j * k + kk])));
+            }
+        }
+    }
+    Ok(y)
 }
 
 /// The window of `st` that view `a` addresses, as stored bits.
@@ -1446,24 +1501,20 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi + 1].shape()[1] * group as usize);
             let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
             let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_at(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
-            if qi == 0 {
-                w.into_iter().map(|v| odt.store(v)).collect()
-            } else {
-                let x = &inputs[0];
-                let p = qmatmul_params(x, &inputs[1])?;
-                let xb = bits_of(&ins[0], x)?;
-                check(x.shape(), x.strides(), x.offset(), xb.len())?;
-                let mut y = Vec::with_capacity(n);
-                for bz in 0..p.batch as usize {
-                    for i in 0..p.m as usize {
-                        for j in 0..nrows {
-                            let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
-                            y.push(odt.store(reference::linalg::dot_chain(k, xa, |kk| w[j * k + kk])));
-                        }
-                    }
-                }
-                y
-            }
+            if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
+        }
+        Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) => {
+            let qi = if matches!(prim, Prim::GgufDequantize(_)) { 0 } else { 1 };
+            let raw = |j: usize| -> Result<Vec<u32>> {
+                let a = &inputs[j];
+                let b = bits_of(&ins[j], a)?;
+                check(a.shape(), a.strides(), a.offset(), b.len())?;
+                Ok(b[a.offset()..a.offset() + a.size()].to_vec())
+            };
+            let planes = reference::gguf::Planes { qs: raw(qi)?, meta: raw(qi + 1)? };
+            let (nrows, k) = (inputs[qi].shape()[0], inputs[qi].shape()[1] * fmt.per_word());
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_at(fmt, odt, &planes, k, e / k, e % k)).collect();
+            if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
         }
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
