@@ -3,11 +3,13 @@
 //! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
 //! (default 0). The same seed gives the same text on every run and on `--cpu`.
 //!
-//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> "<prompt>" [max-tokens]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
-//! `--raw` feeds it as is. Arguments after `--` are never read as flags.
+//! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
+//! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
+//! file. Arguments after `--` are never read as flags.
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::random::{Key, SamplingParams};
@@ -18,7 +20,7 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let usage = || -> ! {
-        eprintln!("usage: generate [--cpu] [--raw] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> <prompt> [max-tokens]");
+        eprintln!("usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> <prompt> [max-tokens]");
         std::process::exit(2)
     };
     let (mut flags, mut pos) = (vec![], vec![]);
@@ -31,7 +33,7 @@ fn main() -> Result<()> {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" {
             flags.push(a);
         } else {
             // valued flags: `--name value` or `--name=value`
@@ -97,7 +99,8 @@ fn main() -> Result<()> {
         eprintln!("unknown chat format: pass --raw");
         std::process::exit(2);
     };
-    let ids = tok.encode(&text, false)?;
+    // --add-special: the tokenizer's BOS/EOS rules (as llama.cpp's llama-simple applies them)
+    let ids = tok.encode(&text, flags.iter().any(|a| a == "--add-special"))?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
     let t1 = Instant::now();
