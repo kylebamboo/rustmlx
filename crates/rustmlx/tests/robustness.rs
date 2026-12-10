@@ -3,6 +3,8 @@
 
 use rustmlx::{Array, Device};
 
+type Consumer = dyn Fn(&Array) -> Option<Array>;
+
 /// Review finding: wrapped element counts let huge shapes through in release builds.
 #[test]
 fn huge_shapes_are_errors_not_wraps() {
@@ -44,13 +46,18 @@ fn concurrent_evals_of_a_shared_graph_agree() {
     }
 }
 
-/// Review finding: a slice that is non-empty on its own axis but has another 0-length dim
-/// moved the offset past the (minimal) storage, and the CPU stream panicked.
+/// Invariant (from review): a view with zero elements keeps its source offset, so no view
+/// ever points past its storage. (The review's crash scenario did not reproduce: consumers
+/// copy such non-row-major views before reading by offset. The rule is kept as a cheap
+/// invariant and asserted directly here.)
 #[test]
 fn zero_element_views_never_point_past_storage() {
     for d in [Device::Cpu, Device::Gpu] {
         let e = Array::from_slice(&[], &[0, 100_000], d).unwrap().slice(1, 5000, 6000);
         assert_eq!(e.shape(), [0, 1000]);
+        assert_eq!(e.offset(), 0, "empty view must keep the source offset");
+        let b = Array::from_slice(&[], &[100_000, 0], d).unwrap().slice(0, 5000, 6000);
+        assert_eq!(b.offset(), 0);
         assert!(e.sum(-1).to_vec().unwrap().is_empty());
         assert!(e.take_rows(&Array::from_indices(&[], &[0], d).unwrap()).to_vec().unwrap().is_empty());
         assert!(e.t().contiguous().to_vec().unwrap().is_empty());
@@ -64,7 +71,8 @@ fn rope_tables_reject_out_of_range_arguments() {
     assert!(rustmlx::rope_tables(0, 4096, 128, 10_000.0, -1000.0, g).is_err(), "large negative scale");
     assert!(rustmlx::rope_tables(0, 8, 64, f64::INFINITY, 1.0, g).is_err(), "infinite base");
     assert!(rustmlx::rope_tables(0, 8, 64, 10_000.0, f64::NAN, g).is_err(), "NaN scale");
-    assert!(rustmlx::rope_tables(0, 8, 64, 10_000.0, -1.0, g).is_ok(), "small negative scale is fine");
+    assert!(rustmlx::rope_tables(0, 8, 64, 10_000.0, -1.0, g).is_err(), "non-positive scale");
+    assert!(rustmlx::rope_tables(0, 8, 64, 10_000.0, 0.0, g).is_err(), "zero scale");
     assert!(rustmlx::rope_tables(1_599_999, 2, 64, 10_000.0, 1.0, g).is_ok(), "last angle exactly in range");
 }
 
@@ -89,6 +97,57 @@ fn concurrent_evals_with_views_over_pending_nodes() {
         let want = build(Device::Cpu).to_bits().unwrap();
         for r in &results {
             assert_eq!(r, &want, "round {round}");
+        }
+    }
+}
+
+/// Property test: random chains of views (slice, transpose, broadcast, reshape) over arrays
+/// that may have 0-length dims evaluate on both streams without panicking and agree bit for
+/// bit, through a copy + binary op, a row reduction and a softmax.
+#[test]
+fn random_view_chains_including_empty_dims() {
+    let mut r = reference::rng::Rng::new(77);
+    for case in 0..300 {
+        let shape: Vec<usize> = (0..3).map(|_| (r.next_u32() % 4) as usize).collect(); // dims 0..3
+        let n: usize = shape.iter().product();
+        let data: Vec<f32> = (0..n).map(|i| i as f32 + 0.5).collect();
+        let ops: Vec<u32> = (0..4).map(|_| r.next_u32()).collect();
+        let build = |d: Device| -> Array {
+            let mut a = Array::from_slice(&data, &shape, d).unwrap();
+            for &o in &ops {
+                let nd = a.ndim();
+                a = match o % 4 {
+                    0 if nd > 0 => {
+                        let ax = (o / 4) as usize % nd;
+                        let len = a.shape()[ax];
+                        let start = if len == 0 { 0 } else { (o / 16) as usize % (len + 1) };
+                        let stop = start + if len == start { 0 } else { (o / 64) as usize % (len - start + 1) };
+                        a.slice(ax as isize, start, stop)
+                    }
+                    1 => a.t(),
+                    2 => {
+                        let mut s = a.shape().to_vec();
+                        s.insert(0, 2);
+                        a.broadcast_to(&s)
+                    }
+                    _ => {
+                        let m = a.size();
+                        a.reshape(&[m])
+                    }
+                };
+            }
+            a
+        };
+        // consumers: a copy + strided binary op, and (rank >= 1) row ops that read the view's
+        // buffer by offset, which is where a past-the-end offset would be dereferenced
+        let consumers: [&Consumer; 3] = [
+            &|a| Some(&a.contiguous() + a),
+            &|a| (a.ndim() > 0).then(|| a.sum(-1)),
+            &|a| (a.ndim() > 0).then(|| a.reshape(&[1, a.size()]).softmax(-1)),
+        ];
+        for (k, f) in consumers.iter().enumerate() {
+            let (Some(g), Some(c)) = (f(&build(Device::Gpu)), f(&build(Device::Cpu))) else { continue };
+            assert_eq!(g.to_bits().unwrap(), c.to_bits().unwrap(), "case {case} consumer {k}: shape {shape:?} ops {ops:?}");
         }
     }
 }

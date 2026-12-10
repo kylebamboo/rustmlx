@@ -95,7 +95,6 @@ fn take_rows_gathers_and_marks_out_of_range() {
 
 struct Weights {
     emb: Vec<f32>,
-    pos: Vec<f32>,
     layers: Vec<[Vec<f32>; 7]>, // wq wk wv wo w1 w2 norm
     final_norm: Vec<f32>,
 }
@@ -112,7 +111,6 @@ fn weights() -> Weights {
     let s = 1.0 / (D as f32).sqrt();
     Weights {
         emb: vals(&mut r, V * D, 1.0),
-        pos: vals(&mut r, T * D, 0.5),
         layers: (0..2)
             .map(|_| {
                 [
@@ -130,13 +128,15 @@ fn weights() -> Weights {
     }
 }
 
-/// Pre-norm decoder: x = emb[tok] + pos; per layer: x += Attn(RMSNorm(x)); x += MLP(RMSNorm(x));
-/// logits = RMSNorm(x) @ emb^T. Linear weights are stored [out, in] and used as `w.t()`.
+/// Llama-style pre-norm decoder: x = emb[tok]; per layer: x += Attn(RMSNorm(x)) with RoPE
+/// (split-half, base 10000) on q and k; x += MLP(RMSNorm(x)); logits = RMSNorm(x) @ emb^T.
+/// Linear weights are stored [out, in] and used as `w.t()`.
 fn forward(w: &Weights, tokens: &[u32], dt: Dtype, d: Device) -> Array {
     let arr = |v: &[f32], shape: &[usize]| Array::from_slice(v, shape, d).unwrap().astype(dt);
     let scalar = |v: f32| Array::scalar(v, d).unwrap().astype(dt);
     let emb = arr(&w.emb, &[V, D]);
-    let mut x = &emb.take_rows(&Array::from_indices(tokens, &[T], d).unwrap()) + &arr(&w.pos, &[T, D]);
+    let mut x = emb.take_rows(&Array::from_indices(tokens, &[T], d).unwrap());
+    let (cos, sin) = rustmlx::rope_tables(0, T, HD, 10_000.0, 1.0, d).unwrap();
     let mask: Vec<f32> = (0..T * T).map(|i| if i % T > i / T { f32::NEG_INFINITY } else { 0.0 }).collect();
     let mask = arr(&mask, &[T, T]);
     let (one, neg_one, scale) = (scalar(1.0), scalar(-1.0), scalar(1.0 / (HD as f32).sqrt()));
@@ -144,7 +144,7 @@ fn forward(w: &Weights, tokens: &[u32], dt: Dtype, d: Device) -> Array {
         let [wq, wk, wv, wo, w1, w2, g] = l;
         let h = x.rms_norm(&arr(g, &[D]), 1e-5);
         let heads = |wt: &[f32]| h.matmul(&arr(wt, &[D, D]).t()).reshape(&[T, H, HD]).transpose(&[1, 0, 2]); // [H, T, HD]
-        let (q, k, v) = (heads(wq), heads(wk), heads(wv));
+        let (q, k, v) = (heads(wq).rope(&cos, &sin, false), heads(wk).rope(&cos, &sin, false), heads(wv));
         let att = (&(&q.matmul(&k.transpose(&[0, 2, 1])) * &scale) + &mask).softmax(-1); // [H, T, T]
         let o = att.matmul(&v).transpose(&[1, 0, 2]).reshape(&[T, D]);
         x = &x + &o.matmul(&arr(wo, &[D, D]).t());

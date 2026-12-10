@@ -68,11 +68,47 @@ fn topo_order(roots: &[&Array]) -> Vec<Array> {
 const BATCH_MAX_BYTES: usize = 256 << 20;
 const BATCH_MAX_DISPATCHES: usize = 4096;
 
+/// An open command buffer and its encoder. RAII sequencing is explicit, not left to field
+/// declaration order: Drop ends the encoder, then releases the command buffer
+/// (an uncommitted command buffer is simply discarded).
+struct OpenBatch {
+    enc: Option<ComputeEncoder>,
+    cb: Option<CommandBuffer>,
+}
+
+impl OpenBatch {
+    fn encoder(&self) -> Result<&ComputeEncoder> {
+        self.enc.as_ref().ok_or_else(|| Error::Internal("open batch without encoder".into()))
+    }
+
+    /// End encoding, commit, wait; surfaces GPU errors.
+    fn finish(mut self) -> Result<()> {
+        if let Some(enc) = self.enc.take() {
+            enc.end_encoding();
+        }
+        match self.cb.take() {
+            Some(cb) => cb.commit_and_wait(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for OpenBatch {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.end_encoding();
+            drop(enc);
+        }
+        drop(self.cb.take());
+    }
+}
+
+/// Command buffers committed by eval so far (process-wide; tests and diagnostics).
+pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The open GPU batch. Owns everything the encoded work touches until it completes.
 struct GpuBatch {
-    /// (encoder, command buffer): fields drop in declaration order, so on error paths the
-    /// encoder is ended (its Drop) before the command buffer is released.
-    cb: Option<(ComputeEncoder, CommandBuffer)>,
+    open: Option<OpenBatch>,
     /// Nodes computed in this batch, committed to Ready after completion.
     nodes: Vec<Array>,
     /// Input storages bound by encoded dispatches. Held until completion so the pool can
@@ -85,7 +121,7 @@ struct GpuBatch {
 
 impl GpuBatch {
     fn new() -> Self {
-        GpuBatch { cb: None, nodes: vec![], keep_alive: vec![], bytes: 0, dispatches: 0 }
+        GpuBatch { open: None, nodes: vec![], keep_alive: vec![], bytes: 0, dispatches: 0 }
     }
 }
 
@@ -136,13 +172,13 @@ fn run(order: Vec<Array>) -> Result<()> {
         match node.device() {
             Device::Gpu => {
                 let out = Arc::new(Storage::alloc(out_bytes)?);
-                if batch.cb.is_none() {
+                if batch.open.is_none() {
                     let cb = ctx.queue.command_buffer()?;
                     let enc = cb.compute_encoder()?;
-                    batch.cb = Some((enc, cb));
+                    batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
                 }
-                if let Some((enc, _)) = &batch.cb {
-                    batch.dispatches += encode_gpu(ctx, enc, prim, &node, &inputs, &ins, &out)?;
+                if let Some(open) = &batch.open {
+                    batch.dispatches += encode_gpu(ctx, open.encoder()?, prim, &node, &inputs, &ins, &out)?;
                 }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
@@ -177,9 +213,9 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
 }
 
 fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
-    if let Some((enc, cb)) = batch.cb.take() {
-        enc.end_encoding();
-        cb.commit_and_wait()?;
+    if let Some(open) = batch.open.take() {
+        open.finish()?;
+        COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     for n in std::mem::take(&mut batch.nodes) {
         commit(&n, resolved)?;
@@ -578,7 +614,27 @@ mod tests {
         let mut batch = GpuBatch::new();
         let cb = ctx.queue.command_buffer().unwrap();
         let enc = cb.compute_encoder().unwrap();
-        batch.cb = Some((enc, cb));
+        batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
         drop(batch); // simulated `?` early return
+    }
+
+    /// Review finding: the batch cap counted nodes, not dispatches; a concatenate issues one
+    /// dispatch per input. 4 concatenates of 2048 inputs = 8192 dispatches must span at least
+    /// 2 command buffers (cap 4096); counting nodes would have used 1.
+    #[test]
+    fn batch_cap_counts_dispatches() {
+        use crate::{Array, Device};
+        use std::sync::atomic::Ordering;
+        let x = Array::from_slice(&[1.0], &[1], Device::Gpu).unwrap();
+        let parts: Vec<Array> = (0..2048).map(|_| &x + &x).collect(); // 2048 dispatches
+        let refs: Vec<&Array> = parts.iter().collect();
+        let cats: Vec<Array> = (0..4).map(|_| Array::concatenate(&refs, 0)).collect();
+        let all: Vec<&Array> = cats.iter().collect();
+        let before = COMMAND_BUFFERS.load(Ordering::Relaxed);
+        eval(&all).unwrap();
+        let used = COMMAND_BUFFERS.load(Ordering::Relaxed) - before;
+        // 2048 adds + 4 * 2048 concat dispatches = 10240 dispatches -> at least 3 buffers
+        assert!(used >= 3, "only {used} command buffers for 10240 dispatches");
+        assert!(cats.iter().all(|c| c.to_vec().unwrap().iter().all(|&v| v == 2.0)));
     }
 }

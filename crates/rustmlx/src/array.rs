@@ -146,7 +146,11 @@ impl Array {
         Array::new(dtype, shape, strides, 0, device, State::Pending { prim, inputs })
     }
 
+    /// The single constructor for every view (transpose, broadcast, reshape, slice, `on`).
+    /// Central rule: a view with zero elements keeps the source offset, so no view can ever
+    /// point past its storage (empty arrays get minimal storage).
     fn view(&self, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device) -> Result<Array> {
+        let offset = if shape.contains(&0) { self.offset() } else { offset };
         Array::new(self.dtype(), shape, strides, offset, device, State::Pending { prim: Prim::View, inputs: vec![self.clone()] })
     }
 
@@ -305,13 +309,8 @@ impl Array {
         }
         let mut shape = self.shape().to_vec();
         shape[ax] = stop - start;
-        // A view with no elements (empty range, or any other 0-length dim) keeps the source
-        // offset, so it never points past its storage (empty arrays get minimal storage).
-        let offset = if shape.contains(&0) {
-            self.offset()
-        } else {
-            (self.offset() as isize + start as isize * self.strides()[ax]) as usize
-        };
+        // `view` applies the zero-element offset rule
+        let offset = (self.offset() as isize + start as isize * self.strides()[ax]) as usize;
         self.view(shape, self.strides().to_vec(), offset, self.device())
     }
 
