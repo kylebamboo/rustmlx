@@ -2,13 +2,15 @@
 //!
 //! Phase-1 rules:
 //! - Topologically order all pending nodes reachable from the roots.
-//! - GPU nodes are encoded into ONE command buffer / encoder, one dispatch per node.
+//! - GPU nodes are encoded into one command buffer / encoder, one dispatch per node, flushed
+//!   early when it exceeds BATCH_MAX_BYTES / BATCH_MAX_DISPATCHES (bounded memory).
 //! - Before a CPU node runs, the pending GPU batch is committed and awaited (the CPU
 //!   reads the same unified-memory buffers).
 //! - A node becomes `Ready` only after the batch that computed it completed successfully,
 //!   so a failed eval leaves the graph pending (and re-evaluable).
 //! - Inputs (and therefore their buffers) stay alive until that point; only then can
 //!   their storage return to the pool.
+//! - Error paths always end the open encoder (GpuBatch's Drop).
 //! - One autorelease pool per eval.
 
 use crate::alloc::Storage;
@@ -29,7 +31,7 @@ pub fn eval(roots: &[&Array]) -> Result<()> {
     if order.is_empty() {
         return Ok(());
     }
-    autorelease_pool(|| run(&order))
+    autorelease_pool(|| run(order))
 }
 
 /// Post-order DFS over pending nodes (iterative; graphs can be deep).
@@ -59,10 +61,39 @@ fn topo_order(roots: &[&Array]) -> Vec<Array> {
     order
 }
 
+/// Flush the open command buffer once its outputs exceed this many bytes or dispatches,
+/// so long graphs run in bounded memory: after a flush, committed nodes drop their inputs
+/// and intermediates nobody else holds return to the pool.
+const BATCH_MAX_BYTES: usize = 256 << 20;
+const BATCH_MAX_DISPATCHES: usize = 4096;
+
+/// The open GPU batch. Owns everything the encoded work touches until it completes.
 struct GpuBatch {
     cb: Option<(CommandBuffer, ComputeEncoder)>,
     /// Nodes computed in this batch, committed to Ready after completion.
     nodes: Vec<Array>,
+    /// Input storages bound by encoded dispatches. Held until completion so the pool can
+    /// never recycle a buffer the GPU may still read, even if another thread commits the
+    /// same node first and drops its inputs.
+    keep_alive: Vec<Arc<Storage>>,
+    bytes: usize,
+    dispatches: usize,
+}
+
+impl GpuBatch {
+    fn new() -> Self {
+        GpuBatch { cb: None, nodes: vec![], keep_alive: vec![], bytes: 0, dispatches: 0 }
+    }
+}
+
+impl Drop for GpuBatch {
+    /// Error paths: Metal aborts the process if an encoder is released without
+    /// `endEncoding`, so always end it. The uncommitted command buffer is then discarded.
+    fn drop(&mut self) {
+        if let Some((_, enc)) = self.cb.take() {
+            enc.end_encoding();
+        }
+    }
 }
 
 fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
@@ -71,12 +102,14 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
-fn run(order: &[Array]) -> Result<()> {
+fn run(order: Vec<Array>) -> Result<()> {
     let ctx = crate::context()?;
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::new();
-    let mut batch = GpuBatch { cb: None, nodes: vec![] };
+    let mut batch = GpuBatch::new();
 
+    // Consume `order` so each node is held only by its consumers (and the batch) once
+    // processed; that is what lets mid-eval flushes free intermediates.
     for node in order {
         let (prim, inputs) = match &*node.0.state() {
             State::Pending { prim, inputs } => (*prim, inputs.clone()),
@@ -88,34 +121,41 @@ fn run(order: &[Array]) -> Result<()> {
             resolved.insert(node.ptr_id(), s);
             // Views don't compute; commit immediately if the source is already final.
             if inputs[0].storage().is_some() {
-                commit(node, &mut resolved)?;
+                commit(&node, &mut resolved)?;
             } else {
-                batch.nodes.push(node.clone());
+                batch.nodes.push(node);
             }
             continue;
         }
 
         let ins = inputs.iter().map(|i| storage_of(i, &resolved)).collect::<Result<Vec<_>>>()?;
+        let out_bytes = node.size() * node.dtype().size();
         match node.device() {
             Device::Gpu => {
-                let out = Arc::new(Storage::alloc(node.size() * node.dtype().size())?);
+                let out = Arc::new(Storage::alloc(out_bytes)?);
                 if batch.cb.is_none() {
                     let cb = ctx.queue.command_buffer()?;
                     let enc = cb.compute_encoder()?;
                     batch.cb = Some((cb, enc));
                 }
                 if let Some((_, enc)) = &batch.cb {
-                    encode_gpu(ctx, enc, prim, node, &inputs, &ins, &out)?;
+                    encode_gpu(ctx, enc, prim, &node, &inputs, &ins, &out)?;
                 }
                 resolved.insert(node.ptr_id(), out);
-                batch.nodes.push(node.clone());
+                batch.keep_alive.extend(ins);
+                batch.nodes.push(node);
+                batch.bytes += out_bytes;
+                batch.dispatches += 1;
+                if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
+                    flush(&mut batch, &mut resolved)?;
+                }
             }
             Device::Cpu => {
                 flush(&mut batch, &mut resolved)?;
-                let mut out = Storage::alloc(node.size() * node.dtype().size())?;
-                run_cpu(prim, node, &inputs, &ins, &mut out)?;
+                let mut out = Storage::alloc(out_bytes)?;
+                run_cpu(prim, &node, &inputs, &ins, &mut out)?;
                 resolved.insert(node.ptr_id(), Arc::new(out));
-                commit(node, &mut resolved)?;
+                commit(&node, &mut resolved)?;
             }
         }
     }
@@ -124,8 +164,13 @@ fn run(order: &[Array]) -> Result<()> {
 
 fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
     let s = resolved.remove(&node.ptr_id()).ok_or_else(|| Error::Internal("committing an unresolved node".into()))?;
-    // Replacing the state drops the node's inputs: their buffers can now be reused.
-    *node.0.state() = State::Ready(s);
+    let mut state = node.0.state();
+    // Another thread may have evaluated the same node concurrently; results are identical
+    // by determinism, so keep the first committed storage (views may already share it).
+    if matches!(*state, State::Pending { .. }) {
+        // Replacing the state drops the node's inputs: their buffers can now be reused.
+        *state = State::Ready(s);
+    }
     Ok(())
 }
 
@@ -137,6 +182,9 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     for n in std::mem::take(&mut batch.nodes) {
         commit(&n, resolved)?;
     }
+    batch.keep_alive.clear(); // GPU work done: inputs may return to the pool
+    batch.bytes = 0;
+    batch.dispatches = 0;
     Ok(())
 }
 
@@ -292,4 +340,21 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding: an error between opening the encoder and flushing used to drop the
+    /// encoder without `endEncoding`, which makes Metal abort the process.
+    #[test]
+    fn dropping_an_open_batch_does_not_abort() {
+        let ctx = crate::context().unwrap();
+        let mut batch = GpuBatch::new();
+        let cb = ctx.queue.command_buffer().unwrap();
+        let enc = cb.compute_encoder().unwrap();
+        batch.cb = Some((cb, enc));
+        drop(batch); // simulated `?` early return
+    }
 }

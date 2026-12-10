@@ -112,9 +112,7 @@ impl Array {
         if shape.len() > kernels::MAX_DIMS {
             return Err(invalid(format!("rank {} exceeds the maximum of {}", shape.len(), kernels::MAX_DIMS)));
         }
-        if numel(&shape) > u32::MAX as usize {
-            return Err(invalid(format!("{shape:?} has more than 2^32-1 elements")));
-        }
+        validate_shape(&shape)?;
         LIVE_NODES.fetch_add(1, Ordering::Relaxed);
         Ok(Array(Arc::new(Node { dtype, shape, strides, offset, device, state: Mutex::new(state) })))
     }
@@ -133,7 +131,7 @@ impl Array {
 
     /// Copy f32 `data` into a new row-major f32 array of `shape` on `device`.
     pub fn from_slice(data: &[f32], shape: &[usize], device: Device) -> Result<Array> {
-        if data.len() != numel(shape) {
+        if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
         let mut s = Storage::alloc(data.len() * 4)?;
@@ -146,7 +144,7 @@ impl Array {
         if dtype.size() != 2 {
             return Err(invalid(format!("from_bits16 needs a 16-bit dtype, got {dtype:?}")));
         }
-        if data.len() != numel(shape) {
+        if data.len() != validate_shape(shape)? {
             return Err(invalid(format!("data length {} != element count of {shape:?}", data.len())));
         }
         let mut s = Storage::alloc(data.len() * 2)?;
@@ -156,7 +154,7 @@ impl Array {
 
     /// Zero-copy array over page-aligned host memory (row-major f32).
     pub fn from_host_mem(mem: HostMem, shape: &[usize], device: Device) -> Result<Array> {
-        if mem.len() < numel(shape) * 4 {
+        if mem.len() / 4 < validate_shape(shape)? {
             return Err(invalid(format!("host memory ({} bytes) too small for {shape:?}", mem.len())));
         }
         let s = Storage::from_host_mem(mem)?;
@@ -248,7 +246,7 @@ impl Array {
 
     /// Reshape (a view when row-major, otherwise copies first).
     pub fn try_reshape(&self, shape: &[usize]) -> Result<Array> {
-        if numel(shape) != self.size() {
+        if validate_shape(shape)? != self.size() {
             return Err(invalid(format!("cannot reshape {:?} to {shape:?}", self.shape())));
         }
         let src = self.contiguous();

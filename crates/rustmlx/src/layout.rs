@@ -29,8 +29,25 @@ pub(crate) fn is_row_major(shape: &[usize], strides: &[isize]) -> bool {
     true
 }
 
+/// Element count of an already-validated shape (see [`validate_shape`]).
 pub(crate) fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
+}
+
+/// Largest extent a shape may address: kernels index with `uint`, and strides are computed
+/// from the product of the dims (with 0-sized dims counted as 1).
+pub(crate) const MAX_ELEMENTS: usize = u32::MAX as usize;
+
+/// Checked element count: `InvalidArgument` on overflow or if any extent exceeds [`MAX_ELEMENTS`].
+/// Guarantees that `numel` and `row_major_strides` cannot overflow for this shape.
+pub(crate) fn validate_shape(shape: &[usize]) -> Result<usize> {
+    let err = || Error::InvalidArgument(format!("shape {shape:?} exceeds 2^32-1 elements"));
+    // product with 0-dims counted as 1 bounds every stride; the real count is <= it
+    let span = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d.max(1))).ok_or_else(err)?;
+    if span > MAX_ELEMENTS {
+        return Err(err());
+    }
+    Ok(numel(shape))
 }
 
 /// NumPy broadcasting of two shapes.
@@ -106,6 +123,15 @@ mod tests {
         assert_eq!(broadcast_shapes(&[], &[2, 2]).unwrap(), vec![2, 2]);
         assert_eq!(broadcast_strides(&[4, 1], &[1, 1], &[2, 4, 3]).unwrap(), vec![0, 1, 0]);
         assert!(broadcast_strides(&[4], &[1], &[3]).is_err());
+    }
+
+    #[test]
+    fn huge_shapes_are_rejected_not_wrapped() {
+        assert!(validate_shape(&[1 << 63, 2]).is_err());
+        assert!(validate_shape(&[0, 1 << 40]).is_err(), "0-sized but unaddressable strides");
+        assert!(validate_shape(&[1 << 16, 1 << 16]).is_err());
+        assert_eq!(validate_shape(&[3, 0, 5]).unwrap(), 0);
+        assert_eq!(validate_shape(&[]).unwrap(), 1);
     }
 
     #[test]

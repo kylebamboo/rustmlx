@@ -16,9 +16,16 @@
 //! and pipeline states are immutable after creation. `MTLCommandBuffer` and
 //! `MTLComputeCommandEncoder` are NOT thread-safe, so [`CommandBuffer`] and
 //! [`ComputeEncoder`] are neither `Send` nor `Sync`. Buffer *contents* are plain memory:
-//! [`Buffer::write`] takes `&mut self`, so Rust code cannot race on them. GPU writes
-//! concurrent with [`Buffer::read`] give unspecified (but always valid [`Pod`]) values.
-//! Callers synchronise by waiting on the command buffer.
+//! [`Buffer::write`] takes `&mut self`, so two Rust threads cannot race on them.
+//!
+//! GPU timelines are invisible to the borrow checker. A buffer bound to a command buffer
+//! that has been committed but has not completed can still be read or written by the GPU
+//! while [`Buffer::read`] / [`Buffer::write`] run. That is not memory-unsafe: the accessors
+//! copy bytes through raw pointers, never hold references into the buffer, and accept only
+//! [`Pod`] types, for which every bit pattern is valid. But the values are unspecified (torn
+//! reads, or the GPU seeing partly written input). Callers must `commit_and_wait` first;
+//! the rustmlx runtime always does. Type-enforced fencing is a roadmap item (docs/ROADMAP.md,
+//! "Zero-copy CPU views").
 
 // The FFI boundary: the one crate permitted to use `unsafe` (workspace lint opt-out).
 // Every unsafe block carries a SAFETY comment (enforced by clippy::undocumented_unsafe_blocks).
@@ -190,7 +197,8 @@ unsafe impl Send for ComputePipeline {}
 // SAFETY: see crate-level audit (pipeline states are immutable after creation).
 unsafe impl Sync for ComputePipeline {}
 // SAFETY: see crate-level audit. The MTLBuffer object is thread-safe; its contents are only
-// written through `&mut Buffer`, so Rust code cannot race on them.
+// written through `&mut Buffer` (no Rust-vs-Rust races) and only ever copied through raw
+// pointers as Pod bytes, so concurrent GPU access yields unspecified values, not UB.
 unsafe impl Send for Buffer {}
 // SAFETY: as above.
 unsafe impl Sync for Buffer {}
@@ -455,7 +463,8 @@ impl Buffer {
     }
 
     /// Copy `dst.len()` elements starting at element `offset` out of the buffer.
-    /// Values written by GPU work that has not completed are unspecified.
+    /// Values written by GPU work that has not completed are unspecified (never UB:
+    /// see the crate-level thread-safety notes).
     pub fn read<T: Pod>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
         let bytes = core::mem::size_of_val(dst);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;
@@ -477,8 +486,9 @@ impl Buffer {
         Ok(v)
     }
 
-    /// Copy `src` into the buffer at element `offset`. `&mut self` guarantees no other Rust
-    /// code can read or write this buffer concurrently.
+    /// Copy `src` into the buffer at element `offset`. `&mut self` excludes concurrent Rust
+    /// access; GPU work still in flight on this buffer must be awaited by the caller first
+    /// (see the crate-level thread-safety notes).
     pub fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
         let bytes = core::mem::size_of_val(src);
         let off = offset.checked_mul(size_of::<T>()).ok_or(Error::OutOfBounds { offset, len: bytes, capacity: self.len() })?;

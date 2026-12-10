@@ -6,20 +6,27 @@ use crate::context;
 use kernels::metal::{Buffer, HostMem, PAGE_SIZE, Pod, ResourceOptions, Result};
 use reference::dtype::Dtype;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Upper bound on bytes kept in the free lists.
 pub const MAX_CACHED_BYTES: usize = 1 << 30;
 
-static FREE: Mutex<Option<HashMap<usize, Vec<Buffer>>>> = Mutex::new(None);
-static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
-static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// Free lists and their byte total, updated together under one lock so the cap check and
+/// the accounting can never interleave with another thread's push, pop or clear.
+struct Pool {
+    lists: Option<HashMap<usize, Vec<Buffer>>>,
+    bytes: usize,
+}
 
-/// The free lists are always consistent (each operation is a single push/pop), so a
-/// poisoned lock is recovered rather than propagated.
-fn free_lists() -> MutexGuard<'static, Option<HashMap<usize, Vec<Buffer>>>> {
-    FREE.lock().unwrap_or_else(|e| e.into_inner())
+static POOL: Mutex<Pool> = Mutex::new(Pool { lists: None, bytes: 0 });
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+/// Every pool operation leaves it consistent (single push/pop plus its byte update under
+/// the same guard), so a poisoned lock is recovered rather than propagated.
+fn pool() -> MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn bucket(bytes: usize) -> usize {
@@ -37,15 +44,20 @@ pub(crate) struct Storage {
 impl Storage {
     pub(crate) fn alloc(bytes: usize) -> Result<Storage> {
         let size = bucket(bytes);
-        let reused = free_lists().as_mut().and_then(|m| m.get_mut(&size)).and_then(|v| v.pop());
-        let buf = match reused {
-            Some(b) => {
-                CACHED_BYTES.fetch_sub(size, Ordering::Relaxed);
-                b
+        let reused = {
+            let mut p = pool();
+            let b = p.lists.as_mut().and_then(|m| m.get_mut(&size)).and_then(|v| v.pop());
+            if b.is_some() {
+                p.bytes -= size;
             }
+            b
+        };
+        let buf = match reused {
+            Some(b) => b,
             None => context()?.device.new_buffer(size, ResourceOptions::SHARED)?,
         };
-        LIVE.fetch_add(1, Ordering::Relaxed);
+        let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(live, Ordering::Relaxed);
         Ok(Storage { buf: Some(buf), pooled: true })
     }
 
@@ -103,11 +115,12 @@ impl Drop for Storage {
             return;
         }
         let size = buf.len();
-        if CACHED_BYTES.load(Ordering::Relaxed) + size > MAX_CACHED_BYTES {
+        let mut p = pool();
+        if p.bytes + size > MAX_CACHED_BYTES {
             return; // dropped -> released to Metal
         }
-        CACHED_BYTES.fetch_add(size, Ordering::Relaxed);
-        free_lists().get_or_insert_with(HashMap::new).entry(size).or_default().push(buf);
+        p.bytes += size;
+        p.lists.get_or_insert_with(HashMap::new).entry(size).or_default().push(buf);
     }
 }
 
@@ -116,15 +129,54 @@ pub fn live_buffers() -> isize {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// Highest number of simultaneously live storages since the last [`reset_peak`].
+pub fn peak_buffers() -> isize {
+    PEAK.load(Ordering::Relaxed)
+}
+
+/// Reset [`peak_buffers`] to the current live count.
+pub fn reset_peak() {
+    PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
 /// Bytes sitting in the free lists.
 pub fn cached_bytes() -> usize {
-    CACHED_BYTES.load(Ordering::Relaxed)
+    pool().bytes
 }
 
 /// Release every cached buffer back to Metal.
 pub fn clear_cache() {
-    if let Some(m) = free_lists().as_mut() {
-        m.clear();
+    let mut p = pool();
+    p.lists = None;
+    p.bytes = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding: the byte count lived outside the lock, so `clear_cache` racing with
+    /// drops could wrap it. It must always equal the bytes actually in the free lists.
+    #[test]
+    fn pool_accounting_stays_exact_under_concurrency() {
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                s.spawn(move || {
+                    for i in 0..300 {
+                        let a = Storage::alloc((1 + (t + i) % 5) * PAGE_SIZE).unwrap();
+                        let b = Storage::alloc(PAGE_SIZE).unwrap();
+                        drop(a);
+                        if i % 37 == t {
+                            clear_cache();
+                        }
+                        drop(b);
+                    }
+                });
+            }
+        });
+        let p = pool();
+        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
+        assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
+        assert!(p.bytes <= MAX_CACHED_BYTES);
     }
-    CACHED_BYTES.store(0, Ordering::Relaxed);
 }
