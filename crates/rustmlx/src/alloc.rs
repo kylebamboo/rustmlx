@@ -84,18 +84,19 @@ impl Storage {
         }
     }
 
-    /// Copy out every whole `T` element of the underlying buffer.
-    pub(crate) fn read_all<T: Pod + Default>(&self) -> Result<Vec<T>> {
-        let b = self.buffer();
-        b.to_vec(0, b.len() / size_of::<T>())
+    /// Stored bits of elements `[lo, hi)` for `dtype`, widened to u32 (16-bit dtypes
+    /// zero-extended). Reads only that range: a storage may be a whole mapped weight file.
+    pub(crate) fn read_bits_range(&self, dtype: Dtype, lo: usize, hi: usize) -> Result<Vec<u32>> {
+        let n = hi.saturating_sub(lo);
+        match dtype.size() {
+            4 => self.buffer().to_vec::<u32>(lo, n),
+            _ => Ok(self.buffer().to_vec::<u16>(lo, n)?.into_iter().map(u32::from).collect()),
+        }
     }
 
-    /// Every element's stored bits for `dtype`, widened to u32 (16-bit dtypes zero-extended).
-    pub(crate) fn read_bits(&self, dtype: Dtype) -> Result<Vec<u32>> {
-        match dtype.size() {
-            4 => self.read_all::<u32>(),
-            _ => Ok(self.read_all::<u16>()?.into_iter().map(u32::from).collect()),
-        }
+    /// Elements `[lo, hi)` as f32 (the storage must hold f32).
+    pub(crate) fn read_f32_range(&self, lo: usize, hi: usize) -> Result<Vec<f32>> {
+        self.buffer().to_vec::<f32>(lo, hi.saturating_sub(lo))
     }
 
     /// Write `bits` (one u32 per element) as `dtype` elements starting at element 0.

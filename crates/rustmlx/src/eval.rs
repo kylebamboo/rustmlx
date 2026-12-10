@@ -531,6 +531,18 @@ fn encode_gpu(
     Ok(dispatches)
 }
 
+/// The window of `st` that view `a` addresses, as stored bits.
+fn bits_of(st: &Storage, a: &Array) -> Result<Win<u32>> {
+    let (lo, hi) = span(a.shape(), a.strides(), a.offset());
+    Ok(Win::new(st.read_bits_range(a.dtype(), lo, hi)?, lo))
+}
+
+/// As [`bits_of`], for an f32 view, as values.
+fn f32_of(st: &Storage, a: &Array) -> Result<Win<f32>> {
+    let (lo, hi) = span(a.shape(), a.strides(), a.offset());
+    Ok(Win::new(st.read_f32_range(lo, hi)?, lo))
+}
+
 /// CPU stream: the reference implementation, applied with the same index decomposition
 /// and the same load (exact) / compute (f32, `reference::ops`) / store (RNE) steps.
 fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out: &mut Storage) -> Result<()> {
@@ -547,7 +559,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
     let y: Vec<u32> = match prim {
         Prim::Binary(op) => {
             let (a, b) = (&inputs[0], &inputs[1]);
-            let (xa, xb) = (ins[0].read_bits(a.dtype())?, ins[1].read_bits(b.dtype())?);
+            let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);
             let sa = broadcast_strides(a.shape(), a.strides(), shape)?;
             let sb = broadcast_strides(b.shape(), b.strides(), shape)?;
             check(shape, &sa, a.offset(), xa.len())?;
@@ -562,7 +574,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         }
         Prim::Unary(_) | Prim::Copy | Prim::Cast => {
             let a = &inputs[0];
-            let xa = ins[0].read_bits(a.dtype())?;
+            let xa = bits_of(&ins[0], a)?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
             let src = |i: usize| xa[strided_offset(i, shape, a.strides(), a.offset())];
             match prim {
@@ -576,13 +588,13 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let a = &inputs[0];
             let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
             let rows = if matches!(prim, Prim::Reduce(_)) { n } else { n / row.max(1) };
-            let xa = ins[0].read_bits(a.dtype())?;
+            let xa = bits_of(&ins[0], a)?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
             let vals: Vec<f32> = xa[a.offset()..a.offset() + rows * row].iter().map(|&b| a.dtype().load(b)).collect();
             // per-row parameter vectors (weight, bias), loaded exactly
             let param = |k: usize| -> Result<Vec<f32>> {
                 let p = &inputs[k];
-                let bits = ins[k].read_bits(p.dtype())?;
+                let bits = bits_of(&ins[k], p)?;
                 check(p.shape(), p.strides(), p.offset(), bits.len())?;
                 Ok(bits[p.offset()..p.offset() + row].iter().map(|&b| p.dtype().load(b)).collect())
             };
@@ -618,7 +630,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let mut y = vec![0u32; n];
             let mut start = 0usize;
             for (a, st) in inputs.iter().zip(ins) {
-                let xa = st.read_bits(a.dtype())?;
+                let xa = bits_of(st, a)?;
                 check(a.shape(), a.strides(), a.offset(), xa.len())?;
                 let base = start as isize * out_strides[axis];
                 for i in 0..a.size() {
@@ -631,7 +643,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         }
         Prim::TakeRows => {
             let (t, ix) = (&inputs[0], &inputs[1]);
-            let (tb, ib) = (ins[0].read_bits(t.dtype())?, ins[1].read_bits(ix.dtype())?);
+            let (tb, ib) = (bits_of(&ins[0], t)?, bits_of(&ins[1], ix)?);
             check(t.shape(), t.strides(), t.offset(), tb.len())?;
             check(ix.shape(), ix.strides(), ix.offset(), ib.len())?;
             let (v, d) = (t.shape()[0], t.shape()[1]);
@@ -639,8 +651,8 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         }
         Prim::Rope { traditional } => {
             let (x, c, sn) = (&inputs[0], &inputs[1], &inputs[2]);
-            let xb = ins[0].read_bits(x.dtype())?;
-            let (cb, sb) = (ins[1].read_all::<f32>()?, ins[2].read_all::<f32>()?);
+            let xb = bits_of(&ins[0], x)?;
+            let (cb, sb) = (f32_of(&ins[1], c)?, f32_of(&ins[2], sn)?);
             check(x.shape(), x.strides(), x.offset(), xb.len())?;
             check(c.shape(), c.strides(), c.offset(), cb.len())?;
             check(sn.shape(), sn.strides(), sn.offset(), sb.len())?;
@@ -661,7 +673,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let p = attn_params(&inputs[0], &inputs[1], dt, scale_bits, mask)?;
             let load = |k: usize| -> Result<Vec<f32>> {
                 let a = &inputs[k];
-                let bits = ins[k].read_bits(a.dtype())?;
+                let bits = bits_of(&ins[k], a)?;
                 check(a.shape(), a.strides(), a.offset(), bits.len())?;
                 Ok(bits[a.offset()..a.offset() + a.size()].iter().map(|&b| dt.load(b)).collect())
             };
@@ -681,7 +693,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let qi = if matches!(prim, Prim::Dequantize { .. }) { 0 } else { 1 };
             let raw = |j: usize| -> Result<Vec<u32>> {
                 let a = &inputs[j];
-                let b = ins[j].read_bits(a.dtype())?;
+                let b = bits_of(&ins[j], a)?;
                 check(a.shape(), a.strides(), a.offset(), b.len())?;
                 Ok(b[a.offset()..a.offset() + a.size()].to_vec())
             };
@@ -694,7 +706,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             } else {
                 let x = &inputs[0];
                 let p = qmatmul_params(x, &inputs[1])?;
-                let xb = ins[0].read_bits(x.dtype())?;
+                let xb = bits_of(&ins[0], x)?;
                 check(x.shape(), x.strides(), x.offset(), xb.len())?;
                 let mut y = Vec::with_capacity(n);
                 for bz in 0..p.batch as usize {
@@ -711,7 +723,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let p = matmul_params(a, b)?;
-            let (xa, xb) = (ins[0].read_bits(a.dtype())?, ins[1].read_bits(b.dtype())?);
+            let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);
             check(a.shape(), a.strides(), a.offset(), xa.len())?;
             check(b.shape(), b.strides(), b.offset(), xb.len())?;
             let (m, nn, k) = (p.m as usize, p.n as usize, p.k as usize);

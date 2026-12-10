@@ -44,6 +44,22 @@ pub(crate) static HOSTMEM_DEALLOC: GlobalBlock = GlobalBlock {
     descriptor: &DESCRIPTOR,
 };
 
+/// `void (^)(void *pointer, NSUInteger length)` that unmaps a file-backed [`crate::HostMem`].
+pub(crate) static HOSTMEM_UNMAP: GlobalBlock = GlobalBlock {
+    isa: (&raw const _NSConcreteGlobalBlock) as *const c_void,
+    flags: BLOCK_IS_GLOBAL,
+    reserved: 0,
+    invoke: hostmem_unmap,
+    descriptor: &DESCRIPTOR,
+};
+
+unsafe extern "C" fn hostmem_unmap(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
+    // Metal passes back exactly the (pointer, length) of a HostMem::map_file mapping, whose
+    // ownership was transferred to this block when the buffer was created.
+    crate::sys::unmap(ptr.cast(), len);
+    HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
 unsafe extern "C" fn hostmem_dealloc(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
     // Metal passes back exactly the (pointer, length) given to newBufferWithBytesNoCopy,
     // which came from HostMem::zeroed with this same layout. Never panic across FFI: if the

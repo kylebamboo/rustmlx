@@ -88,6 +88,10 @@ pub enum Error {
     InvalidArgument(String),
     /// A broken internal invariant (a bug in this workspace, never a caller error).
     Internal(String),
+    /// Operating-system I/O failure (open, stat, mmap, read, write).
+    Io(String),
+    /// Malformed file contents (JSON, safetensors, tokenizer, model config).
+    Format(String),
 }
 
 impl core::fmt::Display for Error {
@@ -106,6 +110,8 @@ impl core::fmt::Display for Error {
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Error::Internal(m) => write!(f, "internal error: {m}"),
+            Error::Io(m) => write!(f, "I/O error: {m}"),
+            Error::Format(m) => write!(f, "malformed input: {m}"),
         }
     }
 }
@@ -283,15 +289,19 @@ impl Device {
     /// in-flight command buffers) is released.
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
         let (ptr, len) = (mem.ptr, mem.len);
+        let dealloc = match mem.kind {
+            MemKind::Heap => &block::HOSTMEM_DEALLOC,
+            MemKind::Mapped => &block::HOSTMEM_UNMAP,
+        };
         // SAFETY: live MTLDevice. `ptr` is PAGE_SIZE-aligned and `len` a multiple of PAGE_SIZE
         // (HostMem invariant). The deallocator is a valid global block with signature
-        // void(^)(void*, NSUInteger). Returns +1 or nil.
+        // void(^)(void*, NSUInteger) that releases memory of `mem.kind`. Returns +1 or nil.
         let buf = unsafe {
             owned(msg!(id; self.as_ptr(), "newBufferWithBytesNoCopy:length:options:deallocator:",
                 ptr as *mut c_void => *mut c_void,
                 len => NSUInteger,
                 ResourceOptions::SHARED.0 => NSUInteger,
-                (&block::HOSTMEM_DEALLOC as *const block::GlobalBlock) as id => id),
+                (dealloc as *const block::GlobalBlock) as id => id),
                 "newBufferWithBytesNoCopy")
         }?;
         // Success: the deallocator block now owns the allocation. (On failure we returned
@@ -653,12 +663,22 @@ impl ComputeEncoder {
 /// Number of live [`HostMem`] allocations (including ones owned by no-copy buffers).
 pub static HOSTMEM_LIVE: AtomicIsize = AtomicIsize::new(0);
 
-/// Page-aligned, zero-initialised host allocation that can be handed to
-/// [`Device::new_buffer_no_copy`]. Invariant: `ptr` is PAGE_SIZE-aligned, `len` is a
-/// non-zero multiple of PAGE_SIZE, and the memory is uniquely owned.
+/// Page-aligned host memory that can be handed to [`Device::new_buffer_no_copy`]: either a
+/// zero-initialised heap allocation or a private (copy-on-write) file mapping.
+/// Invariant: `ptr` is PAGE_SIZE-aligned, `len` is a non-zero multiple of PAGE_SIZE, every
+/// byte is initialised, and the memory is uniquely owned (released per `kind`).
 pub struct HostMem {
     ptr: *mut u8,
     len: usize,
+    kind: MemKind,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemKind {
+    /// Global allocator, `Layout(len, PAGE_SIZE)`.
+    Heap,
+    /// `mmap(MAP_PRIVATE)`; released with `munmap(ptr, len)`.
+    Mapped,
 }
 
 // SAFETY: (Send audit) HostMem uniquely owns its allocation (no aliases exist), so moving
@@ -676,7 +696,26 @@ impl HostMem {
             return Err(Error::Allocation { bytes: len });
         }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok(HostMem { ptr, len })
+        Ok(HostMem { ptr, len, kind: MemKind::Heap })
+    }
+
+    /// Map a whole file privately (copy-on-write: writes never reach the file), padded to a
+    /// multiple of [`PAGE_SIZE`]; the padding reads as zero. Returns the mapping and the
+    /// file's length in bytes. Errors if the file is empty, or if the VM page size is not
+    /// PAGE_SIZE (the padding would then reach past the file's last page).
+    pub fn map_file(file: &std::fs::File) -> Result<(Self, usize)> {
+        let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        if file_len == 0 {
+            return Err(Error::InvalidArgument("cannot map an empty file".into()));
+        }
+        if sys::vm_page_size() != Some(PAGE_SIZE) {
+            return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
+        }
+        let len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
+        let ptr = sys::map_private(file, len)?;
+        HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
+        Ok((HostMem { ptr, len, kind: MemKind::Mapped }, file_len))
     }
 
     /// Size in bytes.
@@ -689,7 +728,8 @@ impl HostMem {
     }
 
     pub fn as_slice<T: Pod>(&self) -> &[T] {
-        // SAFETY: `ptr` is valid for `len` initialised (zeroed) bytes, PAGE_SIZE-aligned
+        // SAFETY: `ptr` is valid for `len` initialised bytes (zeroed, or file contents and
+        // zero padding within the file's last page), PAGE_SIZE-aligned
         // (>= align_of::<T>() for every Pod type), any bytes are a valid `T`, and `&self`
         // prevents concurrent mutation.
         unsafe { core::slice::from_raw_parts(self.ptr as *const T, self.len / size_of::<T>()) }
@@ -703,10 +743,18 @@ impl HostMem {
 
 impl Drop for HostMem {
     fn drop(&mut self) {
-        if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, PAGE_SIZE) {
-            // SAFETY: allocated in `zeroed` with exactly this layout, freed once.
-            unsafe { std::alloc::dealloc(self.ptr, layout) };
-            HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+        match self.kind {
+            MemKind::Heap => {
+                if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, PAGE_SIZE) {
+                    // SAFETY: allocated in `zeroed` with exactly this layout, freed once.
+                    unsafe { std::alloc::dealloc(self.ptr, layout) };
+                    HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            MemKind::Mapped => {
+                sys::unmap(self.ptr, self.len);
+                HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }

@@ -61,6 +61,11 @@ GPU and the CPU.
   mapping as one buffer and address tensors by element offset; tensor data offsets are not page-aligned,
   and arrays already carry offsets. Data is little-endian (assert it); check each tensor's offset is
   aligned to its dtype size and fall back to a copy otherwise.
+  *Done (4.1).* Finding: MLX writes unpadded headers, so in MLX checkpoints the data section usually
+  starts at an odd byte and no 2/4-byte tensor is aligned in the mapping. A page-aligned no-copy buffer
+  cannot fix that (the file's byte position mod the page size is fixed). Such files get one shifted,
+  aligned copy shared by all tensors; files with an 8-byte-aligned data section (ours, the reference
+  writer) are zero-copy. The CPU stream and `to_bits` read only the window a view addresses.
 - JSON parser: accept the full JSON number grammar (sign, fraction, exponent) and reject anything
   malformed. Rejecting a valid file is acceptable; mis-parsing one is not. Test it on real
   `tokenizer.json` and safetensors headers.

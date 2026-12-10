@@ -125,6 +125,47 @@ pub(crate) fn extent(shape: &[usize], strides: &[isize], offset: usize) -> usize
     (offset as isize + max + 1) as usize
 }
 
+/// Half-open element range `[lo, hi)` a view can address (`hi` = [`extent`]); `(offset,
+/// offset)` for an empty view.
+pub(crate) fn span(shape: &[usize], strides: &[isize], offset: usize) -> (usize, usize) {
+    if numel(shape) == 0 {
+        return (offset, offset);
+    }
+    let neg: isize = shape.iter().zip(strides).map(|(&d, &s)| (d as isize - 1) * s.min(0)).sum();
+    ((offset as isize + neg).max(0) as usize, extent(shape, strides, offset))
+}
+
+/// The elements of a storage a view addresses, indexed by absolute element position (so
+/// index arithmetic written against the whole storage is unchanged).
+pub(crate) struct Win<T> {
+    data: Vec<T>,
+    base: usize,
+}
+
+impl<T> Win<T> {
+    pub(crate) fn new(data: Vec<T>, base: usize) -> Self {
+        Win { data, base }
+    }
+    /// One past the highest absolute position held.
+    pub(crate) fn len(&self) -> usize {
+        self.base + self.data.len()
+    }
+}
+
+impl<T> std::ops::Index<usize> for Win<T> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        &self.data[i - self.base]
+    }
+}
+
+impl<T> std::ops::Index<std::ops::Range<usize>> for Win<T> {
+    type Output = [T];
+    fn index(&self, r: std::ops::Range<usize>) -> &[T] {
+        &self.data[r.start - self.base..r.end - self.base]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

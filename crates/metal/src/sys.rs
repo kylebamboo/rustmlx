@@ -1,10 +1,55 @@
-//! Small, safe wrappers over macOS system queries (used to stamp FP baseline records).
+//! Small, safe wrappers over macOS system calls: sysctl queries (FP baseline records, page
+//! size) and private file mappings (zero-copy safetensors).
 
-use core::ffi::{CStr, c_char, c_void};
+use crate::{Error, Result};
+use core::ffi::{CStr, c_char, c_int, c_void};
+use std::os::fd::AsRawFd;
 
 #[link(name = "System")]
 unsafe extern "C" {
     fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+}
+
+// <sys/mman.h> on Darwin
+const PROT_READ: c_int = 0x01;
+const PROT_WRITE: c_int = 0x02;
+const MAP_PRIVATE: c_int = 0x0002;
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+/// The kernel's VM page size (`hw.pagesize`).
+pub fn vm_page_size() -> Option<usize> {
+    let mut v: i64 = 0;
+    let mut len = size_of::<i64>();
+    // SAFETY: `v` is valid for `len` writable bytes; no new value is set.
+    let r = unsafe { sysctlbyname(c"hw.pagesize".as_ptr(), (&raw mut v).cast(), &mut len, core::ptr::null_mut(), 0) };
+    // hw.pagesize is reported as a 64-bit integer; accept a 32-bit answer too
+    match (r, len) {
+        (0, 8) => usize::try_from(v).ok(),
+        (0, 4) => usize::try_from(v as i32).ok(),
+        _ => None,
+    }
+}
+
+/// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)`. The caller owns the
+/// returned mapping and must release it with [`unmap`] using the same `len`.
+pub(crate) fn map_private(file: &std::fs::File, len: usize) -> Result<*mut u8> {
+    // SAFETY: a fresh mapping at a kernel-chosen address (aliases nothing we own); `fd` is
+    // open for the duration of the call (the mapping holds its own file reference).
+    let p = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, file.as_raw_fd(), 0) };
+    if p == MAP_FAILED || p.is_null() {
+        return Err(Error::Io(format!("mmap of {len} bytes: {}", std::io::Error::last_os_error())));
+    }
+    Ok(p.cast())
+}
+
+/// Release a mapping created by [`map_private`]. Never panics (also used from the
+/// deallocator block, across FFI); a failure leaks the mapping.
+pub(crate) fn unmap(ptr: *mut u8, len: usize) {
+    // SAFETY: (ptr, len) is exactly a live mapping from `map_private`, released once; no
+    // references into it outlive this call (HostMem / the buffer that owned it is gone).
+    let _ = unsafe { munmap(ptr.cast(), len) };
 }
 
 /// String-valued sysctl (e.g. `kern.osproductversion`). `None` if unavailable.

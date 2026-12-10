@@ -205,6 +205,17 @@ impl Array {
         Array::new(Dtype::F32, shape.to_vec(), row_major_strides(shape), 0, device, State::Ready(Arc::new(s)))
     }
 
+    /// Row-major array of `dtype` over shared `storage`, starting at element `offset`
+    /// (several arrays may share one storage, e.g. every tensor of a mapped file).
+    pub(crate) fn from_storage(storage: Arc<Storage>, dtype: Dtype, shape: &[usize], offset: usize, device: Device) -> Result<Array> {
+        let n = validate_shape(shape)?;
+        let cap = storage.buffer().len() / dtype.size();
+        if offset.checked_add(n).is_none_or(|end| end > cap) {
+            return Err(Error::Internal(format!("tensor [{offset}, +{n}) beyond storage of {cap} elements")));
+        }
+        Array::new(dtype, shape.to_vec(), row_major_strides(shape), offset, device, State::Ready(storage))
+    }
+
     /// 0-d array.
     pub fn scalar(x: f32, device: Device) -> Result<Array> {
         Array::from_slice(&[x], &[], device)
@@ -796,11 +807,9 @@ impl Array {
     pub fn to_bits(&self) -> Result<Vec<u32>> {
         self.eval()?;
         let storage = self.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
-        let data = storage.read_bits(self.dtype())?;
-        let needed = extent(self.shape(), self.strides(), self.offset());
-        if needed > data.len() {
-            return Err(Error::Internal(format!("view needs {needed} elements, storage has {}", data.len())));
-        }
+        // read only the addressed window: the storage may be a whole mapped weight file
+        let (lo, hi) = span(self.shape(), self.strides(), self.offset());
+        let data = Win::new(storage.read_bits_range(self.dtype(), lo, hi)?, lo);
         Ok((0..self.size()).map(|i| data[strided_offset(i, self.shape(), self.strides(), self.offset())]).collect())
     }
 

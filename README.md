@@ -46,7 +46,7 @@ unoptimised; `cargo run --release -p rustmlx --example bench_matmul`); `slice`, 
 on GPU and CPU (`tests/indexing.rs`); RoPE (`rope`, `rope_tables`): tables from owned f64 trig (identical on every OS),
 rotation bit-exact in both layouts. Phase 3: fused attention (`Array::attention`;
 GQA, causal + KV-cache offset, sliding window) is bit-identical to the unfused graph; MLX-format 4/8-bit quantisation (`quantize`,
-`Array::dequantize`, `quantized_matmul`), fused == unfused. Next: Phase 4 (safetensors, JSON, tokenizer, model). Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
+`Array::dequantize`, `quantized_matmul`), fused == unfused. Phase 4.1: strict JSON (`rustmlx::json`) and safetensors (`rustmlx::safetensors`): files with an 8-byte-aligned data section are mapped zero-copy; MLX's unpadded headers get one aligned copy. Next: tokenizer, model. Phase 1 complete. The f32 `Array` supports broadcasting binary ops, `exp`, `sum(axis)`,
 transpose, broadcast and reshape views, and zero-copy host input. Its single-command-buffer `eval`
 matches the CPU stream bit for bit.
 

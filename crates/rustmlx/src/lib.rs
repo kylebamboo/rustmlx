@@ -16,7 +16,9 @@
 pub mod alloc;
 mod array;
 mod eval;
+pub mod json;
 mod layout;
+pub mod safetensors;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
 pub use eval::eval;
