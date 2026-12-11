@@ -33,18 +33,19 @@ fn window_estimate_counts_the_real_score_block() {
     let m = KvDims { layers: 2, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16 };
     let dense = |keys: usize| 2 * 8 * keys * 128 * 2;
     let win = |w| KvCacheConfig { window: Some(w), ..Default::default() };
+    const U: KvUse = KvUse::PromptThenDecode; // (every case: two layers of temporaries alive)
     // 10 tokens: one block of 10 query rows over 10 keys
     let row = 32 * 10 * 2;
-    assert_eq!(estimate(&m, 10, 10, &win(64)).transient_bytes, dense(10) + 2 * 10 * row);
+    assert_eq!(estimate(&m, 10, 10, &win(64), U).transient_bytes, 2 * (dense(10) + 2 * 10 * row));
     // 4M-token window: one query row's scores (32 heads x 3M keys, 192 MB) exceed the scratch
     let keys = 3_000_000;
     let row = 32 * keys * 2;
     assert!(row > KV_PREFILL_SCRATCH);
-    assert_eq!(estimate(&m, keys, keys, &win(1 << 22)).transient_bytes, dense(keys) + 2 * row);
+    assert_eq!(estimate(&m, keys, keys, &win(1 << 22), U).transient_bytes, 2 * (dense(keys) + 2 * row));
     // at the 4B scale: 63 rows of 33283 keys per block (just under 128 MiB)
     let m4 = KvDims { layers: 36, ..m };
-    let est = estimate(&m4, 1 << 20, 1 << 20, &KvCacheConfig { sinks: 4, ..win(32_768) });
-    assert_eq!(est.transient_bytes, dense(33_283) + 2 * 63 * (32 * 33_283 * 2));
+    let est = estimate(&m4, 1 << 20, 1 << 20, &KvCacheConfig { sinks: 4, ..win(32_768) }, U);
+    assert_eq!(est.transient_bytes, 2 * (dense(33_283) + 2 * 63 * (32 * 33_283 * 2)));
 }
 
 // ---- rollback under a deterministic eval failure --------------------------------------------
@@ -53,13 +54,13 @@ const V: usize = 50;
 const L: usize = 2;
 
 /// A small Qwen3-style model (q/k norms, tied embeddings), bf16, built in memory.
-fn model() -> LlamaModel {
+fn model(dev: Device) -> LlamaModel {
     let (d, h, hkv, hd, f) = (32, 4, 2, 64, 64);
     let mut r = reference::rng::Rng::new(5);
     let mut w = std::collections::HashMap::new();
     let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
         let v: Vec<f32> = (0..shape.iter().product()).map(|_| center + r.uniform(-scale, scale)).collect();
-        w.insert(name, Array::from_slice(&v, shape, Device::Gpu).unwrap().astype(Dtype::BF16));
+        w.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
     };
     add("model.embed_tokens.weight".into(), &[V, d], 1.0, 0.0);
     for i in 0..L {
@@ -92,7 +93,7 @@ fn model() -> LlamaModel {
         quantization: None,
         moe: None,
     };
-    LlamaModel::from_weights(config, &Weights::from_arrays(w), Device::Gpu).unwrap()
+    LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
 
 fn tokens(n: usize, seed: u32) -> Vec<u32> {
@@ -128,20 +129,30 @@ fn visible_rows(cache: &KvCache) -> Vec<u32> {
 /// the whole call (building the graph, saving rows, every chunk's evaluation): each failure
 /// rolls back without evaluating the failed chunk again (the write-backs run in place, with
 /// no allocation), the cache is not poisoned, the length and visible rows are unchanged (a
-/// fresh cache is empty again), and a retry gives the bits of a fresh run.
+/// fresh cache is empty again), and a retry gives the bits of a fresh run. (3) A failing
+/// chunk that grows the stores (full and q8, 250 of 256 rows cached) poisoned the cache: the
+/// growth reads the old store through a view, so no handle to it survived. (4) On the CPU
+/// stream (which never writes in place) window mode's write-backs allocated, and failed too.
 #[test]
 fn rollback_after_a_persistent_failure_reruns_nothing() {
     let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let m = model();
+    let models = [(Device::Gpu, model(Device::Gpu)), (Device::Cpu, model(Device::Cpu))];
     let w = |window, sinks, chunk| KvCacheConfig { window: Some(window), sinks, prefill_chunk: Some(chunk), ..Default::default() };
     let cfgs = [
         ("full chunked", KvCacheConfig { prefill_chunk: Some(4), ..Default::default() }),
+        ("q8 full chunked", KvCacheConfig { prefill_chunk: Some(4), quant: Some(KvQuant::Q8), ..Default::default() }),
         ("window 8 + 2 sinks", w(8, 2, 4)),
         ("q8 window 6 + 3 sinks", KvCacheConfig { quant: Some(KvQuant::Q8), ..w(6, 3, 2) }),
     ];
     let good = tokens(15, 8);
-    for (name, cfg) in cfgs {
-        for prefix in [tokens(0, 7), tokens(20, 7)] {
+    for ((dev, m), (name, cfg)) in models.iter().flat_map(|dm| cfgs.iter().map(move |c| (dm, *c))) {
+        if *dev == Device::Cpu && cfg.window.is_none() {
+            continue; // nothing to write back in full mode
+        }
+        let name = format!("{name} {dev:?}");
+        // full mode: 250 cached tokens of 256 rows, so the call's third chunk grows the stores
+        let lens: &[usize] = if cfg.window.is_none() { &[0, 20, 250] } else { &[0, 20] };
+        for prefix in lens.iter().map(|&n| tokens(n, 7)) {
             let cache_with_prefix = || {
                 let mut cache = m.new_cache_with(cfg).unwrap();
                 if !prefix.is_empty() {
@@ -156,7 +167,9 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
             let allocs = fault::count() - n0;
             let (want, want_next) = (y.to_bits().unwrap(), m.forward(&[3], &mut fresh, true).unwrap().to_bits().unwrap());
             let mut failures = 0;
-            for n in (0..allocs).step_by((allocs / 24).max(1)) {
+            // every second allocation of the call when it grows (the growing chunk included)
+            let step = if prefix.len() == 250 { 2 } else { (allocs / 24).max(1) };
+            for n in (0..allocs).step_by(step) {
                 let mut cache = cache_with_prefix();
                 let (before, cap) = (visible_rows(&cache), cache.capacity());
                 fault::fail_after(n);

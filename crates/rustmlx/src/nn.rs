@@ -584,11 +584,11 @@ impl LlamaModel {
 
     /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
     /// tokens and which reaches `context` tokens (activations in the dtype of the model's
-    /// norms); see [`crate::kvcache::estimate`].
-    pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
+    /// norms), used as `usage` says; see [`crate::kvcache::estimate`].
+    pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
         let c = &self.config;
         let dims = crate::kvcache::KvDims { layers: c.num_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt: self.norm.weight.dtype() };
-        crate::kvcache::estimate(&dims, prompt, context, config)
+        crate::kvcache::estimate(&dims, prompt, context, config, usage)
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for

@@ -117,11 +117,11 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 | `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
 
 ```rust
-use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+use rustmlx::kvcache::{KvCacheConfig, KvQuant, KvUse};
 let cfg = KvCacheConfig { window: Some(32768), sinks: 4, quant: Some(KvQuant::Q8), ..Default::default() };
 let mut cache = model.new_cache_with(cfg)?;
 let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, |_| {})?;
-let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg); // prompt, context: bytes/token, rows, peak
+let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg, KvUse::PromptThenDecode); // bytes/token, rows, peak
 ```
 
 `--attn flash` combines with the full cache (chunked or not); a window or a quantised cache defines
@@ -134,11 +134,14 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   rows at once; a chunked prompt grows from its first chunk; decode grows step by step): an old store is
   released at eval's next batch flush (256 MiB of outputs), so at most `ceil(256 MiB / new store)` old stores
   are alive together (two of 128 MiB for the 4B growing past 65536 rows), never more than every layer's;
-- window mode: the rollback copies of a later chunked call (below), at most `W - 1` rows per layer;
-- prefill temporaries of one layer: in full q8 mode a multi-token call dequantises every cached row of the
-  layer (dense K and V at the context); in window mode the call's key range (at most `S + W + chunk - 1`
-  rows) is gathered dense, and its scores and probabilities run in blocks of at most 128 MiB each (one query
-  row when a row is larger).
+- window mode with `KvUse::MultiTurn`: the rollback copies of a later chunked call (below), at most `W - 1`
+  rows per layer, one page-rounded buffer per layer and chunk. `generate` and `bench_long` pass
+  `KvUse::PromptThenDecode` (one prompt call, then single-token steps): no later chunked call, no copies;
+- prefill temporaries: in full q8 mode a multi-token call dequantises every cached row of a layer (dense K
+  and V at the context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered
+  dense, and its scores and probabilities run in blocks of at most 128 MiB each (one query row when a row
+  is larger). A layer's temporaries live until eval's next flush after its attention, so
+  `ceil(256 MiB / per layer) + 1` layers' are counted (two for the 4B in q8 at 100k), at most every layer.
 
 A chunked call is atomic: if a chunk fails (an out-of-range token id, or an out-of-memory during a chunk's
 evaluation), the cache keeps its state from before the call, and a retry gives the same logits as a fresh
