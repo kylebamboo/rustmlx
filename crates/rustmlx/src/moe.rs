@@ -17,7 +17,7 @@ use crate::array::{Array, Prim, invalid};
 use crate::layout::{Win, span};
 use crate::nn::{Linear, Mlp, Quantization, Weights};
 use crate::{BinaryOp, Dtype, Error, Result};
-use kernels::metal::{ComputeEncoder, MTLSize};
+use kernels::metal::MTLSize;
 use kernels::{GatherParams, MatmulParams, THREADGROUP};
 use std::sync::Arc;
 
@@ -164,7 +164,7 @@ fn gather_params(x: &Array, idx: &Array, e: usize, n: usize, k: usize) -> Result
 /// GPU stream of the MoE prims. Returns the number of dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
-    (ctx, enc): (&kernels::Context, &ComputeEncoder),
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
     prim: Prim,
     node: &Array,
     inputs: &[Array],

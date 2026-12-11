@@ -1,7 +1,12 @@
 //! Graph evaluation.
 //!
 //! Phase-1 rules:
-//! - Topologically order all pending nodes reachable from the roots.
+//! - Topologically order all pending nodes reachable from the roots (depth-first, then
+//!   grouped by dependency level within windows: `level_order`).
+//! - GPU nodes are encoded into concurrent compute encoders with a memory barrier wherever a
+//!   node depends on (or overwrites) a buffer touched since the last barrier, and between the
+//!   dispatches of one node (`OpenBatch::order`, `NodeEncoder`): each dispatch reads exactly
+//!   what it would on a serial encoder, while independent nodes may overlap.
 //! - GPU nodes are encoded one dispatch per node into command buffers of at most
 //!   SUBMIT_DISPATCHES dispatches, each committed without waiting as soon as it is full, so
 //!   the GPU starts while the host still encodes (Metal runs a queue's command buffers in
@@ -53,7 +58,7 @@ impl Default for EvalOptions {
 
 /// [`eval`] with explicit scheduling options.
 pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
-    let order = topo_order(roots);
+    let order = level_order(topo_order(roots));
     if order.is_empty() {
         return Ok(());
     }
@@ -80,6 +85,35 @@ pub fn graph_stats(roots: &[&Array]) -> Vec<(String, usize)> {
     let mut v: Vec<(String, usize)> = counts.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
+}
+
+/// Nodes per window of [`level_order`]: bounds how far a node moves from its depth-first
+/// position (and so how many extra intermediates are live at once). Qwen3 0.6B decode
+/// (ROADMAP, "Performance analysis"): 500 barriers per token without the sort, 419 with
+/// windows of 64, 417-418 with 256 or 4096 (same speed), so 64.
+const LEVEL_WINDOW: usize = 64;
+
+/// A topological order that lets independent nodes run concurrently: within each window of
+/// LEVEL_WINDOW consecutive nodes of the depth-first order, nodes are stably sorted by their
+/// level (1 + the largest level of their in-eval inputs, 0 without any). Levels strictly
+/// increase along edges and windows keep their order, so the result is still topological;
+/// nodes of one level in a window are independent, so the batch encoder (`OpenBatch::order`)
+/// runs them without a barrier between them (e.g. the q, k and v projections of a layer).
+/// Only the schedule changes: every node computes the same function of the same input bits.
+fn level_order(order: Vec<Array>) -> Vec<Array> {
+    let pos: HashMap<*const Node, usize> = order.iter().enumerate().map(|(i, a)| (a.ptr_id(), i)).collect();
+    let mut level = vec![0usize; order.len()];
+    for (i, a) in order.iter().enumerate() {
+        if let Some((_, inputs)) = a.pending() {
+            level[i] = inputs.iter().filter_map(|x| pos.get(&x.ptr_id())).map(|&j| level[j] + 1).max().unwrap_or(0);
+        }
+    }
+    let mut idx: Vec<usize> = (0..order.len()).collect();
+    for w in idx.chunks_mut(LEVEL_WINDOW) {
+        w.sort_by_key(|&i| level[i]); // stable
+    }
+    let mut slots: Vec<Option<Array>> = order.into_iter().map(Some).collect();
+    idx.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Post-order DFS over pending nodes (iterative; graphs can be deep).
@@ -123,14 +157,52 @@ const SUBMIT_DISPATCHES: usize = 64;
 /// An open command buffer and its encoder. RAII sequencing is explicit, not left to field
 /// declaration order: Drop ends the encoder, then releases the command buffer
 /// (an uncommitted command buffer is simply discarded).
+///
+/// The encoder is concurrent: dispatches may overlap unless a barrier separates them.
+/// [`OpenBatch::order`] puts a barrier before a node exactly when it reads a buffer written,
+/// or writes a buffer read or written, since the last barrier, and [`NodeEncoder`] separates
+/// the dispatches of one node. So every dispatch still sees exactly the data it saw on a
+/// serial encoder (same kernels, same inputs, same bits); only independent nodes (e.g. the
+/// q/k/v projections) overlap. Buffers are identified by their `Storage`: each owns one
+/// Metal buffer, and every storage bound in the open batch stays alive until it completes
+/// (inputs in `keep_alive`, outputs in `resolved`), so no address is reused within it.
 struct OpenBatch {
     enc: Option<ComputeEncoder>,
     cb: Option<CommandBuffer>,
+    /// Storages read / written by the dispatches since the last barrier.
+    read: HashSet<usize>,
+    written: HashSet<usize>,
 }
 
 impl OpenBatch {
+    fn new(ctx: &kernels::Context) -> Result<OpenBatch> {
+        let cb = ctx.queue.command_buffer()?;
+        let enc = cb.compute_encoder_concurrent()?;
+        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), read: HashSet::new(), written: HashSet::new() })
+    }
+
     fn encoder(&self) -> Result<&ComputeEncoder> {
         self.enc.as_ref().ok_or_else(|| Error::Internal("open batch without encoder".into()))
+    }
+
+    /// Order the next node (reading `reads`, writing `writes`) after the dispatches it
+    /// depends on: a barrier on any read-after-write, write-after-read or write-after-write
+    /// hazard with the dispatches since the last barrier. A node must declare every buffer
+    /// it writes besides its own fresh scratch (which `NodeEncoder` orders). Today writes are
+    /// fresh outputs or a donated `write_slice` destination that no pending work binds, so
+    /// the write-after-read case cannot occur; it guards future in-place primitives.
+    fn order(&mut self, reads: &[&Storage], writes: &[&Storage]) -> Result<()> {
+        let id = |s: &&Storage| *s as *const Storage as usize;
+        let hazard = reads.iter().any(|s| self.written.contains(&id(s))) || writes.iter().any(|s| self.written.contains(&id(s)) || self.read.contains(&id(s)));
+        if hazard {
+            self.encoder()?.memory_barrier_buffers();
+            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.read.clear();
+            self.written.clear();
+        }
+        self.read.extend(reads.iter().map(id));
+        self.written.extend(writes.iter().map(id));
+        Ok(())
     }
 
     /// End encoding and commit without waiting.
@@ -142,6 +214,45 @@ impl OpenBatch {
         cb.commit();
         COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(cb)
+    }
+}
+
+/// The batch's encoder as one node sees it: a barrier separates each of the node's
+/// dispatches from the previous one (a node's dispatches may communicate through scratch
+/// or its output), so within a node the order is the serial one. Everything else derefs to
+/// the encoder.
+pub(crate) struct NodeEncoder<'a> {
+    enc: &'a ComputeEncoder,
+    dispatched: std::cell::Cell<bool>,
+}
+
+impl<'a> NodeEncoder<'a> {
+    fn new(enc: &'a ComputeEncoder) -> NodeEncoder<'a> {
+        NodeEncoder { enc, dispatched: std::cell::Cell::new(false) }
+    }
+
+    fn before_dispatch(&self) {
+        if self.dispatched.replace(true) {
+            self.enc.memory_barrier_buffers();
+            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn dispatch_threadgroups(&self, groups: MTLSize, threads_per_group: MTLSize) {
+        self.before_dispatch();
+        self.enc.dispatch_threadgroups(groups, threads_per_group);
+    }
+
+    pub(crate) fn dispatch_threads(&self, threads: MTLSize, threads_per_group: MTLSize) {
+        self.before_dispatch();
+        self.enc.dispatch_threads(threads, threads_per_group);
+    }
+}
+
+impl std::ops::Deref for NodeEncoder<'_> {
+    type Target = ComputeEncoder;
+    fn deref(&self) -> &ComputeEncoder {
+        self.enc
     }
 }
 
@@ -188,6 +299,10 @@ impl Drop for OpenBatch {
 
 /// GPU dispatches encoded by eval so far (diagnostics).
 pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Memory barriers encoded by eval so far (diagnostics: dispatches - barriers - command
+/// buffers is how many dispatches could overlap their predecessor).
+pub(crate) static BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// GPU execution time of all command buffers eval has completed, in nanoseconds
 /// (diagnostics: separates GPU time from host overhead and machine noise).
@@ -417,13 +532,13 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                     Arc::new(Storage::alloc(out_bytes)?)
                 };
                 if batch.open.is_none() {
-                    let cb = ctx.queue.command_buffer()?;
-                    let enc = cb.compute_encoder()?;
-                    batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
+                    batch.open = Some(OpenBatch::new(ctx)?);
                 }
                 let held = batch.keep_alive.len();
-                if let Some(open) = &batch.open {
-                    let k = encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                if let Some(open) = &mut batch.open {
+                    let reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
+                    open.order(&reads, &[&*out])?;
+                    let k = encode_gpu((ctx, &NodeEncoder::new(open.encoder()?)), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
                     batch.dispatches += k;
                     batch.open_dispatches += k;
                     DISPATCHES.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
@@ -683,12 +798,13 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
     let written: Vec<&Array> = members.iter().zip(write).filter(|(_, w)| **w).map(|(m, _)| m).collect();
     let outs = written.iter().map(|m| Storage::alloc(m.size() * m.dtype().size()).map(Arc::new)).collect::<Result<Vec<_>>>()?;
     if batch.open.is_none() {
-        let cb = ctx.queue.command_buffer()?;
-        let enc = cb.compute_encoder()?;
-        batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
+        batch.open = Some(OpenBatch::new(ctx)?);
     }
-    if let Some(open) = &batch.open {
-        let enc = open.encoder()?;
+    if let Some(open) = &mut batch.open {
+        let reads: Vec<&Storage> = ins.iter().chain(&head_ins).map(|s| &**s).collect();
+        let writes: Vec<&Storage> = outs.iter().map(|s| &**s).collect();
+        open.order(&reads, &writes)?;
+        let enc = &NodeEncoder::new(open.encoder()?);
         enc.set_pipeline(pso);
         let hs = head.map_or(0, |(_, h)| h.slots());
         for (k, st) in ins.iter().enumerate() {
@@ -927,7 +1043,7 @@ fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<String> {
 }
 
 fn encode_gpu(
-    (ctx, enc): (&kernels::Context, &ComputeEncoder),
+    (ctx, enc): (&kernels::Context, &NodeEncoder),
     prim: Prim,
     node: &Array,
     inputs: &[Array],
@@ -1432,8 +1548,15 @@ fn encode_gpu(
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
             // same chains either way; the matrix-vector schedule only for few rows (decode)
+            // (the qmatvec schedule), else the tiled core in the small or big configuration,
+            // as quantized_matmul
             let matvec = rows <= QMV_MAX_ROWS;
-            let kind = if matvec { "qmatvec" } else { "qmatmul" };
+            let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
+            let kind = match () {
+                _ if matvec => "qmatvec",
+                _ if small => "qmatmul_small",
+                _ => "qmatmul",
+            };
             enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             for j in 1..3 {
@@ -1443,11 +1566,12 @@ fn encode_gpu(
             enc.set_bytes(4, &p.to_bytes());
             if matvec {
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+            } else if small {
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
             } else {
-                // gguf_qmatmul's own geometry (gguf.metal: RX_GG_T = 32, RX_GG_W = 16)
-                let t = 32;
-                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
             }
         }
         Prim::Matmul => {
@@ -1552,7 +1676,7 @@ const SORT_TPG: usize = 256;
 /// Argsort of the last axis of row-major `a` into `out` (docs/FP_CONTRACT.md "Sampling"):
 /// unique 64-bit keys per row, a bitonic network (global steps for distances >= SORT_BLOCK,
 /// threadgroup passes below), then the low words. Returns the number of dispatches.
-fn encode_argsort(ctx: &kernels::Context, enc: &ComputeEncoder, a: &Array, x: &Arc<Storage>, out: &Storage, scratch: &mut Vec<Arc<Storage>>) -> Result<usize> {
+fn encode_argsort(ctx: &kernels::Context, enc: &NodeEncoder, a: &Array, x: &Arc<Storage>, out: &Storage, scratch: &mut Vec<Arc<Storage>>) -> Result<usize> {
     let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("argsort size beyond 2^32-1".into()));
     let n = a.size();
     let row = a.shape()[a.ndim() - 1];
@@ -1949,9 +2073,7 @@ mod tests {
     fn dropping_an_open_batch_does_not_abort() {
         let ctx = crate::context().unwrap();
         let mut batch = GpuBatch::new();
-        let cb = ctx.queue.command_buffer().unwrap();
-        let enc = cb.compute_encoder().unwrap();
-        batch.open = Some(OpenBatch { enc: Some(enc), cb: Some(cb) });
+        batch.open = Some(OpenBatch::new(ctx).unwrap());
         drop(batch); // simulated `?` early return
     }
 
@@ -2024,6 +2146,31 @@ mod tests {
         // 2048 adds + 4 * 2048 concat dispatches = 10240 dispatches -> at least 3 buffers
         assert!(used >= 3, "only {used} command buffers for 10240 dispatches");
         assert!(cats.iter().all(|c| c.to_vec().unwrap().iter().all(|&v| v == 2.0)));
+    }
+
+    /// Concurrent encoding: two independent chains a = (x + 1) + 1 and b = (x * 2) * 2 into
+    /// z = a + b. Depth-first order is a1 a2 b1 b2 z (3 barriers: a2, b2, z); level order
+    /// is a1 b1 | a2 b2 | z, so a1/b1 and a2/b2 overlap: 2 barriers. 1 Mi elements, so a
+    /// missing barrier would read unwritten data.
+    #[test]
+    fn independent_nodes_overlap_dependent_ones_do_not() {
+        use crate::{Array, Device};
+        use std::sync::atomic::Ordering;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = 1 << 20;
+        let xs: Vec<f32> = (0..n).map(|i| (i % 1000) as f32).collect();
+        let x = Array::from_slice(&xs, &[n], Device::Gpu).unwrap();
+        let one = Array::from_slice(&vec![1.0; n], &[n], Device::Gpu).unwrap();
+        let two = Array::from_slice(&vec![2.0; n], &[n], Device::Gpu).unwrap();
+        let a = &(&x + &one) + &one;
+        let b = &(&x * &two) * &two;
+        let z = &a + &b;
+        let (d0, b0) = (DISPATCHES.load(Ordering::Relaxed), BARRIERS.load(Ordering::Relaxed));
+        eval_with(&[&z], EvalOptions { fuse: false }).unwrap();
+        assert_eq!(DISPATCHES.load(Ordering::Relaxed) - d0, 5);
+        assert_eq!(BARRIERS.load(Ordering::Relaxed) - b0, 2, "a level's independent nodes should share one barrier interval");
+        let got = z.to_vec().unwrap();
+        assert!(got.iter().zip(&xs).all(|(&g, &v)| g == (v + 2.0) + v * 4.0));
     }
 }
 

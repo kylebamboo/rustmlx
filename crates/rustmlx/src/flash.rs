@@ -108,7 +108,7 @@ fn rows_u32(p: &AttnParams) -> Result<u32> {
 /// GPU stream of `Prim::FlashAttention`. Returns the number of dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
-    (ctx, enc): (&kernels::Context, &ComputeEncoder),
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
     p: &AttnParams,
     node: &Array,
     inputs: &[Array],

@@ -61,7 +61,7 @@ What it means:
 |---|---|
 | Decode | about 64 tok/s at short context (50 before the qmatvec and scheduling work of December 2026), about 30 tok/s at 8k |
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
-| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 96 / 102 tok/s decode, about 2250 / 2050 tok/s prefill at 512 tokens; llama.cpp on the same files: see ROADMAP, "Performance analysis" |
+| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 145 / 140 tok/s decode at short context, 85 / 83 at 2k, 51 / 50 at 8k; about 3400 / 3350 tok/s prefill at 512 tokens (measured on a shared GPU, where the previous build ran 70 / 73 decode and 1340 / 1215 prefill). That is 0.5-0.65x llama.cpp's exact-attention (fa 0) speed on the same files: see ROADMAP, "Performance analysis" |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 53 tok/s decode, 665-740 tok/s prefill |
 | `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill slower than the default. Details: ROADMAP, "Flash attention (opt-in)" |
 
