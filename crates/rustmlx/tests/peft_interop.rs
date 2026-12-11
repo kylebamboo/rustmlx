@@ -108,35 +108,34 @@ fn adapter_files_have_peft_layout() {
 }
 
 // ---------------------------------------------------------------------------------------
-// TODO(LoRA merge): adapter logits vs PEFT.
+// Adapter logits vs PEFT (enabled with the LoRA merge).
 //
-// Enable when `rustmlx::lora` lands. Written against the API on the LoRA branch
-// (`lora::LoraAdapter::load(dir, &model)` and the `LlamaModel::adapter` field); adjust the
-// two marked `// API name` lines if the merged names differ, uncomment, and run `cargo test --release -p rustmlx --test peft_interop`.
+// PEFT-written adapters (plain, rsLoRA, rank_pattern) loaded by `lora::LoraAdapter::load` give
+// PEFT's logits within LOGIT_TOL, bit-identical on GPU and CPU, and visibly differ from base.
 //
-// #[test]
-// fn adapters_match_peft() {
-//     let r = reference();
-//     let toks = tokens(&r);
-//     let base = ref_logits(&r, "base");
-//     for name in ["lora", "rslora", "rank_pattern"] {
-//         let want = ref_logits(&r, name);
-//         let mut per_device = vec![];
-//         for dev in [Device::Gpu, Device::Cpu] {
-//             let mut model = LlamaModel::load(fixtures().join("base"), dev).unwrap();
-//             let adapter = rustmlx::lora::LoraAdapter::load(fixtures().join(name), &model).unwrap(); // API name
-//             model.adapter = Some(adapter); // API name
-//             per_device.push(logits(&model, &toks));
-//         }
-//         let bits = |l: &[Vec<f32>]| l.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
-//         assert_eq!(bits(&per_device[0]), bits(&per_device[1]), "{name}: GPU != CPU");
-//         let d = gap(&per_device[0], &want);
-//         eprintln!("{name}: worst row-normalised gap vs PEFT = {d:.3e} (tolerance {LOGIT_TOL:.0e})");
-//         assert!(d <= LOGIT_TOL, "{name}: logits differ from PEFT by {d:.3e} > {LOGIT_TOL:.0e}");
-//         // the adapter must actually matter: far outside the tolerance from the base logits
-//         assert!(gap(&per_device[0], &base) > 1e3 * LOGIT_TOL, "{name}: adapter had no effect");
-//     }
-// }
+#[test]
+fn adapters_match_peft() {
+    let r = reference();
+    let toks = tokens(&r);
+    let base = ref_logits(&r, "base");
+    for name in ["lora", "rslora", "rank_pattern"] {
+        let want = ref_logits(&r, name);
+        let mut per_device = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let mut model = LlamaModel::load(fixtures().join("base"), dev).unwrap();
+            let adapter = rustmlx::lora::LoraAdapter::load(fixtures().join(name), &model).unwrap(); // API name
+            model.adapter = Some(adapter); // API name
+            per_device.push(logits(&model, &toks));
+        }
+        let bits = |l: &[Vec<f32>]| l.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&per_device[0]), bits(&per_device[1]), "{name}: GPU != CPU");
+        let d = gap(&per_device[0], &want);
+        eprintln!("{name}: worst row-normalised gap vs PEFT = {d:.3e} (tolerance {LOGIT_TOL:.0e})");
+        assert!(d <= LOGIT_TOL, "{name}: logits differ from PEFT by {d:.3e} > {LOGIT_TOL:.0e}");
+        // the adapter must actually matter: far outside the tolerance from the base logits
+        assert!(gap(&per_device[0], &base) > 1e3 * LOGIT_TOL, "{name}: adapter had no effect");
+    }
+}
 //
 // Also worth adding with the merge (the fixtures already cover them):
 // - per-module scales: compare `LoraConfig::scale(r, alpha, use_rslora)` for every module of
