@@ -103,6 +103,44 @@ Left:
   so `add_eos_token` is covered by unit tests only.
 - Agreement of logits with llama.cpp on a real model, reported as a measured bound.
 
+### LoRA / QLoRA (item 2)
+
+Done (user guide: [LORA.md](LORA.md); arithmetic: FP_CONTRACT "LoRA"):
+- `rustmlx::lora`: adapters on q/k/v/o (default r 8, alpha 16) and optionally gate/up/down, on
+  frozen dense, MLX-quantised or GGUF base layers; stacked q/k/v and gate/up stay stacked, with
+  adapters on the slices. `y = R(f32(base) − ((f32(x) Aᵀ) (−B)ᵀ)·s)`: the form makes B = 0 adapters
+  leave every bit unchanged, -0 included (proof in the contract). Scale `f32(alpha / r)` or rsLoRA
+  `f32(alpha / sqrt(r))` from f64; PEFT `rank_pattern` / `alpha_pattern` / `layers_to_transform`.
+- Training: `LlamaModel::hidden_states` (no KV cache), masked next-token loss (fixed-tree sum over
+  the targets / their count, only target rows reach the output head), `LoraTrainer` (AdamW over
+  adapters only; each step reports the loss and `optim::grad_norm`), one fused, plan-cached `eval` per
+  step. Save/load in PEFT's layout; PEFT and Unsloth adapters load, unsupported settings are refused.
+- SwiGLU's gradient is now an explicit, overflow-safe derivative: differentiating its defining graph
+  gave `0 · inf = NaN` for gates below about -88, which Qwen3-0.6B's last MLP produces.
+- Tests (`tests/lora.rs`): B = 0 identity on six synthetic model kinds (dense f32/bf16, Qwen2 with
+  biases, MLX 4-bit, GGUF Q8_0 and a Q4_K_M-like mix) on GPU and CPU; -0 kept by one adapted layer;
+  adapter gradients equal a hand-written graph bit for bit and finite differences (T3); dA exactly +0
+  at B = 0, dB nonzero, frozen quantised weights get no gradient; the loss equals a host oracle
+  (`reference::reduce` + `ops::div`); 20-step fine-tunes of MLX 4-bit and GGUF Q8_0 models give
+  identical losses, gradient norms and adapter bits on GPU, CPU and a rerun, with the loss falling
+  and the norm bounded; save/load round trips; 30 malformed adapters refused. Mutants caught: the
+  naive `base + s·(h Bᵀ)` (-0 test), the mean over all positions, a prompt position in the loss, a
+  trainer that also updates a base weight (gradient-norm check and frozen-weights check), and a cut
+  adapter VJP (zero gradient norm).
+- Real model (ignored test `real_model_lora_training`, `RUSTMLX_GGUF`): Qwen3-Embedding-0.6B, three
+  chat pairs (26-33 tokens), r 8 on q/k/v/o, lr 2e-3, M3 Ultra GPU. Q8_0: loss 7.73 → 0.62-0.74 over
+  30 steps, about 240 ms per step, peak live buffers 2.2 GiB (the mapped file included). Q4_K_M copy:
+  7.65 → 0.61-0.72 over 36 steps, about 245 ms per step, peak 1.8 GiB. The saved adapter has PEFT's
+  names and shapes and reloads to the same logits. On the Q4_K_M copy, 3 steps of `lora_train` on the GPU and with `--cpu` (about 4 min per CPU step) write byte-identical adapter files, with identical losses and gradient norms.
+
+Left:
+- Batches with padding and gradient accumulation; dropout.
+- Speed: the backward pass dequantises each frozen weight per step (a transposed quantised matmul
+  kernel would avoid it), and the tied output head's backward multiplies by the whole vocabulary.
+- An interop measurement against PEFT's forward (the harness in `scripts/` gives a tolerance).
+- Adapters for models whose decoder prefix is not `model.` (e.g. VL checkpoints'
+  `model.language_model.`): names are always written as `model.layers...`.
+
 ## Done
 
 - **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.
