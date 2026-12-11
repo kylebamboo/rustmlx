@@ -92,6 +92,11 @@ Done:
   on the third (a 0.006-logit near-tie) equal llama.cpp's on the F32 copy of the same weights.
   Decode matvec 4096x4096 (`bench_gguf`, median): Q6_K 93 us f32 / 102 us bf16, between
   Q4_K (80 / 88) and Q8_0 (99 / 104).
+- Quantiser: dense F32/F16/BF16 GGUF to Q8_0, Q4_K, Q6_K or the Q4_K_M mix
+  (`examples/quantize`, `reference::gguf_quant`, `rustmlx::gguf_write`); pinned in FP_CONTRACT
+  "GGUF quantisation (encoder)", researched in docs/QUANTIZE.md. Qwen3-Embedding-0.6B Q8_0,
+  Q6_K and Q4_K_M files are byte-identical to `llama-quantize`'s (no imatrix). Left: imatrix,
+  safetensors input, other mixes and k-quants, a faster encoder (2-10x slower than llama.cpp).
 
 Left:
 - Other k-quants (Q5_K, Q3_K, Q2_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits unchanged).
