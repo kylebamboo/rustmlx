@@ -413,8 +413,12 @@ reproduce:
 - **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
   `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
   `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2. We compute it with rustmlx's tokenizer.json
-  implementation and a zero-dependency SHA-256; it matches Hugging Face `tokenizers` on the Qwen3
-  tokenizer and the Llama 3 and Qwen test fixtures. `--pre llama-bpe|qwen2` (ours only) names the
+  implementation and a zero-dependency SHA-256. The converter's `tokenizer` is transformers'
+  `AutoTokenizer`, which (4.57.6, `PreTrainedTokenizerFast.__init__`) rebuilds a **top-level**
+  pre-tokenizer that has an `add_prefix_space` key with `tokenizer_config.json`'s
+  `add_prefix_space` (default false; a non-boolean value makes the rebuild fail, which it ignores);
+  a `Sequence` keeps its nested ByteLevel's flag. We apply the same override before hashing
+  (`dir_pre_tokenizer_hash`). `--pre llama-bpe|qwen2` (ours only) names the
   pre-tokenizer for a tokenizer whose fingerprint is not in the table (the converter refuses those).
 - **`general.name` and friends** (`hf_to_gguf::metadata`, a port of gguf-py `metadata.py`
   `Metadata.load` / `apply_metadata_heuristic` / `get_model_id_components` / `id_to_title` /
@@ -687,10 +691,17 @@ architecture was on disk; the MLX one is 4-bit), so the f16 one is exactly those
 - **llama.cpp.** 20 greedy tokens from `llama-simple` on our converted F16 file, from rustmlx on the
   same file and from rustmlx on the directory agree for 3 / 3 prompts ("The capital of France is",
   "def fibonacci(n):", "Once upon a time, in a small village,").
-- **Fingerprints.** `pre_tokenizer_hash` equals Hugging Face's on the Qwen3 tokenizer (`e636dc30...`,
-  qwen2) and the Llama 3 and Qwen fixtures. On the GPT-2 fixture (`add_prefix_space: true`) it
-  differs: rustmlx's tokenizer.json implementation inserts the prefix space before a leading
-  newline differently from Hugging Face's. That family is not converted.
+- **Fingerprints.** The directory fingerprint equals transformers 4.57.6's on the Qwen3 tokenizer
+  (`e636dc30...`, qwen2), the Llama 3 and Qwen fixtures, and the GPT-2-style fixture (top-level
+  ByteLevel with `add_prefix_space: true`) with `tokenizer_config.json` absent, `false`, `true`,
+  `null` or naming `GPT2TokenizerFast` (test `converter_fingerprint_follows_transformers_add_prefix_space`).
+  An earlier note here said our tokenizer inserted the prefix space before a leading newline
+  differently from Hugging Face's. That was wrong: our tokenizer.json encoding equals `tokenizers`
+  0.23.3's (0 mismatches on 946 leading/trailing-whitespace strings, covering `\n`, `\t`, `\r\n`,
+  U+0085, U+00A0, U+2028, U+3000 and others, on each of the five fixture tokenizers, with
+  `add_prefix_space` true at the top level, true inside a `Sequence`, and false). The difference
+  was transformers' override above, which the fingerprint now follows. Four mutants of the override
+  (none, default true, `null` read as false, reaching into a `Sequence`) are caught.
 
 ## Reproducing
 

@@ -334,6 +334,37 @@ struct AddedTok {
     normalized: bool,
 }
 
+/// The tokenizer the converter fingerprints, `AutoTokenizer.from_pretrained(dir)`: transformers
+/// (4.57.6, `PreTrainedTokenizerFast.__init__`) takes `add_prefix_space` from
+/// `tokenizer_config.json` (default false) and, when the top-level pre-tokenizer's state has an
+/// `add_prefix_space` that differs, rebuilds it with that value. So a top-level ByteLevel with
+/// `add_prefix_space: true` loses its prefix space unless the config also sets it; a `Sequence`
+/// (no top-level key) keeps its nested ByteLevel's flag. A non-boolean config value makes the
+/// rebuild fail, which transformers ignores. `tokenizers` itself (and [`Tokenizer::from_file`])
+/// keeps the tokenizer.json flag.
+fn converter_tokenizer(tj: &Json, tokenizer_config: Option<&Json>) -> Result<Tokenizer> {
+    let want = match tokenizer_config.and_then(|t| t.get("add_prefix_space")) {
+        None => Some(false),
+        Some(v) => v.as_bool(),
+    };
+    let mut tj = tj.clone();
+    if let Some(want) = want
+        && let Json::Object(o) = &mut tj
+        && let Some((_, Json::Object(pt))) = o.iter_mut().find(|(k, _)| k == "pre_tokenizer")
+        && let Some((_, v)) = pt.iter_mut().find(|(k, _)| k == "add_prefix_space")
+    {
+        *v = Json::Bool(want);
+    }
+    Tokenizer::from_json(&tj)
+}
+
+/// The pre-tokenizer fingerprint `convert_hf_to_gguf.py` computes for the model directory `dir`
+/// ([`pre_tokenizer_hash`] of its tokenizer as transformers loads it; see `converter_tokenizer`).
+pub fn dir_pre_tokenizer_hash(dir: &Path) -> Result<String> {
+    let tj = read_json(&dir.join("tokenizer.json"))?;
+    pre_tokenizer_hash(&converter_tokenizer(&tj, read_json_opt(&dir.join("tokenizer_config.json"))?.as_ref())?)
+}
+
 /// The tokenizer metadata, in the converter's order (`_set_vocab_gpt2` + `SpecialVocab`).
 fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cfg: &Json, pre_override: Option<&str>) -> Result<Vec<(String, Value)>> {
     if dir.join("tokenizer.model").exists() {
@@ -358,7 +389,7 @@ fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cfg: &Json, p
             return Err(unsup(format!("llama tokenizer_class {class:?} (Llama 3 checkpoints declare PreTrainedTokenizerFast)")));
         }
     }
-    let tok = Tokenizer::from_file(&tj_path)?;
+    let tok = converter_tokenizer(&tj, read_json_opt(&dir.join("tokenizer_config.json"))?.as_ref())?;
     let mut added = vec![];
     for a in tj.get("added_tokens").and_then(Json::as_array).unwrap_or(&[]) {
         let id = a.get("id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| ferr("added token without an id"))?;
