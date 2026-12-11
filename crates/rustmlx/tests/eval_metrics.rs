@@ -187,3 +187,77 @@ fn logits_files_round_trip() {
     }
     assert!(Header::read(&mut &b"_logitz_\x08\0\0\0\x05\0\0\0\x01\0\0\0"[..]).is_err());
 }
+
+/// 300 synthetic rows (n_vocab 37) of a model against a different base, in 4 "chunks".
+fn synthetic_kld() -> Kld {
+    let mut k = Kld::default();
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let n_vocab = 37;
+    for r in 0..300 {
+        let base: Vec<f32> = (0..n_vocab).map(|_| 6.0 * rnd() - 3.0).collect();
+        let model: Vec<f32> = base.iter().map(|&b| b + 1.5 * rnd() - 0.75).collect();
+        let mut coded = vec![0u16; metrics::row_words(n_vocab)];
+        metrics::encode_row(&base, r % n_vocab, &mut coded);
+        k.add(&model, &coded, r % n_vocab);
+    }
+    k
+}
+
+/// The final KL report, pinned: produced by the code before the per-chunk progress stopped
+/// sorting (and so unchanged by that), and the progress figures equal the report's.
+#[test]
+fn kld_report_is_pinned() {
+    let k = synthetic_kld();
+    let s = k.summary();
+    assert_eq!(s.report(), PINNED_REPORT);
+    // the per-chunk line comes from the running sums alone
+    let p = k.progress();
+    assert_eq!((p.ppl, p.ln_ppl_ratio, p.kld, p.rms_p_diff, p.same_top), (s.ppl, s.ln_ppl_ratio, s.kld, s.rms_p_diff, s.same_top));
+}
+
+const PINNED_REPORT: &str = "====== Perplexity statistics ======
+Mean PPL(Q)                   : 129.065434 ±  13.657491
+Mean PPL(base)                : 116.125122 ±  11.801989
+Cor(ln(PPL(Q)), ln(PPL(base))):  97.14%
+Mean ln(PPL(Q)/PPL(base))     :   0.105651 ±   0.025135
+Mean PPL(Q)/PPL(base)         :   1.111434 ±   0.027935
+Mean PPL(Q)-PPL(base)         :  12.940312 ±   3.556491
+
+====== KL divergence statistics ======
+Mean    KLD:   0.082888 ±   0.001340
+Maximum KLD:   0.151360
+99.9%   KLD:   0.147385
+99.0%   KLD:   0.133144
+95.0%   KLD:   0.121581
+90.0%   KLD:   0.113784
+Median  KLD:   0.082500
+10.0%   KLD:   0.051383
+ 5.0%   KLD:   0.047983
+ 1.0%   KLD:   0.037308
+ 0.1%   KLD:   0.026652
+Minimum KLD:   0.025108
+
+====== Token probability statistics ======
+Mean    Δp: -0.109 ± 0.107 %
+Maximum Δp: 13.400%
+99.9%   Δp: 11.410%
+99.0%   Δp:  5.183%
+95.0%   Δp:  2.627%
+90.0%   Δp:  1.209%
+75.0%   Δp:  0.161%
+Median  Δp: -0.022%
+25.0%   Δp: -0.333%
+10.0%   Δp: -1.709%
+ 5.0%   Δp: -3.602%
+ 1.0%   Δp: -5.772%
+ 0.1%   Δp: -7.005%
+Minimum Δp: -7.072%
+RMS Δp    :  1.857 ± 0.198 %
+Same top p: 43.333 ± 2.866 %
+";
