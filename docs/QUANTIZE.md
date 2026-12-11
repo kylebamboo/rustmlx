@@ -3,7 +3,7 @@
 rustmlx can write GGUF Q8_0, Q4_K and Q6_K files from dense F32/F16/BF16 weights:
 
 ```
-cargo run --release -p rustmlx --example quantize -- --type q8_0|q4_k|q6_k|q4_k_m --input <model.gguf> --output <out.gguf> [--threads N]
+cargo run --release -p rustmlx --example quantize -- --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure --input <model.gguf> --output <out.gguf> [--threads N]
 ```
 
 - `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md, "GGUF quantisation (encoder)".
@@ -221,7 +221,7 @@ These are from `llama_tensor_get_type_impl` (`llama-quant.cpp` 517) and its call
   - Q4_K becomes **Q5_0, which we do not implement, so that case is an error**.
 - **Metadata** (3316–3318): every key is copied with its type tag.
   - `general.quantization_version = 2` (u32) and `general.file_type` (u32) are set:
-    7 Q8_0, 15 Q4_K_M, 18 Q6_K. Our pure `q4_k` writes 15, as `--pure ... Q4_K_M` does.
+    7 Q8_0, 15 Q4_K_M, 18 Q6_K. `q4_k` is an alias of `q4_k_m` (as in llama-quantize); our `q4_k_pure` (every tensor Q4_K) writes 15, as `--pure ... Q4_K_M` does.
   - The `split.*` keys are not handled; split files are not supported.
 - **Required keys.** We refuse an input that lacks `general.architecture`, `{arch}.block_count`,
   `.context_length`, `.embedding_length`, `.attention.head_count` or `tokenizer.ggml.model`.

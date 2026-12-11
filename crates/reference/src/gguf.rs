@@ -1,19 +1,25 @@
-//! GGUF block quantisation (llama.cpp formats Q8_0, Q4_K and Q6_K): the spec of `gguf.metal`.
+//! GGUF block quantisation (llama.cpp formats Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K,
+//! Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS): the spec of `gguf.metal`.
 //!
 //! See docs/FP_CONTRACT.md, "GGUF quantisation". Raw GGUF blocks are repacked exactly (bits
 //! moved, no arithmetic) into aligned planes, and dequantised in f32 with `ops`:
 //!
 //!   Q8_0: w = R(mul(d, q))
-//!   Q4_K: d1 = mul(d, sc); m1 = mul(dmin, m); w = R(sub(mul(d1, q), m1))
+//!   Q4_0: w = R(mul(q - 8, d));   Q5_0: w = R(mul(q - 16, d))
+//!   Q4_1, Q5_1: w = R(add(mul(q, d), m))
+//!   Q2_K: dl = mul(d, sc); ml = mul(dmin, mn); w = R(sub(mul(dl, q), ml))
+//!   Q3_K: dl = mul(d, s - 32); w = R(mul(dl, q)), q in [-4, 3]
+//!   Q4_K, Q5_K: d1 = mul(d, sc); m1 = mul(dmin, m); w = R(sub(mul(d1, q), m1))
 //!   Q6_K: w = R(mul(mul(d, sc), q - 32))
+//!   IQ4_NL: w = R(mul(d, kv[q]));   IQ4_XS: dl = mul(d, ls - 32); w = R(mul(dl, kv[q]))
 //!
-//! with d, dmin widened exactly from f16, q/sc/m (and the integer q - 32) converted exactly,
-//! and R = one store in the output dtype. Every product is exact in f32; Q4_K's `sub` is the
-//! only f32 rounding.
+//! with d, dmin, m widened exactly from f16, the integers converted exactly, and R = one store
+//! in the output dtype. Every product is exact in f32; the `sub` (Q2_K, Q4_K, Q5_K) and `add`
+//! (Q4_1, Q5_1) are the only f32 roundings.
 
 use crate::dtype::Dtype;
 use crate::fp::f16_to_f32;
-use crate::ops::{mul, sub};
+use crate::ops::{add, mul, sub};
 
 /// A GGUF block-quantisation format.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,14 +32,60 @@ pub enum GgufFormat {
     /// 256 weights per 210-byte super-block: `ql[128]` (low 4 bits), `qh[64]` (high 2 bits),
     /// 16 int8 scales (one per 16 weights), f16 `d`; w = d * sc * (q - 32), q 6-bit.
     Q6K,
+    /// 256 weights per 176-byte super-block: Q4_K's `d`, `dmin`, `scales[12]`, then `qh[32]`
+    /// (fifth bits), `qs[128]` (low nibbles, Q4_K order); w = d*sc*q - dmin*m, q 5-bit.
+    Q5K,
+    /// 256 weights per 110-byte super-block: `hmask[32]`, `qs[64]` (2-bit), `scales[12]` (16
+    /// 6-bit scales), f16 `d`; w = d * (s - 32) * q, q = lo - (hmask bit ? 0 : 4).
+    Q3K,
+    /// 256 weights per 84-byte super-block: `scales[16]` (4-bit scale | 4-bit min << 4),
+    /// `qs[64]` (2-bit), f16 `d`, f16 `dmin`; w = d*sc*q - dmin*mn.
+    Q2K,
+    /// 32 weights per 18-byte block: f16 `d`, `qs[16]` (nibbles); w = (q - 8) * d.
+    Q4_0,
+    /// 32 weights per 20-byte block: f16 `d`, f16 `m`, `qs[16]`; w = q * d + m.
+    Q4_1,
+    /// 32 weights per 22-byte block: f16 `d`, `qh[4]` (fifth bits), `qs[16]`; w = (q - 16) * d.
+    Q5_0,
+    /// 32 weights per 24-byte block: f16 `d`, f16 `m`, `qh[4]`, `qs[16]`; w = q * d + m.
+    Q5_1,
+    /// 32 weights per 18-byte block, as Q4_0; w = d * kvalues_iq4nl[q].
+    IQ4NL,
+    /// 256 weights per 136-byte super-block: f16 `d`, u16 `scales_h`, `scales_l[4]`,
+    /// `qs[128]`; w = d * (ls - 32) * kvalues_iq4nl[q], ls 6-bit per 32 weights.
+    IQ4XS,
 }
 
+/// llama.cpp `kvalues_iq4nl`: the IQ4_NL / IQ4_XS non-linear 4-bit grid.
+pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
 impl GgufFormat {
+    /// Every supported format.
+    pub const ALL: [GgufFormat; 12] = [
+        GgufFormat::Q8_0,
+        GgufFormat::Q4K,
+        GgufFormat::Q6K,
+        GgufFormat::Q5K,
+        GgufFormat::Q3K,
+        GgufFormat::Q2K,
+        GgufFormat::Q4_0,
+        GgufFormat::Q4_1,
+        GgufFormat::Q5_0,
+        GgufFormat::Q5_1,
+        GgufFormat::IQ4NL,
+        GgufFormat::IQ4XS,
+    ];
+
+    /// The format with GGUF `ggml_type` id `id`, if supported.
+    pub fn from_ggml_type(id: u32) -> Option<GgufFormat> {
+        GgufFormat::ALL.into_iter().find(|f| f.ggml_type() == id)
+    }
+
     /// Weights per block.
     pub const fn block_elems(self) -> usize {
         match self {
-            GgufFormat::Q8_0 => 32,
-            GgufFormat::Q4K | GgufFormat::Q6K => 256,
+            GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::Q4_1 | GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4NL => 32,
+            GgufFormat::Q4K | GgufFormat::Q6K | GgufFormat::Q5K | GgufFormat::Q3K | GgufFormat::Q2K | GgufFormat::IQ4XS => 256,
         }
     }
 
@@ -43,32 +95,48 @@ impl GgufFormat {
             GgufFormat::Q8_0 => 34,
             GgufFormat::Q4K => 144,
             GgufFormat::Q6K => 210,
+            GgufFormat::Q5K => 176,
+            GgufFormat::Q3K => 110,
+            GgufFormat::Q2K => 84,
+            GgufFormat::Q4_0 | GgufFormat::IQ4NL => 18,
+            GgufFormat::Q4_1 => 20,
+            GgufFormat::Q5_0 => 22,
+            GgufFormat::Q5_1 => 24,
+            GgufFormat::IQ4XS => 136,
         }
     }
 
-    /// Weights per packed `qs` u32 word.
+    /// Weights per packed `qs` u32 word (8-bit: 4; 4-bit low planes: 8; 2-bit low planes: 16).
     pub const fn per_word(self) -> usize {
         match self {
             GgufFormat::Q8_0 => 4,
-            GgufFormat::Q4K | GgufFormat::Q6K => 8,
+            GgufFormat::Q3K | GgufFormat::Q2K => 16,
+            _ => 8,
         }
     }
 
-    /// Elements of the metadata plane per row of K weights (f16 `d` for Q8_0; u32 header
-    /// words for Q4_K; u32 `d`, scale and `qh` words for Q6_K).
-    pub const fn meta_per_row(self, k: usize) -> usize {
+    /// Metadata-plane elements per block (see [`repack`]).
+    pub const fn meta_per_block(self) -> usize {
         match self {
-            GgufFormat::Q8_0 => k / 32,
-            GgufFormat::Q4K => 4 * (k / 256),
-            GgufFormat::Q6K => Q6K_META * (k / 256),
+            GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::Q4_1 => 1,
+            GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4XS => 2,
+            GgufFormat::Q4K => 4,
+            GgufFormat::Q2K => 5,
+            GgufFormat::Q5K | GgufFormat::Q3K => 12,
+            GgufFormat::Q6K => Q6K_META,
         }
     }
 
-    /// Dtype of the metadata plane.
+    /// Elements of the metadata plane per row of K weights.
+    pub const fn meta_per_row(self, k: usize) -> usize {
+        self.meta_per_block() * (k / self.block_elems())
+    }
+
+    /// Dtype of the metadata plane: F16 `d` for Q8_0, Q4_0 and IQ4_NL; U32 words otherwise.
     pub const fn meta_dtype(self) -> Dtype {
         match self {
-            GgufFormat::Q8_0 => Dtype::F16,
-            GgufFormat::Q4K | GgufFormat::Q6K => Dtype::U32,
+            GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL => Dtype::F16,
+            _ => Dtype::U32,
         }
     }
 
@@ -78,15 +146,34 @@ impl GgufFormat {
             GgufFormat::Q8_0 => "q8_0",
             GgufFormat::Q4K => "q4_k",
             GgufFormat::Q6K => "q6_k",
+            GgufFormat::Q5K => "q5_k",
+            GgufFormat::Q3K => "q3_k",
+            GgufFormat::Q2K => "q2_k",
+            GgufFormat::Q4_0 => "q4_0",
+            GgufFormat::Q4_1 => "q4_1",
+            GgufFormat::Q5_0 => "q5_0",
+            GgufFormat::Q5_1 => "q5_1",
+            GgufFormat::IQ4NL => "iq4_nl",
+            GgufFormat::IQ4XS => "iq4_xs",
         }
     }
 
-    /// GGUF `ggml_type` id (Q8_0 = 8, Q4_K = 12, Q6_K = 14).
+    /// GGUF `ggml_type` id (Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q2_K = 10,
+    /// Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, IQ4_XS = 23).
     pub const fn ggml_type(self) -> u32 {
         match self {
+            GgufFormat::Q4_0 => 2,
+            GgufFormat::Q4_1 => 3,
+            GgufFormat::Q5_0 => 6,
+            GgufFormat::Q5_1 => 7,
             GgufFormat::Q8_0 => 8,
+            GgufFormat::Q2K => 10,
+            GgufFormat::Q3K => 11,
             GgufFormat::Q4K => 12,
+            GgufFormat::Q5K => 13,
             GgufFormat::Q6K => 14,
+            GgufFormat::IQ4NL => 20,
+            GgufFormat::IQ4XS => 23,
         }
     }
 
@@ -106,7 +193,7 @@ impl GgufFormat {
 pub const Q6K_META: usize = 21;
 
 /// Aligned planes of one quantised matrix [n, k]: `qs` u32 words [n, k / per_word] and
-/// `meta` [n, meta_per_row(k)] (f16 bits zero-extended for Q8_0, u32 words for Q4_K/Q6_K).
+/// `meta` [n, meta_per_row(k)] (f16 bits zero-extended for an F16 meta plane).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planes {
     pub qs: Vec<u32>,
@@ -118,65 +205,121 @@ fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+#[inline]
+fn le16(b: &[u8]) -> u32 {
+    u16::from_le_bytes([b[0], b[1]]) as u32
+}
+
+/// `n` elements of `bits` bits each (`v(e)` < 2^bits), element e at bits `bits·(e mod
+/// 32/bits)` of word `e·bits/32` (the MLX packing order).
+fn pack(bits: usize, n: usize, v: impl Fn(usize) -> u8) -> Vec<u32> {
+    let mut w = vec![0u32; n * bits / 32];
+    for e in 0..n {
+        w[e * bits / 32] |= (v(e) as u32) << ((e * bits) % 32);
+    }
+    w
+}
+
+/// Legacy 32-weight nibble order: element j < 16 is the low nibble of `qs[j]`, element
+/// j + 16 its high nibble.
+fn legacy_nibbles(qs: &[u8]) -> Vec<u32> {
+    pack(4, 32, |e| if e < 16 { qs[e] & 0xf } else { qs[e - 16] >> 4 })
+}
+
+/// Q4_K / Q5_K nibble order: byte `qs[32c + l]` holds element `64c + l` (low nibble) and
+/// `64c + 32 + l` (high nibble).
+fn k_nibbles(qs: &[u8]) -> Vec<u32> {
+    pack(4, 256, |e| (qs[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf)
+}
+
+/// Q2_K / Q3_K 2-bit order: element `128h + 32t + l` is `(qs[32h + l] >> 2t) & 3`.
+fn k_crumbs(qs: &[u8]) -> Vec<u32> {
+    pack(2, 256, |e| (qs[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3)
+}
+
+/// Q3_K `hmask` / Q5_K `qh`: the single high bit of element e is bit e/32 of byte e mod 32.
+fn k_high_bits(h: &[u8]) -> Vec<u32> {
+    pack(1, 256, |e| (h[e % 32] >> (e / 32)) & 1)
+}
+
 /// Repack raw GGUF blocks (`n` rows of `k` weights, rows back to back) into [`Planes`].
-/// Exact: moves bits only. Errors on an invalid K or a length mismatch.
+/// Exact: moves bits only. Errors on an invalid K or a length mismatch. Meta per block:
+/// Q8_0, Q4_0, IQ4_NL: f16 `d`; Q4_1: `d | m << 16`; Q5_0: `d`, `qh`; Q5_1: `d | m << 16`,
+/// `qh`; Q2_K: `d | dmin << 16`, 4 scale words; Q3_K: `d`, 3 scale words, 8 high-bit words;
+/// Q4_K: the 16 header bytes as 4 words; Q5_K: those, then 8 high-bit words; Q6_K: see
+/// [`Q6K_META`]; IQ4_XS: `d | scales_h << 16`, `scales_l`.
 pub fn repack(fmt: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<Planes, String> {
     let len = fmt.raw_len(n, k)?;
     if raw.len() != len {
         return Err(format!("{}: {} bytes for [{n}, {k}], expected {len}", fmt.name(), raw.len()));
     }
-    let blocks = n * (k / fmt.block_elems());
-    let bb = fmt.block_bytes();
     let mut qs = Vec::with_capacity(n * k / fmt.per_word());
     let mut meta = Vec::with_capacity(n * fmt.meta_per_row(k));
-    match fmt {
-        GgufFormat::Q8_0 => {
-            for b in 0..blocks {
-                let blk = &raw[b * bb..(b + 1) * bb];
-                meta.push(u16::from_le_bytes([blk[0], blk[1]]) as u32);
+    for blk in raw.chunks_exact(fmt.block_bytes()) {
+        match fmt {
+            GgufFormat::Q8_0 => {
+                meta.push(le16(blk));
                 qs.extend((0..8).map(|w| le32(&blk[2 + 4 * w..])));
             }
-        }
-        GgufFormat::Q4K => {
-            for b in 0..blocks {
-                let blk = &raw[b * bb..(b + 1) * bb];
+            GgufFormat::Q4K => {
                 meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
-                let q = &blk[16..];
-                let mut words = [0u32; 32];
-                for c in 0..4 {
-                    for l in 0..32 {
-                        let byte = q[32 * c + l] as u32;
-                        let (lo, hi) = (64 * c + l, 64 * c + 32 + l);
-                        words[lo / 8] |= (byte & 0xf) << (4 * (lo % 8));
-                        words[hi / 8] |= (byte >> 4) << (4 * (hi % 8));
-                    }
-                }
-                qs.extend(words);
+                qs.extend(k_nibbles(&blk[16..]));
             }
-        }
-        GgufFormat::Q6K => {
-            for b in 0..blocks {
-                let blk = &raw[b * bb..(b + 1) * bb];
+            GgufFormat::Q5K => {
+                meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
+                meta.extend(k_high_bits(&blk[16..48]));
+                qs.extend(k_nibbles(&blk[48..]));
+            }
+            GgufFormat::Q6K => {
                 let (ql, qh, sc) = (&blk[..128], &blk[128..192], &blk[192..208]);
-                let mut lo = [0u32; 32];
-                let mut hi = [0u32; 16];
                 // element 128h + 32t + l: ql[64h + 32(t & 1) + l] (low nibble for t < 2, high
                 // for t >= 2), high bits (qh[32h + l] >> 2t) & 3
-                for h in 0..2 {
-                    for t in 0..4 {
-                        for l in 0..32 {
-                            let e = 128 * h + 32 * t + l;
-                            let q4 = (ql[64 * h + 32 * (t & 1) + l] as u32 >> (4 * (t / 2))) & 0xf;
-                            let q2 = (qh[32 * h + l] as u32 >> (2 * t)) & 3;
-                            lo[e / 8] |= q4 << (4 * (e % 8));
-                            hi[e / 16] |= q2 << (2 * (e % 16));
-                        }
-                    }
-                }
-                meta.push(u16::from_le_bytes([blk[208], blk[209]]) as u32);
+                let at = |e: usize| (e / 128, (e % 128) / 32, e % 32);
+                let lo = pack(4, 256, |e| {
+                    let (h, t, l) = at(e);
+                    (ql[64 * h + 32 * (t & 1) + l] >> (4 * (t / 2))) & 0xf
+                });
+                let hi = pack(2, 256, |e| {
+                    let (h, t, l) = at(e);
+                    (qh[32 * h + l] >> (2 * t)) & 3
+                });
+                meta.push(le16(&blk[208..]));
                 meta.extend((0..4).map(|w| le32(&sc[4 * w..])));
                 meta.extend(hi);
                 qs.extend(lo);
+            }
+            GgufFormat::Q3K => {
+                meta.push(le16(&blk[108..]));
+                meta.extend((0..3).map(|w| le32(&blk[96 + 4 * w..])));
+                meta.extend(k_high_bits(&blk[..32]));
+                qs.extend(k_crumbs(&blk[32..96]));
+            }
+            GgufFormat::Q2K => {
+                meta.push(le32(&blk[80..]));
+                meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
+                qs.extend(k_crumbs(&blk[16..80]));
+            }
+            GgufFormat::Q4_0 | GgufFormat::IQ4NL => {
+                meta.push(le16(blk));
+                qs.extend(legacy_nibbles(&blk[2..]));
+            }
+            GgufFormat::Q4_1 => {
+                meta.push(le32(blk));
+                qs.extend(legacy_nibbles(&blk[4..]));
+            }
+            GgufFormat::Q5_0 => {
+                meta.extend([le16(blk), le32(&blk[2..])]);
+                qs.extend(legacy_nibbles(&blk[6..]));
+            }
+            GgufFormat::Q5_1 => {
+                meta.extend([le32(blk), le32(&blk[4..])]);
+                qs.extend(legacy_nibbles(&blk[8..]));
+            }
+            GgufFormat::IQ4XS => {
+                meta.extend([le32(blk), le32(&blk[4..])]);
+                // element 32b + 16u + j: nibble u of qs[16b + j]
+                let q = &blk[8..];
+                qs.extend(pack(4, 256, |e| (q[16 * (e / 32) + e % 16] >> (4 * ((e % 32) / 16))) & 0xf));
             }
         }
     }
@@ -194,40 +337,76 @@ pub fn scale_min_k4(j: usize, s: &[u8; 12]) -> (u32, u32) {
     }
 }
 
+/// Byte `i` of the little-endian u32 words `w`.
+#[inline]
+fn byte(w: &[u32], i: usize) -> u32 {
+    (w[i / 4] >> (8 * (i % 4))) & 0xff
+}
+
 /// Dequantised w[n, kk] of a [.., k_total] matrix in f32, before the output rounding R.
 #[inline]
 pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
     let word = p.qs[n * (k_total / fmt.per_word()) + kk / fmt.per_word()];
     let e = (kk % fmt.per_word()) as u32;
+    let h = n * fmt.meta_per_row(k_total) + fmt.meta_per_block() * (kk / fmt.block_elems());
+    let m = &p.meta[h..h + fmt.meta_per_block()];
+    let kb = kk % fmt.block_elems(); // element within the block
+    let half = |w: u32| f16_to_f32(w as u16); // exact widening of the low 16 bits
+    let nib = (word >> (4 * e)) & 0xf;
+    let crumb = (word >> (2 * e)) & 3;
+    // the single high bit of a super-block element, from the 8 words at meta[base..]
+    let hbit = |base: usize| (m[base + kb / 32] >> (kb % 32)) & 1;
+    // every integer below is < 2^8 in magnitude, so each `as f32` is exact
     match fmt {
-        GgufFormat::Q8_0 => {
-            let d = f16_to_f32(p.meta[n * (k_total / 32) + kk / 32] as u16);
-            let q = ((word >> (8 * e)) as u8 as i8) as f32; // exact
-            mul(d, q)
-        }
-        GgufFormat::Q4K => {
-            let h = n * fmt.meta_per_row(k_total) + 4 * (kk / 256);
-            let hdr = &p.meta[h..h + 4];
-            let d = f16_to_f32(hdr[0] as u16);
-            let dmin = f16_to_f32((hdr[0] >> 16) as u16);
+        GgufFormat::Q8_0 => mul(half(m[0]), ((word >> (8 * e)) as u8 as i8) as f32),
+        GgufFormat::Q4K | GgufFormat::Q5K => {
             let mut s = [0u8; 12];
             for (i, b) in s.iter_mut().enumerate() {
-                *b = (hdr[1 + i / 4] >> (8 * (i % 4))) as u8;
+                *b = byte(&m[1..4], i) as u8;
             }
-            let (sc, m) = scale_min_k4((kk % 256) / 32, &s);
-            let q = ((word >> (4 * e)) & 0xf) as f32; // exact
-            let d1 = mul(d, sc as f32);
-            let m1 = mul(dmin, m as f32);
-            sub(mul(d1, q), m1)
+            let (sc, mn) = scale_min_k4(kb / 32, &s);
+            let q = if fmt == GgufFormat::Q5K { nib | (hbit(4) << 4) } else { nib };
+            let d1 = mul(half(m[0]), sc as f32);
+            let m1 = mul(half(m[0] >> 16), mn as f32);
+            sub(mul(d1, q as f32), m1)
         }
         GgufFormat::Q6K => {
-            let h = n * fmt.meta_per_row(k_total) + Q6K_META * (kk / 256);
-            let s = (kk % 256) / 16;
-            let d = f16_to_f32(p.meta[h] as u16);
-            let sc = ((p.meta[h + 1 + s / 4] >> (8 * (s % 4))) as u8 as i8) as f32; // exact
-            let hi = (p.meta[h + 5 + s] >> (2 * (kk % 16))) & 3;
-            let q = ((word >> (4 * e)) & 0xf) | (hi << 4);
-            mul(mul(d, sc), (q as i32 - 32) as f32) // q - 32 exact in integers and in f32
+            let s = kb / 16;
+            let sc = (byte(&m[1..5], s) as u8 as i8) as f32;
+            let q = nib | (((m[5 + s] >> (2 * (kb % 16))) & 3) << 4);
+            mul(mul(half(m[0]), sc), (q as i32 - 32) as f32) // q - 32 exact in integers and in f32
+        }
+        GgufFormat::Q3K => {
+            let i = kb / 16;
+            let sb = |j: usize| byte(&m[1..4], j);
+            let low4 = if i < 8 { sb(i) & 0xf } else { sb(i - 8) >> 4 };
+            let high2 = (sb(8 + i % 4) >> (2 * (i / 4))) & 3;
+            let s = (low4 | (high2 << 4)) as i32 - 32;
+            let q = crumb as i32 - if hbit(4) == 1 { 0 } else { 4 };
+            mul(mul(half(m[0]), s as f32), q as f32)
+        }
+        GgufFormat::Q2K => {
+            let sc = byte(&m[1..5], kb / 16);
+            let dl = mul(half(m[0]), (sc & 0xf) as f32);
+            let ml = mul(half(m[0] >> 16), (sc >> 4) as f32);
+            sub(mul(dl, crumb as f32), ml)
+        }
+        GgufFormat::Q4_0 => mul((nib as i32 - 8) as f32, half(m[0])),
+        GgufFormat::Q5_0 => {
+            let q = nib | (((m[1] >> kb) & 1) << 4);
+            mul((q as i32 - 16) as f32, half(m[0]))
+        }
+        GgufFormat::Q4_1 => add(mul(nib as f32, half(m[0])), half(m[0] >> 16)),
+        GgufFormat::Q5_1 => {
+            let q = nib | (((m[1] >> kb) & 1) << 4);
+            add(mul(q as f32, half(m[0])), half(m[0] >> 16))
+        }
+        GgufFormat::IQ4NL => mul(half(m[0]), KVALUES_IQ4NL[nib as usize] as f32),
+        GgufFormat::IQ4XS => {
+            let b = kb / 32;
+            let ls = ((m[1] >> (4 * b)) & 0xf) | (((m[0] >> (16 + 2 * b)) & 3) << 4);
+            let dl = mul(half(m[0]), (ls as i32 - 32) as f32);
+            mul(dl, KVALUES_IQ4NL[nib as usize] as f32)
         }
     }
 }
@@ -338,5 +517,20 @@ mod tests {
         }
         assert!(repack(GgufFormat::Q6K, &raw[..209], 1, 256).is_err());
         assert!(repack(GgufFormat::Q6K, &raw, 1, 128).is_err());
+    }
+
+    #[test]
+    fn plane_sizes_and_ids() {
+        // planes hold the GGUF bits exactly, except Q5_0, Q3_K and Q6_K's 2 bytes of word padding
+        for f in GgufFormat::ALL {
+            let k = f.block_elems();
+            let p = repack(f, &vec![0xa5; f.block_bytes()], 1, k).unwrap();
+            assert_eq!((p.qs.len(), p.meta.len()), (k / f.per_word(), f.meta_per_row(k)), "{f:?}");
+            let pad = if matches!(f, GgufFormat::Q5_0 | GgufFormat::Q3K | GgufFormat::Q6K) { 2 } else { 0 };
+            assert_eq!(4 * p.qs.len() + f.meta_dtype().size() * p.meta.len(), f.block_bytes() + pad, "{f:?}");
+            assert_eq!(GgufFormat::from_ggml_type(f.ggml_type()), Some(f));
+            assert!(k.is_multiple_of(f.per_word() * 2) && (f.block_elems() == 32 || f.per_word() <= 16), "{f:?}");
+        }
+        assert_eq!(GgufFormat::from_ggml_type(15), None, "Q8_K");
     }
 }

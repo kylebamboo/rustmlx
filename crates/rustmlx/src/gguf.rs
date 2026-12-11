@@ -79,6 +79,9 @@ pub enum GgmlType {
     MXFP4,
 }
 
+/// The block-quantised ggml types that [`Gguf::load_model`] loads (as [`crate::GgufFormat`]).
+pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS";
+
 /// (type, id, elements per block, bytes per block), as ggml defines them.
 const GGML_TYPES: [(GgmlType, u32, usize, usize); 32] = [
     (GgmlType::F32, 0, 1, 4),
@@ -833,10 +836,11 @@ impl Gguf {
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Activations take
     /// the embedding's dtype; any F32/F16/BF16 tensor of another dtype (e.g. llama.cpp's
     /// F32 norms in an F16 file) is converted to it (exact when widening, rounded to
-    /// nearest even when narrowing). Q8_0, Q4_K and Q6_K tensors become GGUF block-quantised
-    /// layers (a quantised embedding makes activations f32). `llama` Q/K rows are
-    /// un-permuted (exact, also for quantised rows). Other quantised types and RoPE scaling
-    /// other than the identity are `Error::Unsupported`.
+    /// nearest even when narrowing). Tensors of the block-quantised types in
+    /// [`SUPPORTED_QUANT`] become GGUF block-quantised layers (a quantised embedding makes
+    /// activations f32). `llama` Q/K rows are un-permuted (exact, also for quantised rows).
+    /// Other quantised types (IQ1-IQ3, TQ1_0/TQ2_0, MXFP4, Q8_1, Q8_K, integer types) and
+    /// RoPE scaling other than the identity are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
         let mc = self.model_config()?;
         if !mc.rope_scaling.is_identity() {
@@ -852,12 +856,9 @@ impl Gguf {
         for t in self.tensors() {
             let hf = hf_name(&t.name, c.num_layers).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {:?} has no counterpart in LlamaModel", t.name)))?;
             if t.ty.dtype().is_none() {
-                let format = match t.ty {
-                    GgmlType::Q8_0 => crate::GgufFormat::Q8_0,
-                    GgmlType::Q4_K => crate::GgufFormat::Q4K,
-                    GgmlType::Q6_K => crate::GgufFormat::Q6K,
-                    other => return Err(Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are Q8_0, Q4_K and Q6_K", t.name, other.name()))),
-                };
+                let format = crate::GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
+                    Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.name, t.ty.name()))
+                })?;
                 let shape = t.shape();
                 if shape.len() != 2 {
                     return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));

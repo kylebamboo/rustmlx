@@ -32,6 +32,8 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::Q8_0 => quantize_q8_0(row, weights),
         GgufFormat::Q4K => quantize_q4_k(row, weights),
         GgufFormat::Q6K => quantize_q6_k(row, weights),
+        // the other formats can be read (dequantised) but not yet written
+        other => Err(format!("quantising to {} is not implemented (supported: Q8_0, Q4_K, Q6_K)", other.name())),
     }
 }
 

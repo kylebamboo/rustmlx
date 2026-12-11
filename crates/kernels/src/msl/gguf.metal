@@ -1,15 +1,22 @@
-// GGUF block quantisation (Q8_0, Q4_K, Q6_K) over rustmlx's aligned planes. Twin of
-// crates/reference/src/gguf.rs; see docs/FP_CONTRACT.md "GGUF quantisation".
+// GGUF block quantisation (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL,
+// IQ4_XS) over rustmlx's aligned planes. Twin of crates/reference/src/gguf.rs; see
+// docs/FP_CONTRACT.md "GGUF quantisation".
 //   Q8_0: w = R(d * q)
-//   Q4_K: d1 = d * sc; m1 = dmin * m; w = R(d1 * q - m1)     (contract(off): separate ops)
+//   Q4_0: w = R((q - 8) * d);  Q5_0: w = R((q - 16) * d);  Q4_1, Q5_1: w = R(q * d + m)
+//   Q2_K: dl = d * sc; ml = dmin * mn; w = R(dl * q - ml)
+//   Q3_K: dl = d * (s - 32); w = R(dl * q), q in [-4, 3]
+//   Q4_K, Q5_K: d1 = d * sc; m1 = dmin * m; w = R(d1 * q - m1)
 //   Q6_K: w = R((d * sc) * (q - 32))
+//   IQ4_NL: w = R(d * kv[q]);  IQ4_XS: dl = d * (ls - 32); w = R(dl * kv[q])
 // gguf_qmatmul(x, W) := matmul(x, dequantize(W, T).T). Planes: QS = u32 quant words
-// [N, K/PER]; META = Q8_0 f16 d [N, K/32], Q4_K header words [N, 4*K/256], or Q6_K
-// d/scale/qh words [N, 21*K/256].
+// [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders); META = an F16 d
+// plane [N, K/32] (Q8_0, Q4_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
+// as `reference::gguf::repack` documents.
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
-// holds element k (each word lies in one block / sub-block), `deq(w, e, m)` the f32 value of
-// element e of the word. All products are exact; only Q4_K's subtract rounds.
+// holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
+// of element e of the word. All products are exact; only the subtract (Q2_K, Q4_K, Q5_K)
+// or add (Q4_1, Q5_1) rounds.
 
 // (a, b): Q8_0 (d, 0); Q4_K (d * sc, dmin * m)
 struct RxGgufAB {
@@ -80,6 +87,161 @@ struct RxGgufQ6K {
     static inline float deq(uint w, uint e, Meta m) {
         const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
         return m.a * float(int(q) - 32); // q - 32 exact
+    }
+};
+
+// ---- further formats (FP_CONTRACT "GGUF quantisation"): same policy shape ----------------
+
+// exact widening of the low 16 bits of `w` as f16
+static inline float rx_gg_half(uint w) {
+    return float(as_type<half>(ushort(w & 0xffffu)));
+}
+
+// IQ4_NL / IQ4_XS grid (llama.cpp kvalues_iq4nl)
+constant char RX_IQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// a = d (or d * scale), b = m (Q4_1/Q5_1 min, Q2_K/Q5_K dmin * min), h = the word's high bits
+struct RxGgufABH {
+    float a, b;
+    uint h;
+};
+
+// Q4_0 (meta F16 d [N, K/32]): w = R((q - 8) * d)
+struct RxGgufQ4_0 {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        return RxGgufQ8_0::meta(M, col, k, K);
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return float(int((w >> (4u * e)) & 0xfu) - 8) * m.a; // exact
+    }
+};
+
+// IQ4_NL (meta F16 d [N, K/32]): w = R(d * kv[q])
+struct RxGgufIQ4NL {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        return RxGgufQ8_0::meta(M, col, k, K);
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return m.a * float(RX_IQ4NL[(w >> (4u * e)) & 0xfu]); // exact
+    }
+};
+
+// Q4_1 (meta U32 d | m << 16 [N, K/32]): w = R(q * d + m)
+struct RxGgufQ4_1 {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const uint h0 = M[ulong(col) * (K / 32u) + k / 32u];
+        return Meta{rx_gg_half(h0), rx_gg_half(h0 >> 16)};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return float((w >> (4u * e)) & 0xfu) * m.a + m.b; // product exact: the add is the rounding
+    }
+};
+
+// Q5_0 / Q5_1 (meta U32 [N, 2*K/32]: d (| m << 16), qh): fifth bit of element e = bit e of qh
+template <bool MIN>
+struct RxGgufQ5L {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufABH Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const ulong b = ulong(col) * (2u * (K / 32u)) + 2u * (k / 32u);
+        const uint h0 = M[b];
+        return Meta{rx_gg_half(h0), MIN ? rx_gg_half(h0 >> 16) : 0.0f, (M[b + 1u] >> (k & 24u)) & 0xffu};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4);
+        if (MIN) return float(q) * m.a + m.b;
+        return float(int(q) - 16) * m.a; // exact
+    }
+};
+
+// Q2_K (PER 16; meta U32 [N, 5*K/256]: d | dmin << 16, 4 scale words):
+// dl = d * (sc & 15); ml = dmin * (sc >> 4); w = R(dl * q - ml)
+struct RxGgufQ2K {
+    static constant constexpr uint PER = 16;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const ulong b = ulong(col) * (5u * (K / 256u)) + 5u * (k / 256u);
+        const uint i = (k % 256u) / 16u;
+        const uint h0 = M[b], sc = (M[b + 1u + i / 4u] >> (8u * (i % 4u))) & 0xffu;
+        return Meta{rx_gg_half(h0) * float(sc & 0xfu), rx_gg_half(h0 >> 16) * float(sc >> 4)}; // exact
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return m.a * float((w >> (2u * e)) & 3u) - m.b; // product exact: the subtract is the rounding
+    }
+};
+
+// Q3_K (PER 16; meta U32 [N, 12*K/256]: d, 3 scale words, 8 hmask words):
+// dl = d * (s - 32); w = R(dl * (lo - (hbit ? 0 : 4)))
+struct RxGgufQ3K {
+    static constant constexpr uint PER = 16;
+    typedef RxGgufQ6KMeta Meta; // a = dl, h = the word's 16 hmask bits
+    static inline Meta none() { return Meta{0.0f, 0u}; }
+    static inline uint sbyte(device const uint* S, uint i) { return (S[i / 4u] >> (8u * (i % 4u))) & 0xffu; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
+        const uint kb = k % 256u, i = kb / 16u;
+        device const uint* S = M + b + 1u;
+        const uint low4 = i < 8u ? (sbyte(S, i) & 0xfu) : (sbyte(S, i - 8u) >> 4);
+        const uint high2 = (sbyte(S, 8u + (i & 3u)) >> (2u * (i / 4u))) & 3u;
+        const float dl = rx_gg_half(M[b]) * float(int(low4 | (high2 << 4)) - 32); // exact
+        return Meta{dl, (M[b + 4u + kb / 32u] >> (kb & 16u)) & 0xffffu};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        const int q = int((w >> (2u * e)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4);
+        return m.a * float(q); // exact
+    }
+};
+
+// Q5_K (meta U32 [N, 12*K/256]: the Q4_K header words, then 8 high-bit words)
+struct RxGgufQ5K {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufABH Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        // the Q4_K header parser over a 12-word stride: same (d * sc, dmin * m)
+        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
+        const uint h0 = M[b], s0 = M[b + 1u], s1 = M[b + 2u], s2 = M[b + 3u];
+        const uint j = (k % 256u) / 32u;
+        uint sc, mn;
+        if (j < 4u) {
+            sc = RxGgufQ4K::sbyte(s0, s1, s2, j) & 63u;
+            mn = RxGgufQ4K::sbyte(s0, s1, s2, j + 4u) & 63u;
+        } else {
+            sc = (RxGgufQ4K::sbyte(s0, s1, s2, j + 4u) & 0xfu) | ((RxGgufQ4K::sbyte(s0, s1, s2, j - 4u) >> 6) << 4);
+            mn = (RxGgufQ4K::sbyte(s0, s1, s2, j + 4u) >> 4) | ((RxGgufQ4K::sbyte(s0, s1, s2, j) >> 6) << 4);
+        }
+        return Meta{rx_gg_half(h0) * float(sc), rx_gg_half(h0 >> 16) * float(mn), (M[b + 4u + j] >> (k & 24u)) & 0xffu};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4);
+        return m.a * float(q) - m.b; // product exact: the subtract is the rounding
+    }
+};
+
+// IQ4_XS (meta U32 [N, 2*K/256]: d | scales_h << 16, scales_l): dl = d * (ls - 32); w = R(dl * kv[q])
+struct RxGgufIQ4XS {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        const ulong b = ulong(col) * (2u * (K / 256u)) + 2u * (k / 256u);
+        const uint h0 = M[b], ib = (k % 256u) / 32u;
+        const uint ls = ((M[b + 1u] >> (4u * ib)) & 0xfu) | (((h0 >> (16u + 2u * ib)) & 3u) << 4);
+        return Meta{rx_gg_half(h0) * float(int(ls) - 32), 0.0f}; // exact
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return m.a * float(RX_IQ4NL[(w >> (4u * e)) & 0xfu]); // exact
     }
 };
 
@@ -266,3 +428,30 @@ RX_INST_GGUF(q4_k, RxGgufQ4K, bf16, RxBF16)
 RX_INST_GGUF(q6_k, RxGgufQ6K, f32, RxF32)
 RX_INST_GGUF(q6_k, RxGgufQ6K, f16, RxF16)
 RX_INST_GGUF(q6_k, RxGgufQ6K, bf16, RxBF16)
+RX_INST_GGUF(q5_k, RxGgufQ5K, f32, RxF32)
+RX_INST_GGUF(q5_k, RxGgufQ5K, f16, RxF16)
+RX_INST_GGUF(q5_k, RxGgufQ5K, bf16, RxBF16)
+RX_INST_GGUF(q3_k, RxGgufQ3K, f32, RxF32)
+RX_INST_GGUF(q3_k, RxGgufQ3K, f16, RxF16)
+RX_INST_GGUF(q3_k, RxGgufQ3K, bf16, RxBF16)
+RX_INST_GGUF(q2_k, RxGgufQ2K, f32, RxF32)
+RX_INST_GGUF(q2_k, RxGgufQ2K, f16, RxF16)
+RX_INST_GGUF(q2_k, RxGgufQ2K, bf16, RxBF16)
+RX_INST_GGUF(q4_0, RxGgufQ4_0, f32, RxF32)
+RX_INST_GGUF(q4_0, RxGgufQ4_0, f16, RxF16)
+RX_INST_GGUF(q4_0, RxGgufQ4_0, bf16, RxBF16)
+RX_INST_GGUF(q4_1, RxGgufQ4_1, f32, RxF32)
+RX_INST_GGUF(q4_1, RxGgufQ4_1, f16, RxF16)
+RX_INST_GGUF(q4_1, RxGgufQ4_1, bf16, RxBF16)
+RX_INST_GGUF(q5_0, RxGgufQ5L<false>, f32, RxF32)
+RX_INST_GGUF(q5_0, RxGgufQ5L<false>, f16, RxF16)
+RX_INST_GGUF(q5_0, RxGgufQ5L<false>, bf16, RxBF16)
+RX_INST_GGUF(q5_1, RxGgufQ5L<true>, f32, RxF32)
+RX_INST_GGUF(q5_1, RxGgufQ5L<true>, f16, RxF16)
+RX_INST_GGUF(q5_1, RxGgufQ5L<true>, bf16, RxBF16)
+RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, f32, RxF32)
+RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, f16, RxF16)
+RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, bf16, RxBF16)
+RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f32, RxF32)
+RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f16, RxF16)
+RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, bf16, RxBF16)

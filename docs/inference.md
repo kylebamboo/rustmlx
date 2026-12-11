@@ -6,9 +6,10 @@
   Weights may be dense (f32/f16/bf16) or MLX affine-quantised (4/8-bit).
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
 - **GGUF file:** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
-  `Tokenizer::from_gguf(&g)`. Supported tensor types: F32, F16, BF16, Q8_0, Q4_K, Q6_K. Standard
-  Q4_K_M files load. A file with any other type is refused at load with an error naming the tensor and
-  its type.
+  `Tokenizer::from_gguf(&g)`. Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
+  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, so standard `_K_M`, `_K_S` and legacy files load. Each
+  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2/IQ3, TQ, MXFP4) is
+  refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Qwen2, Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
@@ -56,9 +57,9 @@ In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 
 ## Troubleshooting
 
-- **"GGUF tensor ... is Q5_K: supported quantised types are ..."**: the file uses a quantisation type
-  rustmlx does not read yet. Re-quantise with a supported type (e.g. `llama-quantize ... Q4_K_M`), or
-  see ROADMAP for the types in progress.
+- **"GGUF tensor ... is IQ2_XXS: supported quantised types are ..."**: the file uses a quantisation
+  type rustmlx does not read yet. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
+  or `llama-quantize ... Q4_K_M`, or see ROADMAP for the remaining gaps.
 - **The first run is slow, later runs are fast:** the first use of each fused-kernel pattern compiles
   it, and Metal caches compiled shaders on disk. The first run after an upgrade pays this again.
 - **Output differs from llama.cpp:** compare with the same input ids. Use `--raw --add-special`
