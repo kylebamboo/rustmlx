@@ -219,20 +219,39 @@ impl OpenBatch {
 
 /// The batch's encoder as one node sees it: a barrier separates each of the node's
 /// dispatches from the previous one (a node's dispatches may communicate through scratch
-/// or its output), so within a node the order is the serial one. Everything else derefs to
-/// the encoder.
+/// or its output), so within a node the order is the serial one. Only argument setters and
+/// these dispatch methods are exposed (no Deref to the raw encoder).
 pub(crate) struct NodeEncoder<'a> {
     enc: &'a ComputeEncoder,
-    dispatched: std::cell::Cell<bool>,
+    /// dispatches encoded for this node (counted here, not trusted from the encoder's result)
+    dispatches: std::cell::Cell<usize>,
+    /// addresses of every buffer bound for this node, checked against the declared reads,
+    /// writes and scratch by `check_bindings`
+    bound: std::cell::RefCell<Vec<usize>>,
 }
 
 impl<'a> NodeEncoder<'a> {
     fn new(enc: &'a ComputeEncoder) -> NodeEncoder<'a> {
-        NodeEncoder { enc, dispatched: std::cell::Cell::new(false) }
+        NodeEncoder { enc, dispatches: std::cell::Cell::new(0), bound: std::cell::RefCell::new(vec![]) }
+    }
+
+    fn dispatch_count(&self) -> usize {
+        self.dispatches.get()
+    }
+
+    /// Every bound buffer must be one the node declared to `OpenBatch::order` (a read or a
+    /// write) or scratch it allocated itself: an undeclared buffer would escape the hazard
+    /// tracking and could overlap its producer under the concurrent scheduler.
+    fn check_bindings(&self, declared: &[&Storage], scratch: &[Arc<Storage>]) -> Result<()> {
+        let ok = |a: usize| declared.iter().any(|s| buffer_addr(s.buffer()) == a) || scratch.iter().any(|s| buffer_addr(s.buffer()) == a);
+        match self.bound.borrow().iter().find(|&&a| !ok(a)) {
+            Some(_) => Err(Error::Internal("a node bound a buffer it did not declare to the scheduler".into())),
+            None => Ok(()),
+        }
     }
 
     fn before_dispatch(&self) {
-        if self.dispatched.replace(true) {
+        if self.dispatches.replace(self.dispatches.get() + 1) > 0 {
             self.enc.memory_barrier_buffers();
             BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -249,10 +268,29 @@ impl<'a> NodeEncoder<'a> {
     }
 }
 
-impl std::ops::Deref for NodeEncoder<'_> {
-    type Target = ComputeEncoder;
-    fn deref(&self) -> &ComputeEncoder {
-        self.enc
+fn buffer_addr(b: &kernels::metal::Buffer) -> usize {
+    std::ptr::from_ref(b) as usize
+}
+
+// No Deref to the raw encoder: a function taking `&ComputeEncoder` must not accept a node's
+// encoder, or its dispatches would skip the barrier between them (this happened once). Only
+// the argument setters are forwarded; dispatches go through the methods above.
+impl NodeEncoder<'_> {
+    pub(crate) fn set_pipeline(&self, p: &kernels::metal::ComputePipeline) {
+        self.enc.set_pipeline(p);
+    }
+
+    pub(crate) fn set_buffer(&self, index: usize, buf: &kernels::metal::Buffer, offset: usize) {
+        self.bound.borrow_mut().push(buffer_addr(buf));
+        self.enc.set_buffer(index, buf, offset);
+    }
+
+    pub(crate) fn set_bytes(&self, index: usize, bytes: &[u8]) {
+        self.enc.set_bytes(index, bytes);
+    }
+
+    pub(crate) fn set_value<T: kernels::metal::Pod>(&self, index: usize, value: T) {
+        self.enc.set_value(index, value);
     }
 }
 
@@ -538,7 +576,15 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 if let Some(open) = &mut batch.open {
                     let reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
                     open.order(&reads, &[&*out])?;
-                    let k = encode_gpu((ctx, &NodeEncoder::new(open.encoder()?)), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                    let enc = NodeEncoder::new(open.encoder()?);
+                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                    let k = enc.dispatch_count();
+                    if k != claimed {
+                        return Err(Error::Internal(format!("{prim:?}: encoded {k} dispatches but reported {claimed}")));
+                    }
+                    let mut declared = reads.clone();
+                    declared.push(&*out);
+                    enc.check_bindings(&declared, &batch.keep_alive[held..])?;
                     batch.dispatches += k;
                     batch.open_dispatches += k;
                     DISPATCHES.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
@@ -805,6 +851,7 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
         let writes: Vec<&Storage> = outs.iter().map(|s| &**s).collect();
         open.order(&reads, &writes)?;
         let enc = &NodeEncoder::new(open.encoder()?);
+        let declared: Vec<&Storage> = reads.iter().chain(&writes).copied().collect();
         enc.set_pipeline(pso);
         let hs = head.map_or(0, |(_, h)| h.slots());
         for (k, st) in ins.iter().enumerate() {
@@ -839,6 +886,10 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
                 enc.dispatch_threadgroups(MTLSize::x(n), MTLSize::x(THREADGROUP));
             }
         }
+        if enc.dispatch_count() != 1 {
+            return Err(Error::Internal("a fused region must be exactly one dispatch".into()));
+        }
+        enc.check_bindings(&declared, &[])?;
     }
     batch.dispatches += 1;
     batch.open_dispatches += 1;

@@ -219,3 +219,35 @@ fn scanner_sees_the_workspace() {
     assert!(rs.len() > 15, "expected the workspace sources, found {}", rs.len());
     assert!(code_lines(&root().join("crates/metal/src/objc.rs")).iter().any(|(_, l)| l.contains("objc_msgSend")));
 }
+
+/// The raw Metal compute encoder is confined to eval.rs's batch/node encoders. Every GPU
+/// dispatch in the runtime goes through `eval::NodeEncoder`, which inserts the barrier between
+/// one node's dispatches under the concurrent scheduler; a function taking `&ComputeEncoder`
+/// would skip it (this happened once: flash attention gave NaN at merge). Allowed in
+/// eval.rs only on the lines that define `OpenBatch`'s encoder and `NodeEncoder` itself.
+#[test]
+fn raw_compute_encoder_confined_to_the_scheduler() {
+    let allowed_eval_lines = [
+        "use kernels::metal::{",
+        "enc: Option<ComputeEncoder>,",
+        "fn encoder(&self) -> Result<&ComputeEncoder> {",
+        "enc: &'a ComputeEncoder,",
+        "fn new(enc: &'a ComputeEncoder) -> NodeEncoder<'a> {",
+    ];
+    let mut v = vec![];
+    let mut src = vec![];
+    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    for f in src {
+        let r = rel(&f);
+        for (n, l) in non_test_lines(&f) {
+            if !l.contains("ComputeEncoder") {
+                continue;
+            }
+            let ok = r == "crates/rustmlx/src/eval.rs" && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
+            if !ok {
+                v.push(format!("{r}:{n}: {}", l.trim()));
+            }
+        }
+    }
+    report(v, "the raw ComputeEncoder may only be used by eval.rs's OpenBatch/NodeEncoder (dispatch through NodeEncoder)");
+}

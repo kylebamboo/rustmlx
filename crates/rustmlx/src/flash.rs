@@ -12,7 +12,7 @@ use crate::array::{Array, AttnMask, Prim, invalid};
 use crate::layout::{Win, extent, kv_head_stride, span, strided_offset};
 use crate::{Error, Result};
 use kernels::AttnParams;
-use kernels::metal::{ComputeEncoder, MTLSize};
+use kernels::metal::MTLSize;
 use reference::flash_attention::SEGMENT;
 use std::sync::Arc;
 
@@ -123,7 +123,7 @@ pub(crate) fn encode_gpu(
     let nseg32 = u32::try_from(nseg).map_err(|_| Error::Unsupported("attention keys beyond 2^32".into()))?;
     let group_rows = (p.h / p.hkv) as usize * tq;
     let kv_groups = p.b as usize * p.hkv as usize;
-    let bind = |enc: &ComputeEncoder| {
+    let bind = |enc: &crate::eval::NodeEncoder| {
         for k in 0..3 {
             enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * dt.size());
         }
