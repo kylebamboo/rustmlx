@@ -10,7 +10,6 @@ use reference::quant::{QuantSpec, dequant_at, q_at};
 use reference::rng::Rng;
 use rustmlx::{Array, Device, quantize};
 
-
 /// f32 dequantised weights [n, k], written out independently of `reference::quant`:
 /// fma(scale, q, bias) with no rounding to the dtype.
 #[allow(clippy::too_many_arguments)]
@@ -176,5 +175,34 @@ fn tiled_qmatmul_edges_both_configurations() {
                 }
             }
         }
+    }
+}
+
+/// What `quantized_matmul` and `gguf_matmul` document: the FP_CONTRACT definition, i.e. the
+/// unfused segmented graph (f32 weights, 256-element K-segment matmuls added in order, one
+/// rounding), and *not* the dense `matmul(x, dequantize(w).t())` of contract v1, which differs
+/// for bf16/f16 activations (weights rounded to x's dtype) and for K > 256 (one chain over K).
+#[test]
+fn documented_definition_is_the_segmented_graph_not_the_dense_matmul() {
+    let mut r = Rng::new(83);
+    let (m, n) = (3usize, 40usize);
+    for (dt, k) in [(Dtype::BF16, 256usize), (Dtype::F32, 1024), (Dtype::BF16, 1024)] {
+        let x = Array::from_slice(&(0..m * k).map(|_| r.uniform(-2.0, 2.0)).collect::<Vec<_>>(), &[m, k], Device::Gpu).unwrap().astype(dt);
+        let w: Vec<f32> = (0..n * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        let tag = format!("{dt:?} k={k}");
+        // MLX affine
+        let (wq, sc, bi) = quantize(&Array::from_slice(&w, &[n, k], Device::Gpu).unwrap().astype(dt), 64, 4).unwrap();
+        let fused = on_both(|d| x.on(d).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4));
+        check_def(&fused, &x, &wq, &sc, &bi, 64, 4, dt, &tag); // == qmm::unfused (and the host oracle)
+        let dense = on_both(|d| x.on(d).matmul(&Array::dequantize(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4).t()));
+        assert_ne!(fused, dense, "affine {tag}: expected to differ from the v1 dense form");
+        // GGUF (Q8_0)
+        let raw = rustmlx::gguf_quantize::encode(rustmlx::gguf::GgmlType::Q8_0, &w, k, 1, None).unwrap();
+        let g = rustmlx::GgufWeight::from_blocks(&raw, rustmlx::GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
+        let fused = on_both(|d| x.on(d).gguf_matmul(&g.on(d)));
+        let unfused = on_both(|d| qmm::unfused(&x.on(d), &g.on(d).dequantize(Dtype::F32), dt));
+        assert_eq!(fused, unfused, "gguf {tag}: != the unfused segmented graph");
+        let dense = on_both(|d| x.on(d).matmul(&g.on(d).dequantize(dt).t()));
+        assert_ne!(fused, dense, "gguf {tag}: expected to differ from the v1 dense form");
     }
 }

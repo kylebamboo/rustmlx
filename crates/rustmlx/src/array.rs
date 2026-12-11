@@ -65,11 +65,11 @@ pub(crate) enum Prim {
     FlashAttention { scale_bits: u32, mask: reference::attention::Mask },
     /// Dequantise; inputs [wq U32 [N, K*bits/32], scales [N, K/G], biases [N, K/G]] -> [N, K].
     Dequantize { group: u32, bits: u32 },
-    /// x [.., M, K] @ dequantize(w).T; inputs [x view (batch collapsible), wq, scales, biases].
+    /// x [.., M, K] @ W.T (quantised matmul family); inputs [x view, wq, scales, biases].
     QMatmul { group: u32, bits: u32 },
     /// GGUF dequantise; inputs [qs U32 [N, K/per_word], meta [N, ..]] -> [N, K] (node dtype).
     GgufDequantize(reference::gguf::GgufFormat),
-    /// x [.., M, K] @ gguf_dequantize(w, x.dtype).T; inputs [x view (batch collapsible), qs, meta].
+    /// x [.., M, K] @ W.T (quantised matmul family); inputs [x view, qs, meta].
     GgufMatmul(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
@@ -1303,8 +1303,8 @@ impl Array {
         or_panic(Array::try_dequantize(wq, scales, biases, group, bits))
     }
 
-    /// `self [..., M, K] @ dequantize(w).T -> [..., M, N]`, bit-identical to the unfused
-    /// `matmul(self, dequantize(w).t())`; dequantises tiles on the fly.
+    /// `self [..., M, K] @ W.T -> [..., M, N]`, FP_CONTRACT "Quantised matmul family": f32
+    /// weights, 256-element K chains folded in order; not `matmul(self, dequantize(w).t())`.
     pub fn try_quantized_matmul(&self, wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<Array> {
         self.require_float("quantized_matmul")?;
         let (n, k) = Array::check_quant(wq, scales, biases, group, bits)?;
