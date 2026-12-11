@@ -702,41 +702,39 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   at once.
 
 ## Fusion (`EvalOptions { fuse }`, on by default)
-- **Regions.** `eval` fuses connected elementwise regions (binary, unary, cast, copy, compare, where of one
-  shape, joined by same-shape edges) into generated kernels, one dispatch per region.
+- **Regions.** `eval` fuses connected elementwise regions (binary, unary, cast, copy, compare, where, SwiGLU,
+  RoPE (FP_CONTRACT_ROPE.md "Fusion") of one shape, joined by same-shape edges) into generated kernels.
 - **Exact by construction.** Each member is computed as its own kernel would be: its operands are the
   stored bits of their producers (external loads, or a member's bits kept in a register), loaded with the
-  producer's dtype, then one op and one store with the member's dtype. There is no reassociation, no
-  contraction across ops, and no change to any reduction.
+  producer's dtype, then one op and one store with the member's dtype. No reassociation, no
+  contraction across ops, no change to any reduction.
 - **Only needed outputs are written.** A member's output is written if something outside the region
   consumes it in this eval, it is a root, or it is held outside the graph (its reference count exceeds
-  what the graph accounts for: optimizer state, user handles). Other members are unobservable and are not
-  materialised.
+  what the graph accounts for: optimizer state, user handles). Other members are not materialised.
 - **Fusion never makes an eval fail.** A region whose kernel fails to compile or violates the dispatch
   contract (remembered, not retried), whose key collides, or whose members were evaluated concurrently
-  runs per node instead. Pipelines are held from planning to dispatch, so `clear_kernel_cache` is safe
-  during evals.
+  runs per node instead. Pipelines are held from planning to dispatch (`clear_kernel_cache` is safe).
 - **Epilogues.** A region may contain one head: a matmul, a sum/mean/max row reduction or RMSNorm. The
   head's kernel body runs unchanged (same accumulation order, same final rounding to its dtype). It hands
   each stored output, as bits at its row-major index, to an epilogue visitor that computes the elementwise
   members at that index exactly as above. The head's output is written only if needed outside the region.
-- **Prologues.** A sum or RMSNorm head may compute its row input in-region (from its ancestors only): the
-  shared body gets element i from generated code where it would load it (same tree, same roundings).
+- **Prologues.** A sum, RMSNorm or matvec (M <= 4) head may compute its row input in-region (from its
+  ancestors only): the shared body gets element i from generated code where it would load it (same tree or
+  chain, same roundings). Each column group computes it (same bits); group 0 writes members.
 - **Alias views.** A view that addresses element i exactly where its source does (both row-major
-  contiguous at offset 0, same size) joins its source's region as a bit move. Any other view (transpose,
-  broadcast, slice) stays a region boundary.
+  contiguous at offset 0, same size) joins its source's region as a bit move. Other views (transpose,
+  broadcast, slice) are region boundaries.
 - **A head never reads a member of its own region** (its operands must exist before its kernel runs),
   except a prologue head's row input. A node whose input regions cannot merge joins the latest valid one.
-- **Plan cache.** Region plans are cached by a structural key: per node, its primitive, dtype, device,
-  shape, strides, offset and keep flag; per input, its position or an external's identity and metadata.
-  A hit reuses the plan, write masks, layouts and pipelines, and the full key is compared on every hit. It
-  changes only host cost, never a kernel or a bit.
+- **Plan cache.** Region plans (with write masks, layouts, pipelines) are cached by a structural key (per
+  node: primitive, dtype, device, shape, strides, offset, keep flag; per input: position, or an external's
+  identity and metadata), compared in full on every hit. Host cost only, never a kernel or a bit.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
   casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
-  Row heads: `tests/fusion_rows.rs`; mutants in MATMUL_TUNING.md, "Decode elementwise and norm fusion".
+  Row heads, RoPE, matvec prologues: `tests/fusion_rows.rs`, `fusion_rope.rs`; mutants: MATMUL_TUNING.md.
 
 ## Autodiff (`rustmlx::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical

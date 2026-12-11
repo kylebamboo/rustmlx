@@ -360,7 +360,17 @@ RX_INSTANTIATE("scatter_add_rows_bf16", scatter_add_rows, RxBF16)
 // Fused SwiGLU: exactly the graph astype(silu(astype(g, f32)) * astype(u, f32), T) with
 // silu(x) = x / (1 + exp(x * -1)), op for op, each intermediate stored as f32 (canonical
 // NaN). `neg_one` arrives at run time (-1.0) so the multiply cannot be rewritten as a sign
-// flip (which would differ under DAZ). Twin of reference::elementwise::swiglu_f32.
+// flip (which would differ under DAZ). Twin of reference::elementwise::swiglu_f32. Generated
+// fused kernels compute a SwiGLU member with the same function (`neg_one` from their layout).
+static inline float rx_swiglu_f32(float g, float u, float neg_one) {
+    const float gv = canon(g), uv = canon(u);
+    const float neg = canon(gv * neg_one);
+    const float e = rx_exp(neg);
+    const float d = canon(1.0f + e);
+    const float sv = canon(gv / d);
+    return canon(sv * uv);
+}
+
 template <typename T>
 [[kernel]] void swiglu(device const typename T::bits* g [[buffer(0)]],
                        device const typename T::bits* u [[buffer(1)]],
@@ -371,12 +381,7 @@ template <typename T>
                        constant float& neg_one [[buffer(6)]],
                        uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
-    const float gv = canon(T::load(g[g_off + i])), uv = canon(T::load(u[u_off + i]));
-    const float neg = canon(gv * neg_one);
-    const float e = rx_exp(neg);
-    const float d = canon(1.0f + e);
-    const float sv = canon(gv / d);
-    y[i] = T::store(canon(sv * uv));
+    y[i] = T::store(rx_swiglu_f32(T::load(g[g_off + i]), T::load(u[u_off + i]), neg_one));
 }
 
 RX_INSTANTIATE("swiglu_f32", swiglu, RxF32)

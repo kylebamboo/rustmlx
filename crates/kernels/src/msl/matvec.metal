@@ -49,16 +49,23 @@ struct RxMvSmem {
 // (columns are the unit stride; base, k stride and N multiples of V) reads vectors along the
 // columns; else one element per read, the unit-stride index fastest. A vector is all in range
 // or all out. Out-of-range elements stage as 0 and are never consumed by a stored chain.
-// x: one element per read along k.
-template <typename T, typename Cf>
+// x: one element per read along k, element `a0 + row * a_m + k * a_k` of `asrc` (a buffer, or a
+// fused kernel's prologue, which writes its members when `first`).
+template <typename T>
+struct RxMvBufSrc {
+    device const typename T::bits* a;
+    typename T::bits operator()(long i, bool) const thread { return a[i]; }
+};
+
+template <typename T, typename Cf, typename ASrc>
 struct RxMvStager {
     typedef vec<typename T::bits, Cf::V> VV;
     device const typename T::bits* b;
     long b_n, b_k;
-    device const typename T::bits* a;
-    long a_m, a_k;
+    thread const ASrc& asrc;
+    long a0, a_m, a_k;
     uint m, n, k;
-    bool kvec, nvec;
+    bool kvec, nvec, first;
 
     void stage(uint n0, uint k0, uint p, threadgroup typename T::bits (*W)[Cf::KP], threadgroup float (*X)[Cf::KT]) const thread {
         if (kvec) {
@@ -100,7 +107,7 @@ struct RxMvStager {
         float xr[Cf::LX];
         _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
             const uint e = p + q * Cf::NP, row = e / Cf::KT, gk = k0 + e % Cf::KT;
-            xr[q] = (row < m && gk < k) ? T::load(a[long(row) * a_m + long(gk) * a_k]) : 0.0f;
+            xr[q] = (row < m && gk < k) ? T::load(asrc(a0 + long(row) * a_m + long(gk) * a_k, first)) : 0.0f;
         }
         _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
             const uint e = p + q * Cf::NP;
@@ -138,8 +145,8 @@ static inline void rx_mv_tile(threadgroup const typename T::bits (*W)[Cf::KP], t
     }
 }
 
-template <typename T, typename Cf, typename Epi>
-inline void rx_matvec_body_cfg(device const typename T::bits* A,
+template <typename T, typename Cf, typename ASrc, typename Epi>
+inline void rx_matvec_body_cfg(thread const ASrc& asrc,
                                device const typename T::bits* B,
                                constant RxMatmulParams&       P,
                                uint3 tg, uint3 lt,
@@ -150,7 +157,7 @@ inline void rx_matvec_body_cfg(device const typename T::bits* A,
     const long boff = P.b_off + long(bz) * P.b_bs;
     const bool kvec = P.b_rs == 1 && boff % Cf::V == 0 && P.b_cs % Cf::V == 0 && K % Cf::V == 0;
     const bool nvec = !kvec && P.b_cs == 1 && boff % Cf::V == 0 && P.b_rs % Cf::V == 0 && P.n % Cf::V == 0;
-    const RxMvStager<T, Cf> st{B + boff, P.b_cs, P.b_rs, A + P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.n, K, kvec, nvec};
+    const RxMvStager<T, Cf, ASrc> st{B + boff, P.b_cs, P.b_rs, asrc, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.n, K, kvec, nvec, tg.x == 0};
     const bool producer = tid >= Cf::C;
     float acc[Cf::R];
     _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i) acc[i] = 0.0f;
@@ -188,7 +195,19 @@ inline void rx_matvec_body(device const typename T::bits* A,
                            uint3 tg, uint3 lt,
                            threadgroup RxMatvecSmem<T, R>& sm,
                            thread const Epi& epi) {
-    rx_matvec_body_cfg<T, RxMv<T, R>>(A, B, P, tg, lt, sm, epi);
+    const RxMvBufSrc<T> asrc{A};
+    rx_matvec_body_cfg<T, RxMv<T, R>>(asrc, B, P, tg, lt, sm, epi);
+}
+// x from a fused prologue: `asrc(i, first)` is x's element i (row-major; `first` in column
+// group 0, which stages every element of x once per batch entry)
+template <typename T, uint R, typename ASrc, typename Epi>
+inline void rx_matvec_src_body(thread const ASrc& asrc,
+                               device const typename T::bits* B,
+                               constant RxMatmulParams&       P,
+                               uint3 tg, uint3 lt,
+                               threadgroup RxMatvecSmem<T, R>& sm,
+                               thread const Epi& epi) {
+    rx_matvec_body_cfg<T, RxMv<T, R>>(asrc, B, P, tg, lt, sm, epi);
 }
 
 template <typename T, typename Cf>
@@ -200,7 +219,8 @@ template <typename T, typename Cf>
                        uint3 lt [[thread_position_in_threadgroup]]) {
     threadgroup RxMvSmem<Cf> sm;
     RxStoreEpi<T> epi{Y};
-    rx_matvec_body_cfg<T, Cf>(A, B, P, tg, lt, sm, epi);
+    const RxMvBufSrc<T> asrc{A};
+    rx_matvec_body_cfg<T, Cf>(asrc, B, P, tg, lt, sm, epi);
 }
 
 // matvec1: M = 1 (one chain per consumer); matvec4: M = 2..4 (rows beyond M chain zeros and

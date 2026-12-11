@@ -30,10 +30,26 @@ template <typename T>
 
 // RMSNorm body: the row's x bits come from `src(gi, first)` (gi = row-major element index;
 // `first` marks the first of the two passes, the one a fused prologue writes its members in)
-// and each stored output goes to `epi(gi, bits)`. The plain kernel and generated fused kernels
-// (an elementwise prologue on x, an epilogue on y) share this body: the same ops in the same
-// order, so fused == unfused bit for bit.
+// and each stored output goes to `epi(gi, bits, at)`. The plain kernel and generated fused
+// kernels (an elementwise prologue on x, an epilogue on y) share this body: the same ops in the
+// same order, so fused == unfused bit for bit. `at(gi)` is this row's stored output at any index
+// gi of the row, recomputed by the same expression (a fused RoPE reads its rotation partner).
 #define RX_NORM_U 4
+template <typename T>
+inline typename T::bits rx_rms_norm_out(float v, float r, float g) { return T::store((v * r) * g); }
+
+template <typename T, typename Src>
+struct RxNormAt {
+    thread const Src& src;
+    device const typename T::bits* w;
+    uint w_off;
+    ulong base;
+    float r;
+    typename T::bits operator()(ulong gi) const thread {
+        return rx_rms_norm_out<T>(T::load(src(gi, false)), r, T::load(w[w_off + uint(gi - base)]));
+    }
+};
+
 template <typename T, typename Src, typename Epi>
 inline void rx_rms_norm_rows_body(thread const Src& src, uint n, device const typename T::bits* w, uint w_off, float nf, float eps,
                                   RX_ROW_ARGS, thread const Epi& epi) {
@@ -48,6 +64,7 @@ inline void rx_rms_norm_rows_body(thread const Src& src, uint n, device const ty
     }
     float ss = rx_tg_sum(acc, partial, lane, sg);
     float r = rsqrt(ss / nf + eps);
+    const RxNormAt<T, Src> at{src, w, w_off, base, r};
     for (uint i0 = t; i0 < n; i0 += RX_TG * RX_NORM_U) {
         float v[RX_NORM_U], g[RX_NORM_U];
         for (uint k = 0; k < RX_NORM_U; ++k) {
@@ -55,7 +72,7 @@ inline void rx_rms_norm_rows_body(thread const Src& src, uint n, device const ty
             v[k] = i < n ? T::load(src(base + i, false)) : 0.0f;
             g[k] = i < n ? T::load(w[w_off + i]) : 0.0f;
         }
-        for (uint k = 0; k < RX_NORM_U; ++k) if (i0 + k * RX_TG < n) epi(base + i0 + k * RX_TG, T::store((v[k] * r) * g[k]));
+        for (uint k = 0; k < RX_NORM_U; ++k) if (i0 + k * RX_TG < n) epi(base + i0 + k * RX_TG, rx_rms_norm_out<T>(v[k], r, g[k]), at);
     }
 }
 

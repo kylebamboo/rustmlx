@@ -46,7 +46,9 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
             Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)) => {
                 // identical to the plain matmul dispatch (the head kind is its schedule)
                 let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
-                enc.set_buffer(0, head_in(0)?.buffer(), 0);
+                if !prologue {
+                    enc.set_buffer(0, head_in(0)?.buffer(), 0);
+                }
                 enc.set_buffer(1, head_in(1)?.buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
                 matmul::dispatch(enc, &p, matmul::generated_max_threads(pso))?; // backstop: planning checked

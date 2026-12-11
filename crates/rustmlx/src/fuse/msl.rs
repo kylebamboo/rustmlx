@@ -4,9 +4,12 @@
 //! `operator()(gi, xh)` is the epilogue visitor: it computes the epilogue members at
 //! row-major index `gi` given the head's stored bits `xh` (unused without a head) and writes
 //! the needed ones. With a prologue, `pro(gi, first)` computes the head's row input at `gi`
-//! (writing the prologue's materialised members when `first`) and returns its bits.
+//! (writing the prologue's materialised members when `first`) and returns its bits. A rope
+//! member j calls `rope{j}`, which reads its rotation partner's input from `ch{j}` (the
+//! rope's chain recomputed at the partner index; `fuse::rope`). Under an RMSNorm head the
+//! epilogue takes the body's `at` (the norm's stored output at any index of the row).
 
-use super::{HeadKind, MAX_DIMS, Member, Src, binary_struct, compare_struct, unary_struct};
+use super::{HeadKind, MAX_DIMS, Member, Src, binary_struct, compare_struct, rope::RopeGen, unary_struct};
 use crate::array::Prim;
 use crate::{Array, Dtype, Result};
 use std::fmt::Write as _;
@@ -30,6 +33,8 @@ struct Part<'a> {
     set: &'a [bool],
     writes: &'a [bool],
     cond: Option<&'a str>,
+    /// an external loaded even if no member in `set` reads it (a rope chain's bare input)
+    extra: Option<usize>,
 }
 
 /// The kernel's inputs, as `fuse::codegen` collected them.
@@ -47,6 +52,7 @@ pub(super) struct Region<'a> {
     /// prologue members, and the member that is the head's row input
     pub pro: &'a [bool],
     pub pro_x: Option<usize>,
+    pub ropes: &'a [RopeGen],
 }
 
 /// Index computation, external loads and member computations of one function body.
@@ -54,6 +60,9 @@ fn emit_part(s: &mut String, r: &Region, part: &Part) -> Result<()> {
     let (body, head) = (r.body, r.head);
     // externals read by the members computed here
     let mut used = vec![false; r.externals.len()];
+    if let Some(k) = part.extra {
+        used[k] = true;
+    }
     for (j, (_, _, srcs)) in body.iter().enumerate() {
         if part.set[j] {
             for (src, _) in srcs {
@@ -105,6 +114,14 @@ fn emit_part(s: &mut String, r: &Region, part: &Part) -> Result<()> {
             Prim::Copy | Prim::View => operand(0),
             Prim::Compare(op) => format!("({}::apply(rx_flush({}), rx_flush({})) ? 1u : 0u)", compare_struct(*op), load(0), load(1)),
             Prim::Where => format!("({} != 0u ? {} : {})", operand(0), operand(1), operand(2)),
+            Prim::SwiGlu => {
+                let neg = 1 + (r.classes.len() + r.externals.len()) * stride;
+                format!("{}::store(rx_swiglu_f32({}, {}, as_type<float>(uint(L[{neg}]))))", rx(*dt), load(0), load(1))
+            }
+            Prim::Rope { .. } => {
+                let at = if super::rope::chain(r.members, j).1 { ", at" } else { "" };
+                format!("rope{j}(gi, {}{at})", operand(0))
+            }
             p => return Err(crate::Error::Internal(format!("{p:?} is not fusible"))),
         };
         let _ = writeln!(s, "    const {} v{j} = {expr};", bits(*dt));
@@ -156,12 +173,19 @@ pub(super) fn source(r: &Region) -> Result<String> {
         }
     }
     let epi_writes: Vec<bool> = r.pro.iter().map(|&p| !p).collect();
-    let _ = writeln!(s, "    void operator()(ulong gi, {hbits} xh) const thread {{");
-    emit_part(&mut s, r, &Part { set: &epi_set, writes: &epi_writes, cond: None })?;
+    for g in r.ropes {
+        rope_fns(&mut s, r, g, hbits)?;
+    }
+    if head.is_some_and(|(_, h)| h == HeadKind::RmsNorm) {
+        let _ = writeln!(s, "    template <typename At>\n    void operator()(ulong gi, {hbits} xh, thread const At& at) const thread {{");
+    } else {
+        let _ = writeln!(s, "    void operator()(ulong gi, {hbits} xh) const thread {{");
+    }
+    emit_part(&mut s, r, &Part { set: &epi_set, writes: &epi_writes, cond: None, extra: None })?;
     let _ = writeln!(s, "    }}");
     if let Some(x) = r.pro_x {
         let _ = writeln!(s, "    {} pro(ulong gi, bool first) const thread {{", bits(members[x].dtype()));
-        emit_part(&mut s, r, &Part { set: r.pro, writes: r.pro, cond: Some("first") })?;
+        emit_part(&mut s, r, &Part { set: r.pro, writes: r.pro, cond: Some("first"), extra: None })?;
         let _ = writeln!(s, "    return v{x};\n    }}");
     }
     let _ = writeln!(s, "}};");
@@ -177,7 +201,8 @@ pub(super) fn source(r: &Region) -> Result<String> {
     let x_buf = |hb: &str| if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* X [[buffer(0)]], ") };
     match (head, hdt) {
         (Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)), Some((_, hb))) => {
-            let _ = write!(s, "device const {hb}* A [[buffer(0)]], device const {hb}* B [[buffer(1)]], constant RxMatmulParams& P [[buffer(2)]], ");
+            let a = if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* A [[buffer(0)]], ") };
+            let _ = write!(s, "{a}device const {hb}* B [[buffer(1)]], constant RxMatmulParams& P [[buffer(2)]], ");
         }
         (Some((_, HeadKind::RmsNorm)), Some((_, hb))) => {
             let _ = write!(s, "{}constant uint& RN [[buffer(1)]], constant uint& XOFF [[buffer(2)]], ", x_buf(hb));
@@ -214,14 +239,17 @@ pub(super) fn source(r: &Region) -> Result<String> {
             let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    epi(i, 0u);\n}}");
         }
         (Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4))), Some((t, _))) => {
-            let (smem, body) = match h {
-                HeadKind::Matvec1 => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1>")),
-                HeadKind::Matvec4 => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4>")),
-                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}>")),
+            let (smem, body) = match (h, r.pro_x.is_some()) {
+                (HeadKind::Matvec1, false) => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1>(A")),
+                (HeadKind::Matvec4, false) => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4>(A")),
+                (HeadKind::Matvec1, true) => (format!("RxMatvecSmem<{t}, 1>"), format!("{src}\n    rx_matvec_src_body<{t}, 1>(src")),
+                (HeadKind::Matvec4, true) => (format!("RxMatvecSmem<{t}, 4>"), format!("{src}\n    rx_matvec_src_body<{t}, 4>(src")),
+                (_, true) => return Err(crate::Error::Internal("a tiled matmul takes no prologue".into())),
+                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}>(A")),
             };
             let _ = writeln!(s, "uint3 tg [[threadgroup_position_in_grid]], uint3 lt [[thread_position_in_threadgroup]]) {{");
             let _ = writeln!(s, "    threadgroup {smem} sm;");
-            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    {body}(A, B, P, tg, lt, sm, epi);\n}}");
+            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    {body}, B, P, tg, lt, sm, epi);\n}}");
         }
         (Some((_, h)), Some((t, _))) => {
             let _ = writeln!(s, "RX_ROW_ATTRS) {{");
@@ -241,4 +269,47 @@ pub(super) fn source(r: &Region) -> Result<String> {
         }
     }
     Ok(s)
+}
+
+/// `ch{j}` (the rope's input at any index, from its chain) and `rope{j}` (rope.metal's
+/// rotation of one element, op for op, reading the partner through `ch{j}`).
+fn rope_fns(s: &mut String, r: &Region, g: &RopeGen, hbits: &str) -> Result<()> {
+    let j = g.member;
+    // the members computing the rope's input at any index, and whether that reads the head
+    let (chain, at) = super::rope::chain(r.members, j);
+    let (Prim::Rope { traditional }, dt, srcs) = &r.body[j] else { return Err(crate::Error::Internal("rope member expected".into())) };
+    let (src, xdt) = srcs.first().ok_or_else(|| crate::Error::Internal("rope without input".into()))?;
+    let (xb, t, xt) = (bits(*xdt), rx(*dt), rx(*xdt));
+    let (tmpl, atp, ata) = if at { ("    template <typename At>\n", ", thread const At& at", ", at") } else { ("", "", "") };
+    let _ = writeln!(s, "{tmpl}    {xb} ch{j}(ulong gi{atp}) const thread {{");
+    if at {
+        let _ = writeln!(s, "    const {hbits} xh = at(gi);");
+    }
+    let (x, extra) = match src {
+        Src::Member(m) => (format!("v{m}"), None),
+        Src::Ext(k) => (format!("x{k}"), Some(*k)),
+    };
+    let none = vec![false; r.body.len()];
+    emit_part(s, r, &Part { set: &chain, writes: &none, cond: None, extra })?;
+    let _ = writeln!(s, "    return {x};\n    }}");
+    let stride = 1 + MAX_DIMS;
+    let (cb, tcb) = (1 + g.class * stride, 1 + g.table_class * stride);
+    let ext_base = 1 + r.classes.len() * stride;
+    let (co, so) = (ext_base + g.cos * stride, ext_base + g.sin * stride);
+    let pair = if *traditional {
+        "jj = dd / 2; first = (dd % 2) == 0; partner = first ? dd + 1 : dd - 1;"
+    } else {
+        "first = dd < half_; jj = first ? dd : dd - half_; partner = first ? dd + half_ : dd - half_;"
+    };
+    let _ = writeln!(s, "{tmpl}    {xb} rope{j}(ulong gi, {xb} xb{atp}) const thread {{");
+    let _ = writeln!(s, "    const uint i = uint(gi), nd = uint(L[{cb}]);");
+    let _ = writeln!(s, "    const uint d = uint(L[{cb} + nd]), tn = uint(L[{cb} + nd - 1]), half_ = uint(L[{}]), dims = 2 * half_;", tcb + 2);
+    let _ = writeln!(s, "    const float xv = {xt}::load(xb);\n    const uint dd = i % d;");
+    let _ = writeln!(s, "    if (dd >= dims) return {t}::store(xv);");
+    let _ = writeln!(s, "    const uint t = (i / d) % tn;\n    uint jj, partner;\n    bool first;\n    {pair}");
+    let _ = writeln!(s, "    const float c = as_type<float>(e{}[uint(L[{co}]) + t * half_ + jj]);", g.cos);
+    let _ = writeln!(s, "    const float sn = as_type<float>(e{}[uint(L[{so}]) + t * half_ + jj]);", g.sin);
+    let _ = writeln!(s, "    const float xp = {xt}::load(ch{j}(gi - dd + partner{ata}));");
+    let _ = writeln!(s, "    return {t}::store(first ? (xv * c - xp * sn) : (xv * c + xp * sn));\n    }}");
+    Ok(())
 }
