@@ -54,13 +54,13 @@ const V: usize = 50;
 const L: usize = 2;
 
 /// A small Qwen3-style model (q/k norms, tied embeddings), bf16, built in memory.
-fn model() -> LlamaModel {
+fn model(dev: Device) -> LlamaModel {
     let (d, h, hkv, hd, f) = (32, 4, 2, 64, 64);
     let mut r = reference::rng::Rng::new(5);
     let mut w = std::collections::HashMap::new();
     let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
         let v: Vec<f32> = (0..shape.iter().product()).map(|_| center + r.uniform(-scale, scale)).collect();
-        w.insert(name, Array::from_slice(&v, shape, Device::Gpu).unwrap().astype(Dtype::BF16));
+        w.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
     };
     add("model.embed_tokens.weight".into(), &[V, d], 1.0, 0.0);
     for i in 0..L {
@@ -93,7 +93,7 @@ fn model() -> LlamaModel {
         quantization: None,
         moe: None,
     };
-    LlamaModel::from_weights(config, &Weights::from_arrays(w), Device::Gpu).unwrap()
+    LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
 
 fn tokens(n: usize, seed: u32) -> Vec<u32> {
@@ -131,11 +131,12 @@ fn visible_rows(cache: &KvCache) -> Vec<u32> {
 /// no allocation), the cache is not poisoned, the length and visible rows are unchanged (a
 /// fresh cache is empty again), and a retry gives the bits of a fresh run. (3) A failing
 /// chunk that grows the stores (full and q8, 250 of 256 rows cached) poisoned the cache: the
-/// growth reads the old store through a view, so no handle to it survived.
+/// growth reads the old store through a view, so no handle to it survived. (4) On the CPU
+/// stream (which never writes in place) window mode's write-backs allocated, and failed too.
 #[test]
 fn rollback_after_a_persistent_failure_reruns_nothing() {
     let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let m = model();
+    let models = [(Device::Gpu, model(Device::Gpu)), (Device::Cpu, model(Device::Cpu))];
     let w = |window, sinks, chunk| KvCacheConfig { window: Some(window), sinks, prefill_chunk: Some(chunk), ..Default::default() };
     let cfgs = [
         ("full chunked", KvCacheConfig { prefill_chunk: Some(4), ..Default::default() }),
@@ -144,7 +145,11 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
         ("q8 window 6 + 3 sinks", KvCacheConfig { quant: Some(KvQuant::Q8), ..w(6, 3, 2) }),
     ];
     let good = tokens(15, 8);
-    for (name, cfg) in cfgs {
+    for ((dev, m), (name, cfg)) in models.iter().flat_map(|dm| cfgs.iter().map(move |c| (dm, *c))) {
+        if *dev == Device::Cpu && cfg.window.is_none() {
+            continue; // nothing to write back in full mode
+        }
+        let name = format!("{name} {dev:?}");
         // full mode: 250 cached tokens of 256 rows, so the call's third chunk grows the stores
         let lens: &[usize] = if cfg.window.is_none() { &[0, 20, 250] } else { &[0, 20] };
         for prefix in lens.iter().map(|&n| tokens(n, 7)) {

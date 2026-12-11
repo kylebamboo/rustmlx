@@ -5,7 +5,8 @@
 //! to a store while a chunk runs (that would turn each in-place write into a copy of the
 //! store, and keep a grown-out-of buffer alive). The checkpoint keeps the length, which
 //! layers were empty, weak handles to the buffers of the stores before the current chunk,
-//! and evaluated copies of the visible ring rows each chunk overwrites.
+//! and evaluated copies of the visible ring rows each chunk overwrites. The CPU stream never
+//! writes in place: in window mode it holds the stores at the checkpoint whole instead.
 
 use super::{KvCache, row_runs};
 use crate::alloc::Storage;
@@ -24,6 +25,10 @@ pub(crate) struct Checkpoint {
     /// while a query at `len` still sees them, and one evaluated buffer holding their K rows
     /// then their V rows (one allocation per layer and chunk, not per run and store).
     saved: Vec<Vec<Saved>>,
+    /// Per layer, CPU stores in window mode: the stores at the checkpoint, held whole. The CPU
+    /// stream never writes in place (holding them costs no in-place write) and its
+    /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
+    whole: Vec<Option<(Array, Array)>>,
 }
 
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
@@ -59,7 +64,9 @@ impl KvCache {
     pub(crate) fn checkpoint(&self) -> Result<Checkpoint> {
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
-        Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n] })
+        let cpu = |l: &&(Array, Array)| self.config.window.is_some() && l.0.device() == Device::Cpu;
+        let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
+        Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n], whole })
     }
 
     /// Before a chunk of `t` tokens: note the stores it starts from and save (evaluated
@@ -81,8 +88,8 @@ impl KvCache {
         // buffer the chunk overwrites in place
         let runs = row_runs(layout, a, b);
         let mut new: Vec<Vec<Saved>> = vec![vec![]; self.layers.len()];
-        for (keep, layer) in new.iter_mut().zip(&self.layers) {
-            if let Some((k, v)) = layer {
+        for ((keep, layer), whole) in new.iter_mut().zip(&self.layers).zip(&ck.whole) {
+            if let (Some((k, v)), None) = (layer, whole) {
                 let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
                 keep.push((runs.clone(), Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?));
             }
@@ -108,10 +115,13 @@ impl KvCache {
         self.len = ck.len;
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
-        let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre))
-            .map(|((layer, empty), pre)| {
+        let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
+            .map(|(((layer, empty), pre), whole)| {
                 let (wk, wv) = pre.unzip();
-                layer.as_ref().filter(|_| !empty).map(|(k, v)| (evaluated_base(k, wk), evaluated_base(v, wv)))
+                match whole {
+                    Some((k, v)) => Some((Some(k), Some(v))),
+                    None => layer.as_ref().filter(|_| !empty).map(|(k, v)| (evaluated_base(k, wk), evaluated_base(v, wv))),
+                }
             })
             .collect();
         self.layers.iter_mut().for_each(|l| *l = None);
