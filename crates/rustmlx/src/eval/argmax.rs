@@ -52,3 +52,29 @@ pub(crate) fn encode(
     scratch.push(cand);
     Ok(Some(2))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::BLOCK;
+    use crate::{Array, Device};
+
+    /// The selection rule, locked: rows up to BLOCK run `argmax_rows` (1 dispatch), longer rows
+    /// the two stages (2 dispatches), whatever the row count; the index is the reference's.
+    #[test]
+    fn two_stages_exactly_for_rows_longer_than_a_block() {
+        for (row, stages) in [(1, 1), (BLOCK - 1, 1), (BLOCK, 1), (BLOCK + 1, 2), (248_320, 2)] {
+            for rows in [1, 3] {
+                let x: Vec<f32> = (0..rows * row).map(|i| ((i * 7919) % 1009) as f32).collect();
+                let a = Array::from_slice(&x, &[rows, row], Device::Gpu).unwrap();
+                a.eval().unwrap();
+                let y = a.argmax(-1);
+                let d0 = super::super::LOCAL_COUNTS.with(|c| c.get()).0;
+                let got = y.to_bits().unwrap();
+                let d = super::super::LOCAL_COUNTS.with(|c| c.get()).0 - d0;
+                assert_eq!(d, stages, "row {row} x {rows}: dispatches");
+                let want: Vec<u32> = x.chunks(row).map(reference::reduce::argmax_row_f32).collect();
+                assert_eq!(got, want, "row {row} x {rows}");
+            }
+        }
+    }
+}
