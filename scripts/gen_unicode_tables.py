@@ -9,6 +9,8 @@ Tables (sorted, inclusive code point ranges):
 - LETTER: what HF's regex treats as \\p{L}   (probe: "a" + c is one piece)
 - NUMBER: what HF's regex treats as \\p{N}   (probe: "1" + c is one piece under \\p{N}{1,3})
 - SPACE:  what HF's regex treats as \\s       (neither of the above nor [^\\s\\p{L}\\p{N}])
+- MARK:   what HF's regex treats as \\p{M}   (probe: removed by a `\\p{M}` split); Qwen3.5's
+  pattern joins marks to letters
 - NFC_UNSTABLE: code points that NFC may change or combine: canonical combining class != 0,
   NFC_Quick_Check = No (not NFC-normal on their own), or NFC_Quick_Check = Maybe (may
   compose with a preceding character). Text without any of these is already NFC.
@@ -37,6 +39,11 @@ def hf_number(cp):
 
 def hf_other(cp):
     return chr(cp) != " " and _pieces(_q, chr(cp) + "!") == 1
+
+_m = pre_tokenizers.Split(Regex(r"\p{M}"), "removed")
+
+def hf_mark(cp):
+    return [t for t, _ in _m.pre_tokenize_str("a" + chr(cp))] == ["a"]
 
 def hf_space(cp):
     return not (hf_letter(cp) or hf_number(cp) or hf_other(cp))
@@ -90,5 +97,6 @@ print(f"/// Version of Hugging Face `tokenizers` whose regex classes these table
 print(f"pub const HF_TOKENIZERS_VERSION: &str = \"{tokenizers.__version__}\";\n")
 emit("LETTER", ranges(hf_letter), "Regex `\\p{L}` as HF tokenizers' Oniguruma matches it.")
 emit("NUMBER", ranges(hf_number), "Regex `\\p{N}` as HF tokenizers' Oniguruma matches it.")
+emit("MARK", ranges(hf_mark), "Regex `\\p{M}` as HF tokenizers' Oniguruma matches it.")
 emit("SPACE", ranges(hf_space), "Regex `\\s` as HF tokenizers' Oniguruma matches it.")
 emit("NFC_UNSTABLE", ranges(nfc_unstable), "Code points NFC may change or combine (ccc != 0 or NFC_QC != Yes).")
