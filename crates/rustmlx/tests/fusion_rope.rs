@@ -51,7 +51,7 @@ fn run(build: &dyn Fn(Device) -> Vec<Array>, dev: Device, fuse: bool, trace: boo
     let refs: Vec<&Array> = roots.iter().collect();
     if trace {
         rustmlx::alloc::set_kernel_profile(true);
-        let _ = rustmlx::alloc::kernel_trace();
+        rustmlx::alloc::set_kernel_trace(true); // (clears it)
     }
     let d0 = rustmlx::alloc::dispatches();
     eval_with(&refs, EvalOptions { fuse }).unwrap();
@@ -59,7 +59,11 @@ fn run(build: &dyn Fn(Device) -> Vec<Array>, dev: Device, fuse: bool, trace: boo
     let tr = if trace {
         rustmlx::alloc::set_kernel_profile(false);
         let _ = rustmlx::alloc::kernel_profile();
-        rustmlx::alloc::kernel_trace().into_iter().map(|(s, _)| s).collect()
+        let tr: Vec<String> = rustmlx::alloc::kernel_trace().into_iter().map(|(s, _)| s).collect();
+        rustmlx::alloc::set_kernel_trace(false);
+        // no count over an empty trace may pass vacuously
+        assert!(d == 0 || !tr.is_empty(), "a requested trace is empty ({d} dispatches)");
+        tr
     } else {
         vec![]
     };
