@@ -9,6 +9,25 @@ Priority: the four "very important" capabilities in `docs/ROADMAP.md` come first
 compatibility (GGUF), LoRA/QLoRA training, long context, and decode speed vs llama.cpp. Items below
 serve them: E and D feed long context; C feeds LoRA.
 
+## Documentation restructure (scheduled right after the LoRA and MoE merges)
+
+The README becomes a landing page; usage moves to focused guides, one source of truth per topic.
+- `README.md`: one paragraph on what rustmlx is (a bit-exact Metal runtime), a 30-second install
+  plus a hello-inference snippet, supported models and formats (Qwen/Llama dense, Qwen MoE, GGUF
+  Q8_0/Q4_K/Q6_K/Q4_K_M, MLX 4/8-bit), links to the guides, and a pointer to FP_CONTRACT.md. No
+  full flag lists, hyperparameter tables, troubleshooting or contract details.
+- `docs/inference.md`: loading safetensors and GGUF, greedy and sampled generation, flags, memory
+  (the pool cap, `device_info`), troubleshooting (unsupported quant types, the first-use compile).
+- `docs/lora.md`: training a LoRA/QLoRA adapter, choosing r and alpha, rsLoRA, PEFT export,
+  loading an existing adapter.
+- `docs/unsloth.md`: using an Unsloth-trained adapter in rustmlx and the reverse, through PEFT
+  files. It makes no claim that Unsloth calls rustmlx, and links to `docs/LORA_INTEROP.md` for the
+  facts rather than repeating them.
+- `docs/moe.md`: MoE loading, memory, attention-only LoRA.
+- `docs/contract.md`: a short version of the T2 rules, linking to the full FP_CONTRACT.md.
+- Examples referenced from each guide: `generate.rs` (exists), a LoRA training example, and a
+  PEFT-adapter loading example.
+
 ## Ground rules (all five areas)
 - **T2 by construction.** Every new op has a `reference` twin. Every fused or derived kernel is
   defined as an existing graph, op for op, with each intermediate rounded to its dtype as the
