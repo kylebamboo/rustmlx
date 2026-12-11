@@ -251,3 +251,21 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
     }
     report(v, "the raw ComputeEncoder may only be used by eval.rs's OpenBatch/NodeEncoder (dispatch through NodeEncoder)");
 }
+
+/// The node encoder has no trait impl at all (no Deref, AsRef, Borrow, From/Into to the raw
+/// encoder, nothing): the only way to reach the raw encoder from a node's encoder would be
+/// such an impl, which is exactly how the flash-attention bug compiled. Only inherent
+/// `impl NodeEncoder` blocks are allowed.
+#[test]
+fn node_encoder_has_no_trait_impls() {
+    let f = root().join("crates/rustmlx/src/eval.rs");
+    let v: Vec<String> = non_test_lines(&f)
+        .into_iter()
+        .filter(|(_, l)| {
+            let t = l.trim_start();
+            t.starts_with("impl") && t.contains(" for NodeEncoder")
+        })
+        .map(|(n, l)| format!("crates/rustmlx/src/eval.rs:{n}: {}", l.trim()))
+        .collect();
+    report(v, "NodeEncoder must have no trait impls (in particular no Deref/AsRef/Borrow to ComputeEncoder)");
+}

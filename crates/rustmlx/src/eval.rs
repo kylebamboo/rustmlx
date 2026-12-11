@@ -225,6 +225,8 @@ pub(crate) struct NodeEncoder<'a> {
     enc: &'a ComputeEncoder,
     /// dispatches encoded for this node (counted here, not trusted from the encoder's result)
     dispatches: std::cell::Cell<usize>,
+    /// barriers this encoder inserted (one before each dispatch after the first)
+    barriers: std::cell::Cell<usize>,
     /// addresses of every buffer bound for this node, checked against the declared reads,
     /// writes and scratch by `check_bindings`
     bound: std::cell::RefCell<Vec<usize>>,
@@ -232,7 +234,7 @@ pub(crate) struct NodeEncoder<'a> {
 
 impl<'a> NodeEncoder<'a> {
     fn new(enc: &'a ComputeEncoder) -> NodeEncoder<'a> {
-        NodeEncoder { enc, dispatches: std::cell::Cell::new(0), bound: std::cell::RefCell::new(vec![]) }
+        NodeEncoder { enc, dispatches: std::cell::Cell::new(0), barriers: std::cell::Cell::new(0), bound: std::cell::RefCell::new(vec![]) }
     }
 
     fn dispatch_count(&self) -> usize {
@@ -252,6 +254,7 @@ impl<'a> NodeEncoder<'a> {
 
     fn before_dispatch(&self) {
         if self.dispatches.replace(self.dispatches.get() + 1) > 0 {
+            self.barriers.set(self.barriers.get() + 1);
             self.enc.memory_barrier_buffers();
             BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2115,6 +2118,27 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
 
 #[cfg(test)]
 mod tests {
+    /// Multi-dispatch nodes: encoding two dispatches through a node's encoder (the only way the
+    /// runtime can encode; the raw encoder is unreachable, see the policy test
+    /// `raw_compute_encoder_confined_to_the_scheduler`) inserts exactly one barrier between
+    /// them; a single-dispatch node inserts none; each node starts fresh.
+    #[test]
+    fn node_encoder_separates_a_nodes_dispatches_with_a_barrier() {
+        let ctx = crate::context().unwrap();
+        let open = super::OpenBatch::new(ctx).unwrap();
+        let pso = ctx.pipeline("sum_rows_f32").unwrap();
+        let two = super::NodeEncoder::new(open.encoder().unwrap());
+        two.set_pipeline(&pso);
+        two.dispatch_threads(super::MTLSize::x(1), super::MTLSize::x(1));
+        two.dispatch_threads(super::MTLSize::x(1), super::MTLSize::x(1));
+        assert_eq!((two.dispatch_count(), two.barriers.get()), (2, 1), "two dispatches need one barrier between them");
+        let one = super::NodeEncoder::new(open.encoder().unwrap());
+        one.set_pipeline(&pso);
+        one.dispatch_threads(super::MTLSize::x(1), super::MTLSize::x(1));
+        assert_eq!((one.dispatch_count(), one.barriers.get()), (1, 0), "a fresh node starts without a pending barrier");
+        drop(open); // never committed: nothing runs
+    }
+
     use super::*;
 
     /// Review finding: an error between opening the encoder and flushing used to drop the
