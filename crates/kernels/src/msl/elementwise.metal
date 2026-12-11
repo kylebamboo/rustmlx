@@ -197,9 +197,11 @@ RX_INSTANTIATE("copy_strided_b16", copy_strided, ushort)
 
 // Reports the MSL struct sizes so tests can check the Rust serialisation against the
 // compiler, not against hand arithmetic.
+#ifndef RX_GENERATED // library-only: generated (fused) kernels never call these
 kernel void layout_sizes(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) { y[0] = uint(sizeof(RxLayout1)); y[1] = uint(sizeof(RxLayout2)); y[2] = uint(sizeof(RxLayout3)); }
 }
+#endif
 
 // ---- indexing ----
 
@@ -288,6 +290,7 @@ RX_INSTANTIATE("scatter_along_last_b16", scatter_along_last, ushort)
 // compare-exchange pattern: deterministic, O(n log^2 n)); the index in the key makes ties
 // impossible, so each row's entries end up in index order. Then next[i] / first[i] come
 // from adjacent sorted entries.
+#ifndef RX_GENERATED // library-only: generated (fused) kernels never call these
 kernel void scatter_keys(device const uint* idx   [[buffer(0)]],
                          device ulong*      keys  [[buffer(1)]],
                          constant uint&     i_off [[buffer(2)]],
@@ -324,6 +327,7 @@ kernel void scatter_links(device const ulong* keys  [[buffer(0)]],
     next[i] = (p + 1 < n && uint(keys[p + 1] >> 32) == row) ? uint(keys[p + 1]) : n;
     first[i] = (p == 0u || uint(keys[p - 1] >> 32) != row) ? 1u : 0u;
 }
+#endif
 
 // Pass 2 (after `out` holds a bit copy of base): one thread per (first occurrence i, column
 // c) walks row idx[i]'s contributions in index order: acc = base, acc += src[j] in f32 (one

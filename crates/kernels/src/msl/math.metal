@@ -74,6 +74,7 @@ static inline float rx_log(float x) {
 
 // ---- elementwise kernels ----
 
+#ifndef RX_GENERATED // library-only: generated (fused) kernels never call these
 kernel void exp_f32(device const float* x [[buffer(0)]],
                     device float*       y [[buffer(1)]],
                     constant uint&      n [[buffer(2)]],
@@ -131,3 +132,4 @@ kernel void log_bf16(device const ushort* x [[buffer(0)]],
                      uint i [[thread_position_in_grid]]) {
     if (i < n) y[i] = rx_f32_to_bf16(rx_log(rx_bf16_to_f32(x[i])));
 }
+#endif
