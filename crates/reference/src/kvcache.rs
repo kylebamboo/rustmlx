@@ -194,23 +194,33 @@ pub struct Spec {
 /// One query row at position `p`: `k(j)` / `v(j)` give the (dequantised, loaded) key and value
 /// rows of position j. Returns f32 outputs to be stored with `spec.dt.store`.
 pub fn attention_row<'a>(spec: &Spec, q: &[f32], k: impl Fn(usize) -> &'a [f32], v: impl Fn(usize) -> &'a [f32], p: usize) -> Vec<f32> {
-    let Spec { d, scale_t, layout, dt } = *spec;
+    let Spec { d, dt, .. } = *spec;
+    let dot = |j: usize| {
+        let kj = k(j);
+        dt.load(dt.store(dot_chain(d, |dd| q[dd], |dd| kj[dd])))
+    };
+    attention_row_from_dots(spec, dot, v, p)
+}
+
+/// [`attention_row`] given each visible key's rounded dot product `R(dot_chain_d(q, k_j))`
+/// (e.g. from a matmul, which computes exactly that chain): the rest of the definition.
+pub fn attention_row_from_dots<'a>(spec: &Spec, dot: impl Fn(usize) -> f32, v: impl Fn(usize) -> &'a [f32], p: usize) -> Vec<f32> {
+    let pr = probabilities_from_dots(spec.dt, spec.scale_t, spec.layout, dot, p);
+    (0..spec.d).map(|dd| dot_chain(pr.len(), |l| pr[l].1, |l| v(pr[l].0)[dd])).collect()
+}
+
+/// (position, probability) of each visible key of query position `p`, in logical order, from
+/// the keys' rounded dot products: the scores R(R(dot * scale) + 0), max, the position-slot
+/// tree sum, and R(exp(s - m) / sum).
+pub fn probabilities_from_dots(dt: Dtype, scale_t: f32, layout: Layout, dot: impl Fn(usize) -> f32, p: usize) -> Vec<(usize, f32)> {
     let r = |x: f32| dt.load(dt.store(x));
     let vis = layout.visible(p);
     let pos: Vec<usize> = (0..vis.n).map(|l| vis.pos(l)).collect();
-    let s: Vec<f32> = pos
-        .iter()
-        .map(|&j| {
-            let kj = k(j);
-            let sj = r(dot_chain(d, |dd| q[dd], |dd| kj[dd]));
-            r(add(r(mul(sj, scale_t)), 0.0))
-        })
-        .collect();
+    let s: Vec<f32> = pos.iter().map(|&j| r(add(r(mul(dot(j), scale_t)), 0.0))).collect();
     let m = s.iter().fold(f32::NEG_INFINITY, |a, &x| max_combine(a, flush(x)));
     let e: Vec<f32> = s.iter().map(|&x| exp_f32(sub(x, m))).collect();
     let sum = tree(&slotted(&pos, &e), 0.0, add);
-    let pr: Vec<f32> = e.iter().map(|&x| r(div(x, sum))).collect();
-    (0..d).map(|dd| dot_chain(pos.len(), |l| pr[l], |l| v(pos[l])[dd])).collect()
+    pos.into_iter().zip(e).map(|(j, x)| (j, r(div(x, sum)))).collect()
 }
 
 /// `e` placed at tree slots congruent to their positions mod TG, in position order, with +0 in

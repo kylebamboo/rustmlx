@@ -43,10 +43,19 @@ fn main() -> Result<()> {
     let mut cache = m.new_cache_with(kv)?;
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
     alloc::reset_peak();
+    // BENCH_PROFILE=1: GPU time per kernel class during the prefill (slower, same bits)
+    let profile_prefill = std::env::var_os("BENCH_PROFILE").is_some();
+    alloc::set_kernel_profile(profile_prefill);
     let t = Instant::now();
     let mut tok = m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
     let prefill = t.elapsed().as_secs_f64();
     let prefill_peak = alloc::peak_bytes() - weights;
+    if profile_prefill {
+        alloc::set_kernel_profile(false);
+        for (k, n, secs) in alloc::kernel_profile().iter().take(8) {
+            println!("  prefill {k}: {n} nodes, {secs:.2} s");
+        }
+    }
     let mut ts = vec![];
     for s in 0..steps {
         let profile = s == steps - 1;

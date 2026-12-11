@@ -258,6 +258,67 @@ fn kv_attention_split_dispatches_are_bit_identical() {
     set_query_chunk_rows(0);
 }
 
+/// The multi-row schedule (gathered key range, dot products by matmul, P x V by matmul plus the
+/// zero/NaN fix) == the per-row KV attention, including the cases the fix exists for: an output
+/// chain that underflows to -0 while a later invisible key has a positive value (the matmul's
+/// extra +0 step would make it +0), and an inf value at a key some rows do not see (0 x inf).
+#[test]
+fn multi_row_schedule_equals_per_row_attention_including_zero_and_nan_fixes() {
+    let _g = serial();
+    let mut r = Rng::new(6);
+    for dt in [Dtype::BF16, Dtype::F32] {
+        for (s, w, p0, tq) in [(0usize, 7usize, 20usize, 9usize), (3, 5, 40, 6), (4, 300, 2, 30), (2, 9, 0, 5)] {
+            let (h, hkv, d) = (4, 2, 64);
+            let last = p0 + tq - 1;
+            let n = last + 1;
+            let mut kv: Vec<f32> = (0..2 * hkv * n * d).map(|_| r_(dt, r.uniform(-1.5, 1.5))).collect();
+            let vbase = hkv * n * d;
+            for hk in 0..hkv {
+                for j in 0..n {
+                    let at = vbase + (hk * n + j) * d;
+                    kv[at] = -2e-38; // every product underflows: the chain ends at -0
+                    kv[at + 1] = 1.0;
+                }
+                // the newest key: positive in column 0, inf in column 1 (rows before it do not see it)
+                kv[vbase + (hk * n + last) * d] = 2e-38;
+                kv[vbase + (hk * n + last) * d + 1] = f32::INFINITY;
+            }
+            let qv: Vec<f32> = (0..h * tq * d).map(|_| r_(dt, r.uniform(-1.5, 1.5))).collect();
+            let scale = 1.0 / (d as f32).sqrt();
+            let lay = KvLayout { sinks: s as u32, window: w as u32, ring: 0 };
+            let first = lay.visible(p0);
+            let su = s.min(n);
+            let wl = first.w0.max(s);
+            let mut outs = vec![];
+            for dev in [Device::Gpu, Device::Cpu] {
+                let k = arr(&kv[..vbase], &[1, hkv, n, d], dt, dev);
+                let v = arr(&kv[vbase..], &[1, hkv, n, d], dt, dev);
+                let q = arr(&qv, &[1, h, tq, d], dt, dev);
+                let per_row = Array::try_kv_attention(&q, &k, &v, scale, p0 as u32, lay, None).unwrap().to_bits().unwrap();
+                let gather = |a: &Array| {
+                    let mut parts = vec![];
+                    if su > 0 {
+                        parts.push(a.slice(2, 0, su));
+                    }
+                    if wl <= last {
+                        parts.push(a.slice(2, wl, n));
+                    }
+                    let refs: Vec<&Array> = parts.iter().collect();
+                    Array::concatenate(&refs, 2)
+                };
+                let (ku, vu) = (gather(&k), gather(&v));
+                let dots = q.reshape(&[1, hkv, (h / hkv) * tq, d]).matmul(&ku.transpose(&[0, 1, 3, 2]));
+                let multi = Array::try_kv_attention_dots(&dots, &vu, scale, p0 as u32, tq, lay, (wl - su) as u32).unwrap().to_bits().unwrap();
+                assert_eq!(multi, per_row, "{dt:?} S {s} W {w} p0 {p0} {dev:?}");
+                let zeros = per_row.iter().filter(|&&b| dt.load(b) == 0.0).count();
+                assert!(zeros > 0, "the -0 case is exercised");
+                outs.push(multi);
+            }
+            assert_eq!(outs[0], outs[1], "GPU != CPU");
+        }
+    }
+}
+
 /// (b): with no sinks, the window cache (ring storage, evicted rows overwritten) equals the
 /// full cache with the `AttnMask` window mask, bit for bit, at every decode position. The
 /// window ring is filled by the KV-quantise-free dense path, so keys are identical.

@@ -30,6 +30,10 @@ use std::sync::Arc;
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;
 
+/// Rows from which the cache grows by this many rows instead of doubling (a doubled 128k cache
+/// would reserve 256k rows).
+pub const KV_GROWTH_STEP: usize = 32768;
+
 /// Tokens per forward call in window mode when no `prefill_chunk` is given.
 pub const DEFAULT_WINDOW_CHUNK: usize = 512;
 
@@ -104,9 +108,15 @@ impl KvCacheConfig {
         self.window.map(|w| self.sinks.saturating_add(w).saturating_add(self.chunk().unwrap_or(DEFAULT_WINDOW_CHUNK)))
     }
 
-    /// Storage rows reserved per layer once `context` tokens are cached.
+    /// Storage rows reserved per layer once `context` tokens are cached: doubling from 256 up to
+    /// [`KV_GROWTH_STEP`], then the next multiple of it (at most one step unused), capped at
+    /// [`KvCacheConfig::max_rows`] in window mode.
     pub fn rows_at(&self, context: usize) -> usize {
-        let grown = context.checked_next_power_of_two().unwrap_or(usize::MAX).max(KV_MIN_CAPACITY);
+        let grown = if context <= KV_GROWTH_STEP {
+            context.next_power_of_two().max(KV_MIN_CAPACITY)
+        } else {
+            context.div_ceil(KV_GROWTH_STEP).saturating_mul(KV_GROWTH_STEP)
+        };
         match self.max_rows() {
             Some(m) => grown.min(m),
             None => grown,
@@ -125,7 +135,8 @@ impl KvCacheConfig {
 /// Per-layer keys and values of the tokens processed so far, in the mode of its
 /// [`KvCacheConfig`]. Each layer keeps K and V in buffers [1, Hkv, rows, D] (or packed rows when
 /// quantised); a step writes its new rows with `Array::write_slice`, which reuses the buffer in
-/// place because the cache is its only holder. Full mode doubles the rows from 256 when
+/// place because the cache is its only holder. Full mode doubles the rows from 256 (then grows by
+/// [`KV_GROWTH_STEP`]) when
 /// exhausted; window mode grows the same way up to `S + W + chunk` rows and then reuses evicted
 /// rows as a ring.
 pub struct KvCache {
@@ -247,6 +258,44 @@ impl KvCache {
                 let dv = Array::try_kv_dequantize(&vb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
                 Array::try_attention(q, &dk, &dv, scale, AttnMask::Causal { offset: off32, window: 0 })?
             }
+            (Some(_), quant) if t > 1 => {
+                // multi-row calls: the call's key range (sinks, then the first row's window start
+                // to the last position) gathered dense, the dot products as one matmul (each
+                // R(dot_chain_d) exactly), then the per-row softmax and P.V over the visible keys
+                let (s, first, last) = (layout.sinks as usize, layout.visible(offset), need - 1);
+                let su = s.min(need);
+                let wl = first.w0.max(s);
+                let gather = |store: &Array| -> Result<Array> {
+                    let mut parts = vec![];
+                    let mut piece = |a: usize, b: usize| -> Result<()> {
+                        let sl = store.try_slice(2, a, b)?;
+                        parts.push(match quant {
+                            Some(qz) => Array::try_kv_dequantize(&sl, d, qz, q.dtype())?,
+                            None => sl,
+                        });
+                        Ok(())
+                    };
+                    if su > 0 {
+                        piece(0, su)?;
+                    }
+                    let mut pos = wl;
+                    while pos <= last {
+                        let row = layout.row(pos);
+                        let end = (last + 1).min(pos + (s + layout.ring as usize - row));
+                        piece(row, row + end - pos)?;
+                        pos = end;
+                    }
+                    let refs: Vec<&Array> = parts.iter().collect();
+                    if refs.len() == 1 { refs[0].try_contiguous() } else { Array::try_concatenate(&refs, 2) }
+                };
+                let (ku, vu) = (gather(&kb)?, gather(&vb)?);
+                let g = q.shape()[1] / hkv;
+                let qg = q.try_contiguous()?.try_reshape(&[1, hkv, g * t, d])?;
+                let dots = qg.try_matmul(&ku.try_transpose(&[0, 1, 3, 2])?)?;
+                let flat = KvLayout { ring: 0, ..layout };
+                let shift = u32::try_from(wl - su).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+                Array::try_kv_attention_dots(&dots, &vu, scale, off32, t, flat, shift)?
+            }
             (_, quant) => Array::try_kv_attention(q, &kb, &vb, scale, off32, layout, quant)?,
         };
         Ok((o, (kb, vb)))
@@ -267,7 +316,7 @@ pub struct KvEstimate {
 }
 
 /// KV bytes for `context` tokens of a model with `layers`, `kv_heads` and `head_dim`, activations
-/// in `dt`, in mode `cfg`. Full mode reserves the next power of two (doubling growth); window
+/// in `dt`, in mode `cfg`. Full mode reserves [`KvCacheConfig::rows_at`] rows (growth); window
 /// mode at most `S + W + chunk` rows.
 pub fn estimate(layers: usize, kv_heads: usize, head_dim: usize, dt: Dtype, context: usize, cfg: &KvCacheConfig) -> KvEstimate {
     let per_row = cfg.row_bytes(head_dim, dt);
@@ -377,6 +426,47 @@ impl Array {
         let ins = vec![q.try_contiguous()?, k.try_contiguous()?, v.try_contiguous()?];
         Array::op(Prim::KvAttention { scale_bits: scale.to_bits(), offset, layout, quant }, q.dtype(), qs.to_vec(), q.device(), ins)
     }
+
+    /// [`Array::try_kv_attention`] from precomputed rounded dot products (the multi-row
+    /// schedule): `dots` [B, Hkv, G·Tq, nu] holds `R(dot_chain_d(q, k_j))` for query head
+    /// `hk·G + g` and query row i at row `g·Tq + i`, key position j at column j (j < sinks) or
+    /// `j - shift`; `values` [B, Hkv, nu, D] the (dequantised) values at the same columns.
+    /// Output [B, Hkv·G, Tq, D]. `layout` must have no ring (the columns are a gathered range).
+    pub fn try_kv_attention_dots(dots: &Array, values: &Array, scale: f32, offset: u32, tq: usize, layout: KvLayout, shift: u32) -> Result<Array> {
+        dots.require_float("kv_attention_dots")?;
+        let (ds, vs) = (dots.shape(), values.shape());
+        let ok = dots.ndim() == 4
+            && values.ndim() == 4
+            && dots.dtype() == values.dtype()
+            && dots.device() == values.device()
+            && ds[0] == vs[0]
+            && ds[1] == vs[1]
+            && ds[3] == vs[2]
+            && tq > 0
+            && ds[2] % tq == 0
+            && vs[3] > 0
+            && vs[3] <= 256
+            && layout.ring == 0
+            && scale.is_finite();
+        if !ok {
+            return Err(invalid(format!("kv_attention_dots: dots {ds:?}, values {vs:?}, Tq {tq}, layout {layout:?}")));
+        }
+        let last = (offset as usize).checked_add(tq - 1).filter(|&e| u32::try_from(e + 1).is_ok()).ok_or_else(|| invalid(format!("kv_attention_dots: offset {offset} + Tq {tq} beyond 2^32")))?;
+        // every visible column exists: window positions (non-decreasing starts) are >= shift
+        let (s, sh) = (layout.sinks as usize, shift as usize);
+        let first = layout.visible(offset as usize);
+        let max_col = if last < s { last } else { last.checked_sub(sh).unwrap_or(usize::MAX) };
+        if max_col >= ds[3] || (first.n > first.s_vis && first.w0 < sh) {
+            return Err(invalid(format!("kv_attention_dots: {} columns cannot hold positions up to {last} with shift {shift}", ds[3])));
+        }
+        u32_of(ds.iter().product(), "dot products")?;
+        let tq32 = u32_of(tq, "query rows")?;
+        let (dots, values) = (dots.try_contiguous()?, values.try_contiguous()?);
+        let pm = Array::op(Prim::KvSoftmaxDots { scale_bits: scale.to_bits(), offset, layout, shift, tq: tq32 }, dots.dtype(), ds.to_vec(), dots.device(), vec![dots.clone()])?;
+        let om = pm.try_matmul(&values)?;
+        let o = Array::op(Prim::KvPvFix { offset, layout, shift, tq: tq32 }, om.dtype(), om.shape().to_vec(), om.device(), vec![om, pm, values])?;
+        o.try_reshape(&[ds[0], ds[1] * (ds[2] / tq), tq, vs[3]])
+    }
 }
 
 /// Kernel parameters of a KV attention or dequantise node.
@@ -400,6 +490,8 @@ fn kv_params(q: &[usize], store: &Array, d: usize, offset: u32, layout: KvLayout
         kv_hs: u32_of(kv_hs, "kv head stride")?,
         row_len: u32_of(ks[3], "kv row")?,
         group: quant.map_or(0, |q| q.group),
+        shift: 0,
+        nu: 0,
     })
 }
 
@@ -498,6 +590,54 @@ pub(crate) fn encode_gpu(
             scratch.push(sc);
             Ok(dispatches)
         }
+        Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
+            let (scale_bits, offset, layout, shift, tq) = match prim {
+                Prim::KvSoftmaxDots { scale_bits, offset, layout, shift, tq } => (scale_bits, offset, layout, shift, tq),
+                Prim::KvPvFix { offset, layout, shift, tq } => (0, offset, layout, shift, tq),
+                _ => return Err(Error::Internal("not a multi-row KV prim".into())),
+            };
+            let ds = inputs[0].shape();
+            let rows = ds[0] * ds[1] * ds[2];
+            let g = ds[2] / tq as usize;
+            let (nu, d) = match prim {
+                Prim::KvPvFix { .. } => (inputs[1].shape()[3], ds[3]),
+                _ => (ds[3], 0),
+            };
+            let mut p = KvParams {
+                b: u32_of(ds[0], "batch")?,
+                h: u32_of(ds[1] * g, "heads")?,
+                hkv: u32_of(ds[1], "kv heads")?,
+                tq,
+                d: u32_of(d, "head dim")?,
+                offset,
+                sinks: layout.sinks,
+                window: layout.window,
+                ring: 0,
+                scale: dt.load(dt.store(f32::from_bits(scale_bits))),
+                shift,
+                nu: u32_of(nu, "keys")?,
+                ..KvParams::default()
+            };
+            p.c = tq;
+            let es = dt.size();
+            if let Prim::KvSoftmaxDots { .. } = prim {
+                enc.set_pipeline(&*ctx.pipeline(&format!("kv_softmax_dots_{}", dt.name()))?);
+                enc.set_buffer(0, ins[0].buffer(), inputs[0].offset() * es);
+                enc.set_buffer(1, out.buffer(), 0);
+                enc.set_bytes(2, &p.to_bytes());
+                enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
+            } else {
+                let fix = ctx.pipeline(&format!("kv_pv_fix_{}", dt.name()))?;
+                enc.set_pipeline(&fix);
+                for j in 0..3 {
+                    enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * es);
+                }
+                enc.set_buffer(3, out.buffer(), 0);
+                enc.set_bytes(4, &p.to_bytes());
+                enc.dispatch_threads(MTLSize::new(d, rows, 1), MTLSize::new(d.min(fix.max_total_threads_per_threadgroup()), 1, 1));
+            }
+            Ok(1)
+        }
         p => Err(Error::Internal(format!("{p:?} is not a KV-cache prim"))),
     }
 }
@@ -569,6 +709,50 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 let at = |j: usize| layout.row(j) * d;
                 let o = reference::kvcache::attention_row(&spec, &qv[row * d..(row + 1) * d], |j| &kr[at(j)..at(j) + d], |j| &vr[at(j)..at(j) + d], offset as usize + i);
                 o.into_iter().map(|x| odt.store(x)).collect::<Vec<u32>>()
+            })?;
+            Ok(out.into_iter().flatten().collect())
+        }
+        Prim::KvSoftmaxDots { scale_bits, offset, layout, shift, tq } => {
+            let dm = &inputs[0];
+            let ds = dm.shape();
+            let (tq, nu) = (tq as usize, ds[3]);
+            let db = bits_of(&ins[0], dm)?;
+            let col = |j: usize| if j < layout.sinks as usize { j } else { j - shift as usize };
+            let scale_t = odt.load(odt.store(f32::from_bits(scale_bits)));
+            let out = crate::moe::par_map(ds[0] * ds[1] * ds[2], |r| {
+                let p = offset as usize + r % tq;
+                let base = dm.offset() + r * nu;
+                let probs = reference::kvcache::probabilities_from_dots(odt, scale_t, layout, |j| odt.load(db[base + col(j)]), p);
+                let mut row = vec![odt.store(0.0); nu];
+                for (j, pr) in probs {
+                    row[col(j)] = odt.store(pr);
+                }
+                row
+            })?;
+            Ok(out.into_iter().flatten().collect())
+        }
+        Prim::KvPvFix { offset, layout, shift, tq } => {
+            let (om, pm, vals) = (&inputs[0], &inputs[1], &inputs[2]);
+            let (os, nu) = (om.shape(), pm.shape()[3]);
+            let (tq, d) = (tq as usize, os[3]);
+            let g = os[2] / tq;
+            let (ob, pb, vb) = (bits_of(&ins[0], om)?, bits_of(&ins[1], pm)?, bits_of(&ins[2], vals)?);
+            let col = |j: usize| if j < layout.sinks as usize { j } else { j - shift as usize };
+            let out = crate::moe::par_map(os[0] * os[1] * os[2], |r| {
+                let (i, hd) = (r % tq, r / (tq * g));
+                let vis = layout.visible(offset as usize + i);
+                (0..d)
+                    .map(|dd| {
+                        let o = ob[om.offset() + r * d + dd];
+                        let x = odt.load(o);
+                        if x != 0.0 && !x.is_nan() {
+                            return o;
+                        }
+                        let pr = |l: usize| odt.load(pb[pm.offset() + r * nu + col(vis.pos(l))]);
+                        let v = |l: usize| odt.load(vb[vals.offset() + (hd * nu + col(vis.pos(l))) * d + dd]);
+                        odt.store(reference::linalg::dot_chain(vis.n, pr, v))
+                    })
+                    .collect::<Vec<u32>>()
             })?;
             Ok(out.into_iter().flatten().collect())
         }

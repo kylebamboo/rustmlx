@@ -799,11 +799,25 @@ Relation to the full model's masked `attention` (the existing `AttnMask` window 
 **Physical layout (window mode).** Per layer, K and V are buffers of `S + R` rows, `R = W + C`, C = the most tokens
 one forward call writes (`prefill_chunk`, default 512 in window mode). Position j is stored at row j if j < S,
 else at row `S + (j - S) mod R`. The buffer grows by doubling from 256 rows up to `S + R`; below that the map is
-the identity. A call appending positions `P0 .. P0 + T - 1` (T ≤ C) overwrites positions `j - R`, all below
+the identity. (Full mode grows the same way: doubling from 256 rows up to 32768, then by 32768 rows.) A call appending positions `P0 .. P0 + T - 1` (T ≤ C) overwrites positions `j - R`, all below
 `P0 - W + 1`, the oldest key its first query still sees, because `R ≥ W + T - 1`. So memory is bounded by
 `S + W + C` rows per layer for any context length, and evicted rows are reused. The kernels read keys through
 this map in logical order (sinks, then the window keys as at most two contiguous ring runs); the map moves bits
 only, so the physical layout never changes a result. Forward calls longer than C are split into chunks of C.
+
+**Schedules (window mode; any schedule must give the bits above).**
+- Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
+  scores per (key, row), the softmax with position tree slots, P·V chains over the visible keys as at most
+  three contiguous storage runs (sinks, ring up to its end, ring from its start).
+- Several query rows (prefill chunks): the call's key range (the sinks, then the first row's window start to
+  the last position) is gathered dense (bit copies; dequantised for a quantised cache, which is its
+  definition). The dot products are one `matmul` (each output is exactly `R(dot_chain_d)`); a softmax kernel
+  applies the score roundings, the max, the position-slot tree and the division per row over that row's
+  visible columns and writes +0 at every other column; P·V is one `matmul` over all gathered columns. Its
+  extra steps `fma(+0, v, acc)` for a row's invisible columns are identities except that they turn an
+  accumulator of -0 into +0 (v with a clear sign bit) and that `0 · inf` is NaN; so a matmul output can
+  differ from the definition only when it is a zero or a NaN, and exactly those elements are recomputed as
+  the chain over the visible columns (`kv_pv_fix`).
 
 **Quantised cache.** On write, each (token, KV head) row of D values is quantised in groups of G values
 (G divides D; G = 64 is the default and the CLI's, 32 is allowed) with `bits = 8` (4 is an experiment, not a

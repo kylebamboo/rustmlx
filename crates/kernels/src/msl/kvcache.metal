@@ -20,6 +20,8 @@ struct RxKvParams {
     uint kv_hs;                // storage elements between KV heads
     uint row_len;              // storage elements per position row
     uint group;                // quantised: values per group
+    uint shift;                // ring 0: position j >= sinks at row j - shift (a gathered key range)
+    uint nu;                   // kv_softmax_dots: keys per row of the dot-product matrix
 };
 
 template <typename T>
@@ -38,7 +40,8 @@ static inline RxKvVis rx_kv_visible(uint p, constant RxKvParams& P) {
 }
 
 static inline uint rx_kv_row(uint j, constant RxKvParams& P) {
-    return (P.ring == 0 || j < P.sinks) ? j : P.sinks + (j - P.sinks) % P.ring;
+    if (j < P.sinks) return j;
+    return P.ring == 0 ? j - P.shift : P.sinks + (j - P.sinks) % P.ring;
 }
 
 template <typename T>
@@ -252,6 +255,82 @@ template <typename T>
     for (uint l = t; l < v.n; l += RX_TG) s_row[l] = T::store(rx_exp(T::load(s_row[l]) - m) / s);
 }
 
+// Multi-row calls (prefill chunks). The call's key range is gathered dense: key position j at
+// column rx_kv_row(j) (sinks, then the window range shifted by P.shift), nu columns.
+//
+// kv_softmax_dots: Dm [b, hkv, G * tq, nu] holds R(dot_chain_d(q, k)) (a matmul computes exactly
+// that chain); row r = ((bb * hkv + hk) * G + g) * tq + i is query head hk * G + g at query i.
+// Per row: the score roundings R(R(dot * scale) + 0), then kv_softmax's max, position-slot tree
+// and division, written to Pm (same shape) at the visible columns; every other column is +0.
+// One threadgroup per row.
+template <typename T>
+[[kernel]] void kv_softmax_dots(device const typename T::bits* Dm [[buffer(0)]],
+                                device typename T::bits*       Pm [[buffer(1)]],
+                                constant RxKvParams&           P  [[buffer(2)]],
+                                uint r    [[threadgroup_position_in_grid]],
+                                uint t    [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    const uint i = r % P.tq;
+    const RxKvVis v = rx_kv_visible(P.offset + i, P);
+    device const typename T::bits* drow = Dm + ulong(r) * P.nu;
+    device typename T::bits* prow = Pm + ulong(r) * P.nu;
+    const uint nw = v.n - v.s_vis;
+    // visible columns: [0, s_vis) and [c0, c0 + nw)
+    const uint c0 = nw > 0 ? rx_kv_row(v.w0, P) : 0u;
+    for (uint u = t; u < P.nu; u += RX_TG) {
+        const bool vis = u < v.s_vis || (u >= c0 && u < c0 + nw);
+        float s = 0.0f;
+        if (vis) s = rx_kv_round<T>(rx_kv_round<T>(T::load(drow[u]) * P.scale) + 0.0f);
+        prow[u] = T::store(s);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    float m = -INFINITY;
+    for (uint l = t; l < v.s_vis; l += RX_TG) m = rx_max(m, rx_flush(T::load(prow[l])));
+    for (uint k = t; k < nw; k += RX_TG) m = rx_max(m, rx_flush(T::load(prow[c0 + k])));
+    m = rx_tg_max(m, partial, lane, sg);
+    float s = 0.0f;
+    for (uint l = t; l < v.s_vis; l += RX_TG) s = s + rx_exp(T::load(prow[l]) - m);
+    for (uint k = (t + RX_TG - v.w0 % RX_TG) % RX_TG; k < nw; k += RX_TG) s = s + rx_exp(T::load(prow[c0 + k]) - m);
+    s = rx_tg_sum(s, partial, lane, sg);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint l = t; l < v.s_vis; l += RX_TG) prow[l] = T::store(rx_exp(T::load(prow[l]) - m) / s);
+    for (uint k = t; k < nw; k += RX_TG) prow[c0 + k] = T::store(rx_exp(T::load(prow[c0 + k]) - m) / s);
+}
+
+// kv_pv_fix: O = Om (a matmul P x V over all nu columns), except where Om is +-0 or NaN: there
+// the chain over the visible columns only (the definition) is recomputed. The matmul's extra
+// steps fma(+0, v, acc) for invisible columns are identities except that they turn an
+// accumulator of -0 into +0 (v with a clear sign bit), and 0 x inf gives NaN: so a chain
+// differs from the definition only when its result is a zero or a NaN. Grid (d, rows).
+template <typename T>
+[[kernel]] void kv_pv_fix(device const typename T::bits* Om [[buffer(0)]],
+                          device const typename T::bits* Pm [[buffer(1)]],
+                          device const typename T::bits* V  [[buffer(2)]],
+                          device typename T::bits*       O  [[buffer(3)]],
+                          constant RxKvParams&           P  [[buffer(4)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    const uint dd = gid.x, r = gid.y;
+    if (dd >= P.d) return;
+    const ulong at = ulong(r) * P.d + dd;
+    const float o = T::load(Om[at]);
+    if (o != 0.0f && !isnan(o)) {
+        O[at] = Om[at];
+        return;
+    }
+    const uint i = r % P.tq, hk = r / (P.tq * (P.h / P.hkv));
+    const RxKvVis v = rx_kv_visible(P.offset + i, P);
+    device const typename T::bits* prow = Pm + ulong(r) * P.nu;
+    device const typename T::bits* vh = V + ulong(hk) * P.nu * P.d + dd;
+    const uint nw = v.n - v.s_vis;
+    const uint c0 = nw > 0 ? rx_kv_row(v.w0, P) : 0u;
+    float acc = 0.0f;
+    for (uint l = 0; l < v.s_vis; ++l) acc = fma(T::load(prow[l]), T::load(vh[ulong(l) * P.d]), acc);
+    for (uint k = 0; k < nw; ++k) acc = fma(T::load(prow[c0 + k]), T::load(vh[ulong(c0 + k) * P.d]), acc);
+    O[at] = T::store(acc);
+}
+
 // acc <- chain over n keys: fma(p[l0 + u], value dd of storage row row0 + u, acc), in order
 #define RX_KV_U 32 // as RX_PV_U in attention.metal
 template <typename T, typename S>
@@ -306,6 +385,8 @@ template <typename T, typename S>
     RX_INSTANTIATE("kv_dequantize8_" #TN, kv_dequantize, T, 8)                                  \
     RX_INSTANTIATE("kv_dequantize4_" #TN, kv_dequantize, T, 4)                                  \
     RX_INSTANTIATE("kv_softmax_" #TN, kv_softmax, T)                                            \
+    RX_INSTANTIATE("kv_softmax_dots_" #TN, kv_softmax_dots, T)                                  \
+    RX_INSTANTIATE("kv_pv_fix_" #TN, kv_pv_fix, T)                                            \
     RX_INSTANTIATE("kv_scores_" #TN, kv_scores, T, RxKvDense<T>)                                \
     RX_INSTANTIATE("kv_scores_q8_" #TN, kv_scores, T, RxKvQuant<T, 8>)                          \
     RX_INSTANTIATE("kv_scores_q4_" #TN, kv_scores, T, RxKvQuant<T, 4>)                          \

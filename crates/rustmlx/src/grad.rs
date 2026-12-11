@@ -209,7 +209,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             vec![Some(gx), None]
         }
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::vjp(prim, inputs, g)?,
-        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } => {
+        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }
         Prim::Where => {
