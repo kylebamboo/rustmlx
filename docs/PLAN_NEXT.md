@@ -32,6 +32,25 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   engineering rules and checks, moved out of the README). Loading a PEFT adapter is
   `generate --adapter`, so it has no separate example.
 
+## Decided contract changes for quantised matmul (decided, not yet implemented)
+
+Taken to reach the llama.cpp speed target, all still GPU == CPU exact (T2); only the definition of
+the bits moves, with the reference updated in lock-step and FP_CONTRACT written before code:
+1. **Dequantised weights stay f32 inside the FMA chain** (no rounding to the activation dtype first),
+   for every quantised matmul path: MLX affine, GGUF and MoE gathered, decode and prefill alike. The
+   reference graph becomes `R(chain(f32(x), dequant_f32(W)))`. Measured: decode matvec -15%.
+2. **Split-K by pinned K segments** for the same quantised matmul family: each output is the
+   fixed-order sum of per-segment FMA chains (segment size fixed, e.g. 256 = one K-quant
+   super-block; each chain from +0; segments folded in a pinned order). It is defined identically for
+   decode and prefill, so cached decode == prefill and batched == single keep holding, and a row's
+   result never depends on how many rows are in the call. Decode parallelises over segments; prefill
+   accumulates per segment and folds. Dense matmul is unchanged.
+3. **Opt-in flash attention** (`--attn flash`): a pinned online-softmax definition (fixed key-block
+   size and order, owned exp), itself GPU == CPU exact. A different numerical model from the default
+   attention, which stays the default and unchanged. In progress.
+
+Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kernels).
+
 ## Precision policy
 
 Training and inference arithmetic stays f32 (widen exactly, compute in f32, round once); quantised or
