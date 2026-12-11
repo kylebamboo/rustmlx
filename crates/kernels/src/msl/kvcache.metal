@@ -45,6 +45,18 @@ template <typename T>
 struct RxKvDense {
     typedef typename T::bits elem;
     static float at(device const elem* row, uint dd, constant RxKvParams& P) { return T::load(row[dd]); }
+    // value dd of successive rows (index arithmetic hoisted out of P.V chains)
+    struct Col {
+        uint dd;
+        Col(uint dd_, constant RxKvParams& P) : dd(dd_) {}
+        float at(device const elem* row) const thread { return T::load(row[dd]); }
+    };
+    // FMA chain over dd = 0..d-1 from +0 of q[dd] * row[dd]
+    static float dot(threadgroup const elem* q, device const elem* row, constant RxKvParams& P) {
+        float acc = 0.0f;
+        for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(q[dd]), T::load(row[dd]), acc);
+        return acc;
+    }
 };
 
 // (scale, bias) of group g: 16-bit dtypes one word (scale low half, bias high half), f32 two words
@@ -69,6 +81,46 @@ struct RxKvQuant {
         float s, b;
         rx_kv_param<T>(row, P.d * BITS / 32u, dd / P.group, s, b);
         return rx_kv_round<T>(fma(s, q, b));
+    }
+    struct Col {
+        uint wi, sh, pi;
+        Col(uint dd, constant RxKvParams& P) {
+            const uint per = 32u / BITS, g = dd / P.group;
+            wi = dd / per;
+            sh = (dd % per) * BITS;
+            pi = P.d * BITS / 32u + (sizeof(typename T::bits) == 4 ? 2 * g : g);
+        }
+        float at(device const uint* row) const thread {
+            float q = float((row[wi] >> sh) & ((1u << BITS) - 1u));
+            float s, b;
+            if (sizeof(typename T::bits) == 4) {
+                s = T::load(typename T::bits(row[pi]));
+                b = T::load(typename T::bits(row[pi + 1]));
+            } else {
+                uint w = row[pi];
+                s = T::load(typename T::bits(w & 0xffffu));
+                b = T::load(typename T::bits(w >> 16));
+            }
+            return rx_kv_round<T>(fma(s, q, b));
+        }
+    };
+    // the same chain as RxKvDense::dot over the dequantised row: each word and each group's
+    // parameters loaded once
+    static float dot(threadgroup const typename T::bits* q, device const uint* row, constant RxKvParams& P) {
+        const uint per = 32u / BITS, vw = P.d * BITS / 32u;
+        float acc = 0.0f;
+        for (uint g = 0; g < P.d / P.group; ++g) {
+            float s, b;
+            rx_kv_param<T>(row, vw, g, s, b);
+            for (uint w = g * P.group / per; w < (g + 1) * P.group / per; ++w) {
+                const uint word = row[w];
+                for (uint u = 0; u < per; ++u) {
+                    float x = rx_kv_round<T>(fma(s, float((word >> (u * BITS)) & ((1u << BITS) - 1u)), b));
+                    acc = fma(T::load(q[w * per + u]), x, acc);
+                }
+            }
+        }
+        return acc;
     }
 };
 
@@ -169,8 +221,7 @@ template <typename T, typename S>
     const uint j = l < v.s_vis ? l : v.w0 + (l - v.s_vis);
     const uint hk = hh / (P.h / P.hkv);
     device const typename S::elem* k = K + (ulong(bb) * P.hkv + hk) * ulong(P.kv_hs) + ulong(rx_kv_row(j, P)) * P.row_len;
-    float acc = 0.0f;
-    for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(qs[dd]), S::at(k, dd, P), acc);
+    float acc = S::dot(qs, k, P);
     float s = rx_kv_round<T>(acc);
     s = rx_kv_round<T>(s * P.scale);
     s = rx_kv_round<T>(s + 0.0f);
@@ -206,16 +257,17 @@ template <typename T>
 template <typename T, typename S>
 static inline float rx_kv_chain(device const typename T::bits* p, device const typename S::elem* vh, uint l0, uint row0, uint n,
                                 float acc, uint dd, constant RxKvParams& P) {
+    const typename S::Col col(dd, P);
     uint u0 = 0;
     for (; u0 + RX_KV_U <= n; u0 += RX_KV_U) {
         float pv[RX_KV_U], vv[RX_KV_U];
         for (uint u = 0; u < RX_KV_U; ++u) {
             pv[u] = T::load(p[l0 + u0 + u]);
-            vv[u] = S::at(vh + ulong(row0 + u0 + u) * P.row_len, dd, P);
+            vv[u] = col.at(vh + ulong(row0 + u0 + u) * P.row_len);
         }
         for (uint u = 0; u < RX_KV_U; ++u) acc = fma(pv[u], vv[u], acc);
     }
-    for (; u0 < n; ++u0) acc = fma(T::load(p[l0 + u0]), S::at(vh + ulong(row0 + u0) * P.row_len, dd, P), acc);
+    for (; u0 < n; ++u0) acc = fma(T::load(p[l0 + u0]), col.at(vh + ulong(row0 + u0) * P.row_len), acc);
     return acc;
 }
 

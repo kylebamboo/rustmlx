@@ -11,7 +11,15 @@
 //! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
 //! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
 //! saved in PEFT's layout (e.g. by the `lora_train` example).
+//!
+//! KV cache modes (docs/inference.md "Long context"; each mode other than the default is a
+//! different model, docs/FP_CONTRACT.md "KV cache modes"): `--kv-window N` keeps the last N
+//! positions visible (plus `--kv-sinks S` first positions), in bounded memory; `--kv-quant q8`
+//! stores keys and values 8-bit (`q4`: an experiment); `--prefill-chunk N` feeds long prompts N
+//! tokens at a time (bounded activation memory). Before generating, the KV memory for the prompt
+//! plus max-tokens is estimated, and a context that would not fit is refused.
 
+use rustmlx::kvcache::{KvCacheConfig, KvQuant};
 use rustmlx::nn::LlamaModel;
 use rustmlx::random::{Key, SamplingParams};
 use rustmlx::tokenizer::Tokenizer;
@@ -21,13 +29,16 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let usage = || -> ! {
-        eprintln!("usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--] <model-dir> <prompt> [max-tokens]");
+        eprintln!(
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--kv-window N] [--kv-sinks S] [--kv-quant q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
+        );
         std::process::exit(2)
     };
     let (mut flags, mut pos) = (vec![], vec![]);
     let mut params = SamplingParams::default();
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
+    let mut kv = KvCacheConfig::default();
     let mut only_pos = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -57,6 +68,17 @@ fn main() -> Result<()> {
                 "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
                 "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--adapter" => adapter = Some(value),
+                "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--kv-quant" => {
+                    kv.quant = match value.as_str() {
+                        "q8" => Some(KvQuant::Q8),
+                        "q4" => Some(KvQuant::Q4),
+                        "none" | "bf16" => None,
+                        _ => bad("q8 (or the q4 experiment)"),
+                    }
+                }
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -94,6 +116,7 @@ fn main() -> Result<()> {
         model.adapter = Some(rustmlx::lora::LoraAdapter::load(a, &model)?);
     }
     eprintln!("loaded in {:.2?} ({} layers, {:?}{})", t0.elapsed(), model.config.num_layers, device, if adapter.is_some() { ", with LoRA adapter" } else { "" });
+    let weight_bytes = rustmlx::alloc::live_bytes().max(0) as usize;
 
     let text = if flags.iter().any(|a| a == "--raw") {
         prompt.to_string()
@@ -116,6 +139,22 @@ fn main() -> Result<()> {
     let ids = tok.encode(&text, add_special)?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
+    // KV cache mode and the memory it needs for the prompt plus max-tokens
+    let mut cache = model.new_cache_with(kv)?;
+    let est = model.kv_estimate(ids.len() + max_new, &kv);
+    let limit = rustmlx::kvcache::check_memory(weight_bytes, &est)?;
+    if kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
+        eprintln!(
+            "KV cache {kv:?}: {} bytes/token, {} rows/layer, {:.2} GB for {} tokens (weights {:.2} GB, limit {:.1} GB)",
+            est.bytes_per_token,
+            est.rows,
+            est.bytes as f64 / 1e9,
+            ids.len() + max_new,
+            weight_bytes as f64 / 1e9,
+            limit as f64 / 1e9
+        );
+    }
+
     let t1 = Instant::now();
     let mut first: Option<std::time::Duration> = None;
     let mut printed = 0usize;
@@ -123,7 +162,7 @@ fn main() -> Result<()> {
     if params.temperature > 0.0 {
         eprintln!("sampling: {params:?}, seed {seed}");
     }
-    let out = model.generate_sampled(&ids, max_new, &stop, &params, Key::new(seed), |t| {
+    let out = model.generate_sampled_in(&mut cache, &ids, max_new, &stop, &params, Key::new(seed), |t| {
         first.get_or_insert(t1.elapsed());
         all.push(t);
         // print the newly completed text (the decoded prefix only grows once characters complete)

@@ -36,6 +36,7 @@ pub const DEFAULT_WINDOW_CHUNK: usize = 512;
 /// Scratch bytes per dispatch of the KV attention scores ([rows, keys] in the dtype).
 const KV_SCRATCH: usize = 128 << 20;
 
+
 /// Query rows per KV-attention dispatch when nonzero (tests: forces several dispatches);
 /// 0 = sized by KV_SCRATCH. Only the schedule changes, never a bit.
 static QUERY_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

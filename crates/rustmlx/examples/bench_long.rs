@@ -1,0 +1,91 @@
+//! Long-context benchmark of one KV cache mode: prefill a synthetic prompt of `context` tokens
+//! in chunks, then decode `steps` tokens; reports prefill time, the median decode step, the GPU
+//! time per token in attention (a profiled step), KV bytes and peak live bytes.
+//!
+//! cargo run --release -p rustmlx --example bench_long -- <model-dir> <context> [steps]
+//!     [--window N] [--sinks S] [--quant q8|q4] [--chunk N]
+//!
+//! The prompt is synthetic token ids: the speed of a step does not depend on the token values.
+
+use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+use rustmlx::nn::LlamaModel;
+use rustmlx::{Device, Result, alloc};
+use std::time::Instant;
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || -> ! {
+        eprintln!("usage: bench_long <model-dir> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--chunk N]");
+        std::process::exit(2)
+    };
+    let mut kv = KvCacheConfig::default();
+    let mut pos = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+        match a.as_str() {
+            "--window" => kv.window = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
+            "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
+            _ => pos.push(a.clone()),
+        }
+    }
+    let (Some(dir), Some(ctx)) = (pos.first(), pos.get(1).and_then(|s| s.parse::<usize>().ok())) else { usage() };
+    let steps: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(32).max(3);
+    if kv.prefill_chunk.is_none() {
+        kv.prefill_chunk = Some(2048);
+    }
+    let m = LlamaModel::load(dir, Device::Gpu)?;
+    let weights = alloc::live_bytes();
+    let est = m.kv_estimate(ctx + steps, &kv);
+    rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
+    let mut cache = m.new_cache_with(kv)?;
+    let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
+    alloc::reset_peak();
+    let t = Instant::now();
+    let mut tok = m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
+    let prefill = t.elapsed().as_secs_f64();
+    let prefill_peak = alloc::peak_bytes() - weights;
+    let mut ts = vec![];
+    for s in 0..steps {
+        let profile = s == steps - 1;
+        alloc::set_kernel_profile(profile);
+        let t = Instant::now();
+        tok = m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
+        if !profile {
+            ts.push(t.elapsed().as_secs_f64());
+        }
+    }
+    alloc::set_kernel_profile(false);
+    let attn: f64 = alloc::kernel_profile().iter().filter(|(k, _, _)| k.contains("ttention")).map(|(_, _, s)| s).sum();
+    ts.sort_by(f64::total_cmp);
+    let med = ts[ts.len() / 2];
+    let gb = |b: f64| b / 1e9;
+    println!(
+        "ctx {ctx} {}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token) | peak live {:.2} GB",
+        mode(&kv),
+        prefill,
+        ctx as f64 / prefill,
+        gb(prefill_peak as f64),
+        1.0 / med,
+        med * 1e3,
+        attn * 1e3,
+        gb(cache.bytes() as f64),
+        cache.capacity(),
+        est.bytes_per_token,
+        gb(alloc::peak_bytes() as f64)
+    );
+    Ok(())
+}
+
+fn mode(kv: &KvCacheConfig) -> String {
+    let mut s = match kv.window {
+        Some(w) => format!("window {w} + {} sinks", kv.sinks),
+        None => "full".into(),
+    };
+    if let Some(q) = kv.quant {
+        s += &format!(" q{}", q.bits);
+    }
+    s + &format!(" chunk {}", kv.prefill_chunk.unwrap_or(0))
+}

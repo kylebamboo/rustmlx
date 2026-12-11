@@ -767,12 +767,27 @@ impl LlamaModel {
         stop: &[u32],
         params: &crate::random::SamplingParams,
         key: crate::random::Key,
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        self.generate_sampled_in(&mut self.new_cache(), prompt, max_new, stop, params, key, on_token)
+    }
+
+    /// As [`LlamaModel::generate_sampled`], continuing `cache` (of any mode, see
+    /// [`LlamaModel::new_cache_with`]): the prompt is appended after the cached tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_in(
+        &self,
+        cache: &mut KvCache,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplingParams,
+        key: crate::random::Key,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
         params.validate()?;
-        let mut cache = self.new_cache();
         let mut out = vec![];
-        let mut next = self.forward(prompt, &mut cache, true)?;
+        let mut next = self.forward(prompt, cache, true)?;
         for s in 0..max_new {
             let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
             let tok = crate::random::sample(&next, params, key.fold_in(step))?.to_bits()?[0];
@@ -781,7 +796,7 @@ impl LlamaModel {
             if stop.contains(&tok) {
                 break;
             }
-            next = self.forward(&[tok], &mut cache, true)?;
+            next = self.forward(&[tok], cache, true)?;
         }
         Ok(out)
     }
