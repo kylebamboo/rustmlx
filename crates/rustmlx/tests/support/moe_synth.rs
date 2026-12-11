@@ -33,14 +33,17 @@ pub struct Spec {
     pub norm_topk: bool,
     pub experts: usize,
     pub k: usize,
+    /// weights' and activations' dtype (bf16 as the real checkpoint; f32 makes every
+    /// accumulation order visible in the logits)
+    pub dtype: Dtype,
 }
 
 impl Spec {
     pub fn qwen3(quant: bool) -> Spec {
-        Spec { quant_experts: quant, quant_attn: quant, shared: false, norm_topk: true, experts: E, k: KSEL }
+        Spec { quant_experts: quant, quant_attn: quant, shared: false, norm_topk: true, experts: E, k: KSEL, dtype: Dtype::BF16 }
     }
     pub fn qwen2(quant: bool) -> Spec {
-        Spec { quant_experts: quant, quant_attn: quant, shared: true, norm_topk: false, experts: E, k: KSEL }
+        Spec { quant_experts: quant, quant_attn: quant, shared: true, norm_topk: false, experts: E, k: KSEL, dtype: Dtype::BF16 }
     }
 }
 
@@ -118,7 +121,7 @@ pub fn write(s: &Synth, name: &str) -> PathBuf {
     std::fs::write(d.join("config.json"), config(&s.spec)).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];
     for (n, v, shape) in &s.t {
-        let a = Array::from_slice(v, shape, Device::Gpu).unwrap().astype(Dtype::BF16);
+        let a = Array::from_slice(v, shape, Device::Gpu).unwrap().astype(s.spec.dtype);
         let base = n.trim_end_matches(".weight").to_string();
         if shape.len() >= 2 && quantised(n, &s.spec) {
             let rows: usize = shape[..shape.len() - 1].iter().product();
@@ -211,7 +214,7 @@ pub fn hand_moe(w: &HandW, spec: &Spec, p: &str, h: &Array, sel: Option<&[Vec<u3
         if spec.norm_topk {
             wv = &wv / &wv.try_sum_axes(&[-1], true).unwrap();
         }
-        let wv = wv.astype(Dtype::BF16);
+        let wv = wv.astype(spec.dtype);
         let ys: Vec<Array> = s
             .iter()
             .map(|&e| {
@@ -228,7 +231,7 @@ pub fn hand_moe(w: &HandW, spec: &Spec, p: &str, h: &Array, sel: Option<&[Vec<u3
             let se = w.lin(&format!("{sp}.down_proj"), &Array::swiglu(&w.lin(&format!("{sp}.gate_proj"), &ht), &w.lin(&format!("{sp}.up_proj"), &ht)));
             let z = w.lin(&format!("{p}.shared_expert_gate"), &ht).astype(Dtype::F32);
             let one = Array::scalar(1.0, dev).unwrap();
-            let sg = (&one / &(&one + &z.neg().exp())).astype(Dtype::BF16);
+            let sg = (&one / &(&one + &z.neg().exp())).astype(spec.dtype);
             o = &o + &(&sg * &se);
         }
         outs.push(o);

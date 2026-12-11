@@ -319,8 +319,52 @@ pub fn compare_daz(ctx: &Context) -> Result<Check> {
     Ok(compare_f32("compare flushes subnormal operands", &a, &b, &g, want))
 }
 
+/// Mixture-of-experts routing selection (`moe_topk`) against `reference::moe::top_k_row` on
+/// tie-heavy rows: equal values, +-0, subnormals (which must compare as zero), +-inf and NaN.
+/// Selection uses only bit-flushed comparisons, so it is chip-independent by construction;
+/// this checks that on the chip at hand.
+pub fn moe_routing(ctx: &Context) -> Result<Check> {
+    const E: usize = 128;
+    const K: usize = 8;
+    let specials = [0.0f32, -0.0, f32::from_bits(1), f32::from_bits(0x8000_0003), f32::from_bits(0x007f_ffff), f32::MIN_POSITIVE, 0.5, 0.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut r = Rng::new(0x0e0e);
+    let rows = 256;
+    let x: Vec<f32> = (0..rows * E)
+        .map(|i| match (i / E) % 4 {
+            0 => specials[r.next_u32() as usize % specials.len()],
+            1 => if r.next_u32().is_multiple_of(2) { 0.25 } else { r.uniform(-1.0, 1.0) },
+            2 => f32::from_bits(r.next_u32() % 64), // subnormals and zeros: all tie
+            _ => r.uniform(-1.0, 1.0),
+        })
+        .collect();
+    let xb = ctx.buffer(&x)?;
+    let out = ctx.empty::<u32>(rows * K)?;
+    let pso = ctx.pipeline("moe_topk_f32")?;
+    ctx.run(|enc| {
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, &xb, 0);
+        enc.set_buffer(1, &out, 0);
+        enc.set_value(2, E as u32);
+        enc.set_value(3, K as u32);
+        enc.set_value(4, 0u32);
+        enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(crate::THREADGROUP));
+        Ok(())
+    })?;
+    let gpu: Vec<u32> = out.to_vec(0, rows * K)?;
+    let (mut mismatches, mut example) = (0, None);
+    for row in 0..rows {
+        let want = reference::moe::top_k_row(&x[row * E..(row + 1) * E], K);
+        if gpu[row * K..(row + 1) * K] != want[..] {
+            mismatches += 1;
+            example.get_or_insert_with(|| format!("row {row}: gpu {:?} ref {want:?}", &gpu[row * K..(row + 1) * K]));
+        }
+    }
+    Ok(Check { name: "moe top-k selection (flushed compares, ties, NaN)".into(), checked: rows as u64, mismatches, example })
+}
+
 pub fn fast(ctx: &Context) -> Result<Vec<Check>> {
     let mut v = arithmetic(ctx)?;
+    v.push(moe_routing(ctx)?);
     v.extend(underflow_boundary(ctx)?);
     v.push(contraction(ctx)?);
     v.push(compare_daz(ctx)?);

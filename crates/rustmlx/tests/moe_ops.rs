@@ -257,3 +257,34 @@ fn binding_count_does_not_scale_with_experts() {
     }
     assert_eq!(rustmlx::moe::GATHER_BUFFER_SLOTS, 8);
 }
+
+/// `route` == its definition written on the host with `reference` ops: softmax_row in f32,
+/// the oracle selection, the fixed-tree sum of the selected weights (ascending id), one
+/// division each, one rounding to the dtype.
+#[test]
+fn route_matches_reference_definition() {
+    let mut r = Rng::new(908);
+    for (t, e, k) in [(33, 8, 3), (20, 128, 8), (7, 60, 6), (5, 4, 1)] {
+        let raw: Vec<f32> = (0..t * e).map(|i| if i % 5 == 0 { 0.5 } else { r.uniform(-4.0, 4.0) }).collect();
+        for norm in [false, true] {
+            for dt in [Dtype::F32, Dtype::BF16] {
+                let lv: Vec<f32> = raw.iter().map(|&v| dt.load(dt.store(v))).collect();
+                let (mut ei, mut ew) = (vec![], vec![]);
+                for row in lv.chunks(e) {
+                    let p = reference::norm::softmax_row(row);
+                    let sel = oracle_top_k(&p, k);
+                    let w: Vec<f32> = sel.iter().map(|&i| p[i as usize]).collect();
+                    let s = reference::reduce::sum_row_f32(&w);
+                    ei.extend(&sel);
+                    ew.extend(w.iter().map(|&x| dt.store(if norm { reference::ops::div(x, s) } else { x })));
+                }
+                for d in [Device::Gpu, Device::Cpu] {
+                    let l = Array::from_slice(&lv, &[t, e], d).unwrap().astype(dt);
+                    let (idx, w) = rustmlx::moe::route(&l, k, norm, dt).unwrap();
+                    assert_eq!(idx.to_bits().unwrap(), ei, "t {t} e {e} k {k} {d:?}");
+                    assert_eq!(w.to_bits().unwrap(), ew, "t {t} e {e} k {k} norm {norm} {dt:?} {d:?}");
+                }
+            }
+        }
+    }
+}

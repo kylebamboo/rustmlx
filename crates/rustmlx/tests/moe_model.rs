@@ -38,7 +38,7 @@ fn logits(m: &LlamaModel, tokens: &[u32]) -> Vec<u32> {
 #[test]
 fn synthetic_moe_models_agree_with_hand_forward_on_both_streams() {
     let _g = serial();
-    let specs = [Spec::qwen3(false), Spec::qwen3(true), Spec::qwen2(false), Spec::qwen2(true), Spec { quant_experts: true, quant_attn: false, ..Spec::qwen2(true) }];
+    let specs = [Spec::qwen3(false), Spec::qwen3(true), Spec::qwen2(false), Spec::qwen2(true), Spec { quant_experts: true, quant_attn: false, ..Spec::qwen2(true) }, Spec { dtype: Dtype::F32, ..Spec::qwen2(true) }, Spec { dtype: Dtype::F32, ..Spec::qwen3(false) }];
     for (n, spec) in specs.iter().enumerate() {
         let s = synth(*spec, 700 + n as u64);
         let dir = write(&s, &format!("hand{n}"));
@@ -46,7 +46,7 @@ fn synthetic_moe_models_agree_with_hand_forward_on_both_streams() {
         assert!(g.layers.iter().all(|l| matches!(l.mlp, FeedForward::Moe(_))));
         let lg = logits(&g, &TOKENS);
         assert_eq!(lg.len(), TOKENS.len() * V);
-        assert!(lg.iter().all(|&b| Dtype::BF16.load(b).is_finite()));
+        assert!(lg.iter().all(|&b| spec.dtype.load(b).is_finite()));
         let c = LlamaModel::load(&dir, Device::Cpu).unwrap();
         assert_eq!(lg, logits(&c, &TOKENS), "GPU != CPU for {spec:?}");
         let mut used = [false; E];
@@ -228,14 +228,9 @@ fn moe_gradients_match_finite_differences() {
             dense_layer(&mut r, e, k, i, shared, norm, d, Dtype::F32)
         };
         let f = |m: &SparseMoe, p: &[Array], c: &Array| -> rustmlx::Result<Array> {
-            let mut m2 = SparseMoe { router: Linear::Dense { w: p[1].clone(), bias: None }, ..take(m) };
-            m2.shared = None;
-            let out = m2.forward(&p[0])?;
-            let out = match &m.shared {
-                Some(s) => &out + &(&rustmlx::moe::sigmoid(&s.gate.forward(&p[0])?, Dtype::F32)? * &s.mlp.forward(&p[0])?),
-                None => out,
-            };
-            Ok(sum_all(&(&out * c)))
+            // the layer itself (shared expert included), with the router weight as a primal
+            let m2 = SparseMoe { router: Linear::Dense { w: p[1].clone(), bias: None }, ..take_q(m) };
+            Ok(sum_all(&(&m2.forward(&p[0])? * c)))
         };
         let grads = |d: Device| -> (Vec<Vec<u32>>, Vec<u32>) {
             let m = layer(d);

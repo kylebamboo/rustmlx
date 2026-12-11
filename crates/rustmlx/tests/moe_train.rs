@@ -26,8 +26,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const SEQ: [u32; 17] = [5, 11, 23, 47, 3, 7, 15, 31, 63, 31, 15, 7, 3, 1, 2, 4, 8];
 
-fn spec() -> Spec {
-    Spec { quant_experts: true, quant_attn: false, shared: true, norm_topk: true, experts: E, k: KSEL }
+fn spec(dtype: Dtype) -> Spec {
+    Spec { quant_experts: true, quant_attn: false, shared: true, norm_topk: true, experts: E, k: KSEL, dtype }
 }
 
 /// The trained parameters: each layer's stacked q/k/v weight and o weight (dense).
@@ -106,13 +106,21 @@ fn train(dir: &Path, d: Device, steps: usize) -> Run {
 fn attention_training_through_moe_is_deterministic() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     rustmlx::alloc::set_max_cached_bytes(3 << 30); // what a 48 GB machine gets
-    let s = synth(spec(), 800);
-    let dir = write(&s, "train");
+    // bf16 (as the real checkpoint), and f32, where every accumulation order shows in the bits
+    for dt in [Dtype::BF16, Dtype::F32] {
+        train_and_check(dt);
+    }
+    rustmlx::alloc::set_max_cached_bytes(rustmlx::alloc::default_max_cached_bytes(rustmlx::device_info().unwrap().physical_memory));
+}
+
+fn train_and_check(dt: Dtype) {
+    let s = synth(spec(dt), 800);
+    let dir = write(&s, &format!("train{}", dt.name()));
     let steps = 10;
     let a = train(&dir, Device::Gpu, steps);
     let f = |b: &[u32]| b.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>();
     let (l, n) = (f(&a.losses), f(&a.norms));
-    println!("loss {:?}\ngrad norm {:?}\npeak live buffers: steps 1-5 {}, steps 6-10 {}", l, n, a.peaks.0, a.peaks.1);
+    println!("{dt:?}: loss {:?}\ngrad norm {:?}\npeak live buffers: steps 1-5 {}, steps 6-10 {}", l, n, a.peaks.0, a.peaks.1);
     assert!(l[steps - 1] < l[0], "loss falls: {l:?}");
     assert!(n[0].is_finite() && n[0] > 0.0, "first gradient norm {}", n[0]);
     assert!(n[steps - 1] < 100.0 * n[0] && n[steps - 1] > n[0] / 100.0, "bounded gradient norm: {n:?}");
@@ -123,7 +131,6 @@ fn attention_training_through_moe_is_deterministic() {
     assert_eq!(a.losses, c.losses, "losses GPU != CPU");
     assert_eq!(a.norms, c.norms, "gradient norms GPU != CPU");
     assert_eq!(a.params, c.params, "parameters GPU != CPU");
-    rustmlx::alloc::set_max_cached_bytes(rustmlx::alloc::default_max_cached_bytes(rustmlx::device_info().unwrap().physical_memory));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -132,7 +139,7 @@ fn attention_training_through_moe_is_deterministic() {
 #[test]
 fn frozen_experts_get_no_gradient() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let s = synth(spec(), 801);
+    let s = synth(spec(Dtype::BF16), 801);
     let dir = write(&s, "frozen");
     let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let mut primals = params(&m);
