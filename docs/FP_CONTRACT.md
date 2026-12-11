@@ -287,6 +287,80 @@ bound.
   the independent decoder). The other association `d·(sc·(q-32))` passes, as predicted. `tests/gguf.rs`:
   a D = 256 model mixing Q6_K, Q4_K and Q8_0 like a Q4_K_M file equals its dequantised dense twin.
 
+### GGUF quantisation (encoder: `reference::gguf_quant`)
+
+The encoder turns f32 rows into the blocks above. It is a host-only reference function (no kernel), so the
+contract here is **T0 across machines**: the same input gives the same bytes on every run and machine,
+because every step is a `reference::ops` primitive or an exact operation. It mirrors llama.cpp's
+`quantize_row_q8_0_ref`, `quantize_row_q4_K_ref` and `quantize_row_q6_K_ref` (the path `llama-quantize` takes
+without an imatrix) op for op, **including the `a*b + c` sites that the Homebrew build of llama.cpp contracts
+into one fma** (read from its disassembly; docs/QUANTIZE.md has the derivation). Agreement with llama.cpp is a
+measured claim, not part of the contract. Notation: `fma` is `ops::fma` (one rounding), `mul`/`add`/`sub`/`div`/
+`sqrt` the ops, `-` on a value an exact negation, `|x|` an exact absolute value, `max(a, b)` means
+`a > b ? a : b` with that argument order, `f16(v)` is `fp::f32_to_f16` (RNE; equal on all finite f32 to
+ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widening.
+
+- **Input.** One row of K f32 values (f16/bf16 widened exactly first), K a multiple of the block size. Any
+  NaN or ±inf element is an error (llama.cpp would write a block that its own `ggml_validate_row_data`
+  rejects). Subnormal inputs read as zero of the same sign (DAZ, as in every op). A block whose stored f16
+  scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error.
+- **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
+  `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
+  `clamp(l, a, b)` = `max(a, min(b, l))` in integers.
+- **Q8_0** (per block of 32): `amax = max(amax, |x_j|)` from +0 in j order; `d = div(amax, 127)`;
+  `id = d != 0 ? div(1, d) : 0`; stored `d16 = f16(d)`; `q_j = round_half_away(mul(x_j, id))` as i8 (`|q| ≤ 127`).
+  The quants use the unrounded f32 `d`, not `d16`, as llama.cpp does.
+- **Q4_K** (per super-block of 256; sub-block j = elements 32j..32j+32):
+  - `sum_x2 = add(sum_x2, mul(x_l, x_l))` from +0 in l order (not fused: the build splits it);
+    `av_x = sqrt(div(sum_x2, 32))`; weights `w_l = add(av_x, |x_l|)`.
+  - `(scale_j, mmin_j) = make_qkx2(x, w)` with nmax = 15, rmin = -1, rdelta = 0.1f, nstep = 20, squared error:
+    1. `min = max = x_0`, `sum_w = w_0`, `sum_x = mul(w_0, x_0)`; for i = 1..32: `if x_i < min {min = x_i}`,
+       `if x_i > max {max = x_i}`, `sum_w = add(sum_w, w_i)`, `sum_x = fma(w_i, x_i, sum_x)`.
+    2. `if min > 0 {min = +0}`. If `max == min`: all L = 0, return `(0, -min)`.
+    3. `iscale = div(15, sub(max, min))`, `scale = div(1, iscale)`. For each i:
+       `L_i = clamp(nearest_int(mul(iscale, sub(x_i, min))), 0, 15)`,
+       `diff = sub(fma(scale, L_i, min), x_i)`, `best = fma(w_i, mul(diff, diff), best)` (from +0).
+    4. For `is` = 0..=20: `iscale = div(add(fma(is, 0.1f, -1), 15), sub(max, min))`;
+       `l_i = clamp(nearest_int(mul(iscale, sub(x_i, min))), 0, 15)`; from +0:
+       `sum_l = fma(w_i, l_i, sum_l)`, `t = mul(w_i, l_i)`, `sum_l2 = fma(t, l_i, sum_l2)`,
+       `sum_xl = fma(t, x_i, sum_xl)`. `D = fma(sum_w, sum_l2, -mul(sum_l, sum_l))`. If `D > 0`:
+       `s = div(fma(sum_w, sum_xl, -mul(sum_x, sum_l)), D)`, `m = div(fma(sum_l2, sum_x, -mul(sum_l, sum_xl)), D)`;
+       if `m > 0` then `m = +0`, `s = div(sum_xl, sum_l2)`; `err = fma(w_i, mul(e_i, e_i), err)` from +0 with
+       `e_i = sub(fma(s, l_i, m), x_i)`; if `err < best`: `L = l`, `best = err`, `scale = s`, `min = m`.
+    5. Return `(scale, -min)`.
+  - `max_scale`, `max_min` = running `max` from +0 (strict `>`) of the scales and of the mins.
+    `inv_s = max_scale > 0 ? div(63, max_scale) : 0` (same for `inv_m`). The 6-bit codes are
+    `ls_j = min(63, nearest_int(mul(inv_s, scale_j)) as u8)`, `lm_j = min(63, nearest_int(mul(inv_m, mmin_j)) as u8)`
+    (`as u8` keeps the low 8 bits), packed by `get_scale_min_k4`'s inverse: j < 4: `scales[j] = ls`,
+    `scales[j+4] = lm`; j ≥ 4: `scales[j+4] = (ls & 15) | (lm & 15) << 4`, `scales[j-4] |= (ls >> 4) << 6`,
+    `scales[j] |= (lm >> 4) << 6`. `d = f16(div(max_scale, 63))`, `dmin = f16(div(max_min, 63))`.
+  - Final quants: for each j, `dj = mul(f32(d), sc_j)` (the stored 6-bit code); if `dj == 0` the sub-block
+    keeps make_qkx2's L; else `dm = mul(f32(dmin), m_j)` and `L_i = clamp(nearest_int(div(add(x_i, dm), dj)), 0, 15)`.
+- **Q6_K** (per super-block of 256; sub-block ib = elements 16ib..16ib+16):
+  - `scale_ib = make_qx(x)` with nmax = 32 and weights `w_i = mul(x_i, x_i)`:
+    1. `amax = 0, mx = 0`; for each i: if `|x_i| > amax` then `amax = |x_i|`, `mx = x_i`. If `amax < 1e-15f`:
+       all L = 0, return 0.
+    2. `iscale = div(-32, mx)`; for each i: `l = clamp(nearest_int(mul(iscale, x_i)), -32, 31)`, `L_i = l + 32`,
+       `sumlx = fma(mul(x_i, w_i), l, sumlx)`, `suml2 = fma(mul(w_i, l), l, suml2)` (from +0).
+       `scale = suml2 != 0 ? div(sumlx, suml2) : 0`, `best = mul(sumlx, scale)`.
+    3. For `is` = -9..=9, is ≠ 0: `iscale = div(-fma(is, 0.1f, 32), mx)`; recompute `sumlx`, `suml2` as in 2
+       (without storing L). If `suml2 > 0` and `mul(sumlx, sumlx) > mul(best, suml2)`: store that pass's L,
+       `scale = div(sumlx, suml2)`, `best = mul(sumlx, scale)`. Return `scale`.
+  - `max_scale` = the scale of largest `|scale|` (first on ties, strict `>` from 0). If that magnitude is below
+    `1e-15f` the whole block is zero bytes. Else `iscale = div(-128, max_scale)`, `d = f16(div(1, iscale))`,
+    `scales[ib] = min(127, nearest_int(mul(iscale, scale_ib))) as i8`.
+  - Final quants: `dj = mul(f32(d), scales[j])`; if `dj == 0` the sub-block keeps make_qx's L; else
+    `L_i = clamp(nearest_int(div(x_i, dj)), -32, 31) + 32`. Packed into `ql`/`qh` as in the block layout.
+- **Equivalences that are not mutants.** `div(sum_x2, 32)` and `mul(sum_x2, 2^-5)` are identical; so are
+  `-(a·b)` and `a·(-b)`, and `div(-32, mx)` and `-div(32, mx)`. Fusing the unfused sites, or unfusing the fused
+  ones, **changes bytes** (it is how the build was identified, docs/QUANTIZE.md).
+- **Where it can differ from llama.cpp.** llama.cpp computes on the CPU with IEEE subnormals; `ops` flush
+  them. The paths differ only if an intermediate falls below 2^-126 in magnitude, e.g. `x³` for
+  `|x| < 2^-42` in Q6_K's `w·x·l`. Inputs widened from f16 (smallest nonzero 2^-24) never get there; bf16 or
+  f32 inputs with tiny nonzero weights can. And llama.cpp's own bits depend on its compiler's contraction
+  choices: another build (another compiler, `-ffp-contract=off`, or a different vectoriser decision) can
+  quantise differently, while this encoder does not change.
+
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:
 - **`neg`, `abs`.** Flip or clear the sign bit by bit manipulation, never `0 - x`. A subnormal stays
