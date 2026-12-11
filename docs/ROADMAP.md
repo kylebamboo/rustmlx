@@ -435,7 +435,7 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 
 Qwen3.5 decoders (Gated DeltaNet + gated attention) run bit-exactly on both streams, states in the KV
 cache. Tests, real-model results and open issues: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and
-results". Next: dense bf16 matvec decode (9B: 5.3 tok/s, llama.cpp 37.9). Rule: the recurrence is the only
+results". Dense bf16 decode: 9B 26.6 tok/s with the matvec schedule (llama.cpp 42). Rule: the recurrence is the only
 schedule; a faster prefill needs a proof of identical bits (FP_CONTRACT_LINEAR_ATTENTION.md).
 
 ## Done
@@ -977,6 +977,48 @@ in key order, so decode can split long contexts over segments without leaving th
   other; which is closer to an f32 forward was not measured.
 - Open: prefill speed (a tiled flash prefill on the matmul core), autodiff (refused in v1),
   Tq <= 4 decode with very short contexts is at par, not faster (one segment, few threadgroups).
+
+**Dense matrix-vector round** (`matvec.metal`; no contract change). Before it, dense matmuls with
+M = 1 ran the 64x64 tiled kernel (one useful row of 64): Qwen3.5-9B (bf16) decode spent 96% of its
+GPU time there (`bench_decode --profile`, 186 ms per token: fused matmuls 165.6 ms, the head
+14.0 ms, elementwise 3.3, RmsNorm 1.3, recurrences 0.36, attention 0.36). The new schedule keeps
+one FMA chain per output in k order from +0 (no split-K, so only the N outputs and M <= 4 rows
+run in parallel): a threadgroup owns 32 columns; 256 producer threads stage 256-byte k tiles of
+each weight column (coalesced 16-byte reads of W stored [N, K], read as W.T in place) and x into
+a double-buffered threadgroup tile, while 32 consumer lanes run one column's chain each
+(`matvec1`, M = 1; `matvec4`, M = 2..4). It is also a fusion head (`HeadKind::Matvec1/4`).
+Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec == tiled == CPU),
+5 kernel mutants caught (FP_CONTRACT.md, "Matmul").
+
+| bf16, M = 1, us (min) | 12352x4096 | 24576x4096 | 4096x12288 | 4096x4096 | 1024x4096 | 248320x4096 |
+|---|---|---|---|---|---|---|
+| tiled | 954 | 1675 | 1932 | 634 | 576 | 14305 |
+| matvec | 139 (728 GB/s) | 281 (717) | 180 (560) | 57 (591) | 40 (209) | 2575 (790) |
+
+- Practical peak: the head reaches 790 GB/s (a 2 GB row sum: 723 GB/s), so wide layers are at the
+  bandwidth bound. Narrow ones are bound by the chain: a consumer step costs about 8.7 ns (K = 4096
+  with N = 32: 36 us), against 3.1 ns for a bare register FMA chain, so K = 4096 takes >= 36 us and
+  K = 12288 >= 107 us whatever N is. M = 4 (`matvec4`): 1.2-1.5x the M = 1 time.
+- What mattered: dedicated producers. With every thread both loading and chaining, the consumers
+  waited on their own loads each tile (1.25-1.5x the time at K = 4096 and 12288). Neutral or slower
+  (same bits): register prefetch 2-4 tiles ahead, 16 or 64 columns per threadgroup (64: -5 to -7%
+  for N >= 12288, +10 to +34% for N = 4096), 128 producers (9B decode 26.5 vs 26.5 tok/s), 512, a
+  [k/V][col][V] tile, software-pipelined or batched threadgroup reads in the chain.
+- Decode (interleaved, medians, logits hashes identical before and after): Qwen3.5-9B 5.3 -> 26.6
+  tok/s (188 -> 37.6 ms); Qwen3.5-0.8B 26.2 -> 89 tok/s; Qwen3-VL-4B 4-bit 94.4 -> 94.3 (no dense
+  matmuls on its decode path). 9B profile after: matvecs 29.7 of 36.3 ms (layers 25.2, head 4.5:
+  about 530 GB/s over 15.9 GB), elementwise 3.4, RmsNorm 1.3. llama.cpp on its own bf16 GGUF of
+  the 9B, same session: tg64 41.4 / 42.1 tok/s, so 0.64x (from 0.14x). Epilogue fusion: every
+  layer matvec heads a fused region; with heads disabled the same ops join neighbouring regions
+  (1055 vs 1054 dispatches), no measurable change.
+- Weight relayout at load (output-major blocks) was not built: the staged tiles already read
+  whole 128-byte lines and the wide layers sit at the practical peak; a relayout would need a
+  rewritten copy (the 9B is memory-mapped, 10.3 GB footprint) and cannot shorten the chains.
+- Left on the table: (1) T2-safe: the consumer step (8.7 vs 3.1 ns), which would move K = 4096 /
+  12288 layers to the bandwidth bound; (2) a contract change: dense split-K with the quantised
+  family's pinned 256-element segments and left fold (chains of 256: every shape bandwidth-bound,
+  est. matvecs 29.7 -> ~21 ms, 9B ~33 tok/s; prefill pays one more accumulator, -2 to -7% as for
+  quantised; every dense model's bits change). Not done: the user's decision.
 
 ## Portability: M1 to M5
 Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded

@@ -439,8 +439,8 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
     ("docs/FP_CONTRACT.md", 1313, 112_233),
-    // + short hybrid-linear-attention section
-    ("docs/ROADMAP.md", 1053, 80_291),
+    // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
+    ("docs/ROADMAP.md", 1095, 83_807),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).

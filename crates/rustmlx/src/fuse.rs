@@ -36,6 +36,10 @@ const MAX_MEMBERS: usize = 24;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum HeadKind {
     Matmul,
+    /// a matmul with M = 1 / M = 2..4 rows: the matrix-vector schedule (same definition,
+    /// same bits; `eval::matmul::kernel`)
+    Matvec1,
+    Matvec4,
     Sum,
     Mean,
     Max,
@@ -45,7 +49,7 @@ impl HeadKind {
     /// Buffer slots taken by the head's inputs and parameters.
     pub(crate) fn slots(self) -> usize {
         match self {
-            HeadKind::Matmul => 3,
+            HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 => 3,
             HeadKind::Mean => 4,
             HeadKind::Sum | HeadKind::Max => 3,
         }
@@ -62,7 +66,13 @@ pub(crate) fn head_kind(a: &Array) -> Option<HeadKind> {
         return None;
     }
     match prim {
-        Prim::Matmul => crate::eval::matmul_params(&inputs[0], &inputs[1]).is_ok().then_some(HeadKind::Matmul),
+        Prim::Matmul => crate::eval::matmul_params(&inputs[0], &inputs[1])
+            .ok()
+            .map(|p| match crate::eval::matmul::kernel(&p) {
+                "matvec1" => HeadKind::Matvec1,
+                "matvec4" => HeadKind::Matvec4,
+                _ => HeadKind::Matmul,
+            }),
         Prim::Reduce(op) => {
             let row = *inputs[0].shape().last()?;
             if u32::try_from(row).is_err() || u32::try_from(inputs[0].offset()).is_err() || row == 0 {
@@ -428,7 +438,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     let _ = write!(s, "kernel void {name}(");
     let hdt = head.map(|(j, _)| (rx(members[j].dtype()), bits(members[j].dtype())));
     match (head, hdt) {
-        (Some((_, HeadKind::Matmul)), Some((_, hb))) => {
+        (Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)), Some((_, hb))) => {
             let _ = write!(s, "device const {hb}* A [[buffer(0)]], device const {hb}* B [[buffer(1)]], constant RxMatmulParams& P [[buffer(2)]], ");
         }
         (Some((_, h)), Some((_, hb))) => {
@@ -460,10 +470,15 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
             let _ = writeln!(s, "    if (i >= uint(L[0])) return;");
             let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    epi(i, 0u);\n}}");
         }
-        (Some((_, HeadKind::Matmul)), Some((t, _))) => {
+        (Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4))), Some((t, _))) => {
+            let (smem, body) = match h {
+                HeadKind::Matvec1 => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1>")),
+                HeadKind::Matvec4 => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4>")),
+                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}>")),
+            };
             let _ = writeln!(s, "uint3 tg [[threadgroup_position_in_grid]], uint3 lt [[thread_position_in_threadgroup]]) {{");
-            let _ = writeln!(s, "    threadgroup RxMatmulSmem sm;");
-            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    rx_matmul_body<{t}>(A, B, P, tg, lt, sm, epi);\n}}");
+            let _ = writeln!(s, "    threadgroup {smem} sm;");
+            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    {body}(A, B, P, tg, lt, sm, epi);\n}}");
         }
         (Some((_, h)), Some((t, _))) => {
             let _ = writeln!(s, "RX_ROW_ATTRS) {{");
@@ -472,7 +487,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
                 HeadKind::Sum => format!("rx_sum_rows_body<{t}>(X, RN, XOFF, row, t, lane, sg, partial, epi)"),
                 HeadKind::Max => format!("rx_max_rows_body<{t}>(X, RN, XOFF, row, t, lane, sg, partial, epi)"),
                 HeadKind::Mean => format!("rx_mean_rows_body<{t}>(X, RN, XOFF, NF, row, t, lane, sg, partial, epi)"),
-                HeadKind::Matmul => String::new(),
+                HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 => String::new(),
             };
             let _ = writeln!(s, "    {call};\n}}");
         }
