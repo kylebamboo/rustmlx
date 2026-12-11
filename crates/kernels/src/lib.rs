@@ -356,8 +356,9 @@ impl Context {
     /// queue and pipeline cache, whose library is compiled with `#define RX_MUTANT mutant`
     /// (1..=[`FOLD_MUTANTS`]), so the quantised matmul family's kernels compute a known-wrong
     /// fold. Its library holds only the family's sources (`FOLD_MUTANT_SOURCES`): a graph
-    /// needing another kernel fails with a missing-function error. Nothing in the runtime constructs one; the process context ([`Context::new`])
-    /// never defines `RX_MUTANT`, so its kernels are the definition.
+    /// needing another kernel fails with a missing-function error. Nothing in the runtime
+    /// constructs one; the process context ([`Context::new`]) never defines `RX_MUTANT`, so its
+    /// kernels are the definition.
     #[doc(hidden)]
     pub fn new_fold_mutant(mutant: u32) -> Result<Self> {
         if !(1..=FOLD_MUTANTS).contains(&mutant) {

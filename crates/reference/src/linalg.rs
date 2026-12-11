@@ -90,6 +90,15 @@ mod tests {
         };
         assert_eq!(dot_chain(513, y, |_| 1.0), 0.0);
         assert_eq!(seg_dot(513, y, |_| 1.0), 8.0);
+        // the fold order: partials 1e8, -1e8, 4 give (1e8 - 1e8) + 4 = 4 left to right, while any
+        // order adding 4 next to 1e8 loses it (1e8 - 4 ties to 1e8): a reversed fold gives 0
+        let o = |i: usize| match i {
+            0 => 1e8,
+            256 => -1e8,
+            512 => 4.0,
+            _ => 0.0,
+        };
+        assert_eq!(seg_dot(513, o, |_| 1.0), 4.0);
         // a -0 partial (a flushed tiny negative product) is kept: the fold starts at p_0, and
         // -0 + -0 = -0
         let z = |i: usize| if i == 0 || i == 255 || i == 256 { -1e-30 } else { 0.0 };

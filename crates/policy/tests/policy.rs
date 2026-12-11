@@ -216,19 +216,43 @@ fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     report(v, "MSL must follow the FP contract");
 }
 
-/// Mutation-testing hooks stay test-only (docs/MUTATION.md): the MSL fold mutants are `#if`
-/// branches that only a `kernels::Context::new_fold_mutant` library enables (`#define RX_MUTANT n`
-/// in kernels' lib.rs; the only `#define` in MSL is the default 0), and nothing outside the
-/// integration tests calls the hooks.
-#[test]
-fn fold_mutant_hooks_are_test_only() {
+/// `text` with `//` line comments removed, numbered from 1 (as [`code_lines`]).
+fn code_of(text: &str) -> Vec<(usize, String)> {
+    text.lines().enumerate().map(|(i, l)| (i + 1, l.split("//").next().unwrap_or("").to_string())).collect()
+}
+
+/// Violations of the fold-mutant isolation rules in Rust and MSL sources, each given as
+/// (workspace-relative path, text). A pure function, so the rule itself is mutation-checked
+/// (`fold_mutant_policy_catches_each_forbidden_form`):
+/// - `RX_MUTANT` appears in Rust only in integration tests and inside the body of
+///   `kernels::Context::new_fold_mutant` (so never in `full_source`, `generated_source`,
+///   `Context::new` or anything else that builds the process library), and that body has it;
+/// - the hooks are called only from integration tests;
+/// - MSL has exactly one `#define RX_MUTANT 0` (whitespace normalised, `#  define` included),
+///   no other `#define` of it and no `#undef` of it.
+fn fold_mutant_violations(rust: &[(String, String)], msl: &[(String, String)]) -> Vec<String> {
+    const HOOK_FILE: &str = "crates/kernels/src/lib.rs";
     let mut v = vec![];
-    for f in rust_files() {
-        let r = rel(&f);
+    let mut in_hook_seen = false;
+    for (r, text) in rust {
         let test = r.contains("/tests/");
-        for (n, l) in code_lines(&f) {
-            if l.contains("RX_MUTANT") && r != "crates/kernels/src/lib.rs" && !test {
-                v.push(format!("{r}:{n}: `RX_MUTANT` outside the kernels hook"));
+        let (mut depth, mut in_hook) = (0i64, false);
+        for (n, l) in code_of(text) {
+            if r == HOOK_FILE && l.contains("fn new_fold_mutant(") {
+                (in_hook, depth) = (true, 0);
+            }
+            if l.contains("RX_MUTANT") && !test {
+                if r == HOOK_FILE && in_hook {
+                    in_hook_seen = true;
+                } else {
+                    v.push(format!("{r}:{n}: `RX_MUTANT` outside `Context::new_fold_mutant`'s body"));
+                }
+            }
+            if in_hook {
+                depth += l.matches('{').count() as i64 - l.matches('}').count() as i64;
+                if depth <= 0 && l.contains('}') {
+                    in_hook = false;
+                }
             }
             for hook in ["new_fold_mutant(", "eval_with_fold_mutant("] {
                 if l.contains(hook) && !test && !l.contains(&format!("fn {hook}")) {
@@ -237,24 +261,83 @@ fn fold_mutant_hooks_are_test_only() {
             }
         }
     }
-    let mut msl = vec![];
-    files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
+    if !in_hook_seen {
+        v.push(format!("{HOOK_FILE}: `new_fold_mutant` no longer defines `RX_MUTANT` (stale rule?)"));
+    }
     let mut defaults = 0;
-    for f in &msl {
-        for (n, l) in code_lines(f) {
-            if l.trim_start().starts_with("#define RX_MUTANT") {
-                if l.trim() == "#define RX_MUTANT 0" {
-                    defaults += 1;
-                } else {
-                    v.push(format!("{}:{n}: `{}` (only the default 0 may be defined in MSL)", rel(f), l.trim()));
-                }
+    for (r, text) in msl {
+        for (n, l) in code_of(text) {
+            let Some(d) = l.trim_start().strip_prefix('#') else { continue };
+            let words: Vec<&str> = d.split_whitespace().collect();
+            match words.as_slice() {
+                ["define", "RX_MUTANT", "0"] => defaults += 1,
+                ["define", "RX_MUTANT", ..] => v.push(format!("{r}:{n}: `{}` (only the default 0 may be defined in MSL)", l.trim())),
+                ["undef", "RX_MUTANT", ..] => v.push(format!("{r}:{n}: `{}` (RX_MUTANT may not be undefined)", l.trim())),
+                _ => {}
             }
         }
     }
     if defaults != 1 {
         v.push(format!("expected exactly one `#define RX_MUTANT 0` default in MSL, found {defaults}"));
     }
-    report(v, "fold-mutant hooks are test-only");
+    v
+}
+
+/// (workspace-relative path, text) of each source file.
+type Sources = Vec<(String, String)>;
+
+fn fold_mutant_sources() -> (Sources, Sources) {
+    let rust = rust_files().iter().map(|f| (rel(f), fs::read_to_string(f).unwrap())).collect();
+    let mut msl = vec![];
+    files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
+    (rust, msl.iter().map(|f| (rel(f), fs::read_to_string(f).unwrap())).collect())
+}
+
+/// Mutation-testing hooks stay test-only (docs/MUTATION.md): the MSL fold mutants are `#if`
+/// branches that only a `kernels::Context::new_fold_mutant` library enables.
+#[test]
+fn fold_mutant_hooks_are_test_only() {
+    let (rust, msl) = fold_mutant_sources();
+    report(fold_mutant_violations(&rust, &msl), "fold-mutant hooks are test-only");
+}
+
+/// The rule above catches each forbidden form, injected into the real sources.
+#[test]
+fn fold_mutant_policy_catches_each_forbidden_form() {
+    let (rust, msl) = fold_mutant_sources();
+    assert!(fold_mutant_violations(&rust, &msl).is_empty());
+    let patch = |files: &[(String, String)], path: &str, anchor: &str, insert: &str| -> Vec<(String, String)> {
+        let mut out = files.to_vec();
+        let f = out.iter_mut().find(|(r, _)| r == path).unwrap();
+        assert_eq!(f.1.matches(anchor).count(), 1, "{path}: anchor `{anchor}`");
+        f.1 = f.1.replace(anchor, &format!("{anchor}\n{insert}"));
+        out
+    };
+    let lib = "crates/kernels/src/lib.rs";
+    let rust_cases = [
+        (lib, "pub fn full_source() -> String {", "    let _ = \"#define RX_MUTANT 1\";"),
+        (lib, "pub fn generated_source() -> String {", "    let _ = \"#define RX_MUTANT 1\";"),
+        (lib, "    pub fn new() -> Result<Self> {", "        let _ = \"RX_MUTANT\";"),
+        (lib, "    pub fn fold_mutant(&self) -> u32 {", "        let _ = \"RX_MUTANT\";"),
+        ("crates/rustmlx/src/eval.rs", "use std::sync::Arc;", "const _: &str = \"RX_MUTANT\";"),
+        ("crates/rustmlx/src/lib.rs", "use std::sync::OnceLock;", "fn _m() { let _ = kernels::Context::new_fold_mutant(1); }"),
+        ("crates/rustmlx/src/moe.rs", "use std::sync::Arc;", "fn _e(c: &kernels::Context) { let _ = crate::eval_with_fold_mutant(c, &[]); }"),
+    ];
+    for (path, anchor, insert) in rust_cases {
+        assert!(!fold_mutant_violations(&patch(&rust, path, anchor, insert), &msl).is_empty(), "not caught: {insert} in {path}");
+    }
+    let mm = "crates/kernels/src/msl/matmul.metal";
+    let msl_cases = ["#define RX_MUTANT 3", "#  define   RX_MUTANT 3", "\t#define\tRX_MUTANT\t2", "#undef RX_MUTANT", "# undef  RX_MUTANT", "#define RX_MUTANT 0"];
+    for insert in msl_cases {
+        assert!(!fold_mutant_violations(&rust, &patch(&msl, mm, "#define RX_QSEG 256u", insert)).is_empty(), "not caught: {insert:?}");
+    }
+    let mut no_default = msl.clone();
+    no_default.iter_mut().for_each(|f| f.1 = f.1.replace("#define RX_MUTANT 0", ""));
+    assert!(!fold_mutant_violations(&rust, &no_default).is_empty(), "a missing default not caught");
+    // the hook's own define is allowed; removing it is reported as a stale rule
+    let mut no_hook = rust.clone();
+    no_hook.iter_mut().filter(|f| f.0 == lib).for_each(|f| f.1 = f.1.replace("#define RX_MUTANT {mutant}", "{mutant}"));
+    assert!(!fold_mutant_violations(&no_hook, &msl).is_empty(), "a hook without the define not reported");
 }
 
 /// The policy checks themselves must be able to fail (guards against a vacuous scan).
@@ -355,7 +438,7 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
     ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
-    ("docs/FP_CONTRACT.md", 1312, 112_167),
+    ("docs/FP_CONTRACT.md", 1313, 112_233),
     // + short hybrid-linear-attention section
     ("docs/ROADMAP.md", 1053, 80_291),
 ];
