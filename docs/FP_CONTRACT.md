@@ -1114,8 +1114,8 @@ and sequential over t.
 
 **Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
 4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
-for all T steps, loads its N values of q̂ and k̂ per step, and runs steps 1-5 with the shared butterfly
-(`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **In place:** when the state
+for all T steps, loads its N values of q̂ and k̂ per step (issued one token ahead: the same loads, earlier),
+and runs steps 1-5 with the shared butterfly (`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **In place:** when the state
 input is an evaluated row-major array at offset 0 whose buffer nothing else holds or binds and is large enough,
 the scheduler hands that buffer to the node as its output (each lane reads its state elements before writing
 them, and nothing else reads them), as `write_slice` does for the KV cache; the CPU stream always writes a new

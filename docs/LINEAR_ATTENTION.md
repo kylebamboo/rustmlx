@@ -148,8 +148,16 @@ mirror HF's rounding points where that is cheap, and fix our own order everywher
 - RoPE: f32 tables, one rounding (HF rounds cos/sin and each product to bf16).
 - Attention: our fused exact attention (HF eager/SDPA orders differ).
 
-The measured agreement with HF on Qwen3.5-0.8B is in [ROADMAP.md](ROADMAP.md), "Hybrid linear
-attention".
+Measured on Qwen3.5-0.8B (details in [ROADMAP.md](ROADMAP.md), "Hybrid linear attention"): with the
+checkpoint widened to f32 on both sides, rustmlx and HF agree to 5.8e-6 of each row's max logit (KL
+2e-11), so the definitions are the same; in bf16 the gap is 4.6e-2 of the row max (KL 8e-4 against HF
+f32; HF's own bf16 run: 2.5e-2, KL 4e-4). To reproduce (throwaway venv with torch and transformers):
+
+```
+python scripts/peft_reference.py logits --model <dir> --tokens <ids> --out hf.json
+cargo run --release -p rustmlx --example peft_logits -- <dir> <ids> ours.json
+python scripts/peft_reference.py compare ours.json hf.json
+```
 
 ## Not supported (notes)
 

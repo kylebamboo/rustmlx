@@ -10,7 +10,8 @@
   Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, so standard `_K_M`, `_K_S` and legacy files load. Each
   dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2/IQ3, TQ, MXFP4) is
   refused at load with an error naming the tensor and its type.
-- **Architectures:** Llama, Qwen2, Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)).
+- **Architectures:** Llama, Qwen2, Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), and the
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration`: Qwen3.5-0.8B ... 27B, Qwen3.8-27B; see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -55,6 +56,23 @@ What it means:
 - Training and autodiff use the default attention: a gradient through flash attention
   returns `Error::Unsupported`.
 
+## Qwen3.5 (hybrid linear attention)
+
+Point `generate` (or `LlamaModel::load`) at the Hugging Face directory as downloaded: the text decoder
+under `model.language_model.*` is loaded, the vision tower and the multi-token-prediction head are
+ignored. Three of every four layers are Gated DeltaNet (linear attention with a recurrent state), the
+fourth a gated softmax attention with partial RoPE. The cache keeps, per linear layer, a fixed-size
+state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not grow with context there.
+
+- GPU and `--cpu` give identical bits; a prompt fed in one call, in pieces or token by token gives
+  identical logits and states (docs/FP_CONTRACT.md, "Linear attention").
+- Prefill runs the exact recurrence token by token (no chunked approximation of the sum order); it is
+  parallel over heads and state columns.
+- Not supported: the MoE variants (Qwen3.5-A3B/A17B, Qwen3-Next), Qwen3.5 GGUF files, LoRA adapters on
+  hybrid models. These are refused with a clear error.
+- Speed and agreement with Hugging Face transformers: ROADMAP, "Hybrid linear attention". Dense bf16
+  decode is slow (9B: 5.3 tok/s) because dense matmuls have no matrix-vector schedule yet.
+
 ## Speed (M3 Ultra, Qwen3-VL-4B 4-bit unless noted)
 
 | | |
@@ -63,6 +81,7 @@ What it means:
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
 | GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 145 / 140 tok/s decode at short context, 85 / 83 at 2k, 51 / 50 at 8k; about 3400 / 3350 tok/s prefill at 512 tokens (measured on a shared GPU, where the previous build ran 70 / 73 decode and 1340 / 1215 prefill). That is 0.5-0.65x llama.cpp's exact-attention (fa 0) speed on the same files: see ROADMAP, "Performance analysis" |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 53 tok/s decode, 665-740 tok/s prefill |
+| Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
 | `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill slower than the default. Details: ROADMAP, "Flash attention (opt-in)" |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine

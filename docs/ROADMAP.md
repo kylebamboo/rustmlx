@@ -316,6 +316,97 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
   before summing over k. Ours follows HF's f32 routing and combines in one f32 chain, so greedy
   outputs may differ from mlx-vlm's at near-ties.
 
+## Hybrid linear attention (Qwen3.5; v1 done)
+
+Research and sources: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md). Semantics: FP_CONTRACT.md "Linear
+attention (gated delta rule)". `Qwen3_5ForConditionalGeneration` text decoders (Qwen3.5-0.8B ... 27B,
+Qwen3.8-27B): Gated DeltaNet layers with a gated full-attention layer every 4th layer.
+
+API: `Array::try_gated_delta_rule(q, k, v, alpha, beta, state) -> (state', y)` (f32;
+`Prim::GatedDeltaRule`, `linear_attention.metal`, `reference::linear_attention`), the layer
+`linear::GatedDeltaNet` (`forward(h, Option<&LinearState>) -> (out, LinearState)`), `LinearState
+{ conv, s }`. `Block.mixer` is now `Mixer::{Attention(Attention), Linear(Box<GatedDeltaNet>)}` (with
+`Block::attn()`/`attn_mut()`); `Config.hybrid: Option<HybridConfig>` (`layer_types`, the `linear_*`
+sizes, `rotary_dim`, `attn_output_gate`, `zero_centred_norms`); `KvCache` keeps one `LinearState` per
+linear layer (`KvCache::linear_state(i)`). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
+supported.
+
+What is exact and how it is checked (`tests/linear_attention.rs`):
+- The recurrence is the definition (no chunked/WY prefill, which sums in another order): prefill runs
+  it per value column, parallel over (b, h, j), sequential over tokens. GPU == CPU == an independent
+  oracle (HF's [Dk, Dv] state layout), random and adversarial inputs (NaN/inf, decays 0/1/underflow,
+  beta 0/1, subnormals, 3e38 values), T = 300, Dk 1 .. 256 off the 32-lane grid, Hv = 2·Hk.
+- Chunked calls == one call == single-token decode, for the primitive and the whole model: logits and
+  final conv/S states identical whatever the split (`chunk_boundaries_and_decode_equal_one_call`).
+  Decode updates the state buffer in place (`alloc::in_place_states`), bit-identical to the copying path.
+- Named model tests: `pure_linear_model_gpu_eq_cpu` (4 linear layers), `hybrid_3_to_1_model_gpu_eq_cpu`
+  (L L L F L L L F), `hybrid_model_equals_hand_forward_and_attention_mutants`,
+  `long_decode_500_states_gpu_eq_cpu` (500 decode steps, logits equal every step, every conv and S
+  state equal every 50 steps).
+- Numeric health (`gdr_long_decode_drift_vs_f64`, Dk 128, 500 steps of realistic inputs, f32 vs an
+  f64 recurrence; error relative to max |ref| / mean |ref|): step 1: S 6.1e-8 / 3.1e-8, y 1.1e-7 /
+  6.9e-8; step 100: S 7.7e-8 / 4.8e-8, y 1.8e-7 / 1.3e-7; step 250: S 1.1e-7 / 4.2e-8, y 1.9e-7 /
+  8.3e-8; step 500: S 9.7e-8 / 6.1e-8, y 8.8e-8 / 8.6e-8. No growth: the decayed recurrence forgets
+  its rounding errors.
+- Mutation checks (each caught; test in brackets). Oracle mutants [`gdr_mutants_are_detected`]: S^T k
+  lane chains reversed, S^T q chains reversed, butterfly offsets reversed, S^T k as one sequential
+  chain, the update `s + k·δ` with two roundings instead of one fma, the decay after the update.
+  Kernel mutants, applied to `linear_attention.metal` and reverted [`gdr_gpu_eq_cpu_eq_oracle_random`]:
+  S^T k chain reversed, S^T q chain reversed, unfused update, decay after update, butterfly offsets
+  ascending, unfused S^T k product. Layer mutants in `linear.rs` [`layer_gpu_eq_cpu_eq_oracle_and_mutants`]:
+  conv taps reversed, conv sum in reverse tap order, no q L2 norm, output gate omitted, decay without
+  A; the same test's oracle mutants (taps reversed, no L2 norm, no gate). Model
+  [`hybrid_model_equals_hand_forward_and_attention_mutants`]: attention gate omitted, full instead of
+  partial RoPE. Tokenizer: dropping the mark rule fails `qwen35_style_matches_hf`. (Reordering the
+  outer-product update over i is not a mutant: each element is one independent fma.)
+
+Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --test linear_attention -- --ignored`):
+- **Qwen3.5-0.8B:** GPU == CPU bit for bit: the logits of an 18-token chat prompt, 8 greedy decode
+  steps and every final conv/S state (`qwen35_real_gpu_eq_cpu`, 146 s, the CPU stream dominating).
+  Greedy chat output is coherent ("What is the capital of France? Answer briefly." -> "Paris"; a
+  150-token answer on learning languages). Decode 25.8 tok/s, prefill 3750 tok/s at 512 tokens.
+- **Agreement with HF transformers 5.27.0** (torch 2.15 CPU, eager attention, HF's torch fallbacks
+  for the conv and the chunked delta rule; `scripts/peft_reference.py logits` against
+  `examples/peft_logits` on the same 32 ids). With the checkpoint widened to f32 on both sides, rustmlx
+  and HF agree to max |diff| / row max |ref| = 5.8e-6 (KL 2e-11, top-1 32/32): the definitions match
+  HF's, and the bf16 gaps are rounding. bf16 rustmlx vs HF f32: row-relative max 4.6e-2 (mean 1.2e-2),
+  KL mean 8.1e-4, top-1 28/32 (the 4 misses are f32 near-ties, top-2 gaps 0.02-0.2). For scale, HF's
+  own bf16 vs its f32: 2.5e-2 (1.0e-2), KL 3.6e-4, 32/32; HF bf16 decode vs HF bf16 chunked prefill:
+  KL 5.2e-4.
+- **Qwen3.5-9B** (bf16, 18 GB, separate head): loads (vision tower and MTP head skipped), coherent
+  greedy output (a structured three-sentence explanation of Rayleigh scattering). Decode 5.3 tok/s
+  (190 ms/token, median of 20 after a 20-token prompt), prefill 496 tok/s at 512 tokens. Peak memory
+  footprint 10.3 GB (decode) / 11.1 GB (prefill 512) as `/usr/bin/time -l` reports it; the weights are
+  memory-mapped. GPU time per decode step: 89% the dense bf16 matmuls (128 fused + the head: the
+  tiled 64x64 kernel runs one row for M = 1, about 100 GB/s), the 24 recurrences 0.36 ms, all other
+  linear-attention ops about 3 ms. Prefill 512: matmuls 88%, recurrences 44 ms (4.4%).
+- **llama.cpp** (build 12977, commit 1579b0254) supports the architecture (`qwen35`; its converter
+  registers `Qwen3_5ForConditionalGeneration`). Its BF16 GGUF of the 9B (made with its own converter):
+  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`). rustmlx: 0.46x prefill, 0.14x decode; the decode
+  gap is the dense matmul schedule above (llama.cpp uses a matrix-vector kernel), not linear attention.
+
+Prefill recurrence cost (0.8B, 512 tokens, 18 layers): 24.4 ms before, 17.9 ms after software
+pipelining the per-token loads (same ops, same bits, logits hash unchanged): about 1 ms per layer, 2 us
+per token step.
+
+### Open issues
+- **Dense bf16 decode.** A matrix-vector schedule for dense `Matmul` with few rows (one chain per output,
+  as `qmatvec`), including the fused-epilogue path, would remove the 9B's decode bottleneck. It touches
+  `matmul.metal` and the fusion heads.
+- **Recurrence speed.** One simdgroup per value column re-reads q and k per column; sharing them through
+  threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
+  8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
+  about 40 small nodes per layer (fused into a few dispatches).
+- **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load. GGUF `qwen35`
+  files: the GGUF loader does not map the `ssm_*` tensors yet. LoRA on hybrid models and autodiff
+  through the recurrence: refused (`Error::Unsupported`). mlx-lm conversions (conv weights [C, K, 1], norms
+  already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
+  Qwen3.5 checkpoint was tried. Qwen4 (hyper-connections, indexed attention, n-gram embeddings): notes
+  in LINEAR_ATTENTION.md.
+- **bf16 agreement.** Our bf16 logits are about 2x further from HF f32 than HF's own bf16 run (KL 8e-4
+  vs 4e-4), most of it at the first token. The f32 comparison shows the definitions agree; which
+  rounding points account for the rest is not yet traced.
+
 ## Done
 
 - **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.
