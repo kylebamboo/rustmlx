@@ -76,6 +76,12 @@ pub fn fusion_cache_stats() -> Result<kernels::GeneratedStats> {
     Ok(context()?.generated_stats())
 }
 
+/// The last error building a generated (fused) kernel, if any (diagnostics: its regions run
+/// per node; an environmental failure is retried by the next eval).
+pub fn fusion_last_error() -> Result<Option<String>> {
+    Ok(context()?.generated_last_error())
+}
+
 /// Drop every generated (fused) kernel; later evals recompile what they need. The cache is
 /// context-global and otherwise unbounded (patterns are few in practice).
 pub fn clear_kernel_cache() -> Result<()> {

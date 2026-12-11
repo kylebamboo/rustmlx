@@ -8,6 +8,13 @@ use std::rc::Rc;
 
 type Hook = Box<dyn FnOnce(&[Option<RegionRun>])>;
 
+/// One test here at a time: they clear the plan and kernel caches, mark kernels failed and
+/// count cache hits.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 thread_local! {
     /// Runs once (taken) on this thread between instantiating an eval's regions and
     /// dispatching them: where another thread's commit can land.
@@ -17,6 +24,20 @@ thread_local! {
 pub(super) fn before_dispatch(regions: &[Option<RegionRun>]) {
     if let Some(f) = BEFORE_DISPATCH.with(|h| h.borrow_mut().take()) {
         f(regions);
+    }
+}
+
+thread_local! {
+    /// Runs once (taken) on this thread between generating a plan's kernels and compiling
+    /// them: where another thread can store a kernel of the same name.
+    static BEFORE_COMPILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// The layout of every region with a head after its first member fails (test only).
+    pub(super) static LAYOUT_FAILS_WITH_PROLOGUE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn before_compile() {
+    if let Some(f) = BEFORE_COMPILE.with(|h| h.borrow_mut().take()) {
+        f();
     }
 }
 
@@ -40,6 +61,7 @@ fn dispatches(f: impl FnOnce()) -> usize {
 /// the region still runs (recomputing the head) and gives the unfused bits.
 #[test]
 fn rms_norm_head_committed_before_dispatch() {
+    let _g = serial();
     let n = 37; // a structure of its own (plan cache)
     let build = || {
         let y = leaf(3 * n, &[3, n], 0.0, Device::Gpu).try_rms_norm(&leaf(n, &[n], 5.0, Device::Gpu), 1e-5).unwrap();
@@ -71,6 +93,7 @@ fn rms_norm_head_committed_before_dispatch() {
 /// planning and from the cached plan, with the unfused (and CPU) bits; unlimited, it fuses.
 #[test]
 fn matvec_head_over_the_pipeline_limit_runs_per_node() {
+    let _g = serial();
     let (k, n) = (52, 76); // a structure of its own (plan cache)
     let build = |dev: Device| {
         let y = leaf(k, &[1, k], 1.0, dev).try_matmul(&leaf(k * n, &[k, n], 2.0, dev)).unwrap();
@@ -100,6 +123,7 @@ fn matvec_head_over_the_pipeline_limit_runs_per_node() {
 /// (per node, no failed eval). Same bits throughout; the plan is cached.
 #[test]
 fn matvec_prologue_over_the_pipeline_limit_is_replanned() {
+    let _g = serial();
     let (k, n) = (36, 44); // a structure of its own (plan cache)
     // as a model's: a computed projection, its slices g and u, f(g, u) @ Wᵀ + bias, relu
     let build = |dev: Device| {
@@ -154,12 +178,13 @@ fn planned(y: &Array) -> Planned {
 /// later fresh plan ran the whole region per node: the schedule depended on history.
 #[test]
 fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
-    let (k, n) = (40, 28); // a structure of its own (its kernel is marked failed for good)
+    let _g = serial();
+    let (k, n) = (40, 28); // its kernel (the Sub prologue, shared by no other test) is marked failed for good
     let build = || {
         let dev = Device::Gpu;
         let gu = leaf(2 * k, &[1, 2 * k], 1.0, dev).try_neg().unwrap();
         let (g, u) = (gu.try_slice(-1, 0, k).unwrap(), gu.try_slice(-1, k, 2 * k).unwrap());
-        let x = g.try_binary(&u, BinaryOp::Mul).unwrap().try_binary(&g, BinaryOp::Add).unwrap();
+        let x = g.try_binary(&u, BinaryOp::Mul).unwrap().try_binary(&g, BinaryOp::Sub).unwrap();
         let y = x.try_matmul(&leaf(k * n, &[n, k], 2.0, dev).t()).unwrap();
         y.try_binary(&leaf(n, &[n], 3.0, dev), BinaryOp::Add).unwrap().try_relu().unwrap()
     };
@@ -171,8 +196,18 @@ fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
     let (whole, d) = planned(&y);
     assert_eq!((y.to_bits().unwrap() == want, d), (true, 2));
     let pro = whole.iter().find(|(_, _, h)| matches!(h, Some((j, HeadKind::Matvec1)) if *j > 0)).map(|r| r.0.clone()).unwrap();
-    crate::context().unwrap().mark_generated_failed([pro]);
+    mark_failed(pro);
+    let plans = fresh_hit_fresh(&build, &want);
+    assert_eq!(plans[0].1, 3, "the sign flip, the prologue region, the matvec region: {plans:?}");
+    assert!(plans.iter().all(|p| *p == plans[0]), "{plans:?}");
+}
+
+/// Plan `build()` fresh, then from the cache (the hit asserted unless the process-wide cache
+/// was emptied meanwhile, and verified against a fresh plan in debug builds), then fresh again:
+/// each plan, with the bits checked against `want`.
+fn fresh_hit_fresh(build: &dyn Fn() -> Array, want: &[u32]) -> Vec<Planned> {
     let mut plans = vec![];
+    let mut emptied = 0;
     for fresh in [true, false, true] {
         if fresh {
             clear_plan_cache();
@@ -182,12 +217,82 @@ fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
         plans.push(planned(&y));
         let s1 = plan::plan_cache_thread_stats();
         assert_eq!(y.to_bits().unwrap(), want);
+        let now = plan::PLAN_EMPTIED.load(std::sync::atomic::Ordering::Relaxed);
+        if !fresh && now == emptied {
+            assert!(s1.0 - s0.0 >= 1, "the second plan comes from the cache: {s0:?} {s1:?} {plans:?}");
+        }
+        emptied = now;
         if cfg!(debug_assertions) {
             assert_eq!(s1.2 - s0.2, s1.0 - s0.0, "a hit verified against a fresh plan");
         }
     }
-    assert_eq!(plans[0].1, 3, "the sign flip, the prologue region, the matvec region: {plans:?}");
-    assert!(plans.iter().all(|p| *p == plans[0]), "{plans:?}");
+    plans
+}
+
+/// Review fix: the layout is checked before a failed kernel's re-plan, as in the pass that
+/// first failed it: a region with a prologue whose layout fails runs per node, whether or not
+/// its kernel was marked failed by an earlier eval (before, a mark sent it to the prologue
+/// re-plan first, so the schedule depended on history). Layouts refused by a test hook.
+#[test]
+fn a_failed_kernel_whose_layout_fails_plans_as_if_never_built() {
+    let _g = serial();
+    let (k, n) = (44, 20); // its kernel (the Maximum prologue, shared by no other test) is marked failed for good
+    let build = || {
+        let dev = Device::Gpu;
+        let gu = leaf(2 * k, &[1, 2 * k], 1.5, dev).try_neg().unwrap();
+        let (g, u) = (gu.try_slice(-1, 0, k).unwrap(), gu.try_slice(-1, k, 2 * k).unwrap());
+        let x = g.try_binary(&u, BinaryOp::Mul).unwrap().try_binary(&g, BinaryOp::Maximum).unwrap();
+        let y = x.try_matmul(&leaf(k * n, &[n, k], 2.5, dev).t()).unwrap();
+        y.try_binary(&leaf(n, &[n], 3.5, dev), BinaryOp::Add).unwrap().try_relu().unwrap()
+    };
+    let unfused = build();
+    eval_with(&[&unfused], EvalOptions { fuse: false }).unwrap();
+    let want = unfused.to_bits().unwrap();
+    clear_plan_cache();
+    let y = build();
+    let pro = planned(&y).0.into_iter().find(|(_, _, h)| matches!(h, Some((j, HeadKind::Matvec1)) if *j > 0)).map(|r| r.0).unwrap();
+    LAYOUT_FAILS_WITH_PROLOGUE.with(|f| f.set(true));
+    let never_failed = fresh_hit_fresh(&build, &want);
+    mark_failed(pro);
+    let marked = fresh_hit_fresh(&build, &want);
+    LAYOUT_FAILS_WITH_PROLOGUE.with(|f| f.set(false));
+    assert_eq!(never_failed[0].1, 6, "the region with a prologue runs per node: {never_failed:?}");
+    assert_eq!(marked, never_failed);
+}
+
+/// Review fix: a generated kernel's identity is its full key. Another kernel stored under the
+/// same name (here forced by a test name override; in a race, another thread stores a colliding
+/// name between this plan's lookup and its compile) is never dispatched: the pipeline is
+/// fetched by name and key, the collision is an error and the region runs per node.
+#[test]
+fn a_name_collision_never_dispatches_the_other_kernel() {
+    let _g = serial();
+    let dev = Device::Gpu;
+    let (x, y) = (leaf(21, &[3, 7], 0.5, dev), leaf(21, &[3, 7], 1.5, dev));
+    let a = move || x.try_binary(&y, BinaryOp::Add).unwrap().try_exp().unwrap();
+    let b = |x: &Array, y: &Array| x.try_binary(y, BinaryOp::Mul).unwrap().try_exp().unwrap();
+    let bits = |z: Array, fuse: bool| {
+        eval_with(&[&z], EvalOptions { fuse }).unwrap();
+        z.to_bits().unwrap()
+    };
+    let (x2, y2) = (leaf(21, &[3, 7], 0.5, dev), leaf(21, &[3, 7], 1.5, dev));
+    let (want_a, want_b) = (bits(a(), false), bits(b(&x2, &y2), false));
+    clear_plan_cache();
+    crate::fuse::NAME_OVERRIDE.with(|o| *o.borrow_mut() = Some("rx_fused_test_forced_collision".into()));
+    // while B's region is planned (looked up: absent), A's kernel is stored under its name
+    let got_a: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let g = got_a.clone();
+    BEFORE_COMPILE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let z = a();
+            eval_with(&[&z], EvalOptions { fuse: true }).unwrap();
+            *g.borrow_mut() = z.to_bits().unwrap();
+        }))
+    });
+    let got_b = bits(b(&x2, &y2), true);
+    crate::fuse::NAME_OVERRIDE.with(|o| *o.borrow_mut() = None);
+    assert_eq!(*got_a.borrow(), want_a, "A ran its own kernel");
+    assert_eq!(got_b, want_b, "B never ran A's kernel");
 }
 
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
@@ -195,6 +300,7 @@ fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
 /// Broadcast views: nothing is allocated.
 #[test]
 fn rows_past_the_index_bound_head_no_region() {
+    let _g = serial();
     let heads = |n: usize| {
         let x = Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[1, n]).unwrap();
         let w = Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[n]).unwrap();
@@ -202,4 +308,13 @@ fn rows_past_the_index_bound_head_no_region() {
     };
     assert_eq!(heads(kernels::MAX_ROW), [Some(HeadKind::RmsNorm), Some(HeadKind::Sum)]);
     assert_eq!(heads(kernels::MAX_ROW + 1), [None, None]);
+}
+
+/// Mark kernel `name` failed, as `compile_generated` marks one that cannot be built: dropped
+/// from the generated-kernel cache first (a stored kernel is never marked).
+fn mark_failed(name: String) {
+    let ctx = crate::context().unwrap();
+    ctx.clear_generated();
+    ctx.mark_generated_failed([name.clone()]);
+    assert!(ctx.generated_failed(&name));
 }

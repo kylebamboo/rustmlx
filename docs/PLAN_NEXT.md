@@ -293,4 +293,14 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    specified implementation (simpler; bits defined by our algorithm, as `exp` is)?
 3. **Training scope.** Full fine-tuning in bf16/f32, or LoRA on frozen quantised weights first
    (needs only the x-gradient through `QMatmul`)?
-4. **Batching API.** Is multi-sequence serving a goal at all? It decides whether E is needed.
+4. **Batching API.** Decided (2026-12-11): multi-sequence serving is **not** a goal for now. E
+   (paged attention, continuous batching, defragmentation) is deferred until serving is explicitly
+   in scope; the single-sequence KV cache is sufficient (docs/COMPACTION.md).
+
+## Next (decided 2026-12-11)
+1. GGUF MoE (loader mapping + gathered GGUF kernels), with Qwen3.5 GGUF loading.
+2. LoRA on hybrid models (remove the refusal).
+3. The bf16 gap vs HF on Qwen3.5: close it or document the exact divergence.
+4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one.
+5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
+Then decision 4 above (opt-in f32-residual mode for F16/BF16 GGUF).
