@@ -3,8 +3,11 @@
 //! C[i, j] = one FMA chain in k order: acc = +0.0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }
 //! with `ops::fma` semantics (single rounding per step, DAZ/FTZ). Tiling and parallelism in
 //! the kernel never change this per-output order, so the tiled GPU kernel is T2.
+//!
+//! The quantised matmul family (docs/FP_CONTRACT.md "Quantised matmul family") uses
+//! [`seg_dot`] instead: chains over pinned [`QSEG`]-element K segments, folded in order.
 
-use crate::ops::fma;
+use crate::ops::{add, fma};
 
 /// One output element: the FMA chain over `k` (a_row[k] * b_col[k]).
 #[inline]
@@ -12,6 +15,28 @@ pub fn dot_chain(k: usize, a: impl Fn(usize) -> f32, b: impl Fn(usize) -> f32) -
     let mut acc = 0.0f32;
     for kk in 0..k {
         acc = fma(a(kk), b(kk), acc);
+    }
+    acc
+}
+
+/// K-segment size of the quantised matmul family (one K-quant super-block; every affine group
+/// and GGUF block divides it). Pinned: part of the definition of the bits.
+pub const QSEG: usize = 256;
+
+/// One output of a quantised matmul (docs/FP_CONTRACT.md "Quantised matmul family"): for each
+/// K segment `[s*QSEG, min(k, (s+1)*QSEG))` an FMA chain from +0 in k order (`p_s`), then the
+/// sequential left fold `acc = p_0; acc = add(acc, p_s)` in segment order. `b` yields the
+/// dequantised weights in f32 (no rounding to the activation dtype). k = 0 gives +0; k <= QSEG
+/// is exactly [`dot_chain`].
+#[inline]
+pub fn seg_dot(k: usize, a: impl Fn(usize) -> f32, b: impl Fn(usize) -> f32) -> f32 {
+    let mut acc = 0.0f32;
+    for (s, k0) in (0..k).step_by(QSEG).enumerate() {
+        let mut p = 0.0f32;
+        for kk in k0..k.min(k0 + QSEG) {
+            p = fma(a(kk), b(kk), p);
+        }
+        acc = if s == 0 { p } else { add(acc, p) };
     }
     acc
 }
@@ -41,5 +66,34 @@ mod tests {
         let y = [1.0, 1.0, 1.0];
         assert_eq!(dot_chain(3, |i| x[i], |i| y[i]), 0.0, "1e8 + 1 rounds back to 1e8");
         assert_eq!(dot_chain(0, |_| 0.0, |_| 0.0).to_bits(), 0, "empty K gives +0");
+    }
+
+    #[test]
+    fn seg_dot_segments_and_fold() {
+        // k <= QSEG: the plain chain
+        let a: Vec<f32> = (0..700).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.37).collect();
+        let b: Vec<f32> = (0..700).map(|i| ((i * 53 % 97) as f32 - 48.0) * 1.3e-3).collect();
+        for k in [1, 17, 255, 256] {
+            assert_eq!(seg_dot(k, |i| a[i], |i| b[i]).to_bits(), dot_chain(k, |i| a[i], |i| b[i]).to_bits(), "k {k}");
+        }
+        assert_eq!(seg_dot(0, |_| 1.0, |_| 1.0).to_bits(), 0, "empty K gives +0");
+        // k = 700: chains over [0,256), [256,512), [512,700) from +0, folded left
+        let p: Vec<f32> = [(0, 256), (256, 512), (512, 700)].iter().map(|&(lo, hi)| dot_chain(hi - lo, |i| a[lo + i], |i| b[lo + i])).collect();
+        assert_eq!(seg_dot(700, |i| a[i], |i| b[i]).to_bits(), add(add(p[0], p[1]), p[2]).to_bits());
+        // the fold differs from one chain: ulp(1e8) = 8, so 1e8 + 4 ties back to 1e8 (even) twice in
+        // one chain, while segment 1's own chain keeps 4 + 4 = 8 and the fold adds it exactly
+        let y = |i: usize| match i {
+            0 => 1e8,
+            256 | 257 => 4.0,
+            512 => -1e8,
+            _ => 0.0,
+        };
+        assert_eq!(dot_chain(513, y, |_| 1.0), 0.0);
+        assert_eq!(seg_dot(513, y, |_| 1.0), 8.0);
+        // a -0 partial (a flushed tiny negative product) is kept: the fold starts at p_0, and
+        // -0 + -0 = -0
+        let z = |i: usize| if i == 0 || i == 255 || i == 256 { -1e-30 } else { 0.0 };
+        assert_eq!(seg_dot(1, z, |_| 1e-10).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(seg_dot(257, z, |_| 1e-10).to_bits(), (-0.0f32).to_bits());
     }
 }
