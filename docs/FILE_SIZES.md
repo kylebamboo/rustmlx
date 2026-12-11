@@ -362,7 +362,9 @@ included), `device.rs` 162 / 7.2 KB, `compile.rs` 94 / 3.6 KB, `buffer.rs` 187 /
 `handle!` is a `macro_rules!`: it must stay above the `mod` lines. `unsafe` stays legal in all
 of `crates/metal/src/` and `objc_msgSend` stays in `objc.rs`. Effort: 45 min.
 
-### 13. `crates/rustmlx/src/tokenizer/mod.rs` (778 lines, 34 KB): now
+### 13. `crates/rustmlx/src/tokenizer/mod.rs` (778 lines, 34 KB): done
+
+Done: `mod.rs` 385 lines / 17.2 KB, `pretokenize.rs` 198 / 7.1 KB, `load.rs` 213 / 10.6 KB.
 
 - `mod.rs` (~330): `Tokenizer`, encode, BPE, decode, tests.
 - `tokenizer/pretokenize.rs` (~250): `Classes`, patterns, `byte_chars`, `in_table`, `split`.
