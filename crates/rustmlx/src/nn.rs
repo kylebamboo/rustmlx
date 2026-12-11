@@ -605,7 +605,7 @@ impl LlamaModel {
     /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
     /// is applied (docs/FP_CONTRACT.md "LoRA").
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        let x = self.hidden(tokens, Some(cache))?;
+        let x = self.hidden(tokens, 1, Some(cache))?;
         let t = tokens.len();
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
         self.logits_from_hidden(&x)
@@ -615,7 +615,20 @@ impl LlamaModel {
     /// without a KV cache: the training path. Bit-identical to the rows a cached prefill
     /// computes (attention reads the keys directly instead of a cache view).
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
-        self.hidden(tokens, None)
+        self.hidden(tokens, 1, None)
+    }
+
+    /// Hidden states [B, T, hidden] of `batch` sequences of T tokens each (`tokens` row-major,
+    /// [B·T]), all from position 0, without a KV cache: the batched training path. The causal
+    /// mask is the single-sequence one, so with RIGHT padding (each row's real tokens first, then
+    /// pad ids) every real row equals the single-sequence forward of that row's real tokens, bit
+    /// for bit, except for an FTZ zero-sign corner (docs/FP_CONTRACT.md "LoRA", padded batch).
+    pub fn hidden_states_batch(&self, tokens: &[u32], batch: usize) -> Result<Array> {
+        if batch == 0 || !tokens.len().is_multiple_of(batch) {
+            return Err(Error::InvalidArgument(format!("{} tokens do not form {batch} equal rows", tokens.len())));
+        }
+        let t = tokens.len() / batch;
+        self.hidden(tokens, batch, None)?.try_reshape(&[batch, t, self.config.hidden_size])
     }
 
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
@@ -628,9 +641,14 @@ impl LlamaModel {
         }
     }
 
-    fn hidden(&self, tokens: &[u32], cache: Option<&mut KvCache>) -> Result<Array> {
+    /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
+    /// [b·T, hidden].
+    fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>) -> Result<Array> {
         let c = &self.config;
-        let t = tokens.len();
+        if b == 0 || !tokens.len().is_multiple_of(b) || (b > 1 && cache.is_some()) {
+            return Err(Error::InvalidArgument(format!("forward of {} tokens as {b} rows (a KV cache needs one row)", tokens.len())));
+        }
+        let t = tokens.len() / b;
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
@@ -649,7 +667,7 @@ impl LlamaModel {
         let (cos, sin) = crate::rope_tables(off32, t, c.head_dim, c.rope_theta, 1.0, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
-        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
+        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         // new per-layer keys/values, committed to `cache` only if the whole forward succeeds
         let mut new_kv = Vec::with_capacity(self.layers.len());
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
@@ -661,7 +679,7 @@ impl LlamaModel {
             let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
             let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                let y = y.try_reshape(&[1, t, n, c.head_dim])?;
+                let y = y.try_reshape(&[b, t, n, c.head_dim])?;
                 let y = match norm {
                     Some(nm) => nm.forward(&y)?,
                     None => y,
@@ -699,7 +717,7 @@ impl LlamaModel {
                     o
                 }
             };
-            let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
+            let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
             let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
             x = add(&x, &yo)?;
             let h = layer.post_attn_norm.forward(&x)?;
@@ -726,7 +744,7 @@ impl LlamaModel {
             cache.layers = new_kv;
             cache.len += t;
         }
-        x.try_reshape(&[t, c.hidden_size])
+        x.try_reshape(&[b * t, c.hidden_size])
     }
 
     /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or

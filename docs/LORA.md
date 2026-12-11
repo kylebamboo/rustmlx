@@ -15,8 +15,15 @@ cargo run --release -p rustmlx --example generate -- --adapter my-adapter <model
 
 `lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
 pair is wrapped in the model's chat format, and only the response tokens (plus the end-of-turn token)
-are trained on. Other flags: `--rank R`, `--alpha A`, `--mlp` (also adapt gate/up/down), `--rslora`,
-`--lr X`, `--seed S`, `--cpu`.
+are trained on. Other flags: `--batch B` (sequences per micro-batch), `--accum N` (micro-batches per
+update), `--rank R`, `--alpha A`, `--mlp` (also adapt gate/up/down), `--rslora`, `--lr X`, `--seed S`,
+`--cpu`. Pairs are taken in file order, cycling; nothing is sorted or bucketed, so a run is
+reproducible from the file alone. Each step prints its tokens, target count, loss, gradient norm, time
+and tokens/s.
+
+**GPU is required for real-model training.** The CPU stream (`--cpu`, `Device::Cpu`) is the exact
+reference: it gives the same bits as the GPU and is what the tests compare against, on small models.
+On a 0.6B model a CPU step takes minutes (a GPU step about a quarter of a second).
 
 ```rust
 use rustmlx::lora::{completion_mask, LoraAdapter, LoraConfig, LoraTrainer};
@@ -27,6 +34,37 @@ println!("loss {} grad norm {}", stats.loss, stats.grad_norm);
 model.adapter.as_ref().unwrap().save("my-adapter")?;                    // PEFT layout
 model.adapter = Some(LoraAdapter::load("my-adapter", &model)?);          // or a PEFT/Unsloth adapter
 ```
+
+## Batches and gradient accumulation
+
+```rust
+use rustmlx::lora::{Batch, LoraTrainer};
+// several (tokens, mask) pairs, right-padded with a valid token id (0 or the tokenizer's pad)
+let batch = Batch::new(vec![(tokens_a, mask_a), (tokens_b, mask_b)], pad_id)?;
+let stats = trainer.step_batch(&mut model, &batch)?;      // stats.loss, .grad_norm, .targets
+
+// gradient accumulation: one AdamW update over several micro-batches
+let stats = trainer.step_accum(&mut model, &[batch1, batch2, batch3])?;
+// or incrementally (each micro-batch is evaluated before the next is built):
+trainer.accumulate(&model, &batch1)?;
+trainer.accumulate(&model, &batch2)?;
+let stats = trainer.apply(&mut model)?;                    // or trainer.discard()
+```
+
+- **Padding is on the right** and needs no attention mask: with the causal mask no real token ever sees
+  a pad, and every op is per row, so each sequence's logits in a batch are bit-identical to running it
+  alone (FP_CONTRACT "LoRA", padded batch; the one exception is the sign of an exactly-zero value in FTZ
+  corner cases). Pads are never targets. Group sequences of similar length to waste less compute on pads.
+- **Loss:** the mean over every target token of the batch (or of all micro-batches of an accumulated
+  step), not the mean of per-sequence means. A batch of one sequence is exactly `step`.
+- **Accumulation** adds each micro-batch's gradient of its summed NLL in order, then scales once by
+  `1 / total targets`; the gradient norm (`StepStats::grad_norm`) is that of the accumulated gradient,
+  and AdamW steps once. It equals one big batch in real arithmetic but not bit for bit (different
+  rounding); it is still identical on GPU and CPU and across runs. Use it when a big batch does not fit
+  in memory: only one micro-batch's activations are live at a time.
+- A failed step (e.g. an out-of-range token id) changes neither the adapter nor the optimizer;
+  `step_accum` also drops its partial accumulation. While an accumulation is pending, `step` and
+  `step_batch` refuse to run.
 
 A freshly created adapter has B = 0 and leaves the model's logits unchanged bit for bit. Every forward
 (`forward`, `generate_*`) applies `model.adapter` when it is set.
@@ -61,7 +99,7 @@ shape mismatches are `Format` errors.
 
 ## Limits (v1)
 
-- One sequence per step (batch 1, any length); no padding or gradient accumulation yet.
+- Training computes in f32 (adapters, gradients, optimizer); no reduced-precision compute path.
 - No dropout (PEFT's `lora_dropout` is written as 0 and ignored on load).
 - No AdaLoRA, DoRA or dynamic rank. Adapters are never merged into the base weights (a merged
   quantised weight would no longer be the frozen base).

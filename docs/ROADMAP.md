@@ -133,8 +133,26 @@ Done (user guide: [LORA.md](LORA.md); arithmetic: FP_CONTRACT "LoRA"):
   7.65 → 0.61-0.72 over 36 steps, about 245 ms per step, peak 1.8 GiB. The saved adapter has PEFT's
   names and shapes and reloads to the same logits. On the Q4_K_M copy, 3 steps of `lora_train` on the GPU and with `--cpu` (about 4 min per CPU step) write byte-identical adapter files, with identical losses and gradient norms.
 
+- Batches and gradient accumulation (FP_CONTRACT "LoRA", padded batch / accumulation):
+  `LlamaModel::hidden_states_batch` (right padding, unchanged causal mask), `lora::Batch`,
+  `batch_loss` (one fixed-tree sum over all targets / their count), `LoraTrainer::step_batch`,
+  `accumulate` / `apply` / `step_accum` (sum-of-NLL gradients added in order, one multiply by
+  `1 / f32(n)`, norm of the accumulated gradient, one AdamW step); `lora_train --batch B --accum N`.
+  Tests: each sequence's logits in a right-padded batch equal its own forward bit for bit (six model
+  kinds, GPU and CPU, lengths 1-40); batch loss equals a host oracle from single forwards; an untargeted
+  sequence or another pad id changes no loss or gradient bit; a batch of one equals `step` over 10 steps;
+  10-step batched and accumulated runs identical on GPU, CPU and a rerun with the loss falling; the
+  accumulated gradient equals a hand-built graph; failed steps leave no trace. Mutants caught: a pad as a
+  target, left padding, reversed micro-batch order, per-micro-batch means, divide instead of multiply,
+  a partial accumulation kept after a failure.
+  Real model (ignored `real_model_batch_vs_single`, Qwen3-Embedding-0.6B Q8_0, 8 chat pairs of 26-34
+  tokens, 6 epochs = 1494 tokens, lr 2e-3, M3 Ultra GPU): batch 1, 48 steps: 115-119 tokens/s, 250 ms
+  per step, peak 2.2 GiB, loss 7.84 → 0.90; batch 4, 12 steps: 400 tokens/s, 319 ms per step, peak
+  2.5 GiB, loss 7.84 → 0.67; batch 2 × accum 2, 12 steps: 240 tokens/s, 500 ms per step, peak 2.3 GiB,
+  loss 7.84 → 0.64.
+
 Left:
-- Batches with padding and gradient accumulation (in progress); dropout.
+- Dropout.
 - PEFT interop: done. PEFT-written adapters give PEFT's logits within 1e-5 of the row maximum
   (`tests/peft_interop.rs`; measured 1.6-2.3e-7).
 - Speed: the backward pass dequantises each frozen weight per step (a transposed quantised matmul

@@ -4,16 +4,21 @@
 //! data, seed and flags give the same losses and adapter bits on every run, on GPU or `--cpu`.
 //!
 //! cargo run --release -p rustmlx --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
-//!     [--alpha A] [--mlp] [--rslora] [--seed S] [--data pairs.jsonl] --out <adapter-dir> <model>
+//!     [--alpha A] [--mlp] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
+//!     --out <adapter-dir> <model>
 //!
 //! `--data`: one JSON object per line, `{"prompt": "...", "response": "..."}`; without it a
 //! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML or
 //! Llama 3 headers) and only the response tokens (and the end-of-turn token) are trained on.
-//! Steps cycle through the pairs, one sequence per step. Then try the adapter with
+//! Each step trains on `--accum N` micro-batches (default 1) of `--batch B` sequences
+//! (default 1), right-padded to the longest sequence of the micro-batch, taken from the pairs
+//! in file order, cycling (no sorting or bucketing). The loss is the mean over all response
+//! tokens of the step. `--cpu` is the bit-exact reference and is far slower: use it for small
+//! models and checks; train real models on the GPU. Then try the adapter with
 //! `generate --adapter <adapter-dir> <model> "<prompt>"`.
 
 use rustmlx::json;
-use rustmlx::lora::{LoraAdapter, LoraConfig, LoraTrainer, completion_mask};
+use rustmlx::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask};
 use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
@@ -26,12 +31,13 @@ const BUILTIN: [(&str, &str); 3] = [
 ];
 
 fn usage() -> ! {
-    eprintln!("usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--mlp] [--rslora] [--seed S] [--data pairs.jsonl] --out <dir> <model>");
+    eprintln!("usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--mlp] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>");
     std::process::exit(2)
 }
 
 fn main() -> Result<()> {
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
+    let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -62,6 +68,8 @@ fn main() -> Result<()> {
             "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
             "--alpha" => cfg.alpha = num(val("a number")),
             "--seed" => cfg.seed = int(val("an integer")),
+            "--batch" => batch = usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage()),
+            "--accum" => accum = usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
             s if s.starts_with("--") => usage(),
@@ -126,17 +134,37 @@ fn main() -> Result<()> {
 
     model.adapter = Some(LoraAdapter::new(&model, cfg)?);
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
+    // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
+    // never attended by real tokens and never targets)
+    let pad = ["<|endoftext|>", "<|end_of_text|>"].iter().find_map(|t| tok.token_to_id(t)).unwrap_or(0);
     rustmlx::alloc::reset_peak();
     let t1 = Instant::now();
+    let (mut next, mut total_tokens) = (0usize, 0usize);
     for s in 0..steps {
-        let (tokens, mask) = &examples[s % examples.len()];
+        let mut mbs = vec![];
+        for _ in 0..accum {
+            let seqs: Vec<(Vec<u32>, Vec<bool>)> = (0..batch).map(|i| examples[(next + i) % examples.len()].clone()).collect();
+            next += batch;
+            mbs.push(Batch::new(seqs, pad)?);
+        }
+        let tokens: usize = mbs.iter().map(Batch::tokens).sum();
         let ts = Instant::now();
-        let st = trainer.step(&mut model, tokens, mask)?;
-        eprintln!("step {s:4}  tokens {:4}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms", tokens.len(), st.loss, st.grad_norm, ts.elapsed().as_secs_f64() * 1e3);
+        let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
+        let dt = ts.elapsed().as_secs_f64();
+        total_tokens += tokens;
+        eprintln!(
+            "step {s:4}  tokens {tokens:5}  targets {:5}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} tok/s",
+            st.targets,
+            st.loss,
+            st.grad_norm,
+            dt * 1e3,
+            tokens as f64 / dt
+        );
     }
+    let total = t1.elapsed().as_secs_f64();
     eprintln!(
-        "{steps} steps in {:.2?}; peak live buffers {:.0} MiB",
-        t1.elapsed(),
+        "{steps} steps ({batch} x {accum} sequences each) in {total:.2} s, {:.0} tokens/s; peak live buffers {:.0} MiB",
+        total_tokens as f64 / total,
         rustmlx::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
     if let Some(a) = &model.adapter {

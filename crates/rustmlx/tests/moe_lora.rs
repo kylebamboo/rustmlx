@@ -113,3 +113,36 @@ fn mlp_targets_on_moe_layers_are_refused() {
     let m = LlamaModel::load(model_dir(Dtype::F32), Device::Cpu).unwrap();
     assert!(matches!(LoraAdapter::new(&m, LoraConfig::default().with_mlp()), Err(Error::Unsupported(_))));
 }
+
+/// Batched LoRA training on MoE models: each sequence's hidden states in a right-padded batch
+/// equal its single-sequence forward bit for bit (routing is per row), and batched steps are
+/// identical on GPU and CPU.
+#[test]
+fn batched_forward_and_training_on_moe() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let seqs: [&[u32]; 3] = [&SEQ, &SEQ[..9], &SEQ[3..14]];
+    let mut per_dev = vec![];
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut m = LlamaModel::load(model_dir(Dtype::F32), dev).unwrap();
+        m.adapter = Some(LoraAdapter::new(&m, LoraConfig { seed: 3, ..LoraConfig::default() }).unwrap());
+        // batched == single, per real row
+        let w = seqs.iter().map(|s| s.len()).max().unwrap();
+        let mut toks = vec![];
+        for s in &seqs {
+            toks.extend_from_slice(s);
+            toks.extend(std::iter::repeat_n(0u32, w - s.len()));
+        }
+        let hb = bits(&m.hidden_states_batch(&toks, seqs.len()).unwrap());
+        let d = hb.len() / (seqs.len() * w);
+        for (i, s) in seqs.iter().enumerate() {
+            let hs = bits(&m.hidden_states(s).unwrap());
+            assert_eq!(&hb[i * w * d..(i * w + s.len()) * d], &hs[..], "{dev:?}: sequence {i} differs in the batch");
+        }
+        // batched training steps
+        let batch = lora::Batch::new(seqs.iter().map(|s| (s.to_vec(), lora::completion_mask(2, s.len()))).collect(), 0).unwrap();
+        let mut tr = LoraTrainer::new(&m, 5e-3, 0.0).unwrap();
+        let stats: Vec<(u32, u32)> = (0..5).map(|_| tr.step_batch(&mut m, &batch).unwrap()).map(|s| (s.loss.to_bits(), s.grad_norm.to_bits())).collect();
+        per_dev.push((stats, m.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>()));
+    }
+    assert_eq!(per_dev[0], per_dev[1], "batched MoE LoRA: GPU != CPU");
+}
