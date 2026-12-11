@@ -259,8 +259,8 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 
 **A documented definition change (v2).** It applies to every matmul over quantised weights:
 `quantized_matmul` (MLX affine; `qmatvec`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
-`gguf_qmatmul`) and `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`), in every
-schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
+`gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
+`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`), in every schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
 bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
 embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
 `matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
@@ -305,7 +305,7 @@ chain with f32 weights.
 - **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
   atomics, and dense matmul stays one chain per output.
 - **Kernels** (each a schedule of the definition above):
-  - matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): one lane per
+  - matrix-vector (`rx_qmv_row`: `qmatvec`, `gguf_qmatvec`, both gathered kernels): one lane per
     (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
     of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
     the partials go through threadgroup memory and one lane per column folds them in segment order
@@ -1069,7 +1069,8 @@ routing values (routing is data: one gathered-matmul node per projection, never 
    Qwen3-VL-MoE's HF router always renormalises; its config sets `norm_topk_prob: true`.)
 5. **Experts** are packed: one tensor per projection, gate and up [E, I, D], down [E, D, I], dense in dt or
    MLX-quantised along the last axis (`wq` [E, N, K·bits/32], `scales`/`biases` [E, N, K/group]; the
-   "Quantised matmul" format per expert). `gather_matmul(x, idx, W)` with x [T, k, K] (slot j's input row):
+   "Quantised matmul" format per expert), or GGUF block-quantised (an [E, N, K] `ffn_*_exps` tensor:
+   expert e is stored rows e·N .. e·N+N−1, row by row `gguf_matmul(x, W_e)`). `gather_matmul(x, idx, W)` with x [T, k, K] (slot j's input row):
    `y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T`, row by row exactly `quantized_matmul(x[t, j], W_e)` for
    quantised experts (the "Quantised matmul family" definition: f32 weights `fma(scale, q, bias)`, 256-element
    segment chains folded in order, stored once in dt) and `matmul(x[t, j], W_e^T)` for dense experts (one FMA

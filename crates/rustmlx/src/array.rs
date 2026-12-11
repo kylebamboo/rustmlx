@@ -94,6 +94,8 @@ pub(crate) enum Prim {
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
+    /// As `GatherMatmul` over GGUF experts; inputs [x, idx, qs [E, N, K/per_word], meta [E, N, ..]].
+    GatherGgufMatmul(reference::gguf::GgufFormat),
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,

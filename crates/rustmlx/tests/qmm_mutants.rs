@@ -5,7 +5,7 @@
 //! schedule, and `rx_mm_tiles`, the tiled one) by a test-only context
 //! (`kernels::Context::new_fold_mutant`, `#define RX_MUTANT n`), and run through every consumer of
 //! those kernels (MLX affine `quantized_matmul`, `gguf_matmul` in Q8_0 / Q4_K / Q6_K, MoE
-//! `gather_qmatmul`) in the decode and prefill schedules. On every input, the CPU stream (the
+//! `gather_qmatmul` and `gather_gguf_matmul`) in the decode and prefill schedules. On every input, the CPU stream (the
 //! reference) == a host model of the definition, and the GPU == the CPU. Each cell of [`MATRIX`]
 //! then proves:
 //! - (a) **the input is order-sensitive**: the host model *with the mutated fold* gives different
@@ -89,6 +89,8 @@ enum Consumer {
     Q4K,
     Q6K,
     Moe,
+    /// GGUF (Q8_0) packed experts: `gather_gguf_matmul`
+    GgufMoe,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -121,35 +123,41 @@ const MATRIX: &[(Mutant, Consumer, Expect, Expect)] = &[
     (Reversed, Q4K, Killed, NoForm),
     (Reversed, Q6K, Killed, NoForm),
     (Reversed, Moe, Killed, NoForm),
+    (Reversed, GgufMoe, Killed, NoForm),
     (Pairwise, Affine, Killed, Killed),
     (Pairwise, Q8_0, Killed, Killed),
     (Pairwise, Q4K, Killed, Killed),
     (Pairwise, Q6K, Killed, Killed),
     (Pairwise, Moe, Killed, Killed),
+    (Pairwise, GgufMoe, Killed, Killed),
     (Dropped, Affine, Killed, Killed),
     (Dropped, Q8_0, Killed, Killed),
     (Dropped, Q4K, Killed, Killed),
     (Dropped, Q6K, Killed, Killed),
     (Dropped, Moe, Killed, Killed),
+    (Dropped, GgufMoe, Killed, Killed),
     (Swapped, Affine, Killed, Killed),
     (Swapped, Q8_0, Killed, Killed),
     (Swapped, Q4K, Killed, Killed),
     (Swapped, Q6K, Killed, Killed),
     (Swapped, Moe, Killed, Killed),
+    (Swapped, GgufMoe, Killed, Killed),
     (Rounded, Affine, Killed, Killed),
     (Rounded, Q8_0, Killed, Killed),
     (Rounded, Q4K, Killed, Killed),
     (Rounded, Q6K, Killed, Killed),
     (Rounded, Moe, Killed, Killed),
+    (Rounded, GgufMoe, Killed, Killed),
     (NoRestart, Affine, Killed, Killed),
     (NoRestart, Q8_0, Killed, Killed),
     (NoRestart, Q4K, Killed, Killed),
     (NoRestart, Q6K, Killed, Killed),
     (NoRestart, Moe, Killed, Killed),
+    (NoRestart, GgufMoe, Killed, Killed),
 ];
 
 const MUTANTS: [Mutant; 6] = [Reversed, Pairwise, Dropped, Swapped, Rounded, NoRestart];
-const CONSUMERS: [Consumer; 5] = [Affine, Q8_0, Q4K, Q6K, Moe];
+const CONSUMERS: [Consumer; 6] = [Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe];
 
 /// One fold-mutant context per `RX_MUTANT`, built once per process (each compiles the library).
 fn mutant_ctx(n: u32) -> &'static Context {
@@ -226,7 +234,7 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
     let mut r = Rng::new(0x5eed + consumer as u64 * 16 + sched as u64);
     let n = 40; // two 32-column blocks, the second partial
     let ks: &[usize] = match consumer {
-        Affine | Q8_0 | Moe => &[1024, 800, 2560],
+        Affine | Q8_0 | Moe | GgufMoe => &[1024, 800, 2560],
         Q4K | Q6K => &[1024, 2560],
     };
     let mut v = vec![];
@@ -237,7 +245,7 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
             let row_counts: &[usize] = match sched {
                 Decode => &[2],
                 Prefill if k == 1024 && dt == Dtype::F32 => {
-                    if consumer == Moe {
+                    if matches!(consumer, Moe | GgufMoe) {
                         &[40, 320]
                     } else {
                         &[40, 200]
@@ -281,6 +289,24 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
             let xc = x.clone();
             let build = Box::new(move |d: Device| x_array(&xc, &[m, k], dt, d).gguf_matmul(if d == Device::Gpu { &g } else { &c }));
             Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+        }
+        GgufMoe => {
+            // as Moe, over Q8_0 experts [E, N, K] (expert e = stored rows e*N ..)
+            let (e, slots, t) = (3usize, 2usize, if m <= 4 { 2 } else { m / 2 });
+            let (x, w) = (activations(r, t * slots, k), weights(r, e * n, k));
+            let raw = rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &w, k, 1, None).unwrap();
+            let on = |d| GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[e, n, k], d).unwrap();
+            let (g, c) = (on(Device::Gpu), on(Device::Cpu));
+            let w32 = c.dequantize(Dtype::F32).to_vec().unwrap();
+            let idx: Vec<u32> = (0..t).flat_map(|tt| [(tt % e) as u32, ((tt + 1) % e) as u32]).collect();
+            let idx: Vec<u32> = idx.chunks(2).flat_map(|p| [p[0].min(p[1]), p[0].max(p[1])]).collect();
+            let expert = idx.iter().map(|&i| i as usize).collect();
+            let xc = x.clone();
+            let build = Box::new(move |d: Device| {
+                let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
+                x_array(&xc, &[t, slots, k], dt, d).try_gather_gguf_matmul(&ix, if d == Device::Gpu { &g } else { &c }).unwrap()
+            });
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
         }
         Moe => {
             // decode: 2 tokens x 2 slots (4 rows, matrix-vector); prefill: 20 x 2 (bucketed 32-row
@@ -481,6 +507,11 @@ fn fold_mutants_killed_moe() {
     run_consumer(Moe);
 }
 
+#[test]
+fn fold_mutants_killed_gguf_moe() {
+    run_consumer(GgufMoe);
+}
+
 /// The matrix has exactly one row per (mutant, consumer), and every consumer of the family named
 /// in docs/FP_CONTRACT.md "Quantised matmul family" maps to rows here: a new consumer path
 /// (a new op or kernel name in that section) fails this test until it is added.
@@ -503,8 +534,11 @@ fn matrix_covers_the_family_and_every_cell() {
         ("gguf_qmatmul", &[Q8_0, Q4K, Q6K], &[Prefill]),
         ("gather_qmatmul", &[Moe], &[Decode, Prefill]),
         ("gather_qmatvec", &[Moe], &[Decode]),
-        ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe], &[Decode]),
-        ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe], &[Prefill]),
+        ("gather_gguf_matmul", &[GgufMoe], &[Decode, Prefill]),
+        ("gather_gguf_qmatvec", &[GgufMoe], &[Decode]),
+        ("gather_gguf_qmatmul", &[GgufMoe], &[Prefill]),
+        ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Decode]),
+        ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Prefill]),
     ];
     let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/FP_CONTRACT.md")).unwrap();
     let start = doc.find("## Quantised matmul family").expect("the section");

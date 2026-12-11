@@ -210,7 +210,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
             vec![Some(gx), None]
         }
-        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::vjp(prim, inputs, g)?,
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => crate::moe::vjp(prim, inputs, g)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }

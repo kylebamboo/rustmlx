@@ -584,6 +584,21 @@ const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
 /// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX).
 const QMV_SG_MAX: usize = 8;
 
+/// The grid of a quantised matmul family node: matrix-vector (32 output columns x one
+/// simdgroup per K segment, a threadgroup per row), or 32- or 64-row tiles.
+fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, matvec: bool, small: bool) {
+    let (n, m, b) = (p.n as usize, p.m as usize, p.batch as usize);
+    if matvec {
+        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
+    } else if small {
+        let groups = MTLSize::new(n.div_ceil(MatmulParams::SMALL_TILE_N), m.div_ceil(MatmulParams::SMALL_TILE_M), b);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
+    } else {
+        let groups = MTLSize::new(n.div_ceil(MatmulParams::TILE_N), m.div_ceil(MatmulParams::TILE_M), b);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+    }
+}
+
 /// Threads per quantised matrix-vector threadgroup for contraction length `k`: one simdgroup
 /// per 256-element K segment, up to QMV_SG_MAX (more segments run in rounds). A schedule
 /// choice only: the fold order is fixed by the definition, never by this.
@@ -1190,17 +1205,8 @@ fn encode_gpu(
             enc.set_bytes(5, &p.to_bytes());
             enc.set_value(6, group);
             enc.set_value(7, bits);
-            if matvec {
-                // 32 output columns x one simdgroup per K segment; group and bits are
-                // template parameters (buffers 6/7 unused)
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
-            } else if small {
-                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
-            } else {
-                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
-            }
+            // buffers 6/7 unused by the matrix-vector kernel (group and bits are template parameters)
+            dispatch_qmm(enc, &p, rows, matvec, small);
         }
         Prim::GgufDequantize(fmt) => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gguf dequantize size beyond 2^32-1".into()));
@@ -1218,7 +1224,7 @@ fn encode_gpu(
         Prim::GgufMatmul(fmt) => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // as quantized_matmul: the matrix-vector schedule for few rows, else tiles
+            // as quantized_matmul (matrix-vector for few rows)
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
             let kind = match () {
@@ -1233,15 +1239,7 @@ fn encode_gpu(
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            if matvec {
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
-            } else if small {
-                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
-            } else {
-                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
-            }
+            dispatch_qmm(enc, &p, rows, matvec, small);
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
@@ -1304,7 +1302,7 @@ fn encode_gpu(
             enc.set_value(4, u(rows)?);
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
-        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
         Prim::GatedDeltaRule => {
@@ -1662,7 +1660,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let rows = n.checked_div(m).unwrap_or(0);
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
-        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule => crate::linear::run_cpu(inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,

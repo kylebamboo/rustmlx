@@ -1067,10 +1067,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             FeedForward::Moe(m) => {
                 lin(&m.router, &mut v);
                 for e in [&m.gate, &m.up, &m.down] {
-                    match e {
-                        crate::moe::Experts::Dense { w } => v.push(w.clone()),
-                        crate::moe::Experts::Quantized { wq, scales, biases, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()]),
-                    }
+                    v.extend(e.arrays());
                 }
                 if let Some(sh) = &m.shared {
                     proj(&sh.mlp.gate_up, &mut v);

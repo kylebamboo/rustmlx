@@ -324,15 +324,16 @@ struct RxGgufTile {
     device const uint* QS;
     device const uint* MT;
     uint n_lim, K;
+    uint c0; // first stored row (the gathered kernels: expert e's rows start at e * N)
     uint w[WTH];
     Meta m;
 
     void fetch(uint col0, uint k0, uint tid) thread {
         const uint col = col0 + tid % C::BN, w0 = (tid / C::BN) * WTH;
         const bool ok = col < n_lim && w0 < WPT;
-        const ulong wi = ulong(col) * (K / PER) + k0 / PER + w0;
+        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER + w0;
         _Pragma("unroll") for (uint jj = 0; jj < WTH; ++jj) w[jj] = ok && w0 + jj < WPT ? QS[wi + jj] : 0u;
-        if (ok) { m = F::seg(MT, col, k0, K); } else { m = F::none(); }
+        if (ok) { m = F::seg(MT, c0 + col, k0, K); } else { m = F::none(); }
     }
     void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
         const uint o = tid % C::BN, w0 = (tid / C::BN) * WTH;
@@ -360,7 +361,7 @@ template <typename T, typename F, typename C, bool PF>
     threadgroup RxMmSmem<C> sm;
     const uint row0 = tg.y * C::BM, col0 = tg.x * C::BN, bz = tg.z;
     RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
-    RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k};
+    RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k, 0u};
     RxStoreEpi<T> st{Y};
     RxLinearEpi<T, RxStoreEpi<T>> epi{st, ulong(bz) * P.m * P.n, P.n};
     rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
@@ -376,10 +377,11 @@ struct RxQmvGguf {
     device const uint* QS;
     device const uint* MT;
     uint K;
+    uint c0; // first stored row, as RxGgufTile::c0
     void load(thread uint (&w)[JPL], thread Meta& m, uint col, uint k, bool ok) const thread {
-        const ulong wi = ulong(col) * (K / PER) + k / PER;
+        const ulong wi = ulong(c0 + col) * (K / PER) + k / PER;
         for (uint jj = 0; jj < JPL; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
-        if (ok) { m = F::seg(MT, col, k, K); } else { m = F::none(); }
+        if (ok) { m = F::seg(MT, c0 + col, k, K); } else { m = F::none(); }
     }
     float deq(uint w, uint j, uint e, Meta m) const thread { return F::deq(w, e, F::word(m, j)); }
 };
@@ -400,7 +402,7 @@ template <typename T, typename F>
     threadgroup RxQmvSmem<typename T::bits> sm;
     const uint r = tg.y, bz = r / P.m, i = r % P.m;
     const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
-    const RxQmvGguf<T, F> src{QS, MT, P.k};
+    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
     rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
