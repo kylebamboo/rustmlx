@@ -715,14 +715,17 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   contract (remembered, not retried), whose key collides, or whose members were evaluated concurrently
   runs per node instead. Pipelines are held from planning to dispatch, so `clear_kernel_cache` is safe
   during evals.
-- **Epilogues.** A region may contain one head: a matmul or a sum/mean/max row reduction. The head's
-  kernel body runs unchanged (same accumulation order, same final rounding to its dtype). It hands each
-  stored output, as bits at its row-major index, to an epilogue visitor that computes the elementwise
+- **Epilogues.** A region may contain one head: a matmul, a sum/mean/max row reduction or RMSNorm. The
+  head's kernel body runs unchanged (same accumulation order, same final rounding to its dtype). It hands
+  each stored output, as bits at its row-major index, to an epilogue visitor that computes the elementwise
   members at that index exactly as above. The head's output is written only if needed outside the region.
+- **Prologues.** A sum or RMSNorm head may compute its row input in-region (from its ancestors only): the
+  shared body gets element i from generated code where it would load it (same tree, same roundings).
 - **Alias views.** A view that addresses element i exactly where its source does (both row-major
   contiguous at offset 0, same size) joins its source's region as a bit move. Any other view (transpose,
   broadcast, slice) stays a region boundary.
-- **A head never reads a member of its own region** (its operands must exist before its kernel runs).
+- **A head never reads a member of its own region** (its operands must exist before its kernel runs),
+  except a prologue head's row input. A node whose input regions cannot merge joins the latest valid one.
 - **Plan cache.** Region plans are cached by a structural key: per node, its primitive, dtype, device,
   shape, strides, offset and keep flag; per input, its position or an external's identity and metadata.
   A hit reuses the plan, write masks, layouts and pipelines, and the full key is compared on every hit. It
@@ -732,6 +735,7 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
   casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
+  Row heads: `tests/fusion_rows.rs`; mutants in MATMUL_TUNING.md, "Decode elementwise and norm fusion".
 
 ## Autodiff (`rustmlx::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical

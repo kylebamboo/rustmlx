@@ -41,16 +41,32 @@ struct RxRowStoreEpi {
     uint lane [[thread_index_in_simdgroup]],            \
     uint sg   [[simdgroup_index_in_threadgroup]]
 
-// One threadgroup per row. x is [rows, n] row-major starting at element x_off; y is [rows].
-template <typename T, typename Epi>
-inline void rx_sum_rows_body(device const typename T::bits* x, uint n, uint x_off, RX_ROW_ARGS, thread const Epi& epi) {
-    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+// A row body's input read from a buffer: element gi of the row-major input (already offset).
+// A generated kernel's source computes x from an elementwise prologue instead; `first` marks
+// the pass in which that prologue writes its materialised members (each element once).
+template <typename T>
+struct RxRowSrc {
+    device const typename T::bits* x;
+    typename T::bits operator()(ulong gi, bool) const thread { return x[gi]; }
+};
+
+// One threadgroup per row. x is [rows, n] row-major (src(row * n + i)); y is [rows].
+template <typename T, typename Src, typename Epi>
+inline void rx_sum_rows_src_body(thread const Src& src, uint n, RX_ROW_ARGS, thread const Epi& epi) {
+    const ulong base = ulong(row) * ulong(n);
     float acc = 0.0f;
     for (uint i = t; i < n; i += RX_TG) {
-        acc = acc + T::load(xr[i]);
+        acc = acc + T::load(src(base + i, true));
     }
     float w = rx_tg_sum(acc, partial, lane, sg);
     if (t == 0) epi(row, T::store(w));
+}
+
+// x starting at element x_off.
+template <typename T, typename Epi>
+inline void rx_sum_rows_body(device const typename T::bits* x, uint n, uint x_off, RX_ROW_ARGS, thread const Epi& epi) {
+    RxRowSrc<T> src{x + x_off};
+    rx_sum_rows_src_body<T>(src, n, row, t, lane, sg, partial, epi);
 }
 
 template <typename T>

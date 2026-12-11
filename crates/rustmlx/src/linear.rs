@@ -258,6 +258,8 @@ pub struct GatedDeltaNet {
     pub proj: Projections,
     /// Depthwise conv weight [C, K] (activation dtype).
     pub conv_w: Array,
+    /// Its taps widened to f32 once ([`conv_taps`]).
+    pub conv_taps: Vec<Array>,
     /// `dt_bias` widened to f32 [Hv].
     pub dt_bias: Array,
     /// `A = -exp(f32(A_log))` [Hv], f32, computed at load.
@@ -309,17 +311,29 @@ pub fn l2_normalize_f32(x: &Array, eps: f32) -> Result<Array> {
 pub fn causal_conv(xp: &Array, w: &Array) -> Result<Array> {
     let kk = w.shape()[1];
     let t = xp.shape()[1] + 1 - kk;
+    let taps = conv_taps(w)?;
+    let rows = (0..kk).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+    conv_of_rows(&rows, &taps, xp.dtype())
+}
+
+/// The conv weight's taps widened to f32 (`f32(w[:, j])`, [C] each, row-major): exact, so
+/// computing them once at load gives the bits `causal_conv` computes per call.
+pub(crate) fn conv_taps(w: &Array) -> Result<Vec<Array>> {
+    (0..w.shape()[1]).map(|j| w.try_slice(1, j, j + 1)?.try_reshape(&[w.shape()[0]])?.try_astype(Dtype::F32)?.try_contiguous()).collect()
+}
+
+/// `causal_conv` given the K input windows (`rows[j]` = rows j..j+T of `[window | new rows]`,
+/// [B, T, C]) and the f32 taps: the same ops in the same order.
+fn conv_of_rows(rows: &[Array], taps: &[Array], dt: Dtype) -> Result<Array> {
     let mut acc: Option<Array> = None;
-    for j in 0..kk {
-        let x = xp.try_slice(1, j, j + t)?.try_astype(Dtype::F32)?;
-        let wj = w.try_slice(1, j, j + 1)?.try_reshape(&[w.shape()[0]])?.try_astype(Dtype::F32)?;
-        let p = x.try_binary(&wj, BinaryOp::Mul)?;
+    for (x, wj) in rows.iter().zip(taps) {
+        let p = x.try_astype(Dtype::F32)?.try_binary(wj, BinaryOp::Mul)?;
         acc = Some(match acc {
             None => p,
             Some(a) => a.try_binary(&p, BinaryOp::Add)?,
         });
     }
-    acc.ok_or_else(|| invalid("conv with kernel size 0".into()))?.try_astype(xp.dtype())
+    acc.ok_or_else(|| invalid("conv with kernel size 0".into()))?.try_astype(dt)
 }
 
 impl GatedDeltaNet {
@@ -359,8 +373,11 @@ impl GatedDeltaNet {
         let neg_a = vec_of("A_log", hv)?.try_astype(Dtype::F32)?.try_exp()?.try_neg()?;
         let ones = Array::scalar(1.0, norm_w.device())?.try_astype(dt)?.try_broadcast_to(&[dv])?.try_contiguous()?;
         let conv_w = cw.try_reshape(&[c, k])?.try_contiguous()?;
-        crate::eval(&[&dt_bias, &neg_a, &ones, &conv_w])?;
-        Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps })
+        let conv_taps = conv_taps(&conv_w)?;
+        let mut held = vec![&dt_bias, &neg_a, &ones, &conv_w];
+        held.extend(&conv_taps);
+        crate::eval(&held)?;
+        Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, conv_taps, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps })
     }
 
     /// A zero state for `b` sequences: conv window of `dtype`, S in f32.
@@ -392,9 +409,10 @@ impl GatedDeltaNet {
         };
         // conv over [previous window | new rows], then SiLU; the next window is the last K-1 rows
         let xp = Array::try_concatenate(&[&st.conv, qkv], 1)?;
-        let c = causal_conv(&xp, &self.conv_w)?;
-        let u = silu_f32(&c.try_astype(Dtype::F32)?)?.try_astype(dt)?;
+        let rows = (0..kk).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+        let c = conv_of_rows(&rows, &self.conv_taps, dt)?;
         let conv_next = xp.try_slice(1, t, t + kk - 1)?.try_copy()?;
+        let u = silu_f32(&c.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let split = |lo: usize, n: usize, heads: usize, hd: usize| -> Result<Array> { u.try_slice(-1, lo, lo + n)?.try_reshape(&[b, t, heads, hd]) };
         let (nk, nv) = (hk * dk, hv * dv);
         let q = l2_normalize_f32(&split(0, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?;

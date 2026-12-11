@@ -39,11 +39,11 @@ pub fn full_source() -> String {
 }
 
 /// The library sources generated (fused) kernels build on: dtype helpers, transcendentals,
-/// the reduction tree and row bodies, the tiled matmul core, and the elementwise op structs
+/// the reduction tree and row bodies (reductions, RMSNorm), the tiled matmul core, and the elementwise op structs
 /// (`rx_flush`, `RxAdd`, ...). Generated kernels compile against these only, not the whole
 /// library: the same code, about a third of the source (2-3x less front-end compile time
 /// per new fused pattern; docs/ROADMAP.md, "Performance analysis").
-pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal", "elementwise.metal"];
+pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "norm.metal", "matmul.metal", "matvec.metal", "elementwise.metal"];
 
 /// Source for generated kernels: the prelude and [`GENERATED_DEPS`], templates only
 /// (`RX_GENERATED` skips the library's own instantiations).

@@ -28,6 +28,37 @@ template <typename T>
     for (uint i = t; i < n; i += RX_TG) yr[i] = T::store(rx_exp(T::load(xr[i]) - m) / s);
 }
 
+// RMSNorm body: the row's x bits come from `src(gi, first)` (gi = row-major element index;
+// `first` marks the first of the two passes, the one a fused prologue writes its members in)
+// and each stored output goes to `epi(gi, bits)`. The plain kernel and generated fused kernels
+// (an elementwise prologue on x, an epilogue on y) share this body: the same ops in the same
+// order, so fused == unfused bit for bit.
+#define RX_NORM_U 4
+template <typename T, typename Src, typename Epi>
+inline void rx_rms_norm_rows_body(thread const Src& src, uint n, device const typename T::bits* w, uint w_off, float nf, float eps,
+                                  RX_ROW_ARGS, thread const Epi& epi) {
+    // each thread walks i = t, t + RX_TG, ... in order; RX_NORM_U elements' loads are issued
+    // before their (in-order) arithmetic, so a long row is not one load latency per element
+    const ulong base = ulong(row) * ulong(n);
+    float acc = 0.0f;
+    for (uint i0 = t; i0 < n; i0 += RX_TG * RX_NORM_U) {
+        float v[RX_NORM_U];
+        for (uint k = 0; k < RX_NORM_U; ++k) { uint i = i0 + k * RX_TG; v[k] = i < n ? T::load(src(base + i, true)) : 0.0f; }
+        for (uint k = 0; k < RX_NORM_U; ++k) if (i0 + k * RX_TG < n) acc = acc + v[k] * v[k];
+    }
+    float ss = rx_tg_sum(acc, partial, lane, sg);
+    float r = rsqrt(ss / nf + eps);
+    for (uint i0 = t; i0 < n; i0 += RX_TG * RX_NORM_U) {
+        float v[RX_NORM_U], g[RX_NORM_U];
+        for (uint k = 0; k < RX_NORM_U; ++k) {
+            uint i = i0 + k * RX_TG;
+            v[k] = i < n ? T::load(src(base + i, false)) : 0.0f;
+            g[k] = i < n ? T::load(w[w_off + i]) : 0.0f;
+        }
+        for (uint k = 0; k < RX_NORM_U; ++k) if (i0 + k * RX_TG < n) epi(base + i0 + k * RX_TG, T::store((v[k] * r) * g[k]));
+    }
+}
+
 template <typename T>
 [[kernel]] void rms_norm_rows(device const typename T::bits* x [[buffer(0)]],
                               device typename T::bits*       y [[buffer(1)]],
@@ -37,19 +68,11 @@ template <typename T>
                               constant uint&             w_off [[buffer(5)]],
                               constant float&               nf [[buffer(6)]],
                               constant float&              eps [[buffer(7)]],
-                              uint row  [[threadgroup_position_in_grid]],
-                              uint t    [[thread_position_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]],
-                              uint sg   [[simdgroup_index_in_threadgroup]]) {
+                              RX_ROW_ATTRS) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
-    device typename T::bits* yr = y + ulong(row) * ulong(n);
-
-    float acc = 0.0f;
-    for (uint i = t; i < n; i += RX_TG) { float v = T::load(xr[i]); acc = acc + v * v; }
-    float ss = rx_tg_sum(acc, partial, lane, sg);
-    float r = rsqrt(ss / nf + eps);
-    for (uint i = t; i < n; i += RX_TG) yr[i] = T::store((T::load(xr[i]) * r) * T::load(w[w_off + i]));
+    RxRowSrc<T> src{x + x_off};
+    RxRowStoreEpi<T> epi{y};
+    rx_rms_norm_rows_body<T>(src, n, w, w_off, nf, eps, row, t, lane, sg, partial, epi);
 }
 
 template <typename T>
