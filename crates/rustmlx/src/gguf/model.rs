@@ -17,16 +17,27 @@ pub enum Arch {
     Qwen2,
     /// q/k RMSNorm.
     Qwen3,
+    /// Qwen3 with sparse MoE layers (`gguf::moe`).
+    Qwen3Moe,
+    /// Qwen2 with sparse MoE layers and a shared expert.
+    Qwen2Moe,
+    /// Qwen3.5 hybrid: Gated DeltaNet and gated attention layers (`gguf::hybrid`).
+    Qwen35,
 }
+
+/// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
+/// in `rope::DEFAULT_PARTIAL_FACTORS`).
+const ARCH_NAMES: [(&str, Arch); 6] =
+    [("llama", Arch::Llama), ("qwen2", Arch::Qwen2), ("qwen3", Arch::Qwen3), ("qwen3moe", Arch::Qwen3Moe), ("qwen2moe", Arch::Qwen2Moe), ("qwen35", Arch::Qwen35)];
 
 impl Arch {
     fn from_name(name: &str) -> Option<Arch> {
-        match name {
-            "llama" => Some(Arch::Llama),
-            "qwen2" => Some(Arch::Qwen2),
-            "qwen3" => Some(Arch::Qwen3),
-            _ => None,
-        }
+        ARCH_NAMES.iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
+    }
+
+    /// Whether the architecture has sparse MoE layers.
+    pub fn is_moe(self) -> bool {
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe)
     }
 }
 
@@ -67,14 +78,17 @@ pub struct ModelConfig {
     /// `{arch}.context_length` (training context), if present.
     pub context_length: Option<u64>,
     pub rope_scaling: RopeScaling,
+    /// Multi-token-prediction blocks stored after the decoder (`{arch}.nextn_predict_layers`):
+    /// not loaded.
+    pub mtp_layers: usize,
 }
 
-fn md_err(m: impl std::fmt::Display) -> Error {
+pub(super) fn md_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("GGUF metadata: {m}"))
 }
 
 impl Gguf {
-    fn usize_key(&self, key: &str) -> Result<Option<usize>> {
+    pub(super) fn usize_key(&self, key: &str) -> Result<Option<usize>> {
         match self.get(key) {
             None => Ok(None),
             Some(v) => v.as_u64().and_then(|x| usize::try_from(x).ok()).map(Some).ok_or_else(|| {
@@ -87,20 +101,21 @@ impl Gguf {
         }
     }
 
-    fn f64_key(&self, key: &str) -> Result<Option<f64>> {
+    pub(super) fn f64_key(&self, key: &str) -> Result<Option<f64>> {
         match self.get(key) {
             None => Ok(None),
             Some(v) => v.as_f64().map(Some).ok_or_else(|| md_err(format!("{key} must be a float, got {}", v.type_name()))),
         }
     }
 
-    /// The model hyper-parameters (`general.architecture` must be `llama`, `qwen2` or
-    /// `qwen3`). Missing keys follow llama.cpp's defaults where it has one (RoPE base
+    /// The model hyper-parameters (`general.architecture` one of [`Arch`]'s: `llama`, `qwen2`,
+    /// `qwen3`, `qwen3moe`, `qwen2moe`, `qwen35`). Missing keys follow llama.cpp's defaults where it has one (RoPE base
     /// 10000, KV heads = heads, head dim = hidden / heads); scaling is recorded, not
     /// judged (see [`Gguf::load_model`]).
     pub fn model_config(&self) -> Result<ModelConfig> {
         let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
-        let arch = Arch::from_name(name).ok_or_else(|| Error::Unsupported(format!("GGUF architecture {name:?} (supported: llama, qwen2, qwen3)")))?;
+        let known: Vec<&str> = ARCH_NAMES.iter().map(|a| a.0).collect();
+        let arch = Arch::from_name(name).ok_or_else(|| Error::Unsupported(format!("GGUF architecture {name:?} (supported: {known:?})")))?;
         let k = |s: &str| format!("{name}.{s}");
         let need = |s: &str| self.usize_key(&k(s))?.ok_or_else(|| md_err(format!("missing {}", k(s))));
         let hidden_size = need("embedding_length")?;
@@ -123,14 +138,22 @@ impl Gguf {
         {
             return Err(Error::Unsupported(format!("value head size {vl} != key head size {head_dim}")));
         }
-        if let Some(rd) = self.usize_key(&k("rope.dimension_count"))?
+        let rotary = self.usize_key(&k("rope.dimension_count"))?;
+        if let Some(rd) = rotary
             && rd != head_dim
+            && arch != Arch::Qwen35
         {
             return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dimensions)")));
         }
-        if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
-            return Err(Error::Unsupported("mixture-of-experts GGUF models".into()));
+        if !arch.is_moe() && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
+            return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
+        // multi-token-prediction blocks (`nextn_predict_layers`) come after the decoder's layers
+        let mtp_layers = self.usize_key(&k("nextn_predict_layers"))?.unwrap_or(0);
+        let num_layers = need("block_count")?.checked_sub(mtp_layers).filter(|&l| l > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
+        let ff = self.usize_key(&k("feed_forward_length"))?;
+        let moe = if arch.is_moe() { Some(self.moe_config(arch, name, num_layers, ff)?) } else { None };
+        let hybrid = if arch == Arch::Qwen35 { Some(self.hybrid_config(name, num_layers, head_dim, rotary)?) } else { None };
         let vocab_size = match self.usize_key(&k("vocab_size"))? {
             Some(v) => v,
             None => match self.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
@@ -154,21 +177,25 @@ impl Gguf {
         };
         let config = Config {
             hidden_size,
-            num_layers: need("block_count")?,
+            num_layers,
             num_heads,
             num_kv_heads,
             head_dim,
-            intermediate_size: need("feed_forward_length")?,
+            intermediate_size: match (ff, &moe) {
+                (Some(f), _) => f,
+                (None, Some(m)) => m.moe_intermediate_size,
+                (None, None) => need("feed_forward_length")?,
+            },
             vocab_size,
             rms_norm_eps: eps as f32,
             rope_theta,
             rope_scaling: Default::default(),
             tie_word_embeddings: Some(self.info("output.weight").is_none()),
             quantization: None,
-            moe: None,
-            hybrid: None,
+            moe,
+            hybrid,
         };
-        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling })
+        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -191,40 +218,96 @@ impl Gguf {
         // activations: the embedding's dtype; f32 if the embedding is quantised (llama.cpp's
         // activation dtype)
         let act = embd.ty.dtype().unwrap_or(Dtype::F32);
+        let lin = c.hybrid.as_ref().map(|h| h.linear.clone());
+        let lin = lin.as_ref();
         let mut arrays = HashMap::new();
         let mut quantised = HashMap::new();
+        let mut out_tiled = false;
         for t in self.tensors() {
-            let hf = hf_name(&t.name, c.num_layers).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {:?} has no counterpart in LlamaModel", t.name)))?;
-            if t.ty.dtype().is_none() {
-                let format = crate::GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
-                    Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.name, t.ty.name()))
-                })?;
-                let shape = t.shape();
-                if shape.len() != 2 {
-                    return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));
+            let (layer, part) = layer_part(&t.name);
+            if layer.is_some_and(|i| i >= c.num_layers) && mc.mtp_layers > 0 {
+                continue; // multi-token-prediction blocks after the decoder (not run)
+            }
+            // the newer converter stacks some Qwen3.5 projections: split them back (whole rows)
+            let rows = t.shape().first().copied().unwrap_or(0);
+            let pieces: Vec<(&str, usize, usize)> = match lin.and_then(|l| super::hybrid::stacked_parts(part, l)) {
+                Some([(a, na), (b, nb)]) if na + nb == rows => vec![(a, 0, na), (b, na, rows)],
+                Some(_) => return Err(Error::Format(format!("GGUF tensor {:?} of shape {:?} does not stack the expected projections", t.name, t.shape()))),
+                None => vec![(part, 0, rows)],
+            };
+            let whole = pieces.len() == 1;
+            for (part, lo, hi) in pieces {
+                let name = if whole { t.name.clone() } else { format!("blk.{}.{part}.weight", layer.unwrap_or(0)) };
+                let hf = hf_name_for(mc.arch, &name, c.num_layers).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {name:?} has no counterpart in LlamaModel")))?;
+                // Qwen3.5 value heads stored tiled (Hk < Hv): (first row, head size)
+                let tiled = lin.and_then(|l| super::hybrid::tiled_rows(part, l).map(|r| (l, r)));
+                if t.ty.dtype().is_none() {
+                    let format = crate::GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
+                        Error::Unsupported(format!("GGUF tensor {:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.name, t.ty.name()))
+                    })?;
+                    let mut shape = t.shape();
+                    if shape.len() != 2 && !(shape.len() == 3 && part.ends_with("_exps")) {
+                        return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));
+                    }
+                    let rb = t.nbytes / rows.max(1); // bytes per leading-axis row
+                    let mut raw = self.image.bytes(t.offset + lo * rb, t.offset + hi * rb)?;
+                    shape[0] = hi - lo;
+                    if mc.arch == Arch::Llama {
+                        if t.name.ends_with("attn_q.weight") {
+                            raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_heads, c.head_dim)?;
+                        } else if t.name.ends_with("attn_k.weight") {
+                            raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_kv_heads, c.head_dim)?;
+                        }
+                    }
+                    match tiled {
+                        // a quantised out_proj's columns cannot move: its input heads are tiled instead
+                        Some(_) if part == "ssm_out" => out_tiled = true,
+                        Some((l, (start, hd))) => raw = super::hybrid::untile_raw_rows(&raw, t.row_bytes(), start, hd, l)?,
+                        None => {}
+                    }
+                    quantised.insert(hf, crate::GgufWeight::from_blocks(&raw, format, &shape, self.device)?);
+                    continue;
                 }
-                let mut raw = self.raw_bytes(&t.name)?;
+                let a = self.array(&t.name)?;
+                let a = if whole { a } else { a.try_slice(0, lo, hi)? };
+                // Qwen3.5: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias) and the conv
+                // keep their stored dtype, as the safetensors path computes them in f32
+                let keep = mc.arch == Arch::Qwen35 && (a.ndim() <= 1 || part == "ssm_conv1d");
+                let mut a = if keep { a } else { a.try_astype(act)? };
                 if mc.arch == Arch::Llama {
-                    if t.name.ends_with("attn_q.weight") {
-                        raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_heads, c.head_dim)?;
-                    } else if t.name.ends_with("attn_k.weight") {
-                        raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_kv_heads, c.head_dim)?;
+                    if t.name.ends_with("attn_q.weight") || t.name.ends_with("attn_q.bias") {
+                        a = unpermute_rows(&a, c.num_heads, c.head_dim)?;
+                    } else if t.name.ends_with("attn_k.weight") || t.name.ends_with("attn_k.bias") {
+                        a = unpermute_rows(&a, c.num_kv_heads, c.head_dim)?;
                     }
                 }
-                quantised.insert(hf, crate::GgufWeight::from_blocks(&raw, format, &shape, self.device)?);
-                continue;
+                if let Some((l, (start, hd))) = tiled {
+                    a = super::hybrid::untile(&a, usize::from(part == "ssm_out"), start, hd, l)?;
+                }
+                if part == "ffn_gate_inp_shexp" && a.ndim() == 1 {
+                    a = a.try_reshape(&[1, a.size()])?; // llama.cpp's {n_embd}: a [1, D] Linear
+                }
+                arrays.insert(hf, a);
             }
-            let mut a = self.array(&t.name)?.try_astype(act)?;
-            if mc.arch == Arch::Llama {
-                if t.name.ends_with("attn_q.weight") || t.name.ends_with("attn_q.bias") {
-                    a = unpermute_rows(&a, c.num_heads, c.head_dim)?;
-                } else if t.name.ends_with("attn_k.weight") || t.name.ends_with("attn_k.bias") {
-                    a = unpermute_rows(&a, c.num_kv_heads, c.head_dim)?;
+        }
+        let mut m = LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)?;
+        if let (true, Some(l)) = (out_tiled, lin) {
+            for b in &mut m.layers {
+                if let crate::nn::Mixer::Linear(g) = &mut b.mixer {
+                    g.out_tiled = Some(l.num_k_heads);
                 }
             }
-            arrays.insert(hf, a);
         }
-        LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)
+        Ok(m)
+    }
+}
+
+/// (layer, part) of a tensor name: `blk.3.attn_q.weight` -> (Some(3), "attn_q"); top-level
+/// tensors -> (None, "").
+fn layer_part(name: &str) -> (Option<usize>, &str) {
+    match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+        Some((l, rest)) => (l.parse().ok(), rest.split('.').next().unwrap_or("")),
+        None => (None, ""),
     }
 }
 
@@ -247,6 +330,27 @@ fn unpermute_raw_rows(raw: &[u8], row_bytes: usize, heads: usize, head_dim: usiz
         }
     }
     Ok(out)
+}
+
+/// The Hugging Face name of a tensor of a file of architecture `arch`: [`hf_name`], plus the
+/// MoE tensors (`gguf::moe`) and the Qwen3.5 linear-attention ones (`gguf::hybrid`).
+pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
+    let layer = gguf.strip_prefix("blk.").and_then(|r| r.split_once('.'));
+    let Some((i, p)) = layer.and_then(|(l, p)| l.parse::<usize>().ok().filter(|&i| i < layers && l == i.to_string()).map(|i| (i, p))) else {
+        return hf_name(gguf, layers);
+    };
+    let (base, suffix) = p.split_once('.').map_or((p, None), |(b, s)| (b, Some(s)));
+    let module = match arch {
+        Arch::Qwen3Moe | Arch::Qwen2Moe => super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight")),
+        Arch::Qwen35 => super::hybrid::hf_module(base, suffix),
+        _ => None,
+    };
+    match module {
+        Some(m) => Some(format!("model.layers.{i}.{m}")),
+        // qwen35 names post_attention_layernorm `post_attention_norm`, never `ffn_norm`
+        None if arch == Arch::Qwen35 && base == "ffn_norm" => None,
+        None => hf_name(gguf, layers),
+    }
 }
 
 /// The Hugging Face name of a llama.cpp tensor name, for layers `0..layers`.

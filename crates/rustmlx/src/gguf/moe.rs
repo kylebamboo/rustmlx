@@ -1,0 +1,79 @@
+//! Mixture-of-experts files (llama.cpp architectures `qwen3moe`, `qwen2moe`): the MoE
+//! configuration from llama.cpp's keys and the expert tensor names (docs/moe.md, "GGUF files").
+//!
+//! Keys (llama.cpp `llama-arch.cpp`, read by `llama_model::load_hparams`):
+//! `{arch}.expert_count` (E), `{arch}.expert_used_count` (k), `{arch}.expert_feed_forward_length`
+//! (the expert width; llama.cpp's fallback when absent: `feed_forward_length / k`),
+//! `{arch}.expert_shared_feed_forward_length` (Qwen2-MoE's shared expert; its tensors decide),
+//! `{arch}.expert_weights_norm` (renormalise the selected weights; written by the converter for
+//! some architectures only). llama.cpp's `qwen3moe` graph always renormalises and `qwen2moe`
+//! never does (`build_moe_ffn(.., norm_w = true / false, ..)`), whatever the key: we follow the
+//! key where present, else that default, so files from llama.cpp's converter run as there.
+//! Refused: `expert_gating_func` other than softmax (1), `expert_weights_scale` other than 0/1,
+//! `expert_group_count` > 1 (grouped selection).
+//!
+//! Tensors: `blk.N.ffn_gate_inp` (router [E, D]), `ffn_{gate,up,down}_exps` ([E, I, D], [E, I,
+//! D], [E, D, I]: one tensor per projection, any supported type; block-quantised ones load as
+//! [`crate::moe::Experts::Gguf`]), `ffn_{gate,up,down}_shexp` and `ffn_gate_inp_shexp` (the
+//! shared expert and its gate, `{n_embd}` in llama.cpp, [1, D] here). A layer without
+//! `ffn_gate_inp` is dense (`mlp_only_layers`).
+
+use super::Gguf;
+use super::model::{Arch, md_err};
+use crate::moe::{MAX_EXPERTS, MoeConfig};
+use crate::{Error, Result};
+
+impl Gguf {
+    /// The MoE configuration of a `qwen3moe` / `qwen2moe` file with `layers` layers and
+    /// `feed_forward_length` `ff` (if present).
+    pub(super) fn moe_config(&self, arch: Arch, name: &str, layers: usize, ff: Option<usize>) -> Result<MoeConfig> {
+        let k = |s: &str| format!("{name}.{s}");
+        let num_experts = self.usize_key(&k("expert_count"))?.filter(|&e| e > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_count"))))?;
+        if num_experts > MAX_EXPERTS {
+            return Err(Error::Unsupported(format!("GGUF: {num_experts} experts (at most {MAX_EXPERTS})")));
+        }
+        let used = self.usize_key(&k("expert_used_count"))?.ok_or_else(|| md_err(format!("missing {}", k("expert_used_count"))))?;
+        if used == 0 || used > num_experts {
+            return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
+        }
+        if let Some(g) = self.usize_key(&k("expert_gating_func"))?
+            && g != 1
+        {
+            return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} (only softmax, 1, is supported)")));
+        }
+        if let Some(s) = self.f64_key(&k("expert_weights_scale"))?
+            && s != 0.0
+            && s != 1.0
+        {
+            return Err(Error::Unsupported(format!("GGUF expert_weights_scale {s}")));
+        }
+        if self.usize_key(&k("expert_group_count"))?.is_some_and(|g| g > 1) {
+            return Err(Error::Unsupported("GGUF grouped expert selection (expert_group_count > 1)".into()));
+        }
+        let width = match self.usize_key(&k("expert_feed_forward_length"))? {
+            Some(w) => w,
+            None => ff.map(|f| f / used).filter(|&w| w > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_feed_forward_length"))))?,
+        };
+        let norm = match self.get(&k("expert_weights_norm")) {
+            Some(v) => v.as_bool().ok_or_else(|| md_err("expert_weights_norm must be a bool"))?,
+            None => arch == Arch::Qwen3Moe,
+        };
+        let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();
+        Ok(MoeConfig { num_experts, num_experts_per_tok: used, moe_intermediate_size: width, norm_topk_prob: norm, decoder_sparse_step: 1, mlp_only_layers })
+    }
+}
+
+/// The Hugging Face (mlx-lm packed) module of an MoE per-layer tensor `part`.
+pub(super) fn hf_module(part: &str) -> Option<&'static str> {
+    Some(match part {
+        "ffn_gate_inp" => "mlp.gate",
+        "ffn_gate_exps" => "mlp.switch_mlp.gate_proj",
+        "ffn_up_exps" => "mlp.switch_mlp.up_proj",
+        "ffn_down_exps" => "mlp.switch_mlp.down_proj",
+        "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+        "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+        "ffn_down_shexp" => "mlp.shared_expert.down_proj",
+        "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
+        _ => return None,
+    })
+}

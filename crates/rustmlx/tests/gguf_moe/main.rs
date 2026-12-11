@@ -7,9 +7,16 @@
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
+use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, Device, GgufFormat, GgufWeight};
+use std::path::PathBuf;
 
+mod errors;
+mod hybrid_models;
+mod moe_models;
 mod ops;
+mod real;
+mod synth;
 
 /// A random finite, moderate f16 (|x| in about [2^-14, 2^2]).
 fn rand_half(r: &mut Rng) -> u16 {
