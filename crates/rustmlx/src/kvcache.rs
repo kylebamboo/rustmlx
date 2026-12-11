@@ -27,6 +27,10 @@ use kernels::{KvParams, THREADGROUP};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 use std::sync::Arc;
 
+mod checkpoint;
+mod estimate;
+pub use estimate::{KvDims, KvEstimate, WORKING_SET_FRACTION, check_memory, estimate};
+
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;
 
@@ -97,9 +101,16 @@ fn row_runs(layout: KvLayout, a: usize, b: usize) -> Vec<(usize, usize)> {
 
 /// Query rows per block of the multi-row window schedule: scores of `row_bytes` per query row
 /// (all heads) within KV_PREFILL_SCRATCH, at least 1, at most `t`.
+fn block_rows(row_bytes: usize, t: usize) -> usize {
+    (KV_PREFILL_SCRATCH / row_bytes.max(1)).clamp(1, t.max(1))
+}
+
+/// [`block_rows`], or the rows forced by [`set_query_chunk_rows`].
 fn prefill_block_rows(row_bytes: usize, t: usize) -> usize {
-    let forced = QUERY_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-    if forced > 0 { forced } else { KV_PREFILL_SCRATCH / row_bytes.max(1) }.clamp(1, t)
+    match QUERY_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => block_rows(row_bytes, t),
+        forced => forced.clamp(1, t),
+    }
 }
 
 /// How a [`KvCache`] stores and exposes keys and values.
@@ -202,14 +213,6 @@ pub struct KvCache {
 /// Per-layer (K, V) stores produced by one forward, committed only if it succeeds.
 pub(crate) type NewKv = Vec<Option<(Array, Array)>>;
 
-/// What [`KvCache::rollback`] needs to undo a chunked forward (see [`KvCache::checkpoint`]).
-pub(crate) struct Checkpoint {
-    len: usize,
-    /// Per layer: (first storage row, K rows, V rows), copies of rows the call will overwrite
-    /// while they are still visible after `len`.
-    saved: Vec<Vec<(usize, Array, Array)>>,
-}
-
 impl KvCache {
     /// An empty cache for `layers` layers (checked against the model in `LlamaModel::new_cache_with`).
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
@@ -258,59 +261,6 @@ impl KvCache {
     pub(crate) fn commit(&mut self, new: NewKv, t: usize) {
         self.layers = new;
         self.len += t;
-    }
-
-    /// Prepare to undo a forward of `t` tokens that runs as several chunks, each evaluated and
-    /// committed in turn. The chunks keep updating the cache's buffers in place (no copy of the
-    /// cache): rows below `len` are never written in full mode, so the checkpoint is `len` plus,
-    /// in window mode, evaluated copies of the ring rows the call will overwrite while a query
-    /// at `len` still sees them, positions `[max(S, len + 1 - W), min(len, len + t - R))`: at
-    /// most `min(W - 1, t - chunk)` rows per layer, none for a fresh cache.
-    pub(crate) fn checkpoint(&self, t: usize) -> Result<Checkpoint> {
-        let (len, layout) = (self.len, self.config.layout());
-        let mut saved: Vec<Vec<(usize, Array, Array)>> = self.layers.iter().map(|_| vec![]).collect();
-        let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
-        let (a, b) = (s.max((len + 1).saturating_sub(w)), len.min((len + t).saturating_sub(r)));
-        if r > 0 && a < b {
-            // real copies: a slice would be a view of the buffer the chunks overwrite in place
-            let copy = |x: &Array, row: usize, n: usize| -> Result<Array> {
-                let sl = x.try_slice(2, row, row + n)?;
-                Array::op(Prim::Copy, sl.dtype(), sl.shape().to_vec(), sl.device(), vec![sl])
-            };
-            for (keep, layer) in saved.iter_mut().zip(&self.layers) {
-                if let Some((k, v)) = layer {
-                    for (row, n) in row_runs(layout, a, b) {
-                        keep.push((row, copy(k, row, n)?, copy(v, row, n)?));
-                    }
-                }
-            }
-            let roots: Vec<&Array> = saved.iter().flatten().flat_map(|(_, k, v)| [k, v]).collect();
-            crate::eval(&roots)?;
-        }
-        Ok(Checkpoint { len, saved })
-    }
-
-    /// Undo a failed chunked forward: `len` and every row visible after it return to their
-    /// state at [`KvCache::checkpoint`]. Rows at or beyond `len` (and evicted ring rows) may keep
-    /// the failed call's data; nothing reads them before they are rewritten. The stores are
-    /// evaluated here, so a cache left holding a failed chunk's pending graph re-runs it once;
-    /// if that fails too, the cache refuses every later forward.
-    pub(crate) fn rollback(&mut self, ck: Checkpoint) {
-        self.len = ck.len;
-        let restored = (|| -> Result<()> {
-            for (layer, keep) in self.layers.iter_mut().zip(ck.saved) {
-                if let Some((k, v)) = layer {
-                    for (row, sk, sv) in keep {
-                        *k = Array::try_write_slice(k, &sk, 2, row)?;
-                        *v = Array::try_write_slice(v, &sv, 2, row)?;
-                    }
-                }
-            }
-            crate::eval(&self.arrays())
-        })();
-        if restored.is_err() {
-            self.poisoned = true;
-        }
     }
 
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions
@@ -440,100 +390,6 @@ impl KvCache {
         };
         Ok((o, (kb, vb)))
     }
-}
-
-// ---- memory accounting --------------------------------------------------------------------
-
-/// KV memory of a model at a context length in a mode (see [`estimate`]).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct KvEstimate {
-    /// K + V bytes per cached token, all layers (one stored row each).
-    pub bytes_per_token: usize,
-    /// Storage rows reserved per layer at that context.
-    pub rows: usize,
-    /// K + V bytes reserved, all layers.
-    pub bytes: usize,
-    /// Extra bytes while the last growth copies the old rows into the new buffers: growing
-    /// from C to C' rows holds C + C' rows per layer until the copy completes. An upper bound:
-    /// every layer's old buffer, since one evaluation may keep all of them alive together.
-    pub growth_bytes: usize,
-    /// Temporaries of one layer's multi-row (prefill) KV attention beyond the stores: full
-    /// quantised mode dequantises every cached row of the layer to dense K and V; window mode
-    /// gathers the call's key range (at most `S + W + chunk` rows, dequantised when quantised)
-    /// and splits the scores and probabilities into blocks of at most 128 MiB each. Eval's
-    /// batch flushes (256 MiB) bound how many layers' temporaries are alive together.
-    pub transient_bytes: usize,
-    /// `bytes + growth_bytes + transient_bytes`: what [`check_memory`] counts.
-    pub peak_bytes: usize,
-}
-
-/// Rows of the growth step below `rows` (the capacity a cache of `rows` rows grew from), or 0
-/// if `rows` is the first allocation's size.
-fn rows_before_growth(rows: usize) -> usize {
-    if rows <= KV_MIN_CAPACITY {
-        0
-    } else if rows <= KV_GROWTH_STEP {
-        (rows - 1).next_power_of_two() / 2
-    } else {
-        (rows - 1) / KV_GROWTH_STEP * KV_GROWTH_STEP
-    }
-}
-
-/// KV bytes for `context` tokens of a model with `layers`, `kv_heads` and `head_dim`, activations
-/// in `dt`, in mode `cfg`. Full mode reserves [`KvCacheConfig::rows_at`] rows (growth); window
-/// mode at most `S + W + chunk` rows. The peak adds the growth overlap and the prefill
-/// attention temporaries (see [`KvEstimate`]).
-pub fn estimate(layers: usize, kv_heads: usize, head_dim: usize, dt: Dtype, context: usize, cfg: &KvCacheConfig) -> KvEstimate {
-    let per_row = cfg.row_bytes(head_dim, dt);
-    let bytes_per_token = 2 * layers * kv_heads * per_row;
-    let rows = cfg.rows_at(context);
-    let bytes = bytes_per_token.saturating_mul(rows);
-    let growth_bytes = bytes_per_token.saturating_mul(rows_before_growth(rows));
-    // dense K + V rows of one layer
-    let dense = |n: usize| 2usize.saturating_mul(kv_heads).saturating_mul(n).saturating_mul(head_dim * dt.size());
-    let transient_bytes = match (cfg.max_rows(), cfg.quant) {
-        (None, None) => 0, // attention reads the stores directly
-        (None, Some(_)) => dense(context),
-        (Some(m), quant) => {
-            let keys = context.min(m);
-            // the packed gather (quantised), its dense copy, scores and probabilities blocks
-            let packed = if quant.is_some() { 2usize.saturating_mul(kv_heads).saturating_mul(keys).saturating_mul(per_row) } else { 0 };
-            dense(keys).saturating_add(packed).saturating_add(2 * KV_PREFILL_SCRATCH)
-        }
-    };
-    let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(transient_bytes);
-    KvEstimate { bytes_per_token, rows, bytes, growth_bytes, transient_bytes, peak_bytes }
-}
-
-/// Fraction of Metal's recommended working set that weights plus KV may use.
-pub const WORKING_SET_FRACTION: f64 = 0.9;
-
-/// Refuse a context whose peak KV estimate ([`KvEstimate::peak_bytes`]: stores, growth overlap,
-/// prefill temporaries) plus `weight_bytes` exceeds [`WORKING_SET_FRACTION`] of the device's
-/// recommended working set (or of physical memory, if smaller). Returns the limit.
-pub fn check_memory(weight_bytes: usize, kv: &KvEstimate) -> Result<u64> {
-    let info = crate::device_info()?;
-    let mut limit = (info.recommended_working_set as f64 * WORKING_SET_FRACTION) as u64;
-    if let Some(p) = info.physical_memory {
-        limit = limit.min((p as f64 * WORKING_SET_FRACTION) as u64);
-    }
-    let want = weight_bytes as u64 + kv.peak_bytes as u64;
-    if want > limit {
-        let gb = |b: u64| b as f64 / 1e9;
-        return Err(Error::Unsupported(format!(
-            "weights {:.1} GB + KV cache {:.1} GB at peak ({:.1} GB stored, {:.1} GB while growing, {:.1} GB prefill temporaries; {} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",
-            gb(weight_bytes as u64),
-            gb(kv.peak_bytes as u64),
-            gb(kv.bytes as u64),
-            gb(kv.growth_bytes as u64),
-            gb(kv.transient_bytes as u64),
-            kv.rows,
-            kv.bytes_per_token,
-            WORKING_SET_FRACTION * 100.0,
-            gb(limit)
-        )));
-    }
-    Ok(limit)
 }
 
 // ---- ops ----------------------------------------------------------------------------------
@@ -950,27 +806,4 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// At the scale of the review finding (Qwen3-VL-4B: 8 KV heads x 4 query heads each, window
-    /// 32k + 4 sinks, chunk 512, bf16) a window-mode chunk's scores run in blocks of at most
-    /// KV_PREFILL_SCRATCH bytes instead of one block of over 1 GB.
-    #[test]
-    fn window_prefill_scores_are_split_within_the_scratch_budget() {
-        let keys = 4 + 32_768 + 512 - 1;
-        let row_bytes = 8 * 4 * keys * 2;
-        let rows = prefill_block_rows(row_bytes, 512);
-        assert!(rows > 1 && rows < 512 && rows * row_bytes <= KV_PREFILL_SCRATCH, "{rows} rows of {row_bytes} bytes");
-        assert!(512 * row_bytes > 1_000_000_000, "the unsplit block is over 1 GB");
-        assert_eq!(prefill_block_rows(100, 7), 7);
-        assert_eq!(prefill_block_rows(usize::MAX, 7), 1);
-    }
-
-    #[test]
-    fn rows_before_growth_follows_the_growth_steps() {
-        for (rows, from) in [(256, 0), (300, 256), (512, 256), (32_768, 16_384), (33_284, 32_768), (65_536, 32_768), (98_304, 65_536)] {
-            assert_eq!(rows_before_growth(rows), from, "{rows}");
-        }
-    }
-}
+mod tests;
