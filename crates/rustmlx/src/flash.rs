@@ -11,7 +11,7 @@ use crate::alloc::Storage;
 use crate::array::{Array, AttnMask, Prim, invalid};
 use crate::layout::{Win, extent, kv_head_stride, span, strided_offset};
 use crate::{Error, Result};
-use kernels::AttnParams;
+use kernels::{AttnParams, FlashParams};
 use kernels::metal::MTLSize;
 use reference::flash_attention::SEGMENT;
 use std::sync::Arc;
@@ -96,11 +96,6 @@ impl Array {
     }
 }
 
-/// `RxFlashParams` in flash_attention.metal.
-fn flash_params(nseg: u32, mode: u32) -> Vec<u8> {
-    [nseg, mode].iter().flat_map(|x| x.to_ne_bytes()).collect()
-}
-
 fn rows_u32(p: &AttnParams) -> Result<u32> {
     [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))
 }
@@ -136,14 +131,14 @@ pub(crate) fn encode_gpu(
     if tq > DECODE_MAX_TQ {
         enc.set_pipeline(&*ctx.pipeline(&variant("prefill", PREFILL_ROWS, d, name))?);
         bind(enc);
-        enc.set_bytes(5, &flash_params(nseg32, 1));
+        enc.set_bytes(5, &FlashParams { nseg: nseg32, mode: 1 }.to_bytes());
         enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(PREFILL_ROWS), kv_groups, 1), tg);
         return Ok(1);
     }
     if nseg == 1 {
         enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);
         bind(enc);
-        enc.set_bytes(5, &flash_params(1, 1));
+        enc.set_bytes(5, &FlashParams { nseg: 1, mode: 1 }.to_bytes());
         enc.set_buffer(6, out.buffer(), 0); // unused in mode 1
         enc.dispatch_threadgroups(MTLSize::new(1, group_rows.div_ceil(dr), kv_groups), tg);
         return Ok(1);
@@ -152,7 +147,7 @@ pub(crate) fn encode_gpu(
     let rows = rows_u32(p)? as usize;
     let bytes = rows.checked_mul(nseg.max(1)).and_then(|x| x.checked_mul((d + 2) * 4)).ok_or_else(|| Error::Unsupported("flash attention scratch size".into()))?;
     let part = Arc::new(Storage::alloc(bytes)?);
-    let fp = flash_params(nseg32, 0);
+    let fp = FlashParams { nseg: nseg32, mode: 0 }.to_bytes();
     let mut dispatches = 0;
     if nseg > 0 {
         enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);

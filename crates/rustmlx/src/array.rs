@@ -95,7 +95,7 @@ pub(crate) enum Prim {
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
-    /// row-major) -> f32 [state | y]. May update the state input's buffer in place.
+    /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
     /// KV cache (docs/FP_CONTRACT.md "KV cache modes"): quantise rows; input x [.., D]
     /// row-major -> U32 [.., row words].

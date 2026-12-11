@@ -11,6 +11,7 @@
 
 #define RX_GDR_COLS 4u
 
+// Mirrors `kernels::GdrParams` (layout checked by gdr_params_layout below).
 struct RxGdrParams {
     uint b;
     uint t;
@@ -64,6 +65,7 @@ template <uint NE>
         nk[e] = 0.0f;
         nq[e] = 0.0f;
     }
+    // T >= 1: the host refuses T = 0 (Array::try_gated_delta_rule; test gdr_refuses_zero_tokens)
     load(0, kk, qq, a, bt, vj);
     for (uint t = 0; t < P.t; ++t) {
         float na = 0.0f, nb = 0.0f, nv = 0.0f;
@@ -110,3 +112,13 @@ RX_INSTANTIATE("gdr_f32_e5", rx_gdr_f32, 5)
 RX_INSTANTIATE("gdr_f32_e6", rx_gdr_f32, 6)
 RX_INSTANTIATE("gdr_f32_e7", rx_gdr_f32, 7)
 RX_INSTANTIATE("gdr_f32_e8", rx_gdr_f32, 8)
+
+// Not a schedule: echoes sizeof and the fields in declaration order so the kernels unit test
+// checks GdrParams::to_bytes against the compiler's layout.
+kernel void gdr_params_layout(constant RxGdrParams& P [[buffer(0)]], device uint* y [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i == 0) {
+        y[0] = uint(sizeof(RxGdrParams));
+        y[1] = P.b; y[2] = P.t; y[3] = P.hk; y[4] = P.hv; y[5] = P.dk; y[6] = P.dv;
+    }
+}
