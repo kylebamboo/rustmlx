@@ -48,6 +48,11 @@ and reference math only through `ops`.
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
 - **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) before code.**
+- **Deterministic kernel selection.** Which kernel or fusion runs is a pure function of the graph,
+  its shapes and the source: a reviewed static rule (e.g. "matrix-vector when M <= 4"), with a comment
+  citing the measurement and chip. No runtime or per-device autotuning, startup benchmarks or on-disk
+  tuning caches. A test locks each rule (the fused form is chosen exactly where the rule says, with
+  bit-identical outputs); a chip needing a different threshold gets an explicit, reviewed change.
 
 ## Checks
 
