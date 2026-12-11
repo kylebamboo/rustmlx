@@ -208,8 +208,11 @@ including every intermediate rounding R = store-then-load in the dtype:
 Source of the formats: llama.cpp `ggml/src/ggml-common.h` (`block_q8_0`, `block_q4_K`, `block_q6_K`) and
 `ggml/src/ggml-quants.c` (`dequantize_row_q8_0`, `dequantize_row_q4_K`, `get_scale_min_k4`,
 `dequantize_row_q6_K`), read at commit `39e0748` (2026-12); Q6_K (and `ggml-metal.metal`'s `dequantize_q6_K`)
-read at commit `312cf03` (2026-12). **Our reference defines the bits**; agreement with llama.cpp is a reported
-bound.
+read at commit `312cf03` (2026-12). The other types (`block_q2_K`, `block_q3_K`, `block_q5_K`, `block_q4_0`,
+`block_q4_1`, `block_q5_0`, `block_q5_1`, `block_iq4_nl`, `block_iq4_xs`, `kvalues_iq4nl`, and their
+`dequantize_row_*`; `ggml-metal.metal`'s `dequantize_*`) were also read at `312cf03`. `llama-quantize ... F32`
+dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these C functions for every type here.
+**Our reference defines the bits**; agreement with llama.cpp is a reported bound.
 
 - **Blocks (GGUF, little-endian, packed, no padding).** A GGUF tensor with `ne = [K, N]` (K innermost) is N
   rows of K/QK blocks each, rows back to back; in rustmlx shape order it is `[N, K]` (the last axis is the
@@ -225,12 +228,43 @@ bound.
     complement), `d` (f16, last). Element `e = 128h + 32t + l` (h in 0..2, t in 0..4, l in 0..32) has the
     6-bit `q = lo | (hi << 4)` with `lo = ql[64h + 32(t & 1) + l]`'s low nibble for t < 2 and high nibble for
     t ≥ 2, and `hi = (qh[32h + l] >> 2t) & 3`. Its scale is `scales[e / 16]` (16 sub-blocks of 16).
+  - **Q5_K**: QK = 256, 176 bytes: `d`, `dmin` (f16), `scales[12]` (as Q4_K), `qh[32]`, `qs[128]`. Element
+    `e` has the 5-bit `q = lo | (hi << 4)`: `lo` is element e's nibble in `qs` exactly as for Q4_K, and
+    `hi = (qh[e mod 32] >> (e / 32)) & 1`. Sub-block `j = e / 32`, (sc, m) = `get_scale_min_k4(j)`.
+  - **Q3_K**: QK = 256, 110 bytes: `hmask[32]`, `qs[64]`, `scales[12]`, `d` (f16, last). Element
+    `e = 128h + 32t + l` (h in 0..2, t in 0..4, l in 0..32) has `lo = (qs[32h + l] >> 2t) & 3` and the high
+    bit `hb = (hmask[l] >> (4h + t)) & 1 = (hmask[e mod 32] >> (e / 32)) & 1`; its signed 3-bit value is
+    `q = lo - (hb ? 0 : 4)` in [-4, 3]. Scale `i = e / 16` (16 sub-blocks of 16) is 6 bits,
+    `s = low4 | (high2 << 4)` with `low4 = scales[i] & 0xF` for i < 8 and `scales[i - 8] >> 4` for i ≥ 8,
+    `high2 = (scales[8 + i mod 4] >> 2(i / 4)) & 3` (what the `kmask1`/`kmask2` shuffle in
+    `dequantize_row_q3_K` computes), used as `s - 32` in [-32, 31].
+  - **Q2_K**: QK = 256, 84 bytes: `scales[16]`, `qs[64]`, `d`, `dmin` (f16). Element `e = 128h + 32t + l`
+    has `q = (qs[32h + l] >> 2t) & 3`; scale byte `scales[e / 16]` holds the 4-bit scale (low nibble) and
+    4-bit min (high nibble).
+  - **Q4_0** (QK = 32, 18 bytes: `d`, `qs[16]`), **Q4_1** (20 bytes: `d`, `m` (f16), `qs[16]`), **IQ4_NL** (18
+    bytes, as Q4_0): element `j < 16` is the low nibble of `qs[j]`, element `j + 16` its high nibble.
+    **Q5_0** (22 bytes: `d`, `qh[4]`, `qs[16]`), **Q5_1** (24 bytes: `d`, `m`, `qh[4]`, `qs[16]`): the same
+    nibbles, plus the fifth bit of element `e` = bit `e` of `qh` read as a LE u32.
+  - **IQ4_XS**: QK = 256, 136 bytes: `d` (f16), `scales_h` (LE u16), `scales_l[4]`, `qs[128]`. Element
+    `e = 32b + 16u + j` (b in 0..8, u in 0..2, j in 0..16) is nibble u (low, then high) of `qs[16b + j]`; the
+    6-bit scale of sub-block b is `ls = ((scales_l[b / 2] >> 4(b mod 2)) & 0xF) | (((scales_h >> 2b) & 3) << 4)`.
+    IQ4_NL and IQ4_XS map a nibble n through `kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22,
+    -10, 1, 13, 25, 38, 53, 69, 89, 113}`.
 - **Dequantisation (the spec), in f32 with `reference::ops`, then one store R in the output dtype:**
   - Q8_0: `w = R(mul(f16→f32(d), i8→f32(q)))`.
   - Q4_K: `d1 = mul(f16→f32(d), u→f32(sc))`, `m1 = mul(f16→f32(dmin), u→f32(m))`,
     `w = R(sub(mul(d1, u→f32(q)), m1))`.
   - Q6_K: `w = R(mul(mul(f16→f32(d), i8→f32(sc)), i→f32(q - 32)))` (`q - 32` in integers, in [-32, 31]),
     the C evaluation order of llama.cpp's `d * sc[is] * q1`.
+  - Q5_K: as Q4_K with the 5-bit q: `d1 = mul(d, sc)`, `m1 = mul(dmin, m)`, `w = R(sub(mul(d1, u→f32(q)), m1))`
+    (llama.cpp: `d1 * ((ql & 0xF) + (qh & u1 ? 16 : 0)) - m1`).
+  - Q3_K: `dl = mul(f16→f32(d), i→f32(s - 32))`, `w = R(mul(dl, i→f32(q)))`, q in [-4, 3] as above
+    (llama.cpp: `dl = d_all * (scales[is] - 32)`, `dl * ((q >> shift) & 3) - (hm & m ? 0 : 4))`).
+  - Q2_K: `dl = mul(d, u→f32(sc & 0xF))`, `ml = mul(dmin, u→f32(sc >> 4))`, `w = R(sub(mul(dl, u→f32(q)), ml))`.
+  - Q4_0: `w = R(mul(i→f32(q - 8), d))`; Q5_0: `w = R(mul(i→f32(q - 16), d))` (llama.cpp: `x0*d`).
+  - Q4_1, Q5_1: `w = R(add(mul(u→f32(q), d), m))` (llama.cpp: `x0*d + m`; an add, and `m` is the f16 min itself).
+  - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
+    `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
   - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
     widens to a normal f32 ≥ 2^-24), sc and m ≤ 6, q ≤ 8 (Q8_0) or 4 (Q4_K), so no product needs more than
     21 bits and none is tiny. Hence the only f32 rounding is Q4_K's `sub` (correctly rounded; its operands
@@ -244,6 +278,21 @@ bound.
     R is the only rounding. The other association `mul(d, mul(sc, q-32))` is therefore an equivalent form,
     including for non-finite d: inf times a zero `sc` or `q - 32` is NaN in either order, and the sign of a
     product of three factors does not depend on their grouping.
+  - **Exactness of the other types** (same argument: count significant bits; d, dmin, m from f16 have ≤ 11
+    and are multiples of 2^-24, so no nonzero product is below 2^-24 and FTZ never fires; none overflows f32):
+    - Q5_K: `d·sc` ≤ 17 bits, `·q` (q ≤ 31) ≤ 22: exact; `dmin·m` exact. `sub` is the only f32 rounding
+      (operands multiples of 2^-24, so never subnormal), as for Q4_K. `fma(d1, q, -m1)` is an equivalent form.
+    - Q2_K: `d·sc` ≤ 15 bits, `·q` (q ≤ 3) ≤ 17: exact; `sub` the only rounding.
+    - Q3_K: `s - 32` ≤ 5 bits (|·| ≤ 31, or 32 = one bit), q ≤ 2 bits (|q| ≤ 3, or 4 = one bit): ≤ 18 bits,
+      **exact in f32**; R the only rounding. `mul(d, mul(s - 32, q))` is equivalent (also for non-finite d, as
+      for Q6_K).
+    - Q4_0, Q5_0: `q - 8` ≤ 3 bits, `q - 16` ≤ 4: **exact in f32**; R the only rounding.
+    - Q4_1, Q5_1: `q·d` ≤ 15 / 16 bits, exact; the `add` is the only f32 rounding (operands multiples of 2^-24:
+      never subnormal). A contracted `fma(q, d, m)` (clang contracts `x0*d + m` on arm64 by default) is
+      therefore an equivalent form; `sub(mul(q, d), -m)` is identical too. Not equivalent: rounding `q·d`
+      to f16 first, or adding `m` before scaling.
+    - IQ4_NL: table values ≤ 7 bits: ≤ 18, exact. IQ4_XS: 11 + 5 + 7 = 23 bits ≤ 24: **exact in f32**, R the
+      only rounding; the other association is equivalent.
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
 - **Matmul.** `gguf_matmul(x, W)` is *defined* as `matmul(x, dequantize(W, x.dtype).T)`: each output is one
   FMA chain in k order from +0 over `load(R(w))`, then one store. The decode kernel (rows ≤ 4) and the tiled
@@ -257,6 +306,16 @@ bound.
   Q4_K order) and `meta` U32 [N, 21·K/256]: per super-block one word `d` (zero-extended), `scales` as four LE
   words, then 16 `qh` words with the high 2 bits of element k at bits `2(k mod 16)` of word k/16 (the MLX
   2-bit order). 212 bytes per 256 weights against GGUF's 210 (6.625 bpw against 6.5625).
+  The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
+  of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
+  plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or
+  super-block (256): Q4_0 and IQ4_NL: meta F16 `d` (18 bytes, as GGUF). Q4_1: one word `d | m << 16` (20).
+  Q5_0: `d` (zero-extended), then `qh` (24 bytes against GGUF's 22: 6.0 against 5.5 bpw). Q5_1: `d | m << 16`,
+  `qh` (24). Q2_K: 2-bit `qs`; meta `d | dmin << 16` and `scales` as four LE words (84). Q3_K: 2-bit `qs`;
+  meta `d` (zero-extended), `scales` as three LE words, 8 `hmask` words (112 against 110: 3.5 against 3.4375
+  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ4_XS: `d | scales_h << 16`,
+  `scales_l` as one LE word (136). Every quant word lies in one scale group, so each kernel loads one word and
+  its group's parameters.
 - **Agreement with llama.cpp (a bound, not a promise).** In f32, `dequantize_row_q8_0/q4_K/q6_K` round
   exactly as above (the products are exact, so its compiler's contraction choice cannot matter; its f16
   conversion is exact): bit-identical dequantised weights. Measured: 0 of 31,457,280 Q8_0 weights
@@ -268,7 +327,13 @@ bound.
   (q unsigned): for finite d every term and the difference are exact, so its f32 values equal ours, but an
   infinite d gives inf - inf = NaN where ours gives ±inf. Its matmuls (`vec_dot_*` with int8-quantised activations on
   the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
-  tolerance. Measured on that Q4_K_M file: greedy 20-token continuations equal `llama-simple`'s for 2 of 3
+  tolerance. llama.cpp's Metal dequantisers for the other types (`312cf03`), against our f32 values: Q4_0 and
+  Q5_0 compute `d·q + md` with `md = -8·d` (`-16·d`) in **half** precision, which overflows to ±inf for
+  |d| ≥ 8188 (Q4_0) or 4094 (Q5_0) where ours is finite, and Q4_0/Q4_1 scale the high nibble by `d / 16`
+  in half, inexact for small or subnormal d (the Q4_K issue); otherwise equal. Q3_K computes
+  `dl·q - (hb ? 0 : 4·dl)` and Q2_K folds a half power-of-two `coef` into `dl`: exact for finite d (equal
+  values), but an infinite d gives NaN where ours gives ±inf. Q5_K (`d / 16` in f32, exact), Q5_1, IQ4_NL
+  and IQ4_XS compute our values. Every f16 path then rounds to half. Measured on that Q4_K_M file: greedy 20-token continuations equal `llama-simple`'s for 2 of 3
   prompts; the third differs at its first token, a near-tie (our top two logits differ by 0.006 of 27.4),
   and there `llama-simple` on the F32 copy (the same weights, unquantised activations) gives our tokens.
 - Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
