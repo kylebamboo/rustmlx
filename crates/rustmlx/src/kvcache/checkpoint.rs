@@ -4,12 +4,13 @@
 //! The chunks update the cache's buffers in place, so nothing here may hold a strong handle
 //! to a store while a chunk runs (that would turn each in-place write into a copy of the
 //! store, and keep a grown-out-of buffer alive). The checkpoint keeps the length, which
-//! layers were empty, weak handles to the stores before the current chunk, and evaluated
-//! copies of the visible ring rows each chunk overwrites.
+//! layers were empty, weak handles to the buffers of the stores before the current chunk,
+//! and evaluated copies of the visible ring rows each chunk overwrites.
 
 use super::{KvCache, row_runs};
-use crate::array::{Array, Node, Prim};
-use crate::{Error, Result};
+use crate::alloc::Storage;
+use crate::array::{Array, Prim};
+use crate::{Device, Dtype, Error, Result};
 use std::sync::{Arc, Weak};
 
 /// What [`KvCache::rollback`] needs to undo a chunked forward.
@@ -17,11 +18,38 @@ pub(crate) struct Checkpoint {
     len: usize,
     /// Per layer: no stores at the checkpoint (a fresh cache); rollback empties it again.
     empty: Vec<bool>,
-    /// Per layer: weak handles to the K and V stores before the current chunk (evaluated).
-    pre: Vec<Option<(Weak<Node>, Weak<Node>)>>,
-    /// Per layer: (first storage row, K rows, V rows), evaluated copies of rows the chunks
-    /// overwrite (or are about to) while a query at `len` still sees them.
-    saved: Vec<Vec<(usize, Array, Array)>>,
+    /// Per layer: the K and V stores before the current chunk (evaluated).
+    pre: Vec<Option<(Pre, Pre)>>,
+    /// Per layer, per chunk: the storage row runs `(first row, rows)` the chunk overwrites
+    /// while a query at `len` still sees them, and one evaluated buffer holding their K rows
+    /// then their V rows (one allocation per layer and chunk, not per run and store).
+    saved: Vec<Vec<Saved>>,
+}
+
+/// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
+type Saved = (Vec<(usize, usize)>, Array);
+
+/// A store before the current chunk: a weak handle to its buffer (a growth reads it through a
+/// view, which keeps the buffer but not the store's node alive) and how to view it again.
+#[derive(Clone)]
+struct Pre {
+    buf: Weak<Storage>,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    offset: usize,
+    device: Device,
+}
+
+impl Pre {
+    fn of(a: &Array) -> Option<Pre> {
+        let buf = Arc::downgrade(&a.storage()?);
+        Some(Pre { buf, dtype: a.dtype(), shape: a.shape().to_vec(), offset: a.offset(), device: a.device() })
+    }
+
+    /// The store again, if its buffer is still alive.
+    fn get(&self) -> Option<Array> {
+        Array::from_storage(self.buf.upgrade()?, self.dtype, &self.shape, self.offset, self.device).ok()
+    }
 }
 
 impl KvCache {
@@ -41,8 +69,7 @@ impl KvCache {
     /// `T - chunk - 1` for a call of T tokens) over the call; none for an empty cache. They
     /// stay alive until the call ends (`KvEstimate::checkpoint_bytes`).
     pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
-        let weak = |(k, v): &(Array, Array)| (Arc::downgrade(&k.0), Arc::downgrade(&v.0));
-        ck.pre = self.layers.iter().map(|l| l.as_ref().map(weak)).collect();
+        ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
         let layout = self.config.layout();
         let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
         let a = s.max((ck.len + 1).saturating_sub(w)).max(self.len.saturating_sub(r));
@@ -50,20 +77,17 @@ impl KvCache {
         if r == 0 || a >= b {
             return Ok(());
         }
-        // real copies: a slice would be a view of the buffer the chunk overwrites in place
-        let copy = |x: &Array, row: usize, n: usize| -> Result<Array> {
-            let sl = x.try_slice(2, row, row + n)?;
-            Array::op(Prim::Copy, sl.dtype(), sl.shape().to_vec(), sl.device(), vec![sl])
-        };
-        let mut new: Vec<Vec<(usize, Array, Array)>> = vec![vec![]; self.layers.len()];
+        // real copies (a concatenation, even of one run): a slice would be a view of the
+        // buffer the chunk overwrites in place
+        let runs = row_runs(layout, a, b);
+        let mut new: Vec<Vec<Saved>> = vec![vec![]; self.layers.len()];
         for (keep, layer) in new.iter_mut().zip(&self.layers) {
             if let Some((k, v)) = layer {
-                for (row, n) in row_runs(layout, a, b) {
-                    keep.push((row, copy(k, row, n)?, copy(v, row, n)?));
-                }
+                let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
+                keep.push((runs.clone(), Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?));
             }
         }
-        crate::eval(&new.iter().flatten().flat_map(|(_, k, v)| [k, v]).collect::<Vec<_>>())?;
+        crate::eval(&new.iter().flatten().map(|(_, x)| x).collect::<Vec<_>>())?;
         // recorded only once evaluated: a failed save leaves the rows in place (the chunk has
         // not run), and the checkpoint holds what it held before
         for (keep, more) in ck.saved.iter_mut().zip(new) {
@@ -95,11 +119,16 @@ impl KvCache {
             for ((layer, base), saved) in self.layers.iter_mut().zip(bases).zip(ck.saved) {
                 let Some(base) = base else { continue }; // empty at the checkpoint
                 let (Some(mut k), Some(mut v)) = base else { return Err(Error::Internal("no evaluated KV store to roll back to".into())) };
-                for (row, sk, sv) in saved {
-                    k = Array::try_write_slice(&k, &sk, 2, row)?;
-                    k.eval()?;
-                    v = Array::try_write_slice(&v, &sv, 2, row)?;
-                    v.eval()?;
+                for (runs, buf) in saved {
+                    let n: usize = runs.iter().map(|r| r.1).sum();
+                    let mut src = 0;
+                    for (row, rows) in runs {
+                        k = Array::try_write_slice(&k, &buf.try_slice(2, src, src + rows)?, 2, row)?;
+                        k.eval()?;
+                        v = Array::try_write_slice(&v, &buf.try_slice(2, n + src, n + src + rows)?, 2, row)?;
+                        v.eval()?;
+                        src += rows;
+                    }
                 }
                 *layer = Some((k, v));
             }
@@ -113,8 +142,8 @@ impl KvCache {
 
 /// The evaluated store a layer's (possibly pending) store `cur` was built on: `cur` itself
 /// if evaluated, else the first evaluated array down its chain of `write_slice`s, else the
-/// store the chunk started from (`pre`; alive while a pending growth still reads it).
-fn evaluated_base(cur: &Array, pre: Option<Weak<Node>>) -> Option<Array> {
+/// store the chunk started from (`pre`: its buffer is alive while a pending growth reads it).
+fn evaluated_base(cur: &Array, pre: Option<Pre>) -> Option<Array> {
     let mut x = cur.clone();
     loop {
         if x.is_evaluated() {
@@ -125,5 +154,5 @@ fn evaluated_base(cur: &Array, pre: Option<Weak<Node>>) -> Option<Array> {
             _ => break,
         }
     }
-    pre.and_then(|w| w.upgrade()).map(Array).filter(Array::is_evaluated)
+    pre?.get()
 }

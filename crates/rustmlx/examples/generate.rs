@@ -152,7 +152,7 @@ fn main() -> Result<()> {
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;
-    let est = model.kv_estimate(ids.len(), ids.len() + max_new, &kv);
+    let est = model.kv_estimate(ids.len(), ids.len() + max_new, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
     let limit = rustmlx::kvcache::check_memory(weight_bytes, &est)?;
     if kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
         eprintln!(
