@@ -295,3 +295,138 @@ fn quantize_cli_semantics() {
     assert!(matches!(r, Err(rustmlx::Error::InvalidArgument(_))), "{:?}", r.err());
     assert_eq!(std::fs::read(&p).unwrap(), before, "the input was modified");
 }
+
+// ---- imatrix ---------------------------------------------------------------------------------
+
+use rustmlx::gguf_quantize::QuantImatrix;
+use rustmlx::imatrix::{Imatrix, ImatrixEntry, ImatrixFormat};
+
+/// An imatrix for `model`: Σx² per input column for every matrix except `blk.1.attn_q`
+/// (left out) and token_embd (absent, as llama-imatrix never records a get_rows).
+fn synthetic_imatrix(t: &[(TensorSpec, Vec<f32>)]) -> Imatrix {
+    let mut r = Rng::new(77);
+    let mut entries = std::collections::BTreeMap::new();
+    for (s, _) in t {
+        if s.dims.len() != 2 || s.name == "token_embd.weight" || s.name == "blk.1.attn_q.weight" {
+            continue;
+        }
+        let cols = s.dims[0];
+        let in_sum2 = (0..cols).map(|c| if c % 50 == 3 { 0.0 } else { r.uniform(0.0, 3.0) * r.uniform(0.0, 3.0) * 40.0 }).collect();
+        entries.insert(s.name.clone(), ImatrixEntry { in_sum2, counts: vec![40], in_sum: None });
+    }
+    Imatrix { format: ImatrixFormat::Gguf, entries, datasets: vec!["some/dir/calib.txt".into()], chunk_count: 5, chunk_size: 8 }
+}
+
+#[test]
+fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
+    let t = model(4);
+    let src = tmp("im-dense.gguf");
+    let md = metadata("qwen3");
+    write_model(&src, &md, &t);
+    let im = synthetic_imatrix(&t);
+    // through a file, as the CLI reads it
+    let im_path = tmp("calib-imatrix.gguf");
+    std::fs::write(&im_path, im.to_gguf_bytes().unwrap()).unwrap();
+    let qim = QuantImatrix::open(&im_path).unwrap();
+    assert_eq!(qim.imatrix, im);
+    let weights = im.quant_weights();
+    for qt in [QuantType::Q4KM, QuantType::Q8_0] {
+        let out = tmp(&format!("im-{qt:?}.gguf"));
+        let opts = QuantizeOptions { threads: 2, imatrix: Some(qim.clone()) };
+        let report = quantize_gguf(&src, &out, qt, &opts).unwrap();
+        let g = Gguf::open(&out, Device::Cpu).unwrap();
+        // metadata: llama-quantize's imatrix keys after general.file_type
+        let keys: Vec<&str> = g.header().metadata.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys[keys.len() - 6..],
+            ["general.quantization_version", "general.file_type", "quantize.imatrix.file", "quantize.imatrix.dataset", "quantize.imatrix.entries_count", "quantize.imatrix.chunks_count"]
+        );
+        assert_eq!(g.get("quantize.imatrix.file"), Some(&Value::String("calib-imatrix.gguf".into())));
+        assert_eq!(g.get("quantize.imatrix.dataset"), Some(&Value::String("calib.txt".into())));
+        assert_eq!(g.get("quantize.imatrix.entries_count"), Some(&Value::U32(weights.len() as u32)));
+        assert_eq!(g.get("quantize.imatrix.chunks_count"), Some(&Value::U32(5)));
+        // bytes: the weighted encoder with the entry's weights on every row, the plain one without
+        for ((spec, v), r) in t.iter().zip(&report) {
+            let info = g.info(&spec.name).unwrap();
+            if info.ty == spec.ty {
+                continue;
+            }
+            let fmt = match info.ty {
+                GgmlType::Q8_0 => GgufFormat::Q8_0,
+                GgmlType::Q4_K => GgufFormat::Q4K,
+                _ => GgufFormat::Q6K,
+            };
+            let w = weights.get(&spec.name);
+            assert_eq!(r.imatrix, w.is_some(), "{}", spec.name);
+            let want: Vec<u8> = match w {
+                Some(w) => v.chunks(spec.dims[0]).flat_map(|row| reference::gguf_quant::quantize(fmt, row, Some(w)).unwrap()).collect(),
+                None => reference::gguf_quant::quantize(fmt, v, None).unwrap(),
+            };
+            assert!(g.raw_bytes(&spec.name).unwrap() == want, "{qt:?} {}", spec.name);
+        }
+        // the weights change k-quant bytes (not Q8_0's)
+        let plain = tmp(&format!("im-plain-{qt:?}.gguf"));
+        quantize_gguf(&src, &plain, qt, &QuantizeOptions { threads: 2, imatrix: None }).unwrap();
+        let p = Gguf::open(&plain, Device::Cpu).unwrap();
+        let same = p.raw_bytes("blk.0.ffn_up.weight").unwrap() == g.raw_bytes("blk.0.ffn_up.weight").unwrap();
+        assert_eq!(same, qt == QuantType::Q8_0, "{qt:?}");
+        assert!(p.raw_bytes("blk.1.attn_q.weight").unwrap() == g.raw_bytes("blk.1.attn_q.weight").unwrap(), "no entry: plain path");
+        // and it loads and runs
+        let (gpu, cpu) = (logits(&out, Device::Gpu), logits(&out, Device::Cpu));
+        assert!(gpu.iter().zip(&cpu).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn imatrix_errors() {
+    let t = model(4);
+    let src = tmp("im-err-dense.gguf");
+    write_model(&src, &metadata("qwen3"), &t);
+    let run = |im: Imatrix, tag: &str| {
+        let out = tmp(&format!("im-err-{tag}.gguf"));
+        let r = quantize_gguf(&src, &out, QuantType::Q4KM, &QuantizeOptions { threads: 1, imatrix: Some(QuantImatrix { file_name: "x.gguf".into(), imatrix: im }) });
+        if r.is_err() {
+            assert!(!out.exists(), "{tag}: partial output left behind");
+        }
+        r
+    };
+    // a size mismatch is an error (llama-quantize throws) ...
+    let mut im = synthetic_imatrix(&t);
+    im.entries.get_mut("blk.0.ffn_up.weight").unwrap().in_sum2.pop();
+    let e = run(im, "size").unwrap_err().to_string();
+    assert!(e.contains("blk.0.ffn_up.weight") && e.contains("different"), "{e}");
+    // ... except for token_embd, quantised without weights
+    let mut im = synthetic_imatrix(&t);
+    im.entries.insert("token_embd.weight".into(), ImatrixEntry { in_sum2: vec![1.0; 3], counts: vec![1], in_sum: None });
+    let r = run(im, "embd").unwrap();
+    assert!(!r.iter().find(|r| r.name == "token_embd.weight").unwrap().imatrix);
+    // non-finite imatrix values are refused
+    let mut im = synthetic_imatrix(&t);
+    im.entries.get_mut("blk.2.ffn_up.weight").unwrap().in_sum2[4] = f32::INFINITY;
+    assert!(run(im, "inf").unwrap_err().to_string().contains("non-finite"));
+}
+
+/// Our quantiser with an imatrix against `llama-quantize --imatrix` on a real model, whole file.
+/// `RUSTMLX_QUANT_SRC` (F16 GGUF), `RUSTMLX_IMATRIX` (llama-imatrix output, GGUF or .dat) and
+/// `RUSTMLX_QUANT_LLAMA_IM_{Q8_0,Q6_K,Q4_K_M}` (any subset): `llama-quantize --imatrix` outputs.
+/// The imatrix file name must be the same as the one llama-quantize was given (it is recorded).
+#[test]
+#[ignore = "needs RUSTMLX_QUANT_SRC, RUSTMLX_IMATRIX and RUSTMLX_QUANT_LLAMA_IM_*"]
+fn agrees_with_llama_quantize_imatrix() {
+    let src = PathBuf::from(std::env::var("RUSTMLX_QUANT_SRC").expect("RUSTMLX_QUANT_SRC"));
+    let im = QuantImatrix::open(std::env::var("RUSTMLX_IMATRIX").expect("RUSTMLX_IMATRIX")).unwrap();
+    let mut any = false;
+    for (qt, env) in [(QuantType::Q8_0, "Q8_0"), (QuantType::Q6K, "Q6_K"), (QuantType::Q4KM, "Q4_K_M")] {
+        let Ok(theirs) = std::env::var(format!("RUSTMLX_QUANT_LLAMA_IM_{env}")) else { continue };
+        any = true;
+        let out = tmp(&format!("ours-im-{env}.gguf"));
+        let report = quantize_gguf(&src, &out, qt, &QuantizeOptions { imatrix: Some(im.clone()), ..Default::default() }).unwrap();
+        let (a, b) = (Gguf::open(&out, Device::Cpu).unwrap(), Gguf::open(&theirs, Device::Cpu).unwrap());
+        let same = a.tensors().iter().filter(|t| a.raw_bytes(&t.name).unwrap() == b.raw_bytes(&t.name).unwrap()).count();
+        let weighted = report.iter().filter(|r| r.imatrix).count();
+        let whole = std::fs::read(&out).unwrap() == std::fs::read(&theirs).unwrap();
+        println!("{env}: {same}/{} tensors byte-identical ({weighted} with imatrix weights); whole file identical: {whole}", a.tensors().len());
+        assert!(whole, "{env}");
+    }
+    assert!(any, "set at least one RUSTMLX_QUANT_LLAMA_IM_*");
+}

@@ -761,6 +761,21 @@ mod tests {
         }
     }
 
+    /// Subnormal weights read as zero (DAZ), as subnormal inputs do.
+    #[test]
+    fn subnormal_weights_read_as_zero() {
+        let x = rows(19, 4);
+        let mut w = weights_for(&x, 3);
+        let mut wz = w.clone();
+        for i in (0..w.len()).step_by(3) {
+            w[i] = f32::from_bits(1 + i as u32);
+            wz[i] = 0.0;
+        }
+        for fmt in [GgufFormat::Q4K, GgufFormat::Q6K] {
+            assert_eq!(quantize(fmt, &x, Some(&w)).unwrap(), quantize(fmt, &x, Some(&wz)).unwrap(), "{fmt:?}");
+        }
+    }
+
     #[test]
     fn weighted_known_blocks() {
         // zeros stay zero bytes with any weights
