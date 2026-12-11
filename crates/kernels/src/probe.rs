@@ -12,6 +12,11 @@ use reference::rng::Rng;
 type BinRef<'a> = (&'a str, &'a dyn Fn(f32, f32) -> f32);
 type ConvRef<'a> = (&'a str, &'a str, &'a dyn Fn(f32) -> u16);
 
+/// The checks that record hardware behaviour the kernels do not rely on, by exact name.
+/// `tests/fp_probe.rs` pins each one's measured result and why the contract does not depend
+/// on it, and checks that every probe is either here or a contract check.
+pub const INFORMATIONAL: &[&str] = &["bfloat() == RNE(DAZ)", "compare flushes subnormal operands"];
+
 #[derive(Debug, Clone)]
 pub struct Check {
     pub name: String,
@@ -25,10 +30,10 @@ impl Check {
         self.mismatches == 0
     }
 
-    /// Records hardware behaviour the kernels do not rely on (e.g. hardware `bfloat()`,
-    /// which the kernels avoid): reported, but not part of the contract's pass/fail.
+    /// Records hardware behaviour the kernels do not rely on (one of [`INFORMATIONAL`]):
+    /// reported, but not part of the contract's pass/fail. Every other check is a contract check.
     pub fn informational(&self) -> bool {
-        self.name.starts_with("bfloat()") || self.name.starts_with("compare flushes")
+        INFORMATIONAL.contains(&self.name.as_str())
     }
 
     /// Fails the contract: a mismatch in behaviour the kernels rely on.
