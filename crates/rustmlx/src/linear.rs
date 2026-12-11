@@ -464,9 +464,9 @@ pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKi
 /// just builds the lazy logits (decode steps; a chunked call's chunks, under its checkpoint).
 pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<usize>, run: impl FnOnce(&mut crate::kvcache::KvCache) -> Result<Array>) -> Result<Array> {
     let Some(t) = atomic else { return run(cache) };
-    let ck = (!crate::kvcache::skip_hybrid_checkpoint()).then(|| cache.checkpoint_chunk(t)).transpose()?;
+    let ck = cache.checkpoint_chunk(t)?;
     let out = run(cache).and_then(|y| eval_with_states(&y, cache).map(|()| y));
-    if let (Err(_), Some(ck)) = (&out, ck) {
+    if out.is_err() {
         cache.rollback(ck);
     }
     out
