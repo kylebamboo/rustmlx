@@ -29,7 +29,7 @@
 
 use crate::grad::value_and_grad;
 use crate::json::{self, Json};
-use crate::nn::{Config, LlamaModel};
+use crate::nn::{Config, FeedForward, Linear, LlamaModel, Mixer, Projections};
 use crate::optim::AdamW;
 use crate::random::Key;
 use crate::safetensors::SafeTensors;
@@ -1034,37 +1034,37 @@ impl LoraTrainer {
     }
 }
 
-/// Every base-model array (frozen weights), for checks that training leaves them unchanged.
+/// Every base-model array (frozen weights and derived conv taps): training must not change them.
 #[doc(hidden)]
 pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     let mut v = vec![];
-    let lin = |l: &crate::nn::Linear, v: &mut Vec<Array>| match l {
-        crate::nn::Linear::Dense { w, bias } => v.extend([w.clone()].into_iter().chain(bias.clone())),
-        crate::nn::Linear::Quantized { wq, scales, biases, bias, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone())),
-        crate::nn::Linear::Gguf { w, bias } => {
+    let lin = |l: &Linear, v: &mut Vec<Array>| match l {
+        Linear::Dense { w, bias } => v.extend([w.clone()].into_iter().chain(bias.clone())),
+        Linear::Quantized { wq, scales, biases, bias, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone())),
+        Linear::Gguf { w, bias } => {
             let (a, b) = w.planes();
             v.extend([a.clone(), b.clone()].into_iter().chain(bias.clone()))
         }
     };
-    let proj = |p: &crate::nn::Projections, v: &mut Vec<Array>| match p {
-        crate::nn::Projections::Fused { layer, .. } => lin(layer, v),
-        crate::nn::Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
+    let proj = |p: &Projections, v: &mut Vec<Array>| match p {
+        Projections::Fused { layer, .. } => lin(layer, v),
+        Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
     };
     lin(model.embed.linear(), &mut v);
     for b in &model.layers {
         let (p, o, extra) = match &b.mixer {
-            crate::nn::Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
-            crate::nn::Mixer::Linear(la) => (&la.proj, &la.out, vec![la.conv_w.clone(), la.dt_bias.clone(), la.neg_a.clone(), la.norm_w.clone(), la.ones.clone()]),
+            Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
+            Mixer::Linear(la) => (&la.proj, &la.out, [&la.conv_w, &la.dt_bias, &la.neg_a, &la.norm_w, &la.ones].into_iter().chain(&la.conv_taps).cloned().collect::<Vec<_>>()),
         };
         proj(p, &mut v);
         lin(o, &mut v);
         v.extend(extra);
         match &b.mlp {
-            crate::nn::FeedForward::Dense(m) => {
+            FeedForward::Dense(m) => {
                 proj(&m.gate_up, &mut v);
                 lin(&m.down, &mut v);
             }
-            crate::nn::FeedForward::Moe(m) => {
+            FeedForward::Moe(m) => {
                 lin(&m.router, &mut v);
                 for e in [&m.gate, &m.up, &m.down] {
                     match e {

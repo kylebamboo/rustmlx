@@ -7,6 +7,7 @@
 //! SiLU gate is computed in f32 and rounded once.
 
 use crate::json::{self, Json};
+use crate::linear::Call;
 use crate::safetensors::SafeTensors;
 use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};
@@ -92,7 +93,7 @@ impl Quantization {
 
 impl Config {
     pub fn from_json(root: &Json) -> Result<Config> {
-        let t = root.get("text_config").unwrap_or(root);
+        let t = &crate::rope::text_config(root)?;
         let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
         let need = |k: &str| int(k).ok_or_else(|| cfg_err(format!("missing integer {k}")));
         let (hidden_size, num_heads) = (need("hidden_size")?, need("num_attention_heads")?);
@@ -664,16 +665,16 @@ impl LlamaModel {
     /// pending rows: evaluate them again or discard the cache. (A hybrid's multi-token call
     /// evaluates here, with its linear states, and is atomic.)
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        self.forward_in(tokens, cache, last_only, None)
+        self.forward_in(tokens, cache, last_only, Call::Own)
     }
 
-    /// `forward`; a chunk passes its call's end as `rope_len` (read by dynamic NTK RoPE).
-    fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, rope_len: Option<u64>) -> Result<Array> {
+    /// `forward`, as a call of its own or as one chunk of a chunked call ([`Call`]).
+    fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, call: Call) -> Result<Array> {
         let t = tokens.len();
         if let Some(c) = cache.config().chunk()
             && t > c
         {
-            let end = rope_len.unwrap_or((cache.len() + t) as u64);
+            let end = call.rope_len().unwrap_or((cache.len() + t) as u64);
             let mut ck = cache.checkpoint()?;
             let mut chunks = |cache: &mut KvCache| -> Result<Array> {
                 let mut rows = vec![];
@@ -681,7 +682,7 @@ impl LlamaModel {
                     cache.begin_chunk(&mut ck, part.len())?;
                     let last = (n + 1) * c >= t;
                     if last || !last_only {
-                        let y = self.forward_in(part, cache, last_only, Some(end))?;
+                        let y = self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end })?;
                         let mut roots = cache.arrays();
                         roots.push(&y);
                         crate::eval(&roots)?;
@@ -701,10 +702,9 @@ impl LlamaModel {
             }
             return out;
         }
-        // (a chunk of the loop above passes `rope_len`: its call already holds a checkpoint)
-        let atomic = t > 1 && self.config.hybrid.is_some() && rope_len.is_none();
+        let atomic = t > 1 && self.config.hybrid.is_some() && matches!(call, Call::Own);
         crate::linear::atomic_call(cache, atomic.then_some(t), |cache| {
-            let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
+            let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
         })
     }

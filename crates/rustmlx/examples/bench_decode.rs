@@ -97,6 +97,7 @@ fn main() -> Result<()> {
         print_timeline(&m, &mut cache)?;
     }
     if profile {
+        alloc::set_kernel_trace(trace);
         alloc::set_kernel_profile(true);
         let _ = alloc::kernel_profile();
         m.forward(&[1234], &mut cache, true)?.try_argmax(-1)?.to_bits()?;
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
             for (i, (detail, t)) in alloc::kernel_trace().iter().enumerate() {
                 println!("    #{i:<5} {:>8.1} us  {detail}", t * 1e6);
             }
+            alloc::set_kernel_trace(false);
         }
         let total: f64 = tab.iter().map(|e| e.2).sum();
         println!("  profile ({:.2} ms GPU in per-node command buffers):", total * 1e3);
