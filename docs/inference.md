@@ -219,4 +219,6 @@ for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
   differences at near-tied logits come from llama.cpp's own arithmetic (half-precision matmul operands on Metal, int8 activations on its CPU backend; see [EVAL.md](EVAL.md)); our
   results are defined by [the contract](contract.md).
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
-  approximately.
+  approximately. Model directories (`config.json`) support the `rope_type`s `default`, `linear`,
+  `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); GGUF
+  files refuse any RoPE scaling for now. Positions stop at 1.6 million (the range of the RoPE tables).

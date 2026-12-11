@@ -35,6 +35,7 @@ pub mod nn;
 pub mod optim;
 mod layout;
 pub mod random;
+pub mod rope;
 pub mod safetensors;
 mod sha256;
 pub mod tokenizer;
@@ -157,19 +158,16 @@ pub fn verify_fp_contract() -> Result<ContractReport> {
 
 /// RoPE cos/sin tables for positions `offset..offset + t` and `dims` rotary features, as
 /// F32 arrays `[t, dims/2]` on `device`. Computed on the host by `reference::rope::tables`
-/// (owned f64 trig, no libm): bit-identical on every OS. `scale` multiplies positions.
+/// (owned f64 trig, no libm): bit-identical on every OS. `scale` multiplies positions. For a
+/// config's frequency scaling (linear, dynamic NTK, llama3, YaRN) see [`rope::scaled_tables`].
 pub fn rope_tables(offset: u32, t: usize, dims: usize, base: f64, scale: f64, device: Device) -> Result<(Array, Array)> {
     if dims == 0 || !dims.is_multiple_of(2) {
         return Err(Error::InvalidArgument(format!("rope dims must be even and > 0, got {dims}")));
     }
-    // largest |angle| is |(offset + t - 1) * scale| * inv_freq_0 (= 1)
-    let last = if t == 0 { 0.0 } else { (offset as f64 + (t - 1) as f64) * scale };
-    let ok = base.is_finite() && base > 1.0 && scale.is_finite() && scale > 0.0 && last.abs() <= reference::rope::SIN_COS_MAX_ARG;
-    if !ok {
-        return Err(Error::InvalidArgument(format!("rope base {base}, scale {scale}: |angle| up to {} out of range", last.abs())));
+    if !(base.is_finite() && base > 1.0) {
+        return Err(Error::InvalidArgument(format!("rope base {base} must be finite and > 1")));
     }
-    let (c, s) = reference::rope::tables(offset, t, dims, base, scale);
-    Ok((Array::from_slice(&c, &[t, dims / 2], device)?, Array::from_slice(&s, &[t, dims / 2], device)?))
+    rope::upload(offset, t, &reference::rope::default_inv_freq(dims, base), scale, 1.0, device)
 }
 
 /// Quantise a 2-D float weight `w` [N, K] to MLX's affine format: `(wq U32 [N, K*bits/32],

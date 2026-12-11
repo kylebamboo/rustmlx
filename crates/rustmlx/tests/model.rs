@@ -347,7 +347,9 @@ fn config_variants() {
     set(cfg.replace(r#""rope_theta":1000000.0"#, r#""rope_parameters":{"rope_theta":1000000.0,"rope_type":"default"}"#));
     assert_eq!(logits(&d, Device::Gpu, &TOKENS), base);
     set(cfg.replace(r#""rope_theta":1000000.0"#, r#""rope_parameters":{"rope_theta":1000000.0,"rope_type":"llama3"}"#));
-    assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "scaled RoPE is refused");
+    assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "llama3 RoPE without its parameters is refused");
+    set(cfg.replace(r#""rope_theta":1000000.0"#, r#""rope_parameters":{"rope_theta":1000000.0,"rope_type":"longrope","factor":2}"#));
+    assert!(matches!(LlamaModel::load(&d, Device::Gpu), Err(rustmlx::Error::Unsupported(_))), "an unknown RoPE type is refused");
     set(cfg.replace(r#","rope_theta":1000000.0"#, ""));
     assert!(LlamaModel::load(&d, Device::Gpu).is_err(), "missing rope_theta is an error, not a default");
     // tie_word_embeddings absent and no lm_head: tied
@@ -366,6 +368,34 @@ fn config_variants() {
     assert_eq!(logits(&hf, Device::Gpu, &TOKENS), logits(&plain, Device::Gpu, &TOKENS));
     std::fs::remove_dir_all(&plain).ok();
     std::fs::remove_dir_all(&hf).ok();
+}
+
+/// Scaled RoPE (docs/FP_CONTRACT_ROPE.md) in a model: GPU == CPU; the scaling changes the
+/// logits; a chunked prefill equals one call, also for dynamic NTK, whose frequencies read
+/// the whole call's length (max_position_embeddings 4 < the 9 tokens, so it is active).
+#[test]
+fn scaled_rope_models() {
+    use rustmlx::kvcache::KvCacheConfig;
+    let s = synth(Style::Qwen3, 352);
+    let d = write(&s, Style::Qwen3, false, false, "scaled");
+    let base = logits(&d, Device::Gpu, &TOKENS);
+    let cfg = config(Style::Qwen3, false);
+    let theta = r#""rope_theta":1000000.0"#;
+    for rp in [
+        r#""rope_scaling":{"type":"linear","factor":2.5}"#,
+        r#""max_position_embeddings":4,"rope_scaling":{"type":"dynamic","factor":3.0}"#,
+        r#""rope_scaling":{"rope_type":"llama3","factor":8,"low_freq_factor":1,"high_freq_factor":4,"original_max_position_embeddings":64}"#,
+        r#""rope_scaling":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":64}"#,
+    ] {
+        std::fs::write(d.join("config.json"), cfg.replace(theta, &format!("{rp},{theta}"))).unwrap();
+        let gpu = logits(&d, Device::Gpu, &TOKENS);
+        assert_eq!(gpu, logits(&d, Device::Cpu, &TOKENS), "{rp}: GPU != CPU");
+        assert_ne!(gpu, base, "{rp}: no effect");
+        let m = LlamaModel::load(&d, Device::Gpu).unwrap();
+        let mut c = m.new_cache_with(KvCacheConfig { prefill_chunk: Some(2), ..Default::default() }).unwrap();
+        assert_eq!(m.forward(&TOKENS, &mut c, false).unwrap().to_bits().unwrap(), gpu, "{rp}: chunked prefill");
+    }
+    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]

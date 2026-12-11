@@ -29,6 +29,8 @@ pub struct Config {
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
+    /// RoPE frequency scaling (docs/FP_CONTRACT_ROPE.md).
+    pub rope_scaling: crate::rope::Scaling,
     /// `None` if config.json does not say: tied exactly when the checkpoint has no
     /// separate output projection (as mlx-lm does).
     pub tie_word_embeddings: Option<bool>,
@@ -97,25 +99,13 @@ impl Config {
         if num_heads == 0 {
             return Err(cfg_err("num_attention_heads is 0"));
         }
-        // rope: plain (or multimodal sections, which reduce to plain RoPE for text) only.
-        // Older configs: rope_theta + rope_scaling; newer (transformers v5): rope_parameters.
-        let rp = t.get("rope_parameters").filter(|r| !r.is_null());
-        for rs in [t.get("rope_scaling").filter(|r| !r.is_null()), rp].into_iter().flatten() {
-            let ty = rs.get("rope_type").or_else(|| rs.get("type")).and_then(Json::as_str).unwrap_or("default");
-            if ty != "default" {
-                return Err(Error::Unsupported(format!("rope type {ty:?}")));
-            }
-        }
-        let rope_theta = t
-            .get("rope_theta")
-            .or_else(|| rp.and_then(|r| r.get("rope_theta")))
-            .and_then(Json::as_f64)
-            .ok_or_else(|| cfg_err("missing rope_theta (top level or rope_parameters)"))?;
+        let (rope_theta, rope_scaling) = (crate::rope::theta_from_config(t)?, crate::rope::scaling_from_config(t)?);
         let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool);
         let num_layers = need("num_hidden_layers")?;
         let head_dim = int("head_dim").unwrap_or(hidden_size / num_heads);
         let moe = crate::moe::MoeConfig::from_json(t)?;
         let hybrid = crate::linear::hybrid_from_json(t, head_dim, num_layers, moe.is_some())?;
+        crate::rope::check_config(t, head_dim, hybrid.as_ref().map(|h| h.rotary_dim), &rope_scaling)?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
@@ -130,6 +120,7 @@ impl Config {
             vocab_size: need("vocab_size")?,
             rms_norm_eps: t.get("rms_norm_eps").and_then(Json::as_f64).ok_or_else(|| cfg_err("missing rms_norm_eps"))? as f32,
             rope_theta,
+            rope_scaling,
             tie_word_embeddings: tie,
             quantization,
             moe,
@@ -681,10 +672,16 @@ impl LlamaModel {
     /// evaluation computes the new rows. If that evaluation fails, the cache holds the call's
     /// pending rows: evaluate them again (retry) or discard the cache.
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
+        self.forward_in(tokens, cache, last_only, None)
+    }
+
+    /// `forward`; a chunk passes its call's end as `rope_len` (read by dynamic NTK RoPE).
+    fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, rope_len: Option<u64>) -> Result<Array> {
         let t = tokens.len();
         if let Some(c) = cache.config().chunk()
             && t > c
         {
+            let end = rope_len.unwrap_or((cache.len() + t) as u64);
             let mut ck = cache.checkpoint()?;
             let mut chunks = |cache: &mut KvCache| -> Result<Array> {
                 let mut rows = vec![];
@@ -692,14 +689,14 @@ impl LlamaModel {
                     cache.begin_chunk(&mut ck, part.len())?;
                     let last = (n + 1) * c >= t;
                     if last || !last_only {
-                        let y = self.forward(part, cache, last_only)?;
+                        let y = self.forward_in(part, cache, last_only, Some(end))?;
                         let mut roots = cache.arrays();
                         roots.push(&y);
                         crate::eval(&roots)?;
                         rows.push(y);
                     } else {
                         // only the cache is needed from this chunk
-                        self.hidden(part, 1, Some(cache))?;
+                        self.hidden(part, 1, Some(cache), Some(end))?;
                         crate::eval(&cache.arrays())?;
                     }
                 }
@@ -712,7 +709,7 @@ impl LlamaModel {
             }
             return out;
         }
-        let x = self.hidden(tokens, 1, Some(cache))?;
+        let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
         let y = self.logits_from_hidden(&x)?;
         if t > 1 && self.config.hybrid.is_some() {
@@ -728,7 +725,7 @@ impl LlamaModel {
     /// instead of a cache view), but not to a cached prefill with `AttnImpl::Flash`, which is a
     /// different numerical definition.
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
-        self.hidden(tokens, 1, None)
+        self.hidden(tokens, 1, None, None)
     }
 
     /// Hidden states [B, T, hidden] of `batch` sequences of T tokens each (`tokens` row-major,
@@ -741,7 +738,7 @@ impl LlamaModel {
             return Err(Error::InvalidArgument(format!("{} tokens do not form {batch} equal rows", tokens.len())));
         }
         let t = tokens.len() / batch;
-        self.hidden(tokens, batch, None)?.try_reshape(&[batch, t, self.config.hidden_size])
+        self.hidden(tokens, batch, None, None)?.try_reshape(&[batch, t, self.config.hidden_size])
     }
 
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
@@ -755,8 +752,8 @@ impl LlamaModel {
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
-    /// [b·T, hidden].
-    fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>) -> Result<Array> {
+    /// [b·T, hidden]. `rope_len`: dynamic NTK's L (default: offset + T).
+    fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
         let c = &self.config;
         if b == 0 || !tokens.len().is_multiple_of(b) || (b > 1 && cache.is_some()) {
             return Err(Error::InvalidArgument(format!("forward of {} tokens as {b} rows (a KV cache needs one row)", tokens.len())));
@@ -781,7 +778,8 @@ impl LlamaModel {
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
-        let (cos, sin) = crate::rope_tables(off32, t, rotary, c.rope_theta, 1.0, dev)?;
+        let rope_len = rope_len.unwrap_or((offset + t) as u64);
+        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, rope_len, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
