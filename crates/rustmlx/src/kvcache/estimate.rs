@@ -1,11 +1,13 @@
 //! KV memory accounting: [`estimate`] and [`check_memory`] (docs/inference.md, "KV cache").
 //!
 //! Every term follows a code path: the stores ([`KvCacheConfig::rows_at`]), the old buffers a
-//! growth keeps alive until eval's next batch flush, the ring rows a chunked call saves for
-//! its rollback (`KvCache::begin_chunk`), and one layer's multi-row attention temporaries.
+//! growth keeps alive until eval's next batch flush, what a chunked call keeps for its
+//! rollback (`KvCache::begin_chunk`: saved ring rows on the GPU, the whole stores on the CPU),
+//! and the multi-row attention temporaries of the layers alive before a flush releases them
+//! (`ceil(256 MiB / per layer) + 1` layers, at most every layer).
 
 use super::{KV_MIN_CAPACITY, KV_GROWTH_STEP, KvCacheConfig, block_rows};
-use crate::{Dtype, Error, Result};
+use crate::{Device, Dtype, Error, Result};
 use kernels::metal::PAGE_SIZE;
 
 /// Eval's batch flush (`BATCH_MAX_BYTES` in eval.rs): once the outputs since the last flush
@@ -22,6 +24,8 @@ pub struct KvDims {
     pub head_dim: usize,
     /// Activation dtype.
     pub dt: Dtype,
+    /// The model's device: the CPU stream keeps a chunked call's rollback state differently.
+    pub device: Device,
 }
 
 /// How a cache is used after its first call: whether [`estimate`] must allow for the
@@ -54,8 +58,13 @@ pub struct KvEstimate {
     /// `chunk` tokens) saves so a failure can be rolled back: rows still visible when the
     /// call starts that its chunks overwrite, at most `min(W - 1, (context - S - chunk -
     /// 1) / 2, context - prompt - chunk - 1)` per layer, saved as one buffer per layer and
-    /// chunk (each rounded up to a 16 KiB page). 0 in full mode (rows below the length are
-    /// never rewritten) and with [`KvUse::PromptThenDecode`].
+    /// chunk (each rounded up to a 16 KiB page). On the CPU stream (which never writes in
+    /// place) the call instead holds the stores it started from whole, until it commits or
+    /// rolls back: exactly the K and V stores of every layer at its start, as allocated
+    /// (page-rounded), the largest at the latest start, `context - chunk - 1` tokens, i.e.
+    /// `rows_at(context - chunk - 1)` rows. When the call grows the stores, the grown-out-of
+    /// buffers are these (kept for the call, not freed at a flush). 0 in full mode (rows
+    /// below the length are never rewritten) and with [`KvUse::PromptThenDecode`].
     pub checkpoint_bytes: usize,
     /// Temporaries of the multi-row (prefill) KV attention beyond the stores. Per layer: full
     /// quantised mode dequantises every cached row of the layer to dense K and V; window mode
@@ -103,6 +112,11 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     };
     let c = cfg.chunk().unwrap_or(context);
     let checkpoint_bytes = match (cfg.window, usage) {
+        // a later chunked call (more than `chunk` tokens) onto a cache holding the prompt
+        (Some(_), KvUse::MultiTurn) if m.device == Device::Cpu => match context.checked_sub(c + 1) {
+            Some(start) if start >= prompt.max(1) => 2 * m.layers * crate::alloc::bucket(store(cfg.rows_at(start))),
+            _ => 0,
+        },
         (Some(w), KvUse::MultiTurn) => {
             let lim = context.saturating_sub(cfg.sinks + c + 1) / 2;
             let saved = w.saturating_sub(1).min(lim).min(context.saturating_sub(prompt).saturating_sub(c + 1));

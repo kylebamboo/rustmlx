@@ -620,7 +620,7 @@ fn configs_estimates_and_bad_inputs() {
         assert!(m.new_cache_with(bad).is_err(), "{bad:?}");
     }
     // Qwen3-VL-4B (36 layers, 8 KV heads, head_dim 128, bf16) and the 30B MoE (48, 4, 128)
-    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16 }, n, n, cfg, KvUse::PromptThenDecode);
+    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu }, n, n, cfg, KvUse::PromptThenDecode);
     let full = KvCacheConfig::default();
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
     assert_eq!(e(36, 8, &full, 1).bytes_per_token, 147_456);
@@ -844,7 +844,7 @@ fn window_prefill_blocks_are_bit_identical_to_one_block() {
 #[test]
 fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     let _g = serial();
-    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16 };
+    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
     let e = |cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&m4, 1, n, cfg, KvUse::PromptThenDecode);
     let (full, tok) = (KvCacheConfig::default(), 147_456usize);
     for (n, rows, from) in [(1, 256, 0), (256, 256, 0), (257, 512, 256), (513, 1024, 512)] {

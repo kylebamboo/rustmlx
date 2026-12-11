@@ -1,12 +1,15 @@
 //! Atomic chunked forward (docs/FP_CONTRACT.md "KV cache modes", chunked prefill): what a
 //! failed chunked call needs to be undone, gathered chunk by chunk.
 //!
-//! The chunks update the cache's buffers in place, so nothing here may hold a strong handle
-//! to a store while a chunk runs (that would turn each in-place write into a copy of the
-//! store, and keep a grown-out-of buffer alive). The checkpoint keeps the length, which
-//! layers were empty, weak handles to the buffers of the stores before the current chunk,
-//! and evaluated copies of the visible ring rows each chunk overwrites. The CPU stream never
-//! writes in place: in window mode it holds the stores at the checkpoint whole instead.
+//! On the GPU the chunks update the cache's buffers in place, so nothing here holds a strong
+//! handle to a GPU store while a chunk runs (that would turn each in-place write into a copy
+//! of the store, and keep a grown-out-of buffer alive past eval's flush). The checkpoint
+//! keeps the length, which layers were empty, weak handles to the buffers of the stores
+//! before the current chunk, and evaluated copies of the visible ring rows each chunk
+//! overwrites. The exception is the CPU stream in window mode: it never writes in place (its
+//! write-backs would allocate), so the checkpoint holds the stores it started from whole,
+//! strongly, until the call returns, and saves no rows; `KvEstimate::checkpoint_bytes`
+//! counts them (up to the stored bytes, a grown-out-of buffer included).
 
 use super::{KvCache, row_runs};
 use crate::alloc::Storage;
@@ -74,7 +77,8 @@ impl KvCache {
     /// positions `j` in `[max(S, len0 + 1 - W), len0)` with `j + R` in this chunk, `len0` the
     /// checkpoint's length. At most `t` rows per layer for this chunk; at most `W - 1` (and
     /// `T - chunk - 1` for a call of T tokens) over the call; none for an empty cache. They
-    /// stay alive until the call ends (`KvEstimate::checkpoint_bytes`).
+    /// stay alive until the call ends (`KvEstimate::checkpoint_bytes`). CPU window stores
+    /// save nothing here: the checkpoint holds them whole.
     pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
         ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
         let layout = self.config.layout();

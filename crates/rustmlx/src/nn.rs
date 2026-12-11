@@ -587,7 +587,7 @@ impl LlamaModel {
     /// norms), used as `usage` says; see [`crate::kvcache::estimate`].
     pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
         let c = &self.config;
-        let dims = crate::kvcache::KvDims { layers: c.num_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt: self.norm.weight.dtype() };
+        let dims = crate::kvcache::KvDims { layers: c.num_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt: self.norm.weight.dtype(), device: self.device };
         crate::kvcache::estimate(&dims, prompt, context, config, usage)
     }
 
@@ -602,7 +602,8 @@ impl LlamaModel {
     /// prefill). Such a chunked call is atomic: if any chunk fails, the cache is rolled back
     /// to its state before the call (its length and every row still visible; in window mode
     /// with cached context, each chunk first saves the visible ring rows it overwrites, at
-    /// most `W - 1` per layer over the call, see `KvEstimate::checkpoint_bytes`).
+    /// most `W - 1` per layer over the call; on the CPU the call holds its starting stores
+    /// whole instead; see `KvEstimate::checkpoint_bytes`).
     ///
     /// A call that runs as one chunk (decode steps, and every call when the mode has no
     /// chunk) is not atomic: it extends `cache` as it builds the lazy graph and the caller's

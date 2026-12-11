@@ -30,7 +30,7 @@ fn rows_before_growth_follows_the_growth_steps() {
 /// one query row's scores exceed the scratch (the block is that one row).
 #[test]
 fn window_estimate_counts_the_real_score_block() {
-    let m = KvDims { layers: 2, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16 };
+    let m = KvDims { layers: 2, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
     let dense = |keys: usize| 2 * 8 * keys * 128 * 2;
     let win = |w| KvCacheConfig { window: Some(w), ..Default::default() };
     const U: KvUse = KvUse::PromptThenDecode; // (every case: two layers of temporaries alive)
@@ -146,12 +146,14 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
     ];
     let good = tokens(15, 8);
     for ((dev, m), (name, cfg)) in models.iter().flat_map(|dm| cfgs.iter().map(move |c| (dm, *c))) {
-        if *dev == Device::Cpu && cfg.window.is_none() {
-            continue; // nothing to write back in full mode
-        }
         let name = format!("{name} {dev:?}");
-        // full mode: 250 cached tokens of 256 rows, so the call's third chunk grows the stores
-        let lens: &[usize] = if cfg.window.is_none() { &[0, 20, 250] } else { &[0, 20] };
+        // full mode: 250 cached tokens of 256 rows, so the call's second chunk grows the stores
+        // (on the CPU only that case: the rollback through the old buffer's weak handle)
+        let lens: &[usize] = match (cfg.window, dev) {
+            (None, Device::Gpu) => &[0, 20, 250],
+            (None, Device::Cpu) => &[250],
+            _ => &[0, 20],
+        };
         for prefix in lens.iter().map(|&n| tokens(n, 7)) {
             let cache_with_prefix = || {
                 let mut cache = m.new_cache_with(cfg).unwrap();
@@ -168,7 +170,7 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
             let (want, want_next) = (y.to_bits().unwrap(), m.forward(&[3], &mut fresh, true).unwrap().to_bits().unwrap());
             let mut failures = 0;
             // every second allocation of the call when it grows (the growing chunk included)
-            let step = if prefix.len() == 250 { 2 } else { (allocs / 24).max(1) };
+            let step = if prefix.len() == 250 && *dev == Device::Gpu { 2 } else { (allocs / 24).max(1) };
             for n in (0..allocs).step_by(step) {
                 let mut cache = cache_with_prefix();
                 let (before, cap) = (visible_rows(&cache), cache.capacity());
