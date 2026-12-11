@@ -203,6 +203,25 @@ fn batched_hidden_states_rejects_steering() {
 }
 
 #[test]
+fn out_of_range_steer_layer_rejected_upfront() {
+    let _g = GPU_LOCK.read().unwrap();
+    let tgt = Array::from_slice(&rand_f32(D, 1325, 1.0), &[D], Device::Gpu).unwrap();
+    for fam in [Family::DenseBf16, Family::Hybrid] {
+        let mut m = build_model(fam, Device::Gpu);
+        let n = m.layers.len();
+        for bad_layer in [n, n + 5] {
+            for alpha in [0.5f32, 0.0f32] {
+                m.steer = Some(ResidualSteer::new(bad_layer, PositionTarget::All, SteerOp::BlendTarget { target: tgt.clone(), alpha }).unwrap());
+                assert!(matches!(m.forward(&TOKENS[..4], &mut m.new_cache(), true), Err(Error::InvalidArgument(_))), "{fam:?} forward layer={bad_layer} alpha={alpha}");
+                assert!(matches!(m.forward_tapped(&TOKENS[..4], &mut m.new_cache(), true, 0), Err(Error::InvalidArgument(_))), "{fam:?} forward_tapped layer={bad_layer} alpha={alpha}");
+                assert!(matches!(m.hidden_states(&TOKENS[..4]), Err(Error::InvalidArgument(_))), "{fam:?} hidden_states layer={bad_layer} alpha={alpha}");
+                assert!(matches!(m.hidden_states_at(&TOKENS[..4], &[0]), Err(Error::InvalidArgument(_))), "{fam:?} hidden_states_at layer={bad_layer} alpha={alpha}");
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_cache_stability_across_steered_calls() {
     let _exclusive = GPU_LOCK.write().unwrap();
     let cfg = ProcrustesConfig { centered: true, scale: ScaleMode::NormRatio, ..Default::default() };

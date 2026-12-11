@@ -37,6 +37,8 @@ pub struct FitAudit {
     pub d_in: usize,
     pub d_out: usize,
     pub rank: usize,
+    pub rank_cap: Option<usize>,
+    pub max_sweeps: Option<usize>,
     pub centered: bool,
     pub proper_rotation: bool,
     pub scale_mode: String,
@@ -61,7 +63,7 @@ impl FitAudit {
         let repr = match fit.repr { ProcrustesRepr::Dense(_) => "dense", ProcrustesRepr::Factored { .. } => "factored" };
         Self {
             format_version: FORMAT_VERSION.into(), repr: repr.into(), d_in: fit.d_in, d_out: fit.d_out, rank: fit.rank,
-            centered: cfg.centered, proper_rotation: cfg.proper_rotation,
+            rank_cap: cfg.rank, max_sweeps: cfg.max_sweeps, centered: cfg.centered, proper_rotation: cfg.proper_rotation,
             scale_mode: scale_mode.into(), scale: fit.scale, sweeps: fit.sweeps, converged: fit.converged,
             tol: cfg.tol, rank_tol: cfg.rank_tol,
             fit_rel_err: fit.fit_rel_err, ortho_err_u: fit.ortho_err_u, ortho_err_v: fit.ortho_err_v,
@@ -69,9 +71,11 @@ impl FitAudit {
     }
 
     fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let opt_u = |o: Option<usize>| o.map_or_else(|| "none".into(), |v| v.to_string());
         vec![
             ("format_version", self.format_version.clone()), ("repr", self.repr.clone()),
             ("d_in", self.d_in.to_string()), ("d_out", self.d_out.to_string()), ("rank", self.rank.to_string()),
+            ("rank_cap", opt_u(self.rank_cap)), ("max_sweeps", opt_u(self.max_sweeps)),
             ("centered", self.centered.to_string()), ("proper_rotation", self.proper_rotation.to_string()),
             ("scale_mode", self.scale_mode.clone()), ("scale", self.scale.to_string()),
             ("sweeps", self.sweeps.to_string()), ("converged", self.converged.to_string()),
@@ -82,10 +86,20 @@ impl FitAudit {
     }
 
     fn from_meta(meta: &HashMap<&str, &str>) -> Result<Option<Self>> {
-        const KEYS: [&str; 9] = ["sweeps", "converged", "tol", "rank_tol", "fit_rel_err", "ortho_err_u", "ortho_err_v", "scale_mode", "proper_rotation"];
+        const KEYS: [&str; 11] = [
+            "rank_cap", "max_sweeps", "sweeps", "converged", "tol", "rank_tol",
+            "fit_rel_err", "ortho_err_u", "ortho_err_v", "scale_mode", "proper_rotation",
+        ];
         if !KEYS.iter().any(|k| meta.contains_key(k)) { return Ok(None); }
         let req = |k: &str| meta.get(k).copied().ok_or_else(|| fmt_err(format!("metadata missing {k:?}")));
         let pu = |k: &str| req(k)?.parse::<usize>().map_err(|_| fmt_err(format!("invalid usize {k:?}")));
+        let po = |k: &str| match req(k)? {
+            "none" => Ok(None),
+            s => match s.parse::<usize>() {
+                Ok(v) if v > 0 => Ok(Some(v)),
+                _ => Err(fmt_err(format!("invalid positive usize {k:?}: {s:?}"))),
+            },
+        };
         let pb = |k: &str| req(k)?.parse::<bool>().map_err(|_| fmt_err(format!("invalid bool {k:?}")));
         let pf = |k: &str| req(k)?.parse::<f64>().map_err(|_| fmt_err(format!("invalid f64 {k:?}")));
         let (ver, repr, sm) = (req("format_version")?, req("repr")?, req("scale_mode")?);
@@ -102,7 +116,8 @@ impl FitAudit {
         }
         Ok(Some(Self {
             format_version: ver.into(), repr: repr.into(), d_in: pu("d_in")?, d_out: pu("d_out")?, rank: pu("rank")?,
-            centered: pb("centered")?, proper_rotation: pb("proper_rotation")?, scale_mode: sm.into(), scale,
+            rank_cap: po("rank_cap")?, max_sweeps: po("max_sweeps")?, centered: pb("centered")?,
+            proper_rotation: pb("proper_rotation")?, scale_mode: sm.into(), scale,
             sweeps: pu("sweeps")?, converged: pb("converged")?, tol, rank_tol, fit_rel_err, ortho_err_u, ortho_err_v,
         }))
     }
@@ -278,7 +293,7 @@ impl ProcrustesMap {
             return Err(inv(format!("ProcrustesMap scale must be finite and >= f32::MIN_POSITIVE, got {scale}")));
         }
         let check_ortho = |data: &[f32], rows: usize, cols: usize, by_rows: bool, tol: f64, label: &str| -> Result<()> {
-            let err = ortho_err_f32(data, rows, cols, by_rows);
+            let err = ortho_err_f32(data, rows, cols, by_rows)?;
             if err > tol { Err(inv(format!("ProcrustesMap {label} orthogonality residual {err:.3e} > tol {tol:.3e}"))) } else { Ok(()) }
         };
         let (d_in, d_out, rank, device, weights) = match weights {
@@ -293,7 +308,7 @@ impl ProcrustesMap {
                 if rv.iter().any(|v| !v.is_finite()) { return Err(inv("ProcrustesMap R contains non-finite value")); }
                 let tol = ortho_tol_f32(rank);
                 if d_out >= d_in { check_ortho(&rv, d_out, d_in, false, tol, "R^T R")?; }
-                if d_out <= d_in { check_ortho(&rv, d_out, d_in, true, tol, "R R^T")?; }
+                else { check_ortho(&rv, d_out, d_in, true, tol, "R R^T")?; }
                 (d_in, d_out, rank, r.device(), MapWeights::Dense { r })
             }
             MapWeights::Factored { u, v } => {
@@ -484,6 +499,19 @@ pub fn inject(x: &Array, target: &Array, alpha: f32) -> Result<Array> {
     if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
 }
 
+/// Upfront steering check run before block 0 in [`LlamaModel::hidden`] and `hidden_tapped`.
+#[inline]
+pub(crate) fn check(steer: &Option<ResidualSteer>, num_layers: usize, batch: usize) -> Result<()> {
+    if let Some(st) = steer {
+        st.validate()?;
+        if batch != 1 { return Err(Error::Unsupported("residual steering requires batch size 1".into())); }
+        if st.layer >= num_layers {
+            return Err(inv(format!("steer layer {} out of range for model with {num_layers} layers", st.layer)));
+        }
+    }
+    Ok(())
+}
+
 /// One-line hook called from [`LlamaModel::hidden`] in `nn.rs`.
 #[inline]
 pub(crate) fn hook(steer: &Option<ResidualSteer>, layer: usize, x: Array, offset: usize, abs_end: usize) -> Result<Array> {
@@ -529,7 +557,7 @@ fn align_target(target: &Array, len: usize, d: usize, abs_lo: usize) -> Result<A
     }
 }
 
-fn ortho_err_f32(a: &[f32], rows: usize, cols: usize, by_rows: bool) -> f64 {
+fn ortho_err_f32(a: &[f32], rows: usize, cols: usize, by_rows: bool) -> Result<f64> {
     let (n, k) = if by_rows { (rows, cols) } else { (cols, rows) };
     let mut vecs = vec![0.0f64; n * k];
     if by_rows {
@@ -552,7 +580,7 @@ fn ortho_err_f32(a: &[f32], rows: usize, cols: usize, by_rows: bool) -> f64 {
         let threads = std::thread::available_parallelism().map_or(1, |v| v.get()).min(n);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut partials = vec![0.0f64; n];
-        let chunks: Vec<Vec<(usize, f64)>> = std::thread::scope(|sc| {
+        let chunks: Result<Vec<Vec<(usize, f64)>>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads).map(|_| sc.spawn(|| {
                 let mut local = Vec::new();
                 loop {
@@ -562,14 +590,19 @@ fn ortho_err_f32(a: &[f32], rows: usize, cols: usize, by_rows: bool) -> f64 {
                 }
                 local
             })).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            let (mut out, mut panicked) = (Vec::with_capacity(hs.len()), false);
+            for h in hs {
+                match h.join() { Ok(local) => out.push(local), Err(_) => panicked = true }
+            }
+            if panicked { return Err(Error::Internal("orthogonality check worker panicked".into())); }
+            Ok(out)
         });
-        for local in chunks { for (p, v) in local { partials[p] = v; } }
+        for local in chunks? { for (p, v) in local { partials[p] = v; } }
         partials.into_iter().fold(0.0f64, |acc, v| acc + v)
     } else {
         (0..n).fold(0.0f64, |acc, p| acc + row_ssq(p))
     };
-    reference::ops::sqrt_f64(ssq)
+    Ok(reference::ops::sqrt_f64(ssq))
 }
 
 impl LlamaModel {
@@ -678,6 +711,7 @@ impl LlamaModel {
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
         let (mut new_kv, mut new_lin) = (Vec::new(), Vec::new());
         let mut captured: Vec<Option<Array>> = vec![None; self.layers.len()];
+        check(&self.steer, self.layers.len(), 1)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate().take(stop_at + 1) {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));

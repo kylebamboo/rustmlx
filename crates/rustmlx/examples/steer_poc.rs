@@ -395,31 +395,51 @@ fn sweep_row(m: &mut LlamaModel, c: &SweepCtx<'_>, alpha: f32, label: &str, targ
     Ok(())
 }
 
-fn bench_latency(m: &mut LlamaModel, toks: &[u32], layer: usize, map: Option<&ProcrustesMap>, x_donor: &Array, alpha: f32, iters: usize) -> Result<()> {
+fn bench_latency(
+    m: &mut LlamaModel, toks: &[u32], map: Option<&ProcrustesMap>,
+    x_donor: &Array, mapped_target: &Array, alpha: f32, args: &Args,
+) -> Result<()> {
+    let (layer, iters) = (args.rl, args.bench);
     if iters == 0 { return Ok(()); }
-    let run_base = |m: &mut LlamaModel| -> Result<()> {
-        m.steer = None;
+    let pos = PositionTarget::Absolute(toks.len() - 1);
+    let step = |m: &LlamaModel| -> Result<()> {
         let y = m.forward(toks, &mut m.new_cache(), true)?;
         rustmlx::eval(&[&y])
     };
-    let run_steer = |m: &mut LlamaModel| -> Result<()> {
-        let target = match map { Some(mp) => mp.apply(x_donor)?, None => x_donor.clone() };
-        m.steer = Some(ResidualSteer::new(layer, PositionTarget::Absolute(toks.len() - 1), SteerOp::BlendTarget { target, alpha })?);
-        let y = m.forward(toks, &mut m.new_cache(), true)?;
-        rustmlx::eval(&[&y])
-    };
-    run_base(m)?; run_steer(m)?;
-    let time = |m: &mut LlamaModel, f: &dyn Fn(&mut LlamaModel) -> Result<()>| -> Result<(f64, f64)> {
+    fn time(m: &mut LlamaModel, iters: usize, mut f: impl FnMut(&mut LlamaModel) -> Result<()>) -> Result<(f64, f64)> {
         let (g0, t0) = (rustmlx::alloc::gpu_seconds(), Instant::now());
         for _ in 0..iters { f(m)?; }
         Ok((t0.elapsed().as_secs_f64() * 1e3 / iters as f64, (rustmlx::alloc::gpu_seconds() - g0) * 1e3 / iters as f64))
+    }
+    // 1. Baseline without steering
+    m.steer = None;
+    step(m)?;
+    let (wb, gb) = time(m, iters, |m| step(m))?;
+    // 2. Pre-built blend-only steering (built once before timed loop)
+    m.steer = Some(ResidualSteer::new(layer, pos, SteerOp::BlendTarget { target: mapped_target.clone(), alpha })?);
+    step(m)?;
+    let (ws, gs) = time(m, iters, |m| step(m))?;
+    // 3. Live map.apply + blend inside timed loop (cross-layer / cross-model)
+    let live = match map {
+        Some(mp) => {
+            let run_live = |m: &mut LlamaModel| -> Result<()> {
+                let target = mp.apply(x_donor)?;
+                m.steer = Some(ResidualSteer { layer, position: pos, op: SteerOp::BlendTarget { target, alpha } });
+                step(m)
+            };
+            run_live(m)?;
+            Some(time(m, iters, run_live)?)
+        }
+        None => None,
     };
-    let ((wb, gb), (ws, gs)) = (time(m, &run_base)?, time(m, &run_steer)?);
     m.steer = None;
     let pct = |d: f64, b: f64| if b > 0.0 { 100.0 * d / b } else { 0.0 };
     println!("\n=== Latency ({iters} iters, T={}, L{layer}, alpha={alpha}) ===", toks.len());
-    println!("  without steering: wall={wb:7.2} ms | gpu={gb:7.2} ms");
-    println!("  with steering   : wall={ws:7.2} ms | gpu={gs:7.2} ms (delta wall {:+.2}ms/{:+.1}%, gpu {:+.2}ms/{:+.1}%)", ws - wb, pct(ws - wb, wb), gs - gb, pct(gs - gb, gb));
+    println!("  without steering                 : wall={wb:7.2} ms | gpu={gb:7.2} ms");
+    println!("  with steering (blend only)       : wall={ws:7.2} ms | gpu={gs:7.2} ms (delta wall {:+.2}ms/{:+.1}%, gpu {:+.2}ms/{:+.1}%)", ws - wb, pct(ws - wb, wb), gs - gb, pct(gs - gb, gb));
+    if let Some((wl, gl)) = live {
+        println!("  with steering (live map + blend) : wall={wl:7.2} ms | gpu={gl:7.2} ms (delta wall {:+.2}ms/{:+.1}%, gpu {:+.2}ms/{:+.1}%)", wl - wb, pct(wl - wb, wb), gl - gb, pct(gl - gb, gb));
+    }
     Ok(())
 }
 
@@ -579,7 +599,7 @@ fn main() -> Result<()> {
     }
 
     let probe = args.alphas.iter().copied().find(|&a| a != 0.0).unwrap_or(0.5);
-    bench_latency(&mut model, &recip_eval.toks[0], args.rl, map.as_ref(), &x_arrs[0], probe, args.bench)?;
+    bench_latency(&mut model, &recip_eval.toks[0], map.as_ref(), &x_arrs[0], &matched[0], probe, &args)?;
     if args.verify_cpu { verify_cpu(model, &recip_eval.toks[0], &donor.x_ev[0], &matched[0], fit.as_ref(), &args)?; }
     Ok(())
 }

@@ -755,9 +755,10 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
+        let n = self.layers.len();
         let offset = match &cache {
-            Some(cache) if cache.num_layers() != self.layers.len() => {
-                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.layers.len())));
+            Some(cache) if cache.num_layers() != n => {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {n}", cache.num_layers())));
             }
             Some(cache) => cache.len(),
             None => 0,
@@ -778,8 +779,9 @@ impl LlamaModel {
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
-        let mut new_kv = Vec::with_capacity(self.layers.len());
-        let mut new_lin = Vec::with_capacity(self.layers.len());
+        let mut new_kv = Vec::with_capacity(n);
+        let mut new_lin = Vec::with_capacity(n);
+        steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));

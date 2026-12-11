@@ -109,10 +109,15 @@ fn validator_rejections_and_ortho_tol_boundary() {
     assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (tol only) must fail");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("sweeps", "1")]).unwrap();
     assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (sweeps only) must fail");
+    safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("rank_cap", "none")]).unwrap();
+    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (rank_cap only) must fail");
+    safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("max_sweeps", "none")]).unwrap();
+    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (max_sweeps only) must fail");
     // Invalid audit values rejected; +inf fit_rel_err accepted
     fn base_meta<'a>(k_override: &str, v_override: &'a str) -> Vec<(&'static str, &'a str)> {
         let mut m = vec![
             ("format_version", "1"), ("repr", "dense"), ("d_in", "4"), ("d_out", "4"), ("rank", "4"),
+            ("rank_cap", "none"), ("max_sweeps", "none"),
             ("centered", "false"), ("proper_rotation", "false"), ("scale_mode", "none"), ("scale", "1"),
             ("sweeps", "1"), ("converged", "true"), ("tol", "1e-14"), ("rank_tol", "1e-12"),
             ("fit_rel_err", "0"), ("ortho_err_u", "0"), ("ortho_err_v", "0"),
@@ -123,6 +128,7 @@ fn validator_rejections_and_ortho_tol_boundary() {
     for (k, v) in [
         ("scale_mode", "custom"), ("tol", "0"), ("tol", "inf"), ("rank_tol", "1.0"), ("rank_tol", "0.0"),
         ("ortho_err_u", "-1e-6"), ("ortho_err_v", "inf"), ("fit_rel_err", "NaN"), ("fit_rel_err", "-0.1"),
+        ("rank_cap", "0"), ("max_sweeps", "0"), ("rank_cap", "bad"), ("max_sweeps", "-1"),
     ] {
         safetensors::save(&p_bad, &[("r", &eye4)], &base_meta(k, v)).unwrap();
         assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "bad audit {k}={v} must fail");
@@ -160,15 +166,18 @@ fn safetensors_round_trip_dense_and_factored() {
         assert_eq!(ld.scale().to_bits(), map_d.scale().to_bits());
         assert_eq!(ld.audit(), map_d.audit());
         let a: &FitAudit = ld.audit().unwrap();
-        assert_eq!((a.format_version.as_str(), a.repr.as_str(), a.d_in, a.d_out, a.centered, a.proper_rotation, a.scale_mode.as_str()), ("1", "dense", 8, 8, true, true, "least_squares"));
+        assert_eq!(
+            (a.format_version.as_str(), a.repr.as_str(), a.d_in, a.d_out, a.rank_cap, a.max_sweeps, a.centered, a.proper_rotation, a.scale_mode.as_str()),
+            ("1", "dense", 8, 8, None, None, true, true, "least_squares")
+        );
         assert!(a.converged && a.sweeps >= 1 && a.ortho_err_u < 1e-12 && a.ortho_err_v < 1e-12);
     }
     let _ = std::fs::remove_file(&pd);
 
-    // Factored centered + NormRatio (N < min(d_in, d_out))
-    let cfg_f = ProcrustesConfig { centered: true, scale: ScaleMode::NormRatio, ..Default::default() };
+    // Factored centered + NormRatio with explicit rank_cap and max_sweeps
+    let cfg_f = ProcrustesConfig { centered: true, scale: ScaleMode::NormRatio, rank: Some(4), max_sweeps: Some(80), ..Default::default() };
     let map_f = sample_map(12, 16, 6, &cfg_f, Device::Gpu, 202);
-    assert!(map_f.is_factored() && map_f.centered() && map_f.rank() < 6);
+    assert!(map_f.is_factored() && map_f.centered() && map_f.rank() == 4);
     let pf = tmp_path("factored");
     map_f.save(&pf).unwrap();
     for dev in [Device::Gpu, Device::Cpu] {
@@ -179,7 +188,8 @@ fn safetensors_round_trip_dense_and_factored() {
         assert_eq!(lf.mu_y().unwrap().to_bits().unwrap(), map_f.mu_y().unwrap().to_bits().unwrap());
         assert_eq!(lf.scale().to_bits(), map_f.scale().to_bits());
         assert_eq!(lf.audit(), map_f.audit());
-        assert_eq!((lf.audit().unwrap().repr.as_str(), lf.audit().unwrap().scale_mode.as_str()), ("factored", "norm_ratio"));
+        let af = lf.audit().unwrap();
+        assert_eq!((af.repr.as_str(), af.scale_mode.as_str(), af.rank_cap, af.max_sweeps), ("factored", "norm_ratio", Some(4), Some(80)));
     }
     let _ = std::fs::remove_file(&pf);
 

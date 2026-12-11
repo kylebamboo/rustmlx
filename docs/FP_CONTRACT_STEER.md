@@ -241,8 +241,18 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
 
 ### Position targeting, batch restriction, and eager validation
 
-- **Batch restriction (`B == 1`):** `ResidualSteer::apply_to_block` rejects `B != 1` (in particular
-  `B > 1`) so padded batched training rows are never silently corrupted by unmasked steering.
+- **Upfront check before block 0 (`steer::check`):** whenever `self.steer.is_some()`, every
+  `LlamaModel` forward/hidden call (`forward`, `forward_tapped`, `hidden_states`,
+  `hidden_states_at`, `hidden_states_batch`) runs `steer::check(&self.steer, num_layers, batch)`
+  upfront before block 0, validating `ResidualSteer::validate()`, `batch == 1` (rejecting
+  `batch != 1` with `Error::Unsupported` so padded batched training rows are never silently
+  corrupted), and `steer.layer < num_layers` (rejecting out-of-range layers with
+  `Error::InvalidArgument`, never silently no-oping).
+- **Block hook & standalone wrapper (`B == 1`):** `LlamaModel` calls the 5-argument hook
+  `steer::hook(&self.steer, i, x, offset, abs_end)`, which dispatches to
+  `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (while standalone
+  `ResidualSteer::apply_to_block(layer, x, offset)` wraps it passing
+  `abs_end = offset.saturating_add(t)`). `apply_to_block_in_call` also enforces `B == 1` directly.
 - **`PositionTarget` semantics:**
   - `All`: every token in the call (`offset .. offset + T`).
   - `Absolute(pos)`: single absolute 0-indexed position `pos`.
@@ -255,14 +265,16 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
   or `[1, T_target, D]` with `T_target > 1`) index strictly by absolute position `abs_lo .. abs_lo + len`
   (requiring `abs_lo + len <= T_target`), with **no** local-length (`T_target == len`) fallback.
 - **Explicit `steer: None` and `alpha == 0.0` pure no-op rule (with eager validation):**
-  When `LlamaModel.steer` is `None` or `layer != steer.layer`, `ResidualSteer::apply_to_block`
-  returns `x.clone()` immediately with **zero** graph nodes. At `layer == steer.layer`,
+  When `LlamaModel.steer` is `None` or `layer != steer.layer`,
+  `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` returns `x.clone()`
+  immediately with **zero** graph nodes (after `steer::check` has validated `steer.layer < num_layers`,
+  `ResidualSteer::validate()`, and `batch == 1` upfront before block 0). At `layer == steer.layer`,
   `PositionTarget::Range` (`start < end`), `B == 1`, `alpha.is_finite()`, and `target` compatibility
   (device/dtype/shape) are validated **eagerly** even when `alpha == 0.0`; once validated, if
   `alpha == 0.0` (`BlendTarget`) or no position in `offset .. offset + T` matches `steer.position`,
-  `apply_to_block` returns `x.clone()` immediately with **zero** slice, write, cast, or arithmetic
-  graph nodes. This preserves `-0.0` and subnormals exactly, keeps dispatch count identical to the
-  unsteered baseline, and leaves residual-add + RMSNorm fusion untouched.
+  `apply_to_block_in_call` returns `x.clone()` immediately with **zero** slice, write, cast, or
+  arithmetic graph nodes. This preserves `-0.0` and subnormals exactly, keeps dispatch count
+  identical to the unsteered baseline, and leaves residual-add + RMSNorm fusion untouched.
 
 ### Tap/injection point, LoRA ordering, and fusion boundary
 
@@ -272,8 +284,10 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
   when `i == num_layers - 1`), identically in **both** `Mixer::Attention` and `Mixer::Linear` blocks
   (before `continue;` in `crates/rustmlx/src/nn.rs`). `hidden_states_at` early-exits at `max(layers)`:
   when `self.steer.is_none()`, it returns the bit-identical pre-steering tensor observed by
-  `ResidualSteer::apply_to_block`; when `self.steer.is_some()`, it captures the **post-steering**
-  residual (after `hook(&self.steer, i, x, offset)`).
+  `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (and standalone wrapper
+  `apply_to_block(layer, x, offset)`, which passes `offset.saturating_add(t)`); when
+  `self.steer.is_some()`, it captures the **post-steering** residual (after
+  `steer::hook(&self.steer, i, x, offset, abs_end)`).
 - **LoRA / adapter ordering.** Adapters (`self.adapter`) run inside the block; steering observes
   the post-block residual **already including the LoRA delta**.
 - **Residual-add + RMSNorm fusion boundary.** Untouched when `steer` is `None` or inactive; when
@@ -311,9 +325,9 @@ positive subnormal scales that would flush to `0.0` under DAZ/FTZ), and orthogon
 | 8192 | `9.77e-4` | `3.91e-3` | `3.91e-3` |
 
 `ProcrustesMap::save` / `load` use `crate::safetensors`, persisting `ProcrustesFit` audit fields
-(`format_version`, `repr`, `d_in`, `d_out`, `rank`, `centered`, `proper_rotation`, `scale_mode`,
-`scale`, `sweeps`, `converged`, `tol`, `rank_tol`, `fit_rel_err`, `ortho_err_u`, `ortho_err_v`) in
-`__metadata__` and re-running the centralized validator on load.
+(`format_version`, `repr`, `d_in`, `d_out`, `rank`, `rank_cap`, `max_sweeps`, `centered`,
+`proper_rotation`, `scale_mode`, `scale`, `sweeps`, `converged`, `tol`, `rank_tol`, `fit_rel_err`,
+`ortho_err_u`, `ortho_err_v`) in `__metadata__` and re-running the centralized validator on load.
 
 ### Invariants & mutation checks
 
