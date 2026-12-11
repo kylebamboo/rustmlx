@@ -73,10 +73,12 @@ present); its type is `rope_type`, else `type`, else `default`. `default` is the
 `mrope_section`s with type `default` reduce to it for text). Any other type, including the legacy
 `"type": "mrope"`, is a load error naming it, never ignored.
 Required keys: `factor` (every scheme; yarn: if null, `max_position_embeddings / L0`), and for llama3
-`low_freq_factor`, `high_freq_factor`. L0 is the scaling object's `original_max_position_embeddings`, else the
-text config's, else `max_position_embeddings` (both present and different is an error). yarn's `beta_fast` /
-`beta_slow` default to 32 / 1 when absent, null or 0 (HF's `or`). Every value must be finite, factors > 0,
-L0 and M ≥ 1.
+`low_freq_factor`, `high_freq_factor` and L0. L0 is the scaling object's `original_max_position_embeddings`,
+else the text config's (both present and different is an error); for yarn only, else `max_position_embeddings`.
+(HF also falls back to `max_position_embeddings` for llama3, but then warns that L0 must be below it: Llama 3.1
+with L0 = 131072 instead of 8192 is a different model, so a missing L0 is an error here.) yarn's `beta_fast` /
+`beta_slow` default to 32 / 1 when absent, null or 0 (HF's `or`); a negative beta is an error (HF raises, from
+the ln of a negative). Every value must be finite, factors > 0, L0 and M ≥ 1.
 
 ## Rotary dims
 
