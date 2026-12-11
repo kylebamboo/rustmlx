@@ -23,6 +23,7 @@ pub mod math;
 pub mod moe;
 pub mod norm;
 pub mod ops;
+pub mod procrustes;
 pub mod quant;
 pub mod random;
 pub mod reduce;
