@@ -279,7 +279,10 @@ Done: root 462 lines / 19.5 KB, `weighted.rs` 212 / 8.2 KB, `tests.rs` 403 / 18.
 - root (~460): entry points, Q8_0, Q5_0, Q4_K / Q5_K, Q6_K.
 Effort: 20 min.
 
-### 7. `crates/rustmlx/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): now
+### 7. `crates/rustmlx/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): done
+
+Done: root 260 lines / 12.1 KB, `names.rs` 261 / 9.4 KB, `yaml.rs` 443 / 17.4 KB, `tests.rs`
+140 / 7.3 KB.
 
 - `metadata.rs` (~240): `unsup`, `Meta`, the model-card readers, `name_metadata`.
 - `metadata/names.rs` (~260): Python `str.title` emulation, `size_label`,

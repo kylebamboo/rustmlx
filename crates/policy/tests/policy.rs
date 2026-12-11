@@ -309,7 +309,6 @@ const MAX_LINE_BYTES: usize = 2000;
 const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/eval.rs", 2318, 117_888),
     ("crates/rustmlx/src/array.rs", 1394, 63_835),
-    ("crates/rustmlx/src/hf_to_gguf/metadata.rs", 1088, 46_137),
     ("crates/rustmlx/src/lora.rs", 1085, 52_082),
     ("crates/rustmlx/tests/lora.rs", 1331, 71_885),
     ("docs/FP_CONTRACT.md", 1300, 111_304),
