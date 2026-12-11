@@ -38,8 +38,13 @@ fn code_lines(p: &Path) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Code before the first `#[cfg(test)]` (unit tests are exempt from some rules).
+/// Code before the first `#[cfg(test)]` (unit tests are exempt from some rules). A unit-test
+/// module moved to its own file (`foo/tests.rs`, declared `#[cfg(test)] mod tests;` in
+/// `foo.rs`) is test code throughout (docs/FILE_SIZES.md).
 fn non_test_lines(p: &Path) -> Vec<(usize, String)> {
+    if p.file_name().is_some_and(|n| n == "tests.rs") {
+        return vec![];
+    }
     let mut v = vec![];
     for (n, l) in code_lines(p) {
         if l.contains("#[cfg(test)]") {
@@ -243,7 +248,9 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
             if !l.contains("ComputeEncoder") {
                 continue;
             }
-            let ok = r == "crates/rustmlx/src/eval.rs" && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
+            // eval.rs, or its submodules once it is split (docs/FILE_SIZES.md)
+            let in_eval = r == "crates/rustmlx/src/eval.rs" || r.starts_with("crates/rustmlx/src/eval/");
+            let ok = in_eval && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
             if !ok {
                 v.push(format!("{r}:{n}: {}", l.trim()));
             }
@@ -258,14 +265,157 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
 /// `impl NodeEncoder` blocks are allowed.
 #[test]
 fn node_encoder_has_no_trait_impls() {
-    let f = root().join("crates/rustmlx/src/eval.rs");
-    let v: Vec<String> = non_test_lines(&f)
-        .into_iter()
-        .filter(|(_, l)| {
+    // every runtime source, so the check follows NodeEncoder when eval.rs is split
+    let mut src = vec![];
+    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    assert!(src.iter().any(|f| fs::read_to_string(f).unwrap().contains("struct NodeEncoder")));
+    let mut v = vec![];
+    for f in src {
+        for (n, l) in non_test_lines(&f) {
             let t = l.trim_start();
-            t.starts_with("impl") && t.contains(" for NodeEncoder")
-        })
-        .map(|(n, l)| format!("crates/rustmlx/src/eval.rs:{n}: {}", l.trim()))
-        .collect();
+            if t.starts_with("impl") && t.contains(" for NodeEncoder") {
+                v.push(format!("{}:{n}: {}", rel(&f), l.trim()));
+            }
+        }
+    }
     report(v, "NodeEncoder must have no trait impls (in particular no Deref/AsRef/Borrow to ComputeEncoder)");
+}
+
+// ---- file sizes (docs/FILE_SIZES.md) ------------------------------------------------------
+
+/// Size limits for one class of file. Hard caps, not targets: docs/FILE_SIZES.md gives the
+/// targets (about 600 lines / 25 KB for source) and the reasons.
+struct Cap {
+    class: &'static str,
+    lines: usize,
+    bytes: usize,
+}
+
+/// Runtime, kernel, example and script sources (`.rs`, `.metal`, `.py`, `.sh`, `.c`): about
+/// 13k tokens at 3.5 bytes per token.
+const SOURCE_CAP: Cap = Cap { class: "source", lines: 1000, bytes: 45_000 };
+/// Integration tests and their support files (`crates/*/tests/`).
+const TEST_CAP: Cap = Cap { class: "test", lines: 1200, bytes: 55_000 };
+/// Markdown: about 12.5k tokens at 4 bytes per token. Prose has no line cap.
+const DOC_CAP: Cap = Cap { class: "doc", lines: usize::MAX, bytes: 50_000 };
+/// A file-reading tool truncates longer lines (fixtures and generated files are exempt).
+const MAX_LINE_BYTES: usize = 2000;
+
+/// The ratchet: files over their hard cap when the cap was introduced, each with its size
+/// (lines, bytes) at that time as a ceiling. A listed file may not grow past its ceiling;
+/// when it shrinks, lower the ceiling (the test asks once it is 50 lines or 2 KB smaller);
+/// when it is under the cap, delete its entry. New entries are not allowed: split the file
+/// instead (docs/FILE_SIZES.md has the plan for each one below).
+const OVERSIZED: &[(&str, usize, usize)] = &[
+    ("crates/rustmlx/src/eval.rs", 2278, 116_170),
+    ("crates/rustmlx/src/array.rs", 1377, 62_498),
+    ("crates/rustmlx/src/hf_to_gguf/metadata.rs", 1088, 46_137),
+    ("crates/rustmlx/src/lora.rs", 1085, 52_082),
+    ("crates/reference/src/gguf_quant.rs", 1069, 47_483),
+    ("crates/rustmlx/tests/lora.rs", 1331, 71_885),
+    ("docs/FP_CONTRACT.md", 1092, 93_924),
+    ("docs/ROADMAP.md", 853, 64_863),
+    ("docs/QUANTIZE.md", 743, 50_896),
+];
+
+/// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).
+const RATCHET_SLACK: (usize, usize) = (50, 2048);
+
+/// Every file the size policy covers, with its cap; `None` for exempt files: test fixtures
+/// (data, searched rather than read) and generated files (a `@generated` marker in the first
+/// three lines, e.g. the tokenizer's Unicode and llama.cpp tables).
+fn sized_files() -> Vec<(PathBuf, Option<&'static Cap>)> {
+    let mut paths = vec![root().join("README.md")];
+    for (dir, exts) in [("crates", &["rs", "metal", "py", "sh", "c"][..]), ("docs", &["md"][..]), ("scripts", &["py", "sh", "c", "rs"][..])] {
+        for ext in exts {
+            files(&root().join(dir), ext, &mut paths);
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let r = rel(&p);
+            let text = fs::read_to_string(&p).unwrap_or_default();
+            let generated = text.lines().take(3).any(|l| l.contains("@generated"));
+            let cap = if r.contains("/tests/fixtures/") || generated {
+                None
+            } else if r.ends_with(".md") {
+                Some(&DOC_CAP)
+            } else if r.starts_with("crates/") && r.contains("/tests/") {
+                Some(&TEST_CAP)
+            } else {
+                Some(&SOURCE_CAP)
+            };
+            (p, cap)
+        })
+        .collect()
+}
+
+/// (lines, bytes, longest line in bytes)
+fn measure(p: &Path) -> (usize, usize, usize) {
+    let text = fs::read_to_string(p).unwrap();
+    (text.lines().count(), text.len(), text.lines().map(str::len).max().unwrap_or(0))
+}
+
+/// Keeps every file small enough for an LLM (or a person) to read whole: new files stay under
+/// the hard cap of their class, files already over it may only shrink (the `OVERSIZED`
+/// ratchet), and no line is too long to read. docs/FILE_SIZES.md has the numbers, the reasons
+/// and a split plan for each oversized file.
+#[test]
+fn files_stay_within_size_caps() {
+    let all = sized_files();
+    let mut v = vec![];
+    for (p, cap) in &all {
+        let Some(cap) = cap else { continue };
+        let r = rel(p);
+        let (lines, bytes, longest) = measure(p);
+        if longest > MAX_LINE_BYTES {
+            v.push(format!("{r}: a line of {longest} bytes (max {MAX_LINE_BYTES}); wrap it"));
+        }
+        match OVERSIZED.iter().find(|(f, ..)| *f == r) {
+            Some(&(_, max_lines, max_bytes)) => {
+                if lines > max_lines || bytes > max_bytes {
+                    v.push(format!(
+                        "{r}: {lines} lines / {bytes} bytes, past its ratchet ceiling of {max_lines} / {max_bytes}: \
+                         split it (docs/FILE_SIZES.md) instead of growing it"
+                    ));
+                } else if lines <= cap.lines && bytes <= cap.bytes {
+                    v.push(format!("{r}: now within the {} cap; remove it from OVERSIZED", cap.class));
+                } else if lines + RATCHET_SLACK.0 < max_lines || bytes + RATCHET_SLACK.1 < max_bytes {
+                    v.push(format!("{r}: shrank to {lines} lines / {bytes} bytes; lower its OVERSIZED ceiling to that"));
+                }
+            }
+            None if lines > cap.lines || bytes > cap.bytes => v.push(format!(
+                "{r}: {lines} lines / {bytes} bytes (~{}k tokens) exceeds the {} cap of {} lines / {} bytes; \
+                 split it by topic (docs/FILE_SIZES.md)",
+                bytes * 2 / 7 / 1000,
+                cap.class,
+                cap.lines,
+                cap.bytes
+            )),
+            None => {}
+        }
+    }
+    for (f, ..) in OVERSIZED {
+        if !all.iter().any(|(p, cap)| rel(p) == *f && cap.is_some()) {
+            v.push(format!("{f}: listed in OVERSIZED but missing (or exempt); remove the entry"));
+        }
+    }
+    report(v, "file size policy (docs/FILE_SIZES.md)");
+}
+
+/// The size scan is not vacuous: it sees every class, exempts the generated tables and the
+/// fixtures, and the ratchet list is sorted out of real files.
+#[test]
+fn size_scanner_sees_the_workspace() {
+    let all = sized_files();
+    let class = |f: &str| all.iter().find(|(p, _)| rel(p) == f).map(|(_, c)| c.map(|c| c.class));
+    assert_eq!(class("crates/rustmlx/src/eval.rs"), Some(Some("source")));
+    assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("source")));
+    assert_eq!(class("crates/rustmlx/tests/lora.rs"), Some(Some("test")));
+    assert_eq!(class("docs/FP_CONTRACT.md"), Some(Some("doc")));
+    assert_eq!(class("README.md"), Some(Some("doc")));
+    assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
+    assert_eq!(class("crates/rustmlx/src/tokenizer/unicode_tables.rs"), Some(None));
+    assert!(all.iter().filter(|(_, c)| c.is_some()).count() > 120, "expected the workspace files");
 }
