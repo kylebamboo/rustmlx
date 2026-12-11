@@ -193,6 +193,9 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
             "tensor {:?}: row length {nx} is not a multiple of 256; llama.cpp falls back to Q5_1, which is not implemented",
             t.name
         ))),
+        // llama.cpp (installed build 1579b02, verified with llama-quantize): any other target whose
+        // row length does not fit its block falls back to F16 ("must use F16 due to unusual
+        // shape"), Q8_0 included
         _ => Ok(GgmlType::F16),
     }
 }
@@ -436,7 +439,8 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
                     Error::InvalidArgument(m) => Error::InvalidArgument(format!("tensor {:?}: {m}", t.name)),
                     e => e,
                 })?;
-                (d, qw.is_some())
+                // weights only matter to the importance-weighted encoders
+                (d, qw.is_some() && matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q5_0))
             };
             w.write_tensor(&data)?;
             report.push(TensorReport { name: t.name.clone(), dims: t.dims.clone(), from: t.ty, to: ty, nbytes: data.len(), imatrix: weighted });

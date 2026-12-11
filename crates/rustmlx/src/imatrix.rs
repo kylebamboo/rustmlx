@@ -133,6 +133,11 @@ impl Imatrix {
             if p.in_sum.is_some_and(|s| nel(s) != nel(s2)) {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
             }
+            // llama.cpp indexes sums by their ne0 (columns) x ne1 (matrices), one count per matrix
+            let (cols, mats) = (s2.dims.first().copied().unwrap_or(0), s2.dims.get(1).copied().unwrap_or(1));
+            if nel(c) != mats || nel(s2) != cols * mats || cols == 0 {
+                return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
+            }
             if s2.ty != GgmlType::F32 || c.ty != GgmlType::F32 {
                 return Err(fmt_err(format!("sums and counts for {name:?} must be F32")));
             }
@@ -211,8 +216,8 @@ impl Imatrix {
         let mut out = BTreeMap::new();
         for (name, e) in &self.entries {
             let (nc, ns) = (e.counts.len(), e.in_sum2.len());
-            if nc == 0 || ns == 0 {
-                continue;
+            if nc == 0 || ns == 0 || (self.format == ImatrixFormat::Gguf && !ns.is_multiple_of(nc)) {
+                continue; // malformed entries are rejected when the file is read
             }
             let v = match self.format {
                 ImatrixFormat::Gguf => {

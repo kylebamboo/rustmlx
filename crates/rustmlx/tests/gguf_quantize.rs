@@ -365,7 +365,8 @@ fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
                 _ => GgufFormat::Q6K,
             };
             let w = weights.get(&spec.name);
-            assert_eq!(r.imatrix, w.is_some(), "{}", spec.name);
+            // "weighted" only where the encoder uses the weights (Q8_0 ignores them, as llama.cpp)
+            assert_eq!(r.imatrix, w.is_some() && fmt != GgufFormat::Q8_0, "{}", spec.name);
             let want: Vec<u8> = match w {
                 Some(w) => v.chunks(spec.dims[0]).flat_map(|row| reference::gguf_quant::quantize(fmt, row, Some(w)).unwrap()).collect(),
                 None => reference::gguf_quant::quantize(fmt, v, None).unwrap(),
@@ -582,3 +583,32 @@ fn plan_70b_rule_and_fallbacks() {
         let _ = std::fs::remove_file(&src);
     }
 }
+
+/// Review fixes: (a) weighted Q4_K/Q5_K with all-zero importance gives llama.cpp's NaN scale,
+/// refused like llama-quantize's validation (not a silent d = 0 block); (b) an
+/// imatrix whose counts do not match its sums' matrices is a format error.
+#[test]
+fn review_fixes_degenerate_weights_q8_fallback_imatrix_shape() {
+    let row: Vec<f32> = (0..256).map(|i| (i as f32 * 0.37).sin()).collect();
+    for fmt in [GgufFormat::Q4K, GgufFormat::Q5K] {
+        let r = reference::gguf_quant::quantize(fmt, &row, Some(&[0.0; 256]));
+        assert!(r.is_err(), "{fmt:?}: all-zero importance must be refused, got a block");
+    }
+    // (a Q8_0 target with an unfit row length falls back to F16, as the installed llama-quantize
+    // does: covered by `errors_and_fallbacks`)
+    // imatrix: in_sum2 [4, 1] with counts [1, 2]
+    let md = vec![("general.type".to_string(), Value::String("imatrix".into()))];
+    let specs = vec![
+        TensorSpec { name: "w.in_sum2".into(), ty: GgmlType::F32, dims: vec![4, 1] },
+        TensorSpec { name: "w.counts".into(), ty: GgmlType::F32, dims: vec![1, 2] },
+    ];
+    let mut buf = vec![];
+    {
+        let mut w = GgufWriter::new(&mut buf, &md, specs).unwrap();
+        w.write_tensor(&[1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        w.write_tensor(&[5.0f32, 5.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        w.finish().unwrap();
+    }
+    assert!(rustmlx::imatrix::Imatrix::from_bytes(&buf).is_err(), "mismatched sums and counts accepted");
+}
+

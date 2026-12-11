@@ -844,6 +844,14 @@ fn permute_rows(raw: &[u8], rows: usize, heads: usize) -> Result<Vec<u8>> {
 pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Result<Vec<PlannedTensor>> {
     let c = Conversion::plan(dir, opts)?;
     let specs: Vec<TensorSpec> = c.tensors.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
+    // never truncate an input (the shards are memory-mapped: a truncated mapping faults on read)
+    if let Ok(out) = std::fs::canonicalize(output) {
+        let mut inputs = shard_paths(dir)?;
+        inputs.extend(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "README.md"].iter().map(|n| dir.join(n)));
+        if inputs.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out)) {
+            return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
+        }
+    }
     let file = std::fs::File::create(output).map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
     let run = || -> Result<()> {
         let mut w = GgufWriter::new(std::io::BufWriter::new(file), &c.metadata, specs)?;

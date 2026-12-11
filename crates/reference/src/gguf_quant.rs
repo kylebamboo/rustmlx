@@ -495,7 +495,10 @@ fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
             break;
         }
     }
-    if suml2 > 0.0 { div(sumlx, suml2) } else { 0.0 }
+    // as llama.cpp: sumlx / suml2 unconditionally. When every coded sub-block has zero weight
+    // this is NaN or inf, which `scale16` refuses, as llama-quantize's row validation does,
+    // instead of silently writing a d = 0 block
+    div(sumlx, suml2)
 }
 
 /// `quantize_row_q4_K_impl` / `quantize_row_q5_K_impl`: with importance weights `qw`, one per

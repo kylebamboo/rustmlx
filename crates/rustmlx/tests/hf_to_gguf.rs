@@ -388,3 +388,15 @@ fn agrees_with_convert_hf_to_gguf() {
     }
     assert!(any, "set at least one RUSTMLX_HF_GGUF_*");
 }
+
+/// Review fix: converting into one of the input files (a memory-mapped shard) is refused and
+/// leaves it intact.
+#[test]
+fn conversion_never_overwrites_an_input() {
+    let dir = make_dir("self-out", HfArch::Qwen3, Dtype::F32, true);
+    let shard = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).find(|p| p.extension().is_some_and(|e| e == "safetensors")).unwrap();
+    let before = std::fs::read(&shard).unwrap();
+    let r = convert_hf_dir(&dir, &shard, &opts(GgmlType::F16, HfArch::Qwen3));
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
+    assert_eq!(std::fs::read(&shard).unwrap(), before, "the shard was modified");
+}

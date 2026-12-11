@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! Decode-shaped quantised matrix-vector GPU time (MLX affine 4-bit, group 64, bf16), at the
-//! projection shapes of a Qwen3-4B layer. `CHAIN` dependent dispatches per eval (each one's
-//! input is the previous output, sliced/padded to K), so the time per dispatch includes the
-//! launch gaps a real decode step sees. Reports min / median microseconds per dispatch over
+//! projection shapes of a Qwen3-4B layer. `CHAIN` INDEPENDENT dispatches per eval (all on the
+//! same input), so the GPU may overlap them: the time per dispatch is a throughput figure and
+//! optimistic compared with a real decode step's dependent launches (use `bench_decode` for
+//! that). Reports min / median microseconds per dispatch over
 //! interleaved repetitions, plus a hash of the outputs (must not move under rescheduling).
 //!
 //! cargo run --release -p rustmlx --example bench_qmatvec
