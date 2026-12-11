@@ -272,9 +272,12 @@ fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Result<Vec<T>> {
                 s.spawn(move || (lo..(lo + chunk).min(n)).map(f).collect::<Vec<T>>())
             })
             .collect();
+        // join every worker before returning: an unjoined panicked scoped thread would make
+        // the scope itself panic
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
         let mut out = Vec::with_capacity(n);
-        for h in handles {
-            out.extend(h.join().map_err(|_| Error::Internal("CPU worker thread panicked".into()))?);
+        for j in joined {
+            out.extend(j.map_err(|_| Error::Internal("CPU worker thread panicked".into()))?);
         }
         Ok(out)
     })
@@ -491,6 +494,9 @@ impl MoeConfig {
         use crate::json::Json;
         let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
         let Some(num_experts) = int("num_experts").filter(|&e| e > 0) else { return Ok(None) };
+        if num_experts > MAX_EXPERTS {
+            return Err(Error::Unsupported(format!("config.json: {num_experts} experts (at most {MAX_EXPERTS})")));
+        }
         let need = |k: &str| int(k).ok_or_else(|| Error::Format(format!("config.json: MoE model without integer {k}")));
         let k = need("num_experts_per_tok")?;
         if k == 0 || k > num_experts {
@@ -504,7 +510,12 @@ impl MoeConfig {
             num_experts,
             num_experts_per_tok: k,
             moe_intermediate_size: need("moe_intermediate_size")?,
-            norm_topk_prob: t.get("norm_topk_prob").and_then(Json::as_bool).unwrap_or(false),
+            // HF's defaults when the key is absent: Qwen3-VL-MoE always renormalises; Qwen3-MoE
+            // and Qwen2-MoE configs default to false
+            norm_topk_prob: match t.get("norm_topk_prob") {
+                Some(v) => v.as_bool().ok_or_else(|| Error::Format("config.json: norm_topk_prob must be a boolean".into()))?,
+                None => t.get("model_type").and_then(Json::as_str).is_some_and(|m| m.starts_with("qwen3_vl_moe")),
+            },
             decoder_sparse_step: int("decoder_sparse_step").unwrap_or(1).max(1),
             mlp_only_layers: only,
         }))
@@ -545,13 +556,15 @@ impl SparseMoe {
         let lin = |n: &str| Linear::load(w, n, quant);
         let ex = |n: &str| Experts::load(w, &format!("{p}.switch_mlp.{n}"), quant);
         let shared = if w.contains(&format!("{p}.shared_expert.gate_proj.weight")) {
-            Some(SharedExpert {
-                mlp: Mlp {
-                    gate_up: crate::nn::Projections::new(vec![lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?])?,
-                    down: lin(&format!("{p}.shared_expert.down_proj"))?,
-                },
-                gate: lin(&format!("{p}.shared_expert_gate"))?,
-            })
+            let (gp, up, dn, g) = (lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?, lin(&format!("{p}.shared_expert.down_proj"))?, lin(&format!("{p}.shared_expert_gate"))?);
+            // shapes against the router's input width D, checked here rather than at the
+            // first forward
+            let d = lin(&format!("{p}.gate"))?.in_features();
+            let si = gp.out_features();
+            if gp.in_features() != d || up.in_features() != d || up.out_features() != si || dn.in_features() != si || dn.out_features() != d || g.in_features() != d || g.out_features() != 1 {
+                return Err(Error::Format(format!("{p}: shared expert shapes do not match hidden size {d}")));
+            }
+            Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
         } else {
             None
         };

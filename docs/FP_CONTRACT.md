@@ -587,8 +587,9 @@ routing values (routing is data: one gathered-matmul node per projection, never 
    first; values flushed by bit manipulation (subnormal = signed zero, -0 == +0); ties go to the lower expert
    index; NaN after every number" (exactly the first k of `argsort(neg(p))`, the sampling sort order). The k
    indices are returned in **ascending expert id**: the result is the selected set, the rank order is not
-   kept. Only comparisons, no arithmetic. NaN: softmax turns a row with any NaN or ±inf logit into all-NaN, so
-   such a row selects experts 0..k-1 with NaN weights, and that token's output is NaN. Top-k is piecewise
+   kept. Only comparisons, no arithmetic. NaN: softmax turns a row with a NaN or +inf logit (or with every logit
+   -inf) into all-NaN, so such a row selects experts 0..k-1 with NaN weights, and that token's output is
+   NaN. A -inf logit among finite ones just gets probability 0 (exp(-inf) = 0 after the max subtraction). Top-k is piecewise
    constant: **no gradient flows through the selection**. `idx` is one graph node that feeds the expert
    matmuls and the weights, and the backward pass uses that same node (never a recomputed selection).
    (HF: `torch.topk`, tie order unspecified; mlx-vlm: `argpartition`, order unspecified.)
@@ -634,14 +635,17 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 - **Schedules** (bits as above in every case): decode (few rows) reuses `qmatvec`'s producer/consumer
   structure per (token, slot) row, reading only that row's expert. Prefill buckets the T·k rows by expert with
   a deterministic counting sort (one threadgroup, no atomics, rows in ascending order within an expert), then
-  runs the tiled (dequantising) matmul per (expert, 64-row tile), reading only selected experts. A dispatch
+  runs the tiled (dequantising) matmul per (expert, row tile), reading only selected experts. Quantised
+  experts use 32-row tiles when the rows per expert average at most `GATHER_SMALL_ROWS_PER_EXPERT` (the
+  common prefill case), else 64-row tiles; dense experts use 64-row tiles. Same bits either way. A dispatch
   binds a fixed set of buffers (x, idx, the packed weight planes, output, parameters, bucket scratch): the
   count does not depend on E.
 - **Chip independence.** Routing uses only bit-flushed comparisons (top-k), the fixed softmax tree with the
   owned exp, and correctly rounded `+ - * / fma`: nothing chip-specific beyond what `fpcheck` already
   measures. `fpcheck` runs a top-k probe (GPU vs reference on tie-heavy and NaN rows), so a run on another
   chip checks it.
-- **Evidence:** `rustmlx/tests/moe.rs` and the `reference::moe` tests: top-k GPU == CPU == an independent
+- **Evidence:** `rustmlx/tests/moe_ops.rs`, `moe_model.rs`, `moe_train.rs`, `moe_lora.rs` (`moe_real.rs`
+  is ignored: the real checkpoint) and the `reference::moe` tests: top-k GPU == CPU == an independent
   oracle (ties, ±0, subnormals, NaN rows, all-equal rows, a tie storm); gathered matmul (dense and 4/8-bit,
   decode and prefill schedules, out-of-range indices) == per-row `quantized_matmul`/`matmul`; synthetic MoE
   models (dense and quantised experts, with and without a shared expert) GPU == CPU == a hand-written per-token

@@ -378,3 +378,17 @@ fn expert_path_gradient_equals_hand_built_graph() {
         assert_eq!(hand.to_bits().unwrap(), dh, "quant {quant} {d:?}");
     }
 }
+
+/// Review fixes: HF's `norm_topk_prob` defaults per model type, and the experts limit at load.
+#[test]
+fn moe_config_defaults_and_limits() {
+    use rustmlx::moe::MoeConfig;
+    let cfg = |extra: &str| rustmlx::json::parse(&format!(r#"{{"num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 64{extra}}}"#)).unwrap();
+    let norm = |extra: &str| MoeConfig::from_json(&cfg(extra)).unwrap().unwrap().norm_topk_prob;
+    assert!(norm(r#", "model_type": "qwen3_vl_moe_text""#), "Qwen3-VL-MoE renormalises when the key is absent");
+    assert!(!norm(r#", "model_type": "qwen3_moe""#), "Qwen3-MoE defaults to false");
+    assert!(!norm(r#", "model_type": "qwen3_vl_moe_text", "norm_topk_prob": false"#), "an explicit value wins");
+    assert!(MoeConfig::from_json(&cfg(r#", "norm_topk_prob": 1"#)).is_err(), "non-boolean");
+    let many = rustmlx::json::parse(r#"{"num_experts": 8192, "num_experts_per_tok": 2, "moe_intermediate_size": 64}"#).unwrap();
+    assert!(matches!(MoeConfig::from_json(&many), Err(rustmlx::Error::Unsupported(_))));
+}
