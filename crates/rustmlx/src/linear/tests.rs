@@ -429,3 +429,29 @@ fn a_conv_weight_change_takes_effect() {
     la.set_conv_w(w0).unwrap();
     assert_eq!(run(&m), base);
 }
+
+/// Review finding: `set_conv_w` checked only the shape. A non-float weight or one on another
+/// device is refused, leaving the layer unchanged; a weight is stored contiguous and evaluated
+/// with its taps, as `load` stores it.
+#[test]
+fn set_conv_w_stores_what_load_stores() {
+    let mut m = model(Device::Gpu);
+    let crate::nn::Mixer::Linear(la) = &mut m.layers[0].mixer else { panic!("layer 0 is linear") };
+    let w0 = la.conv_w().clone();
+    let (c, k) = (w0.shape()[0], w0.shape()[1]);
+    let bits = |la: &crate::linear::GatedDeltaNet| (la.conv_w().to_bits().unwrap(), la.conv_taps.iter().map(|t| t.to_bits().unwrap()).collect::<Vec<_>>());
+    let before = bits(la);
+    let ints = Array::from_indices(&vec![1; c * k], &[c, k], Device::Gpu).unwrap();
+    // refused up front by name (InvalidArgument), not by a failing op downstream
+    let refused = |r: crate::Result<()>| matches!(r, Err(crate::Error::InvalidArgument(m)) if m.starts_with("conv weight"));
+    assert!(refused(la.set_conv_w(ints)), "a non-float weight is refused");
+    assert!(refused(la.set_conv_w(Array::from_slice(&vec![0.5; c * k], &[c, k], Device::Cpu).unwrap())), "another device is refused");
+    assert_eq!(bits(la), before, "a refused weight leaves the layer unchanged");
+    // a strided [C, K] view (the transpose of a [K, C] copy): stored row-major and evaluated
+    let view = w0.t().try_contiguous().unwrap().t();
+    assert!(!view.is_row_major());
+    la.set_conv_w(view).unwrap();
+    assert!(la.conv_w().is_row_major() && la.conv_w().is_evaluated(), "stored contiguous and evaluated");
+    assert!(la.conv_taps.iter().all(Array::is_evaluated));
+    assert_eq!(bits(la), before, "the same values give the same weight and taps");
+}

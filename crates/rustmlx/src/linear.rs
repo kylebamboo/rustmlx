@@ -380,14 +380,16 @@ impl GatedDeltaNet {
         &self.conv_w
     }
 
-    /// Replace the conv weight ([C, K], any float dtype) and rebuild (and evaluate) its taps.
+    /// Replace the conv weight ([C, K], any float dtype, on the layer's device), stored
+    /// contiguous and evaluated with its rebuilt taps (as `load`). Unchanged on an error.
     pub fn set_conv_w(&mut self, w: Array) -> Result<()> {
-        let want = [self.cfg.conv_dim(), self.cfg.conv_kernel];
-        if w.shape() != want {
-            return Err(invalid(format!("conv weight {:?}, expected {want:?}", w.shape())));
+        let (want, dev) = ([self.cfg.conv_dim(), self.cfg.conv_kernel], self.conv_w.device());
+        if w.shape() != want || !w.dtype().is_float() || w.device() != dev {
+            return Err(invalid(format!("conv weight {:?} {:?} on {:?}, expected {want:?} float on {dev:?}", w.shape(), w.dtype(), w.device())));
         }
+        let w = w.try_contiguous()?;
         let taps = conv_taps(&w)?;
-        crate::eval(&taps.iter().collect::<Vec<_>>())?;
+        crate::eval(&std::iter::once(&w).chain(&taps).collect::<Vec<_>>())?;
         (self.conv_w, self.conv_taps) = (w, taps);
         Ok(())
     }

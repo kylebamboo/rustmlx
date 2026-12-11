@@ -61,3 +61,37 @@ pub(crate) fn take() -> (Vec<(&'static str, f64)>, Vec<CbRecord>) {
     let bufs = std::mem::take(&mut *BUFFERS.lock().unwrap_or_else(PoisonError::into_inner));
     (marks, bufs)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::SUBMIT_DISPATCHES;
+    use super::{ON, PoisonError, Relaxed, take};
+    use crate::alloc::fault;
+    use crate::{Array, Device, EvalOptions, eval_with};
+
+    /// Review finding: a command buffer waited for in `InFlight`'s drop (an error unwinding
+    /// with buffers in flight) got no record. An allocation fails after the first command
+    /// buffer was committed: the eval fails, and that buffer is still recorded.
+    #[test]
+    fn buffers_waited_for_while_unwinding_are_recorded() {
+        let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = 1 << 12;
+        let one = Array::from_slice(&vec![1.0f32; n], &[n], Device::Gpu).unwrap();
+        let mut x = Array::from_slice(&vec![0.0f32; n], &[n], Device::Gpu).unwrap();
+        for _ in 0..SUBMIT_DISPATCHES + 20 {
+            x = &x + &one;
+        }
+        fault::fail_after(SUBMIT_DISPATCHES + 8); // one output per add
+        ON.store(true, Relaxed);
+        let _ = take();
+        let r = eval_with(&[&x], EvalOptions { fuse: false });
+        ON.store(false, Relaxed);
+        fault::clear();
+        let (_, bufs) = take();
+        assert!(r.is_err(), "the injected failure fails the eval");
+        // other tests' evaluations may add records while it is on; this one's is the full buffer
+        let b = bufs.iter().find(|b| b.dispatches == SUBMIT_DISPATCHES);
+        let b = b.unwrap_or_else(|| panic!("no record of the committed buffer: {bufs:?}"));
+        assert!(b.committed <= b.wait_start && b.wait_start <= b.wait_end && b.times.gpu_end <= b.wait_end, "{b:?}");
+    }
+}
