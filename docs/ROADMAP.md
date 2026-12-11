@@ -576,7 +576,7 @@ medians. "Bit-identical" means the `bench_prefill`/`bench_decode` logits hashes,
 - Prefill: the quantised tiled matmul is 87-89% of GPU time at 20-512 tokens and 84% at 2k
   (4B: 474 ms of 534 at 512 tokens, about 7.4 TFLOP/s). On the 0.6B GGUF it is 89% (210 ms of 236
   at 512 tokens, about 2.9 TFLOP/s: `gguf_qmatmul` is a plain 32x32-tile kernel with 2x2 outputs
-  per thread, not the `rx_mm_tiles` core).
+  per thread, not the `rx_mm_tiles` core; replaced in the GGUF round, candidate 3).
 - Metal GPU counters: `xctrace record --template "Metal System Trace"` works from the CLI, but the
   exported counter table only offers "RT Unit Active" and the shader-profiler sample table is
   empty, so occupancy, ALU and bandwidth counters were not reachable headless. The analysis
@@ -627,16 +627,41 @@ untouched here). We are 2.3-3x behind llama.cpp's exact-attention decode and abo
 prefill, so ROADMAP item 4 ("within about 1.5-2x") is not met yet on GGUF files. The GGUF matvec
 and tile kernels are the first lever (candidates 2 and 3 below).
 
+**llama.cpp comparison after the GGUF round** (candidates 2, 3 and 11; same files, same
+llama.cpp build and command, f16 KV). The GPU was shared during the whole session (llama.cpp's own
+Q8_0 tg128 ranged 186-227 tok/s, against 287 in the first measurement), so llama.cpp, our
+previous build ("before": the first measurement's code) and this build ran back to back in 4
+rounds; each cell is that side's best round (llama.cpp: median of its 5 samples). Logits hashes
+were identical between before and after in every cell.
+
+| Qwen3 0.6B, tok/s | before | after | llama.cpp fa 0 | after / fa 0 | llama.cpp fa 1 | after / fa 1 |
+|---|---|---|---|---|---|---|
+| Q8_0 pp512 | 1337 | 3413 | 7409 | 0.46 | 8202 | 0.42 |
+| Q8_0 tg128 | 70.3 | 147.2 | 227.2 | 0.65 | 256.7 | 0.57 |
+| Q8_0 tg128 at depth 2048 | 60.3 | 84.8 | 157.7 | 0.54 | 235.7 | 0.36 |
+| Q8_0 tg128 at depth 8192 | 41.1 | 50.7 | 91.5 | 0.55 | 186.0 | 0.27 |
+| Q4_K_M pp512 | 1215 | 3374 | 6931 | 0.49 | 7745 | 0.44 |
+| Q4_K_M tg128 | 73.0 | 141.4 | 242.2 | 0.58 | 273.0 | 0.52 |
+| Q4_K_M tg128 at depth 2048 | 62.7 | 82.6 | 172.7 | 0.48 | 250.1 | 0.33 |
+| Q4_K_M tg128 at depth 8192 | 42.0 | 49.9 | 93.6 | 0.53 | 192.9 | 0.26 |
+
+Ratios to fa 0 went from 0.19-0.44 to 0.46-0.65. Short-context decode is now within 1.5-1.7x
+of llama.cpp's exact attention and prefill within 2.0-2.2x. Decode with a long cache is
+about 1.9-2.1x behind, with attention its main cost (the KV-cache work). The remaining
+short-context gap is the dependency chain: matvec latency (split-K, a contract option below) and
+the light steps that fusion (candidate 5) would remove.
+
 **Ranked candidates.**
 
 | # | Candidate | Gain (measured or estimated) | Risk to exactness | Effort | Status |
 |---|---|---|---|---|---|
 | 1 | `qmatvec`: f32 per-column tile, float4 tile/x loads, one scale/bias load per producer lane | 4B decode 50 -> 62 tok/s (19.9 -> 16.1 ms); kernel 381 -> 281 us/layer | none: same chains, same `w = R(fma(s, q, b))`; quant + moe_ops tests, 8 mutations caught | small | done |
-| 2 | Same layout for `gguf_qmatvec` (72% of GGUF decode) | est. 20-25% of GGUF decode | none (same guard: gguf tests + mutations) | small (port) | open: `gguf.metal` is being edited elsewhere |
-| 3 | GGUF prefill on the `rx_mm_tiles` core (a GGUF B-tile loader like `RxQuantTile`) | est. 2-2.5x GGUF pp512 (2.9 -> ~7 TFLOP/s, as the affine path) | none: one chain per output, k order | medium | open (same file) |
+| 2 | Same layout for `gguf_qmatvec` (72% of GGUF decode) | 4096x4096 matvec, f32 x, median us before -> after: Q8_0 136 -> 76, Q4_K 122 -> 81, Q6_K 136 -> 86, Q5_K 145 -> 95, Q3_K 107 -> 86, Q2_K 97 -> 74, Q4_0 107 -> 72, Q4_1 110 -> 73, Q5_0 120 -> 80, Q5_1 122 -> 84, IQ4_NL 112 -> 76, IQ4_XS 117 -> 79 (affine 4/8-bit unchanged: 70 / 78). 0.6B decode, interleaved: Q8_0 68.7 -> 92.2 tok/s, Q4_K_M 72.6 -> 89.1 | none: one shared row schedule `rx_qmv_row<T, Src>` (affine and GGUF word sources); a lane's 16 elements are one segment, so K-quant scales are decoded once per segment (`seg`/`word`); hashes unchanged; gguf_quant + real-tensor tests (11 mixed-format files, 0 weights differ from llama.cpp), 8 mutations caught | small | done |
+| 3 | GGUF prefill on the `rx_mm_tiles` core (a GGUF B-tile loader like `RxQuantTile`) | pp512 interleaved: Q8_0 1233 -> 3191 tok/s (2.6x), Q4_K_M 1127 -> 3120 (2.8x) | none: `RxGgufTile` (BK = 16 = one segment per column), 64x64 and 32x64 (M <= 192) as the affine path; new m = 200 test row reaches the 64x64 configuration; 2 mutations caught (tile word index, tile segment) | medium | done |
 | 4 | Host/GPU overlap: commit every 64 dispatches without waiting | decode 3-5%: 4B 16.05 -> 15.5 ms, 0.6B 11.0 -> 10.45 ms; training steps (many small dispatches) should gain more | none: same dispatches, same order; Ready only after completion | small | done |
-| 5 | Fused residual-add + RMSNorm, q/k-norm + RoPE (decode) | est. 3-5% of a 4B token (RmsNorm + RoPE + elementwise = 1.3 + 0.43 + 0.38 ms in per-node buffers; about 180 fewer dispatches) | low: the fused kernel must keep the 256-thread tree; fused == unfused tests | medium | open |
-| 6 | `qmatvec` producers per shape (NP = 8 when N <= 4096) | down_proj 99 -> 91 us, o_proj 44 -> 41 us, but qkv and gate/up slower; est. 2-3% decode | none | small (`RX_QMV_NP` is shared with gguf) | open |
+| 5 | Fused residual-add + RMSNorm, q/k-norm + RoPE (decode) | after #11, decode is a chain of about 15 barrier intervals per layer; these fusions remove 3-4 light steps per layer (measured 3.3-5 us each as dependent steps), est. 5-8% of a 0.6B token, less on 4B | low: the fused kernel must keep the 256-thread tree; fused == unfused tests | medium (new primitives in nn.rs, which the KV-cache work is editing) | open |
+| 6 | Fewer columns per matvec threadgroup for narrow layers (the GGUF form of "NP = 8": 16 or 8 columns with 2 or 1 producer simdgroups, same 4 producer lanes per row) | 0.6B Q8_0 decode, interleaved: 32 columns 93.5 tok/s, 16 92.4-92.8, 8 87.5-89.4; after #11: 148.0 vs 142.6 / 135.2 | none | small | rejected: narrow 0.6B layers are latency-bound, not short of threadgroups |
+| 11 | Concurrent encoding: a memory barrier only where a node depends on (or overwrites) a buffer touched since the last one, plus a level-grouped evaluation order (stable sort by dependency level within windows of 64 nodes) | 0.6B decode was bound by the serial chain between dispatches: a concurrent encoder without barriers (incorrect; timing only) ran the same 594 dispatches in 1.9 ms of GPU against 9.7 ms serial. Barriers per token 500 -> 419; interleaved: Q8_0 decode 130.2 -> 144.5 tok/s, Q4_K_M 126.0 -> 141.1, pp512 +3-5%; 4B 4-bit decode +1% (bound by its large matvecs) | none: every dispatch reads what it read on a serial encoder; hashes unchanged (Q8_0, Q4_K_M, 4B); mutations caught: no read-after-write barrier (26 suites fail), no barrier inside a node (10), level sort reversed (28); the write-after-read check is unreachable today (kept as a guard) | medium | done |
 | 7 | Generated kernels compile against their dependencies only | front-end compile of a new fused pattern 41 -> 18 ms; 4B first forward 98 -> 93 ms (warm shader cache) | none (compile only; a missing dependency disables fusion and fails the fusion tests) | small | done |
 | 8 | MoE decode: one gathered gate/up/SwiGLU kernel, router steps fused (7 dispatches per layer) | est. 5-10% of 30B-A3B decode (dispatch-bound router) | low (new fused kernels, fused == unfused tests) | medium | open; `gather_qmatvec` shares #1's row schedule: 30B-A3B decode 24.1 -> 19.0 ms (41.6 -> 52.7 tok/s) with #1, #4 and #7, logits hash unchanged |
 | 9 | Prefill tile order (row tiles fastest, B tile reuse) | inconclusive: within +-15% run-to-run noise on a busy GPU (hashes identical) | none | small | re-measure on an idle GPU |
@@ -650,17 +675,43 @@ and tile kernels are the first lever (candidates 2 and 3 below).
 - Building q with a float magic number (`as_type<float>(q | 0x4b000000) - 2^23`) instead of
   `float(q)`: no change.
 
+**GGUF round: decode is a dependency chain.** After #2 and #3, the 0.6B decode GPU time
+(9.7 ms per token) was mostly the serial order of 594 dispatches, not their work (1.9 ms when
+nothing waits; #11). With #11 a token is 419 barrier intervals, about 15 per layer (input norm,
+q/k projection, q/k norm, RoPE, cache write, attention, o_proj, residual add, norm, gate/up,
+SwiGLU, down, residual add). Measured costs as dependent steps: an add or RMSNorm on 1024
+elements 3.3-5 us; a matvec 13.8 us at 1024 x 1024 and 23-24 us at 3072 x 1024 / 1024 x 3072,
+against 2 / 6 us FMA-chain floors: per 64-element chunk the producer/consumer step costs about
+0.65 us. Rejected or neutral (bit-identical):
+- Fewer columns per matvec threadgroup (#6): slower at every width (above).
+- Loads 4 chunks ahead, retried because small layers are latency-bound rather than
+  throughput-bound: 13.8 -> 14.1-14.3 us at 1024 x 1024, 23-24 -> 25-26 us at the 3072 shapes.
+  So the step is not load latency.
+- Level windows of 256 or 4096 nodes instead of 64: 418 / 417 barriers, same speed.
+- The 32x64 prefill configuration up to M = 512 for GGUF (more threadgroups for N = 1024):
+  inconclusive (identical runs differed 2x on the shared GPU), not shipped.
+
 **Contract-level options (for the user to decide; not implemented).**
 - *Unrounded dequantised weights in fused kernels.* The contract defines `quantized_matmul` as
   `matmul(x, dequantize(w).T)`, so each w is rounded to the weight dtype before its FMA. Dropping
   that rounding (w in f32) measured 281 -> 238 us per layer (-15%) on the qmatvec ablation. It
-  changes bits relative to the unfused graph.
-- *Split-K for matrix-vector products* (fixed-shape tree over K, e.g. 32 lanes x K/32 then the
-  existing butterfly) is how llama.cpp and MLX reach bandwidth in decode. Our measurements say
-  the producer instruction stream, not the chain, is the current limit, so this matters only
-  after candidates 2, 5 and 6; it would be a new, pinned summation order per output.
+  changes bits relative to the unfused graph. On GGUF files with a quantised embedding the
+  activations are f32 (llama.cpp's activation dtype), so the rounding is already the identity:
+  no bits and no speed change there. It matters for bf16/f16 activations (MLX affine models,
+  GGUF files with an F16/BF16 embedding). The rounding sits in one place per kernel
+  (`RX_QMV_FILL` for every matvec format, the tile loaders' `commit`).
+- *Split-K for matrix-vector products* (pinned K segments, e.g. 256 = one K-quant super-block,
+  each a chain from +0, folded in a pinned order) is how llama.cpp and MLX reach bandwidth in
+  decode. After the GGUF round it is the main remaining lever for small models: a 0.6B token is
+  a chain of about 15 steps per layer, 4 of them matvecs (q/k, o, gate/up, down: about 70 of
+  about 210 us per layer at 144 tok/s), each dominated by its serial chunk steps (above). With
+  256-element segments a K = 1024 output becomes 4 independent 4-chunk chains plus a 4-term fold:
+  est. 13.8 -> ~5 us and 23 -> ~7 us per matvec, so est. +25-35% 0.6B decode (about 180-195 tok/s
+  on Q8_0). Prefill speed is not limited by the chain (M x N independent outputs); the tiled
+  core's 16-wide k tiles divide 256, so a per-segment accumulator fits its k loop. It is a new,
+  pinned summation order per output.
 - *Online-softmax (flash) attention* as an opt-in T1 path: llama.cpp's fa 1 vs fa 0 decode at
-  depth 8192 is 228 vs 119 tok/s on the same file.
+  depth 8192 is 228 vs 119 tok/s on the same file (first measurement; this round's below).
 
 ## Portability: M1 to M5
 Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded
