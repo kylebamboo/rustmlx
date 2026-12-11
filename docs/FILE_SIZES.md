@@ -311,7 +311,9 @@ in in-flight files (`eval.rs`, `quant.metal`) stay valid until they are edited a
 Existing dangling citation to fix: `ROADMAP.md, "Quantiser"` (QUANTIZE.md 351, 526;
 PLAN_NEXT.md 66) names a bullet, not a heading. Effort: 45 min.
 
-### 9. `crates/rustmlx/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): now
+### 9. `crates/rustmlx/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): done
+
+Done: root 373 lines / 16.8 KB, `tokenizer.rs` 359 / 19.0 KB, `tensors.rs` 182 / 9.5 KB.
 
 - root (~360): `HfArch`, options, `hparams`, tensor naming, `convert_hf_dir`,
   `lossless_outtype`, tests.
