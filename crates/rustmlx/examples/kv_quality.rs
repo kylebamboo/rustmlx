@@ -51,6 +51,10 @@ fn main() -> Result<()> {
             "--window" => mode.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => mode.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--new" => new = val().parse().unwrap_or_else(|_| usage()),
+            "--group" => {
+                let g = val().parse().unwrap_or_else(|_| usage());
+                mode.quant = Some(KvQuant { group: g, ..mode.quant.unwrap_or(KvQuant::Q8) });
+            }
             _ => pos.push(a.clone()),
         }
     }
@@ -72,6 +76,7 @@ fn main() -> Result<()> {
     let (mut ca, mut cb) = (m.new_cache_with(full)?, m.new_cache_with(mode)?);
     let (mut kl_sum, mut kl_max, mut agree, mut nll_a, mut nll_b, mut n) = (0.0f64, 0.0f64, 0usize, 0.0f64, 0.0f64, 0usize);
     let mut kl_tail = (0.0f64, 0usize); // positions >= 1024
+    let mut worst: Vec<(f64, usize)> = vec![];
     for (c, part) in ids.chunks(chunk).enumerate() {
         let la = m.forward(part, &mut ca, false)?.to_bits()?;
         let lb = m.forward(part, &mut cb, false)?.to_bits()?;
@@ -86,6 +91,13 @@ fn main() -> Result<()> {
             let kl: f64 = a.iter().zip(&b).map(|(x, y)| x.exp() * (x - y)).sum();
             kl_sum += kl;
             kl_max = kl_max.max(kl);
+            worst.push((kl, p));
+            if kl > 2.0 && std::env::var_os("KVQ_DEBUG").is_some() {
+                let top = |x: &[f64]| x.iter().enumerate().fold((0, f64::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
+                let (ta, tb) = (top(&a), top(&b));
+                let ctx = tok.decode(&ids[p.saturating_sub(12)..=p], false).unwrap_or_default();
+                eprintln!("p {p} KL {kl:.2}: {ctx:?} -> full {:?} {:.3} (mode {:.3}), mode {:?} {:.3} (full {:.3})", tok.decode(&[ta.0 as u32], false).unwrap_or_default(), ta.1.exp(), b[ta.0].exp(), tok.decode(&[tb.0 as u32], false).unwrap_or_default(), tb.1.exp(), a[tb.0].exp());
+            }
             if p >= 1024 {
                 kl_tail.0 += kl;
                 kl_tail.1 += 1;
@@ -105,6 +117,15 @@ fn main() -> Result<()> {
         100.0 * agree as f64 / n as f64,
         (nll_a / n as f64).exp(),
         (nll_b / n as f64).exp()
+    );
+
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let above = |t: f64| worst.iter().filter(|w| w.0 > t).count();
+    println!(
+        "  KL > 0.1: {} positions, > 1: {}; worst (KL, position): {:?}",
+        above(0.1),
+        above(1.0),
+        worst.iter().take(6).map(|&(k, p)| (format!("{k:.2}"), p)).collect::<Vec<_>>()
     );
 
     // 2. free-running greedy
