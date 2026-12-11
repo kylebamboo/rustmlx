@@ -39,8 +39,12 @@ quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_M.gguf  # c
 ```
 
 `f16`, `bf16` and `f32` only convert (like `convert_hf_to_gguf.py --outtype`). A quantised type
-converts losslessly to a temporary file next to the output, then quantises it. `--name NAME` sets
-`general.name` (default: the directory name). Unsupported inputs (other architectures, MoE, RoPE
+converts losslessly to a temporary file next to the output, then quantises it. The name keys
+(`general.name`, `basename`, `finetune`, `version`, `size_label`, and the license, tags, languages
+and base models of a `README.md` model card) are derived as `convert_hf_to_gguf.py` derives them,
+from the model card, `_name_or_path` in `config.json` and the directory name; `--name NAME`
+overrides `general.name`. A model card whose relevant keys use YAML we do not read (block scalars,
+nested mappings) is refused; remove those keys or the card. Unsupported inputs (other architectures, MoE, RoPE
 scaling, sentencepiece tokenizers, MLX-quantised checkpoints, ...) are refused with a message.
 
 The tokenizer's pre-tokenizer is recognised by llama.cpp's fingerprint (Llama 3 and the Qwen family).
@@ -74,6 +78,7 @@ See [inference.md](inference.md). The same file runs in llama.cpp (`llama-cli`, 
 - The output depends only on the input, the type and the imatrix. The thread count (`--threads N`)
   does not change it.
 - The encoder is a scalar reference implementation: 4-20x slower than `llama-quantize`
-  (seconds for a 0.6B model, minutes for 8B).
+  (seconds for a 0.6B model, minutes for 8B). Quantising is a one-off offline step, so speeding it
+  up is deferred.
 - Split GGUF inputs, `--tensor-type` overrides and other mixes (Q5_K_M, Q3_K_M, ...) are not
   supported.

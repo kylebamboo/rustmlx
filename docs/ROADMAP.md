@@ -100,10 +100,26 @@ Done:
   fused site read from llama.cpp's machine code. Byte-identical to llama.cpp: Qwen3-Embedding-0.6B
   Q8_0 / Q6_K / Q4_K_M (and pure Q4_K) with and without an imatrix (GGUF or `.dat`); HF directory
   to F16/BF16/F32 GGUF against `convert_hf_to_gguf.py` (real Qwen3 weights; synthetic llama,
-  qwen2, qwen3); directory to Q4_K_M with imatrix against convert + `llama-quantize --imatrix`;
-  the 70B attn_v Q5_K rule and the Q4_K → Q5_0 fallback on synthetic 80-layer models. Left: other
-  mixes (Q5_K_M, Q3_K_M, ...) and their encoders (Q5_1, Q3_K, Q2_K, IQ), per-expert imatrix, an
-  imatrix collector, a faster encoder (4-20x slower than llama.cpp).
+  qwen2, qwen3; the converter's name and model-card metadata included); directory to Q4_K_M with
+  imatrix against convert + `llama-quantize --imatrix`; the 70B attn_v Q5_K rule and the Q4_K →
+  Q5_0 fallback on synthetic 80-layer models. Left: other mixes (Q5_K_M, Q3_K_M, ...) and their
+  encoders (Q5_1, Q3_K, Q2_K, IQ), per-expert imatrix, and the two items below.
+  - **Future: an imatrix collector** (`examples/imatrix`). Only needed to produce imatrix quants
+    without llama.cpp: today `llama-imatrix` makes the file and we read it. The writer exists
+    (`Imatrix::to_gguf_bytes`); a collector would run calibration text through a forward pass with
+    an explicit, opt-in hook on every Linear input and accumulate `llama-imatrix`'s statistic
+    (per-column Σx² and row counts per `blk.*` matmul, chunking, per-expert entries for MoE),
+    with the accumulation order and precision pinned in FP_CONTRACT so GPU == CPU. It cannot be
+    bit-identical to llama-imatrix (its activations come from llama.cpp's forward, with 8-bit
+    activations under k-quants), so the gate would be a measured per-tensor difference plus the
+    quality of the resulting quants.
+  - **Deferred: encoder speed.** The encoder is the scalar reference, 4-20x slower than
+    llama-quantize (2.2 s / 7.9 s / 16 s against 0.6 s / 1.1 s / 1.5 s for Q8_0 / Q6_K / Q4_K_M on
+    a 0.6B model; minutes for 8B). Quantising is an offline, one-off step, so this is optimised
+    only if quantising large models becomes frequent. It can stay a pure CPU path; any speed-up
+    must keep the output byte-identical (same ops in the same order, the pinned fma sites, no
+    contraction or fast-math), gated by the pinned-hash encoder tests, the harness block
+    comparison and whole-file identity with llama-quantize.
 
 - The remaining common types (type mixing): Q5_K, Q3_K, Q2_K, the legacy Q4_0, Q4_1, Q5_0,
   Q5_1, and the table-based IQ4_NL and IQ4_XS, each pinned in FP_CONTRACT "GGUF quantisation"

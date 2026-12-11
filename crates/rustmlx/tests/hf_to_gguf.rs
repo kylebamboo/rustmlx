@@ -7,7 +7,7 @@
 
 use reference::rng::Rng;
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
-use rustmlx::hf_to_gguf::{ConvertOptions, HfArch, convert_hf_dir, lossless_outtype, pre_tokenizer_hash};
+use rustmlx::hf_to_gguf::{ConvertOptions, HfArch, convert_hf_dir, dir_pre_tokenizer_hash, lossless_outtype, pre_tokenizer_hash};
 use rustmlx::json::{self, Json};
 use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
@@ -155,7 +155,7 @@ fn converted_models_load_with_bit_identical_logits() {
         (HfArch::Qwen3, Dtype::F32, true, GgmlType::F32),
         (HfArch::Qwen3, Dtype::BF16, false, GgmlType::BF16),
     ] {
-        // no dashes: the converter derives basename/finetune from dashed directory names
+        // no dashes: the keys checked below assume no basename/finetune from the directory name
         let tag = format!("{arch:?}{dt:?}{}", if tied { "tied" } else { "" }).to_lowercase();
         let dir = make_dir(&tag, arch, dt, tied);
         let ot = lossless_outtype(&dir).unwrap();
@@ -347,10 +347,46 @@ fn pre_tokenizer_fingerprints_match_hugging_face() {
     }
 }
 
+/// The converter fingerprints the tokenizer as transformers 4.57.6 loads it (`AutoTokenizer`),
+/// which rebuilds a top-level ByteLevel with tokenizer_config.json's `add_prefix_space` (default
+/// false). So on the GPT-2-style fixture (top-level ByteLevel, `add_prefix_space: true`) the
+/// check text's leading newline gets no prefix space unless the config also sets it. The hashes
+/// are transformers 4.57.6's; `tokenizers` alone (and `Tokenizer::from_file`) gives the `true` one.
+#[test]
+fn converter_fingerprint_follows_transformers_add_prefix_space() {
+    let (no_prefix, prefix) = (
+        "6896732e34dbd48d39d81e93b4c8978b8f090a9277b6a2e5c675dfdf3cb6cd1f",
+        "97993cc923bf05c01b831356d502eac2d7bcb9c6821425bdfe4320def9f375bc",
+    );
+    let gpt2 = Tokenizer::from_file(fixtures().join("tokenizer_gpt2.json")).unwrap();
+    assert_eq!(pre_tokenizer_hash(&gpt2).unwrap(), prefix, "tokenizers keeps the tokenizer.json flag");
+    for (i, (tok, config, want)) in [
+        ("tokenizer_gpt2.json", None, no_prefix),
+        ("tokenizer_gpt2.json", Some(r#"{"add_prefix_space": false}"#), no_prefix),
+        ("tokenizer_gpt2.json", Some(r#"{"add_prefix_space": true}"#), prefix),
+        ("tokenizer_gpt2.json", Some(r#"{"add_prefix_space": null}"#), prefix), // the rebuild fails: unchanged
+        ("tokenizer_gpt2.json", Some(r#"{"tokenizer_class": "GPT2TokenizerFast"}"#), no_prefix),
+        // a Sequence has no top-level flag: its nested ByteLevel keeps add_prefix_space true
+        ("tokenizer_llama3_prefix.json", None, "e3339e62db1a7e34a1966b92d4150fccce3f4b6ed3e72a6d7058d8e1a158e54a"),
+        ("tokenizer_qwen.json", Some(r#"{"add_prefix_space": true}"#), "4f1f70d45dc1949d03e707f9881f36be1b8b444f8a7567021449a0b9757476dc"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tmp(&format!("fingerprint{i}"));
+        std::fs::copy(fixtures().join(tok), dir.join("tokenizer.json")).unwrap();
+        if let Some(c) = config {
+            std::fs::write(dir.join("tokenizer_config.json"), c).unwrap();
+        }
+        assert_eq!(dir_pre_tokenizer_hash(&dir).unwrap(), want, "{tok} {config:?}");
+    }
+}
+
 /// A real directory against `convert_hf_to_gguf.py`: `RUSTMLX_HF_DIR` (a supported checkpoint)
 /// and `RUSTMLX_HF_GGUF_{F16,BF16,F32}` (any subset): the converter's outputs of it with that
-/// `--outtype`. Whole files must be byte-identical (the directory name must give no
-/// basename/size/finetune heuristics, and there must be no README model card). Also checks the
+/// `--outtype`, run on the same directory path (the name keys come from its last component, its
+/// README.md model card and config.json's `_name_or_path`). Whole files must be byte-identical.
+/// Also checks the
 /// F16/BF16/F32-lossless one loads with logits bit-identical to the directory.
 #[test]
 #[ignore = "needs RUSTMLX_HF_DIR and RUSTMLX_HF_GGUF_* (convert_hf_to_gguf.py outputs)"]

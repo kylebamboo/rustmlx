@@ -14,18 +14,17 @@
 //!   (biases) are F32; the other matrices take the output type: F16 by round to nearest even
 //!   (numpy `astype(float16)`), BF16 by round to nearest even, F32 exactly.
 //! - **Metadata**, in the converter's order: `general.architecture`, `general.type`,
-//!   `general.sampling.*` (from `generation_config.json`), `general.name`,
-//!   `general.size_label`, the `{arch}.*` hyper-parameters (with transformers' config defaults
-//!   where the converter relies on them), `general.file_type`, (llama) `vocab_size` and
-//!   `rope.dimension_count`, `general.quantization_version`, then the tokenizer: model `gpt2`,
+//!   `general.sampling.*` (from `generation_config.json`), the name keys (`general.name`,
+//!   `.basename`, `.finetune`, `.version`, `.size_label`, ..., and the model card's license,
+//!   tags, languages, base models and datasets; see [`metadata`]), the `{arch}.*`
+//!   hyper-parameters (with transformers' config defaults where the converter relies on them),
+//!   `general.file_type`, (llama) `vocab_size` and `rope.dimension_count`,
+//!   `general.quantization_version`, then the tokenizer: model `gpt2`,
 //!   `tokenizer.ggml.pre` from the converter's fingerprint (SHA-256 of the token ids of its
 //!   check text, encoded with this crate's tokenizer.json implementation), tokens, token types,
 //!   merges, special token ids, `add_*_token`, chat template, normalizer and clean-spaces flags.
 //!
-//! What is not: the model-card (`README.md`) and `_name_or_path` metadata heuristics, and the
-//! directory-name heuristics beyond `general.name` (a directory name with size/version/finetune
-//! parts makes the converter write `general.basename`, `general.size_label`, ... from it; we
-//! write the name and the size label from the parameter count). Anything outside the supported
+//! Anything outside the supported
 //! subset is refused with an error: other architectures, MoE, RoPE scaling, sentencepiece
 //! tokenizers, unknown tensors, non-finite weights, pre-tokenizers other than llama-bpe/qwen2.
 
@@ -36,6 +35,8 @@ use crate::safetensors::SafeTensors;
 use crate::tokenizer::Tokenizer;
 use crate::{Device, Error, Result};
 use std::path::{Path, PathBuf};
+
+mod metadata;
 
 /// The architectures converted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -61,7 +62,8 @@ impl HfArch {
 pub struct ConvertOptions {
     /// F32, F16 or BF16 for the matrices (`--outtype`).
     pub outtype: GgmlType,
-    /// `general.name` (default: the directory name, title-cased as the converter does).
+    /// `general.name` (`--model-name`; default: from the model card, `_name_or_path` or the
+    /// directory name, as the converter derives it).
     pub name: Option<String>,
     /// `tokenizer.ggml.pre` for a tokenizer whose fingerprint is not one of llama.cpp's
     /// (`llama-bpe` or `qwen2`; the converter itself has no such option and refuses). Ignored
@@ -265,51 +267,6 @@ fn hparams(cfg: &Json, arch: HfArch) -> Result<Hparams> {
     })
 }
 
-/// `Metadata.id_to_title`: `-` becomes a space; all-lower-case words are title-cased unless
-/// they look like a version (`v1.2`) or start with a digit.
-fn id_to_title(s: &str) -> String {
-    let is_version = |w: &str| {
-        let v = w.strip_prefix('v').filter(|r| !r.is_empty() && r.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
-        v.is_some() || w.chars().next().is_some_and(|c| c.is_ascii_digit())
-    };
-    let title = |w: &str| {
-        // str.title(): upper-case the first letter of each run of letters
-        let mut out = String::new();
-        let mut prev_alpha = false;
-        for c in w.chars() {
-            if c.is_alphabetic() {
-                if prev_alpha { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
-                prev_alpha = true;
-            } else {
-                out.push(c);
-                prev_alpha = false;
-            }
-        }
-        out
-    };
-    let is_lower = |w: &str| w.chars().any(char::is_alphabetic) && !w.chars().any(char::is_uppercase);
-    s.trim().replace('-', " ").split_whitespace().map(|w| if is_lower(w) && !is_version(w) { title(w) } else { w.to_string() }).collect::<Vec<_>>().join(" ")
-}
-
-/// `gguf.utility.model_weight_count_rounded_notation(n, min_digits=2)`.
-fn size_label(n: u64) -> String {
-    let nf = n as f64;
-    let (x, suffix) = if nf > 1e12 {
-        (nf * 1e-12, "T")
-    } else if nf > 1e9 {
-        (nf * 1e-9, "B")
-    } else if nf > 1e6 {
-        (nf * 1e-6, "M")
-    } else {
-        (nf * 1e-3, "K")
-    };
-    // Python round() is round-half-even; str(int).lstrip('0')
-    let r = x.round_ties_even() as u64;
-    let digits = if r == 0 { 0 } else { r.to_string().len() };
-    let fix = 2usize.saturating_sub(digits);
-    format!("{x:.fix$}{suffix}")
-}
-
 /// `general.sampling.*` from `generation_config.json`, in the converter's order and types.
 fn sampling_metadata(dir: &Path) -> Result<Vec<(String, Value)>> {
     let Some(g) = read_json_opt(&dir.join("generation_config.json")).ok().flatten() else { return Ok(vec![]) };
@@ -377,6 +334,37 @@ struct AddedTok {
     normalized: bool,
 }
 
+/// The tokenizer the converter fingerprints, `AutoTokenizer.from_pretrained(dir)`: transformers
+/// (4.57.6, `PreTrainedTokenizerFast.__init__`) takes `add_prefix_space` from
+/// `tokenizer_config.json` (default false) and, when the top-level pre-tokenizer's state has an
+/// `add_prefix_space` that differs, rebuilds it with that value. So a top-level ByteLevel with
+/// `add_prefix_space: true` loses its prefix space unless the config also sets it; a `Sequence`
+/// (no top-level key) keeps its nested ByteLevel's flag. A non-boolean config value makes the
+/// rebuild fail, which transformers ignores. `tokenizers` itself (and [`Tokenizer::from_file`])
+/// keeps the tokenizer.json flag.
+fn converter_tokenizer(tj: &Json, tokenizer_config: Option<&Json>) -> Result<Tokenizer> {
+    let want = match tokenizer_config.and_then(|t| t.get("add_prefix_space")) {
+        None => Some(false),
+        Some(v) => v.as_bool(),
+    };
+    let mut tj = tj.clone();
+    if let Some(want) = want
+        && let Json::Object(o) = &mut tj
+        && let Some((_, Json::Object(pt))) = o.iter_mut().find(|(k, _)| k == "pre_tokenizer")
+        && let Some((_, v)) = pt.iter_mut().find(|(k, _)| k == "add_prefix_space")
+    {
+        *v = Json::Bool(want);
+    }
+    Tokenizer::from_json(&tj)
+}
+
+/// The pre-tokenizer fingerprint `convert_hf_to_gguf.py` computes for the model directory `dir`
+/// ([`pre_tokenizer_hash`] of its tokenizer as transformers loads it; see `converter_tokenizer`).
+pub fn dir_pre_tokenizer_hash(dir: &Path) -> Result<String> {
+    let tj = read_json(&dir.join("tokenizer.json"))?;
+    pre_tokenizer_hash(&converter_tokenizer(&tj, read_json_opt(&dir.join("tokenizer_config.json"))?.as_ref())?)
+}
+
 /// The tokenizer metadata, in the converter's order (`_set_vocab_gpt2` + `SpecialVocab`).
 fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cfg: &Json, pre_override: Option<&str>) -> Result<Vec<(String, Value)>> {
     if dir.join("tokenizer.model").exists() {
@@ -401,7 +389,7 @@ fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cfg: &Json, p
             return Err(unsup(format!("llama tokenizer_class {class:?} (Llama 3 checkpoints declare PreTrainedTokenizerFast)")));
         }
     }
-    let tok = Tokenizer::from_file(&tj_path)?;
+    let tok = converter_tokenizer(&tj, read_json_opt(&dir.join("tokenizer_config.json"))?.as_ref())?;
     let mut added = vec![];
     for a in tj.get("added_tokens").and_then(Json::as_array).unwrap_or(&[]) {
         let id = a.get("id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| ferr("added token without an id"))?;
@@ -729,16 +717,9 @@ impl Conversion {
         let a = arch.gguf_name();
         let k = |s: &str| format!("{a}.{s}");
         let total: u64 = tensors.iter().map(|t| t.dims.iter().product::<usize>() as u64).sum();
-        let dir_name = std::fs::canonicalize(dir).ok().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string)).unwrap_or_default();
         let mut md: Vec<(String, Value)> = vec![("general.architecture".into(), Value::String(a.into())), ("general.type".into(), Value::String("model".into()))];
         md.extend(sampling_metadata(dir)?);
-        let name = opts.name.clone().unwrap_or_else(|| id_to_title(&dir_name));
-        if !name.is_empty() {
-            md.push(("general.name".into(), Value::String(name)));
-        }
-        if total > 0 {
-            md.push(("general.size_label".into(), Value::String(size_label(total))));
-        }
+        md.extend(metadata::name_metadata(dir, &cfg, opts.name.as_deref(), total)?);
         md.push((k("block_count"), Value::U32(hp.layers as u32)));
         md.push((k("context_length"), Value::U32(hp.ctx as u32)));
         md.push((k("embedding_length"), Value::U32(hp.hidden as u32)));
@@ -887,19 +868,6 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn titles_and_size_labels() {
-        assert_eq!(id_to_title("tiny-qwen3"), "Tiny Qwen3");
-        assert_eq!(id_to_title("Qwen3-0.6B"), "Qwen3 0.6B");
-        assert_eq!(id_to_title("my-model-v1.2"), "My Model v1.2");
-        assert_eq!(id_to_title("synthetic"), "Synthetic");
-        assert_eq!(size_label(596_049_920), "596M");
-        assert_eq!(size_label(1_234_000), "1.2M");
-        assert_eq!(size_label(8_030_261_248), "8.0B");
-        assert_eq!(size_label(70_553_706_496), "71B");
-        assert_eq!(size_label(450_000), "450K");
-    }
 
     #[test]
     fn permute_inverts_unpermute() {

@@ -11,7 +11,11 @@
 //!   (Isolated, not inverted), then `ByteLevel` (per piece: optional prefix space, then the
 //!   GPT-2 pattern if `use_regex`, which defaults to true as in HF). The patterns are
 //!   implemented by hand-written scanners with leftmost-first alternation, matching
-//!   Oniguruma's semantics;
+//!   Oniguruma's semantics. The prefix space follows `tokenizers`: a space is prepended to
+//!   every non-empty piece that does not start with U+0020 (so a leading newline or tab gets
+//!   one), using the tokenizer.json flag as written. transformers' `AutoTokenizer` may
+//!   override a top-level ByteLevel's flag from `tokenizer_config.json`; this type does not
+//!   (`hf_to_gguf` applies that override only where it mimics the converter);
 //! - added tokens (matched in the raw text, leftmost-longest) without lstrip/rstrip/
 //!   single_word; post-processor none, `ByteLevel`, one `TemplateProcessing` (single
 //!   sequence), or a `Sequence` of those; decoder `ByteLevel` (HF's per-token rule).
