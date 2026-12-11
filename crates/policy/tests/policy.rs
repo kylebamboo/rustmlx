@@ -216,6 +216,47 @@ fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     report(v, "MSL must follow the FP contract");
 }
 
+/// Mutation-testing hooks stay test-only (docs/MUTATION.md): the MSL fold mutants are `#if`
+/// branches that only a `kernels::Context::new_fold_mutant` library enables (`#define RX_MUTANT n`
+/// in kernels' lib.rs; the only `#define` in MSL is the default 0), and nothing outside the
+/// integration tests calls the hooks.
+#[test]
+fn fold_mutant_hooks_are_test_only() {
+    let mut v = vec![];
+    for f in rust_files() {
+        let r = rel(&f);
+        let test = r.contains("/tests/");
+        for (n, l) in code_lines(&f) {
+            if l.contains("RX_MUTANT") && r != "crates/kernels/src/lib.rs" && !test {
+                v.push(format!("{r}:{n}: `RX_MUTANT` outside the kernels hook"));
+            }
+            for hook in ["new_fold_mutant(", "eval_with_fold_mutant("] {
+                if l.contains(hook) && !test && !l.contains(&format!("fn {hook}")) {
+                    v.push(format!("{r}:{n}: `{hook}` called outside an integration test"));
+                }
+            }
+        }
+    }
+    let mut msl = vec![];
+    files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
+    let mut defaults = 0;
+    for f in &msl {
+        for (n, l) in code_lines(f) {
+            if l.trim_start().starts_with("#define RX_MUTANT") {
+                if l.trim() == "#define RX_MUTANT 0" {
+                    defaults += 1;
+                } else {
+                    v.push(format!("{}:{n}: `{}` (only the default 0 may be defined in MSL)", rel(f), l.trim()));
+                }
+            }
+        }
+    }
+    if defaults != 1 {
+        v.push(format!("expected exactly one `#define RX_MUTANT 0` default in MSL, found {defaults}"));
+    }
+    report(v, "fold-mutant hooks are test-only");
+}
+
 /// The policy checks themselves must be able to fail (guards against a vacuous scan).
 #[test]
 fn scanner_sees_the_workspace() {
@@ -310,7 +351,7 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/eval.rs", 2318, 117_888),
     ("crates/rustmlx/src/array.rs", 1394, 63_835),
     ("crates/rustmlx/src/lora.rs", 1085, 52_082),
-    ("docs/FP_CONTRACT.md", 1300, 111_304),
+    ("docs/FP_CONTRACT.md", 1306, 111_849), // quantised matmul fold order pinned (merge-step kill matrix)
     ("docs/ROADMAP.md", 1046, 79_836),
 ];
 

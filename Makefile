@@ -4,7 +4,7 @@
 CLIPPY_DENY := -D warnings -D clippy::undocumented_unsafe_blocks -D clippy::unwrap_used -D clippy::expect_used
 ASAN_DIR    := target/asan
 
-.PHONY: check lint test fpcheck fpcheck-full exhaustive asan leaks hooks all
+.PHONY: check lint test mutants fpcheck fpcheck-full exhaustive asan leaks hooks all
 
 ## check: lint + full test suite (what the pre-commit hook runs)
 check: lint test
@@ -17,6 +17,10 @@ lint:
 ## test: all tests incl. bit-exact GPU-vs-reference (needs Apple silicon)
 test:
 	cargo test --workspace --release -q
+
+## mutants: print the quantised matmul merge-step kill matrix (docs/MUTATION.md; also part of `test`)
+mutants:
+	cargo test --release -q -p rustmlx --test qmm_mutants -- --nocapture
 
 ## fpcheck: fast FP-contract check; fpcheck-full also writes docs/fp-baselines/
 fpcheck:

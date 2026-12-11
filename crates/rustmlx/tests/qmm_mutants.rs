@@ -1,0 +1,496 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! The kill matrix of the quantised matmul family's merge step (docs/MUTATION.md).
+//!
+//! Each fold mutant is compiled into the shared kernels (`rx_qmv_row`, the matrix-vector
+//! schedule, and `rx_mm_tiles`, the tiled one) by a test-only context
+//! (`kernels::Context::new_fold_mutant`, `#define RX_MUTANT n`), and run through every consumer of
+//! those kernels (MLX affine `quantized_matmul`, `gguf_matmul` in Q8_0 / Q4_K / Q6_K, MoE
+//! `gather_qmatmul`) in the decode and prefill schedules. Per cell of [`MATRIX`]:
+//! - the CPU stream (the reference) == a host model of the definition, and the GPU == the CPU;
+//! - **equivalent-mutant filter**: the host model *with the mutated fold* must give different bits
+//!   from the definition on at least one input, else the inputs are too weak and the test fails;
+//! - the GPU under the mutant == that mutated model bit for bit (the injection does what it says),
+//!   hence **!= the reference** on every order-sensitive input: the mutant is killed.
+//!
+//! `RefReversed` mutates the oracle side instead (a test-only `seg_dot` folding in descending
+//! segment order): the GPU must differ from it. Equivalent (never live) mutants, not listed:
+//! commuting the operands of one fold `add`, a fold started at `-0` instead of `p_0`, and any
+//! reordering of exactly 2 segments, or of the first two (`(-0 + p1) + p0 == p0 + p1`).
+//!
+//! Inputs force order sensitivity: K = 1024 and 2560 (4 and 10 segments; 10 needs two
+//! matrix-vector rounds) and, where the format allows, 800 (a 32-element tail segment). Segment
+//! s of every row has magnitude 2^20, 1, -2^20 (exactly the negation of segment s - 2: the same
+//! weights, negated x) or 2^-8 by s mod 4: the left fold cancels the large partials exactly and
+//! keeps the 2^-8 one, which is lost if added next to a large one; so any other order, a dropped
+//! segment or an intermediate bf16 rounding changes the result by far more than one ulp.
+
+use kernels::Context;
+use reference::dtype::Dtype;
+use reference::ops::{add, fma};
+use reference::quant::{QuantSpec, dequant_f32};
+use reference::rng::Rng;
+use rustmlx::gguf::GgmlType;
+use rustmlx::{Array, Device, GgufFormat, GgufWeight, quantize};
+use std::sync::OnceLock;
+
+/// The pinned segment size, written out here.
+const SEG: usize = 256;
+/// Segments per matrix-vector round (`RX_QMV_SG_MAX`): the schedule the decode mutants act within.
+const QMV_SG_MAX: usize = 8;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Mutant {
+    /// M1: fold in descending segment order (the matrix-vector kernel: within each round).
+    Reversed,
+    /// M2: pairwise, `tot + (p_2i + p_2i+1)` (the balanced tree for 4 segments).
+    Pairwise,
+    /// M3: segment 1 dropped.
+    Dropped,
+    /// M4: segments 1 and 2 swapped.
+    Swapped,
+    /// M5: the running fold rounded to the activation dtype after every add.
+    Rounded,
+    /// M6: a segment chain not restarted at +0 (continues the previous chain of its accumulator).
+    NoRestart,
+    /// The oracle mutated instead: `seg_dot` folding in descending segment order.
+    RefReversed,
+}
+
+impl Mutant {
+    /// `RX_MUTANT` of a kernel mutant.
+    fn define(self) -> Option<u32> {
+        match self {
+            Reversed => Some(1),
+            Pairwise => Some(2),
+            Dropped => Some(3),
+            Swapped => Some(4),
+            Rounded => Some(5),
+            NoRestart => Some(6),
+            RefReversed => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Consumer {
+    Affine,
+    Q8_0,
+    Q4K,
+    Q6K,
+    Moe,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Sched {
+    /// rows <= 4 (MoE: <= 32): `rx_qmv_row`
+    Decode,
+    /// more rows: `rx_mm_tiles` with segments
+    Prefill,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Expect {
+    /// Must be killed (and must equal its host model).
+    Killed,
+    /// No form on this schedule (a streaming left fold cannot be reversed without buffering
+    /// every partial): the mutant build must give the definition's bits.
+    NoForm,
+}
+
+use Consumer::*;
+use Expect::*;
+use Mutant::*;
+use Sched::*;
+
+/// The kill matrix: (mutant, consumer, decode, prefill). Every consumer path of the family
+/// needs its rows (`matrix_covers_the_family_and_every_cell`).
+const MATRIX: &[(Mutant, Consumer, Expect, Expect)] = &[
+    (Reversed, Affine, Killed, NoForm),
+    (Reversed, Q8_0, Killed, NoForm),
+    (Reversed, Q4K, Killed, NoForm),
+    (Reversed, Q6K, Killed, NoForm),
+    (Reversed, Moe, Killed, NoForm),
+    (Pairwise, Affine, Killed, Killed),
+    (Pairwise, Q8_0, Killed, Killed),
+    (Pairwise, Q4K, Killed, Killed),
+    (Pairwise, Q6K, Killed, Killed),
+    (Pairwise, Moe, Killed, Killed),
+    (Dropped, Affine, Killed, Killed),
+    (Dropped, Q8_0, Killed, Killed),
+    (Dropped, Q4K, Killed, Killed),
+    (Dropped, Q6K, Killed, Killed),
+    (Dropped, Moe, Killed, Killed),
+    (Swapped, Affine, Killed, Killed),
+    (Swapped, Q8_0, Killed, Killed),
+    (Swapped, Q4K, Killed, Killed),
+    (Swapped, Q6K, Killed, Killed),
+    (Swapped, Moe, Killed, Killed),
+    (Rounded, Affine, Killed, Killed),
+    (Rounded, Q8_0, Killed, Killed),
+    (Rounded, Q4K, Killed, Killed),
+    (Rounded, Q6K, Killed, Killed),
+    (Rounded, Moe, Killed, Killed),
+    (NoRestart, Affine, Killed, Killed),
+    (NoRestart, Q8_0, Killed, Killed),
+    (NoRestart, Q4K, Killed, Killed),
+    (NoRestart, Q6K, Killed, Killed),
+    (NoRestart, Moe, Killed, Killed),
+    (RefReversed, Affine, Killed, Killed),
+    (RefReversed, Q8_0, Killed, Killed),
+    (RefReversed, Q4K, Killed, Killed),
+    (RefReversed, Q6K, Killed, Killed),
+    (RefReversed, Moe, Killed, Killed),
+];
+
+const MUTANTS: [Mutant; 7] = [Reversed, Pairwise, Dropped, Swapped, Rounded, NoRestart, RefReversed];
+const CONSUMERS: [Consumer; 5] = [Affine, Q8_0, Q4K, Q6K, Moe];
+
+/// One fold-mutant context per `RX_MUTANT`, built once per process (each compiles the library).
+fn mutant_ctx(n: u32) -> &'static Context {
+    static CTX: [OnceLock<Context>; kernels::FOLD_MUTANTS as usize] = [const { OnceLock::new() }; kernels::FOLD_MUTANTS as usize];
+    CTX[n as usize - 1].get_or_init(|| Context::new_fold_mutant(n).unwrap())
+}
+
+// ---- inputs ------------------------------------------------------------------------------
+
+/// Segment class of k: magnitude 2^20, 1, -(segment s - 2), 2^-8.
+fn class(k: usize) -> usize {
+    (k / SEG) % 4
+}
+
+/// Weight rows [rows, k] in U(-1, 1); segment s ≡ 2 (mod 4) repeats segment s - 2, so it
+/// quantises to the same blocks.
+fn weights(r: &mut Rng, rows: usize, k: usize) -> Vec<f32> {
+    let mut w = vec![0.0f32; rows * k];
+    for row in 0..rows {
+        for kk in 0..k {
+            w[row * k + kk] = if class(kk) == 2 { w[row * k + kk - 2 * SEG] } else { r.uniform(-1.0, 1.0) };
+        }
+    }
+    w
+}
+
+/// Activation rows [rows, k]: segment classes scaled 2^20, 1, negated copy, 2^-8.
+fn activations(r: &mut Rng, rows: usize, k: usize) -> Vec<f32> {
+    let mut x = vec![0.0f32; rows * k];
+    for row in 0..rows {
+        for kk in 0..k {
+            let u = r.uniform(-1.0, 1.0);
+            x[row * k + kk] = match class(kk) {
+                0 => u * 1_048_576.0,
+                1 => u,
+                2 => -x[row * k + kk - 2 * SEG],
+                _ => u / 256.0,
+            };
+        }
+    }
+    x
+}
+
+/// One input of one consumer: its graph on either device and the host model's operands.
+struct Case {
+    tag: String,
+    dt: Dtype,
+    k: usize,
+    n: usize,
+    /// x values as loaded from `dt`, [rows, k]
+    x: Vec<f32>,
+    /// f32 dequantised weights, [experts * n, k]
+    w: Vec<f32>,
+    /// weight matrix (expert) of each x row
+    expert: Vec<usize>,
+    build: Box<dyn Fn(Device) -> Array>,
+}
+
+fn affine_planes(w: &[f32], rows: usize, k: usize, dt: Dtype, group: usize, bits: u32) -> ([Array; 3], [Array; 3], Vec<f32>) {
+    let wa = Array::from_slice(w, &[rows, k], Device::Cpu).unwrap().astype(dt);
+    let (wq, sc, bi) = quantize(&wa, group, bits).unwrap();
+    let (p, s, b) = (wq.to_bits().unwrap(), sc.to_bits().unwrap(), bi.to_bits().unwrap());
+    let spec = QuantSpec { k, group, bits, dt };
+    let w32 = (0..rows * k).map(|e| dequant_f32(&spec, &p, &s, &b, e / k, e % k)).collect();
+    let on = |d| [wq.on(d), sc.on(d), bi.on(d)];
+    (on(Device::Gpu), on(Device::Cpu), w32)
+}
+
+fn x_array(x: &[f32], shape: &[usize], dt: Dtype, d: Device) -> Array {
+    Array::from_slice(x, shape, d).unwrap().astype(dt)
+}
+
+fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
+    let mut r = Rng::new(0x5eed + consumer as u64 * 16 + sched as u64);
+    let n = 40; // two 32-column blocks, the second partial
+    let ks: &[usize] = match consumer {
+        Affine | Q8_0 | Moe => &[1024, 800, 2560],
+        Q4K | Q6K => &[1024, 2560],
+    };
+    let mut v = vec![];
+    for &k in ks {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            // decode: 2 rows (matrix-vector); prefill: 40 rows (32x64 tiles), plus 200 rows (64x64
+            // tiles) at K = 1024 in f32
+            let row_counts: &[usize] = match sched {
+                Decode => &[2],
+                Prefill if k == 1024 && dt == Dtype::F32 && consumer != Moe => &[40, 200],
+                Prefill => &[40],
+            };
+            for &m in row_counts {
+                v.push(case(consumer, &mut r, m, n, k, dt));
+            }
+        }
+    }
+    v
+}
+
+fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype) -> Case {
+    let load = |x: &[f32]| -> Vec<f32> { x.iter().map(|&v| dt.load(dt.store(v))).collect() };
+    let tag = format!("{consumer:?} m={m} n={n} k={k} {dt:?}");
+    let (group, bits) = (if k.is_multiple_of(64) { 64 } else { 32 }, 4);
+    match consumer {
+        Affine => {
+            let (x, w) = (activations(r, m, k), weights(r, n, k));
+            let (g, c, w32) = affine_planes(&w, n, k, dt, group, bits);
+            let xc = x.clone();
+            let build = Box::new(move |d: Device| {
+                let p = if d == Device::Gpu { &g } else { &c };
+                x_array(&xc, &[m, k], dt, d).quantized_matmul(&p[0], &p[1], &p[2], group, bits)
+            });
+            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+        }
+        Q8_0 | Q4K | Q6K => {
+            let (fmt, ty) = match consumer {
+                Q8_0 => (GgufFormat::Q8_0, GgmlType::Q8_0),
+                Q4K => (GgufFormat::Q4K, GgmlType::Q4_K),
+                _ => (GgufFormat::Q6K, GgmlType::Q6_K),
+            };
+            let (x, w) = (activations(r, m, k), weights(r, n, k));
+            let raw = rustmlx::gguf_quantize::encode(ty, &w, k, 1, None).unwrap();
+            let (g, c) = (GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap(), GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap());
+            let w32 = c.dequantize(Dtype::F32).to_vec().unwrap(); // f32: the unrounded values
+            let xc = x.clone();
+            let build = Box::new(move |d: Device| x_array(&xc, &[m, k], dt, d).gguf_matmul(if d == Device::Gpu { &g } else { &c }));
+            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+        }
+        Moe => {
+            // decode: 2 tokens x 2 slots (4 rows, matrix-vector); prefill: 20 x 2 (bucketed tiles)
+            let (e, slots, t) = (3usize, 2usize, if m <= 4 { 2 } else { m / 2 });
+            let (x, w) = (activations(r, t * slots, k), weights(r, e * n, k));
+            let (g, c, w32) = affine_planes(&w, e * n, k, dt, group, bits);
+            let r3 = |a: &Array| a.reshape(&[e, n, a.shape()[1]]);
+            let (g, c) = (g.each_ref().map(r3), c.each_ref().map(r3));
+            let idx: Vec<u32> = (0..t).flat_map(|tt| [(tt % e) as u32, ((tt + 1) % e) as u32]).collect();
+            let idx: Vec<u32> = idx.chunks(2).flat_map(|p| [p[0].min(p[1]), p[0].max(p[1])]).collect();
+            let expert = idx.iter().map(|&i| i as usize).collect();
+            let xc = x.clone();
+            let build = Box::new(move |d: Device| {
+                let p = if d == Device::Gpu { &g } else { &c };
+                let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
+                x_array(&xc, &[t, slots, k], dt, d).try_gather_qmatmul(&ix, &p[0], &p[1], &p[2], group, bits).unwrap()
+            });
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
+        }
+    }
+}
+
+// ---- host model: the definition and each mutant ------------------------------------------
+
+/// Segment partials: FMA chains from +0, or (`carry` > 0) each chain from the one `carry`
+/// segments earlier, as an accumulator that is not restarted.
+fn partials(x: &[f32], w: &[f32], carry: usize) -> Vec<f32> {
+    let k = x.len();
+    let mut p: Vec<f32> = vec![];
+    for (s, lo) in (0..k).step_by(SEG).enumerate() {
+        let mut acc = if carry > 0 && s >= carry { p[s - carry] } else { 0.0 };
+        for kk in lo..k.min(lo + SEG) {
+            acc = fma(x[kk], w[kk], acc);
+        }
+        p.push(acc);
+    }
+    p
+}
+
+/// The fold of `p` from -0 (the definition: ascending s, one add each), or a mutant's.
+/// `round`: segments per matrix-vector round (where a decode reversal acts).
+fn fold(p: &[f32], m: Option<Mutant>, round: usize, dt: Dtype) -> f32 {
+    let n = p.len();
+    let mut tot = -0.0f32;
+    if m == Some(Pairwise) {
+        for s in (0..n).step_by(2) {
+            tot = add(tot, if s + 1 < n { add(p[s], p[s + 1]) } else { p[s] });
+        }
+        return tot;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    match m {
+        Some(Reversed) => order = (0..n).step_by(round).flat_map(|s0| (s0..n.min(s0 + round)).rev()).collect(),
+        Some(RefReversed) => order.reverse(),
+        Some(Dropped) => order.retain(|&s| s != 1),
+        Some(Swapped) if n >= 3 => order.swap(1, 2),
+        _ => {}
+    }
+    for s in order {
+        tot = add(tot, p[s]);
+        if m == Some(Rounded) {
+            tot = dt.load(dt.store(tot));
+        }
+    }
+    tot
+}
+
+/// Stored bits of every output under the definition (`None`) or mutant `m` on schedule `sched`.
+fn model(c: &Case, m: Option<Mutant>, sched: Sched) -> Vec<u32> {
+    let nseg = c.k.div_ceil(SEG);
+    let round = match sched {
+        Decode => nseg.clamp(1, QMV_SG_MAX), // a matrix-vector round; a lane's accumulator
+        Prefill => 1,                        // a tiled thread's accumulator
+    };
+    let carry = if m == Some(NoRestart) { round } else { 0 };
+    let mut y = vec![];
+    for (row, &e) in c.expert.iter().enumerate() {
+        let x = &c.x[row * c.k..(row + 1) * c.k];
+        for j in 0..c.n {
+            let w = &c.w[(e * c.n + j) * c.k..(e * c.n + j + 1) * c.k];
+            y.push(c.dt.store(fold(&partials(x, w, carry), m, round, c.dt)));
+        }
+    }
+    y
+}
+
+// ---- the matrix --------------------------------------------------------------------------
+
+/// Runs every cell of `consumer`; returns one line per cell: (mutant, schedule, killed cases /
+/// order-sensitive cases / cases).
+fn run_consumer(consumer: Consumer) -> Vec<String> {
+    let mut report = vec![];
+    for sched in [Decode, Prefill] {
+        let cases = cases(consumer, sched);
+        let mut tally: Vec<(Mutant, Expect, usize, usize)> = vec![];
+        for (m, _, dec, pre) in MATRIX.iter().filter(|row| row.1 == consumer) {
+            tally.push((*m, if sched == Decode { *dec } else { *pre }, 0, 0));
+        }
+        for c in &cases {
+            let cpu = (c.build)(Device::Cpu).to_bits().unwrap();
+            let truth = model(c, None, sched);
+            assert_eq!(cpu, truth, "the reference != the host model of the definition: {}", c.tag);
+            let gpu = (c.build)(Device::Gpu).to_bits().unwrap();
+            assert_eq!(gpu, cpu, "GPU != CPU: {}", c.tag);
+            for (m, expect, killed, sensitive) in tally.iter_mut() {
+                let want = model(c, Some(*m), sched);
+                let cell = format!("{m:?} x {consumer:?} x {sched:?}: {}", c.tag);
+                // (the output under test, what it is compared with): the kernel mutant against the
+                // reference, or the definition's GPU bits against the mutated oracle
+                let (got, against) = match m.define() {
+                    None => (gpu.clone(), want.clone()),
+                    Some(def) => {
+                        let y = (c.build)(Device::Gpu);
+                        rustmlx::eval_with_fold_mutant(mutant_ctx(def), &[&y]).unwrap();
+                        let got = y.to_bits().unwrap();
+                        match expect {
+                            Killed => assert_eq!(got, want, "the kernel mutant != its host model ({cell})"),
+                            NoForm => assert_eq!(got, cpu, "a mutant without a form changed the bits ({cell})"),
+                        }
+                        (got, cpu.clone())
+                    }
+                };
+                if *expect == Killed && want != truth {
+                    *sensitive += 1;
+                    // the kill: the bit-exact GPU-vs-reference comparison fails
+                    assert_ne!(got, against, "mutant survived ({cell})");
+                    *killed += 1;
+                }
+            }
+        }
+        for (m, expect, killed, sensitive) in tally {
+            if expect == Killed {
+                assert!(
+                    sensitive > 0,
+                    "{m:?} x {consumer:?} x {sched:?}: the test data is too weak (the mutated fold equals the definition on every input)"
+                );
+            }
+            report.push(format!("{m:?} x {consumer:?} x {sched:?}: {expect:?}, killed on {killed}/{sensitive} order-sensitive of {} inputs", cases.len()));
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+    report
+}
+
+#[test]
+fn fold_mutants_killed_affine() {
+    run_consumer(Affine);
+}
+
+#[test]
+fn fold_mutants_killed_gguf_q8_0() {
+    run_consumer(Q8_0);
+}
+
+#[test]
+fn fold_mutants_killed_gguf_q4_k() {
+    run_consumer(Q4K);
+}
+
+#[test]
+fn fold_mutants_killed_gguf_q6_k() {
+    run_consumer(Q6K);
+}
+
+#[test]
+fn fold_mutants_killed_moe() {
+    run_consumer(Moe);
+}
+
+/// The matrix has exactly one row per (mutant, consumer), and every consumer of the family named
+/// in docs/FP_CONTRACT.md "Quantised matmul family" maps to rows here: a new consumer path
+/// (a new op or kernel name in that section) fails this test until it is added.
+#[test]
+fn matrix_covers_the_family_and_every_cell() {
+    for m in MUTANTS {
+        for c in CONSUMERS {
+            let n = MATRIX.iter().filter(|row| row.0 == m && row.1 == c).count();
+            assert_eq!(n, 1, "{m:?} x {c:?}: {n} rows in MATRIX");
+        }
+    }
+    assert_eq!(MATRIX.len(), MUTANTS.len() * CONSUMERS.len());
+    // the names of the family in the contract's section: (name, consumers, schedules)
+    let known: &[(&str, &[Consumer], &[Sched])] = &[
+        ("quantized_matmul", &[Affine], &[Decode, Prefill]),
+        ("qmatvec", &[Affine], &[Decode]),
+        ("qmatmul", &[Affine], &[Prefill]),
+        ("gguf_matmul", &[Q8_0, Q4K, Q6K], &[Decode, Prefill]),
+        ("gguf_qmatvec", &[Q8_0, Q4K, Q6K], &[Decode]),
+        ("gguf_qmatmul", &[Q8_0, Q4K, Q6K], &[Prefill]),
+        ("gather_qmatmul", &[Moe], &[Decode, Prefill]),
+        ("gather_qmatvec", &[Moe], &[Decode]),
+        ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe], &[Decode]),
+        ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe], &[Prefill]),
+    ];
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/FP_CONTRACT.md")).unwrap();
+    let start = doc.find("## Quantised matmul family").expect("the section");
+    // the consumers paragraph (what follows "Nothing else changes" is outside the family)
+    let end = start + doc[start..].find("Nothing else changes").expect("the section's consumers paragraph");
+    let mut seen = 0;
+    for name in doc[start..end].split('`').skip(1).step_by(2) {
+        if !(name.contains("matmul") || name.contains("matvec")) || name.contains(' ') || name.contains('(') {
+            continue;
+        }
+        let (_, consumers, scheds) = known.iter().find(|(k, ..)| *k == name).unwrap_or_else(|| {
+            panic!("FP_CONTRACT names `{name}` in the quantised matmul family: add its consumer and schedules to the kill matrix")
+        });
+        for c in *consumers {
+            for s in *scheds {
+                assert!(MATRIX.iter().any(|row| row.1 == *c && (if *s == Decode { row.2 } else { row.3 }) == Killed), "{name}: no killed cell for {c:?} x {s:?}");
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen >= 8, "found only {seen} family names in FP_CONTRACT's section: the scan is stale");
+}
+
+/// The hook is a test-only path: the process context is never a mutant, and the hidden eval
+/// entry refuses it.
+#[test]
+fn fold_mutant_hook_is_isolated() {
+    assert_eq!(rustmlx::context().unwrap().fold_mutant(), 0);
+    let y = Array::from_slice(&[1.0f32], &[1], Device::Gpu).unwrap();
+    assert!(rustmlx::eval_with_fold_mutant(rustmlx::context().unwrap(), &[&y]).is_err());
+    assert!(Context::new_fold_mutant(0).is_err() && Context::new_fold_mutant(kernels::FOLD_MUTANTS + 1).is_err());
+}

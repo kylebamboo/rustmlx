@@ -25,14 +25,13 @@ use std::sync::Arc;
 pub const MAX_EXPERTS: usize = 4096;
 
 /// Rows (tokens x slots) up to which a quantised gathered matmul uses the matrix-vector
-/// schedule (one row per threadgroup row, qmatvec's producer/consumer structure); above, rows
-/// are bucketed by expert and tiled. Both give the same bits.
+/// schedule (one row per threadgroup row, qmatvec's one lane per (column, K segment), folded
+/// in segment order); above, rows are bucketed by expert and tiled. Both give the same bits.
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
 /// (`RxMmSmall`) instead of 64-row ones. Bit-identical either way.
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 48;
-
 
 /// Buffer slots a gathered-matmul dispatch binds (x, idx, weight planes, output, params,
 /// bucket scratch): a constant, whatever the number of experts.

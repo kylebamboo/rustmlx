@@ -58,12 +58,17 @@ impl Default for EvalOptions {
 
 /// [`eval`] with explicit scheduling options.
 pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
+    eval_in(None, roots, opts)
+}
+
+/// [`eval_with`] on `ctx`'s kernels (`None`: the process context).
+pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: EvalOptions) -> Result<()> {
     let order = level_order(topo_order(roots));
     if order.is_empty() {
         return Ok(());
     }
     let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
-    autorelease_pool(|| run(order, &roots, opts))
+    autorelease_pool(|| run(ctx, order, &roots, opts))
 }
 
 /// Unevaluated nodes reachable from `roots`, counted per primitive kind (diagnostics, e.g.
@@ -485,8 +490,8 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
-fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<()> {
-    let ctx = crate::context()?;
+fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<()> {
+    let ctx = match ctx { Some(c) => c, None => crate::context()? };
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::new();
     let mut batch = GpuBatch::new();
@@ -999,8 +1004,7 @@ pub(crate) static ATTN_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::a
 /// Scratch bytes per prefill-attention chunk ([B, H, chunk, Tk] scores): sets the chunk.
 const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
 
-/// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX
-/// in quant.metal).
+/// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX).
 const QMV_SG_MAX: usize = 8;
 
 /// Threads per quantised matrix-vector threadgroup for contraction length `k`: one simdgroup
@@ -1010,12 +1014,10 @@ pub(crate) fn qmv_threads(k: usize) -> usize {
     32 * k.div_ceil(reference::linalg::QSEG).clamp(1, QMV_SG_MAX)
 }
 
-/// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
-/// kernels are bit-identical; this only picks the faster schedule.
+/// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel (same bits).
 const QMV_MAX_ROWS: usize = 4;
 
-/// Rows (M) up to which quantized_matmul above QMV_MAX_ROWS rows uses the small-tile
-/// configuration (32x64 tiles on 16x8 threads: more threadgroups for narrow outputs). Bit-identical.
+/// Rows (M) up to which the tiled quantized_matmul uses 32x64 tiles (more threadgroups; same bits).
 const QMM_SMALL_MAX_M: usize = 192;
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
@@ -1590,8 +1592,8 @@ fn encode_gpu(
         Prim::QMatmul { group, bits } => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // few rows: the matrix-vector kernel (K segments in parallel, a fixed 1 KiB of
-            // threadgroup partials, so K is unbounded); else the tiled kernel. Same definition.
+            // few rows: the matrix-vector kernel (K segments in parallel in rounds, a fixed ~9 KiB
+            // of threadgroup memory, so K is unbounded); else the tiled kernel. Same bits.
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
             let kernel = match () {
@@ -1636,9 +1638,7 @@ fn encode_gpu(
         Prim::GgufMatmul(fmt) => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // same chains either way; the matrix-vector schedule only for few rows (decode)
-            // (the qmatvec schedule), else the tiled core in the small or big configuration,
-            // as quantized_matmul
+            // as quantized_matmul: the matrix-vector schedule for few rows, else tiles
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
             let kind = match () {

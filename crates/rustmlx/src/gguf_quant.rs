@@ -135,9 +135,11 @@ impl GgufWeight {
 }
 
 impl Array {
-    /// `self [..., M, K] @ W.T -> [..., M, N]` for a 2-D GGUF weight W [N, K], defined as
-    /// (and bit-identical to) `self.matmul(&w.dequantize(self.dtype()).t())`. Rows <= 4 use
-    /// the decode matrix-vector kernel, more rows the tiled kernel; same bits either way.
+    /// `self [..., M, K] @ W.T -> [..., M, N]` for a 2-D GGUF weight W [N, K], defined by
+    /// docs/FP_CONTRACT.md "Quantised matmul family": the f32 dequantised weights in 256-element
+    /// K-segment chains folded in order, rounded once to x's dtype (so not, in general,
+    /// `self.matmul(&w.dequantize(self.dtype()).t())`). Rows <= 4 use the decode matrix-vector
+    /// kernel, more rows the tiled kernel; same bits either way.
     /// Differentiable w.r.t. `self` only (the weight is frozen).
     pub fn try_gguf_matmul(&self, w: &GgufWeight) -> Result<Array> {
         self.require_float("gguf_matmul")?;

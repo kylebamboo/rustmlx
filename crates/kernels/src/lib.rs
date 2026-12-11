@@ -319,7 +319,21 @@ pub struct Context {
     /// Generated kernels that failed to compile or violate the dispatch contract: their
     /// regions run unfused, without retrying the compile on every eval.
     generated_failed: Mutex<std::collections::HashSet<String>>,
+    /// The fold mutant this library was built with: 0 (the definition) except in a
+    /// [`Context::new_fold_mutant`] context.
+    fold_mutant: u32,
 }
+
+/// Fold mutants of the quantised matmul family (`RX_MUTANT` 1..=FOLD_MUTANTS in matmul.metal
+/// and quant.metal), for mutation testing only (docs/MUTATION.md).
+#[doc(hidden)]
+pub const FOLD_MUTANTS: u32 = 6;
+
+/// The sources of a fold-mutant library: the quantised matmul family's kernels (affine, GGUF,
+/// MoE) and what they build on, plus the elementwise casts and copies of their inputs. Less
+/// than the whole library, so the six mutant libraries compile faster.
+const FOLD_MUTANT_SOURCES: &[&str] =
+    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal"];
 
 /// A cached generated kernel: its full structural key and its pipeline.
 type GeneratedEntry = (Vec<u8>, Arc<ComputePipeline>);
@@ -334,9 +348,34 @@ pub struct GeneratedStats {
 
 impl Context {
     pub fn new() -> Result<Self> {
+        Self::with_library_source(&full_source(), 0)
+    }
+
+    /// **Test-only** (mutation testing, docs/MUTATION.md): a separate context, with its own
+    /// queue and pipeline cache, whose library is compiled with `#define RX_MUTANT mutant`
+    /// (1..=[`FOLD_MUTANTS`]), so the quantised matmul family's kernels compute a known-wrong
+    /// fold. Its library holds only the family's sources (`FOLD_MUTANT_SOURCES`): a graph
+    /// needing another kernel fails with a missing-function error. Nothing in the runtime constructs one; the process context ([`Context::new`])
+    /// never defines `RX_MUTANT`, so its kernels are the definition.
+    #[doc(hidden)]
+    pub fn new_fold_mutant(mutant: u32) -> Result<Self> {
+        if !(1..=FOLD_MUTANTS).contains(&mutant) {
+            return Err(Error::InvalidArgument(format!("fold mutant {mutant} not in 1..={FOLD_MUTANTS}")));
+        }
+        let src = source_of(|name| FOLD_MUTANT_SOURCES.contains(&name));
+        Self::with_library_source(&format!("#define RX_MUTANT {mutant}\n{src}"), mutant)
+    }
+
+    /// The fold mutant of this context's library (0: the definition).
+    #[doc(hidden)]
+    pub fn fold_mutant(&self) -> u32 {
+        self.fold_mutant
+    }
+
+    fn with_library_source(source: &str, fold_mutant: u32) -> Result<Self> {
         let device = Device::system_default()?;
         let queue = device.new_command_queue()?;
-        let library = device.new_library_with_source(&full_source(), &CompileOptions::bit_exact()?)?;
+        let library = device.new_library_with_source(source, &CompileOptions::bit_exact()?)?;
         let max_buffer_length = device.max_buffer_length();
         Ok(Context {
             device,
@@ -348,6 +387,7 @@ impl Context {
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
             generated_misses: std::sync::atomic::AtomicUsize::new(0),
             generated_failed: Mutex::new(std::collections::HashSet::new()),
+            fold_mutant,
         })
     }
 

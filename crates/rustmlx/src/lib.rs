@@ -55,6 +55,20 @@ pub fn context() -> Result<&'static kernels::Context> {
     CONTEXT.get_or_init(kernels::Context::new).as_ref().map_err(Clone::clone)
 }
 
+/// **Test-only** (mutation testing, docs/MUTATION.md): evaluate `roots` unfused with the
+/// kernels of a fold-mutant context (`kernels::Context::new_fold_mutant`) instead of the process
+/// context, so a test can check that the quantised matmul family's tests kill each mutant.
+/// Refuses any other context. Nothing in the runtime calls it, and it leaves no state behind:
+/// the process context and its pipelines are untouched (the arrays it evaluates hold the
+/// mutant's values, so tests build fresh graphs for it).
+#[doc(hidden)]
+pub fn eval_with_fold_mutant(ctx: &kernels::Context, roots: &[&Array]) -> Result<()> {
+    if ctx.fold_mutant() == 0 {
+        return Err(Error::InvalidArgument("eval_with_fold_mutant: not a fold-mutant context".into()));
+    }
+    eval::eval_in(Some(ctx), roots, EvalOptions { fuse: false })
+}
+
 /// Generated (fused) kernel cache statistics: hits, misses, cached entries.
 pub fn fusion_cache_stats() -> Result<kernels::GeneratedStats> {
     Ok(context()?.generated_stats())

@@ -32,7 +32,7 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   engineering rules and checks, moved out of the README). Loading a PEFT adapter is
   `generate --adapter`, so it has no separate example.
 
-## Decided contract changes for quantised matmul (1 and 2 done; 3 done as an opt-in mode)
+## Decided contract changes for quantised matmul (1 and 2 done; 3 done as an opt-in mode; 4 next)
 
 Taken to reach the llama.cpp speed target, all still GPU == CPU exact (T2); only the definition of
 the bits moves, with the reference updated in lock-step and FP_CONTRACT written before code:
@@ -47,12 +47,12 @@ the bits moves, with the reference updated in lock-step and FP_CONTRACT written 
    accumulates per segment and folds. Dense matmul is unchanged.
 3. **Opt-in flash attention** (`--attn flash`): a pinned online-softmax definition (fixed key-block
    size and order, owned exp), itself GPU == CPU exact. A different numerical model from the default
-   attention, which stays the default and unchanged. In progress.
+   attention, which stays the default and unchanged. Done (FP_CONTRACT "Flash attention").
 
-Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kernels).
+Order: 1, 2 and 3 are done; next is decision 4, the opt-in f32-residual mode.
 
 4. **Opt-in "f32 residual stream, half-precision matmul operands" mode for F16/BF16 GGUF files**
-   (decided; next, now that split-K has landed). The residual stream, norms and attention stay f32; only the values
+   (decided; next: split-K and flash attention have landed). The residual stream, norms and attention stay f32; only the values
    entering a matmul are rounded to the weights' storage dtype, and the FMA chain accumulates in
    f32, with the result stored as f32. This matches llama.cpp's Metal precision and removes the
    F16-file reversal measured in docs/EVAL.md. It is a loader flag/model option, documented in

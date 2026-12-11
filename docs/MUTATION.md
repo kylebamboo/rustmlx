@@ -1,0 +1,153 @@
+# Mutation testing: the quantised matmul family's merge step
+
+The quantised matmul family (FP_CONTRACT.md "Quantised matmul family") splits K into pinned
+256-element segments, each an FMA chain from +0, and merges the partials with a **sequential left
+fold in ascending segment order**, rounded once at the store. The merge step lives in two shared
+kernel functions: `rx_qmv_row` (quant.metal, the decode matrix-vector schedule) and `rx_mm_tiles`
+with segments (matmul.metal, every quantised prefill path). Every consumer goes through them:
+MLX-affine `quantized_matmul`, `gguf_matmul` (every GGUF format) and the MoE `gather_qmatmul`.
+
+`crates/rustmlx/tests/qmm_mutants.rs` is the regression gate: a kill matrix with one cell per
+(mutant, consumer, schedule), run by `make check`. Measured on an M3 Ultra: about 2 s once the
+OS shader cache holds the six mutant libraries, and about 20 s on the first run after an MSL or OS
+change, which compiles them (about 2.5 s each) and their pipelines. `make mutants` prints the
+matrix.
+
+## How a mutant is injected
+
+**Design: `#if` branches in the shipped MSL, selected by a test-only context.** The fold lines of
+`rx_qmv_row` and `rx_mm_tiles` are wrapped in `#if RX_MUTANT == n` branches. matmul.metal sets
+`#define RX_MUTANT 0` (the definition) unless it is already defined, and the preprocessor drops
+every other branch, so the normal library is the unmutated code. A test builds a mutant with
+`kernels::Context::new_fold_mutant(n)`, which compiles the family's sources (its kernels, what
+they build on, and the elementwise casts and copies) with `#define RX_MUTANT n` prepended. It then
+evaluates a fresh graph on it with `rustmlx::eval_with_fold_mutant(&ctx, roots)`.
+Both are `#[doc(hidden)]`.
+
+Why `#if` branches rather than rewriting the source text in a test hook:
+- each mutant is written once, next to the line it mutates, in the one function that every format
+  shares, so one switch reaches the affine, GGUF and MoE kernels alike;
+- every mutant build compiles against the real code, so a refactor of the fold cannot leave a
+  mutant silently testing nothing: it either still compiles or fails loudly;
+- the hook takes only an integer, so it cannot inject arbitrary code.
+
+**Isolation.** No global state is added. A mutant context is a separate `kernels::Context` with
+its own queue, library and pipeline cache, so the process context and its pipelines are never
+touched. The process context comes from `Context::new`, which never defines `RX_MUTANT`.
+`eval_with_fold_mutant` refuses any context whose `fold_mutant()` is 0 and evaluates unfused,
+so the plan cache and the fused-kernel cache are not touched. The policy test
+`fold_mutant_hooks_are_test_only` fails if:
+- `RX_MUTANT` appears in Rust outside the kernels hook;
+- any non-test code calls either hook;
+- the MSL defines `RX_MUTANT` to anything but the single default 0.
+
+## Mutants
+
+| | Mutant | `rx_qmv_row` (decode) | `rx_mm_tiles` (prefill) |
+|---|---|---|---|
+| M1 | fold reversed | within each round of up to 8 segments | no form: a streaming fold sees the partials in order; reversing needs every partial buffered (the build gives the definition's bits, which the matrix checks) |
+| M2 | pairwise, `tot + (p_2i + p_2i+1)` (the balanced tree for 4 segments) | yes | yes (one held partial) |
+| M3 | segment 1 dropped | yes | yes |
+| M4 | segments 1 and 2 swapped, `((p0 + p2) + p1) + p3` | yes | yes (one held partial) |
+| M5 | running fold rounded to the activation dtype after every add | yes | yes |
+| M6 | a segment chain not restarted at +0 | a lane's chain continues from its segment of the previous round | a thread's chain continues across the boundary |
+| R1 | the reference: `seg_dot` folding in descending segment order | the oracle side: a test-only alternate oracle, compared with the GPU's definition bits (no library code is mutated) | same |
+
+**Equivalent mutants** (same bits on every input; not live, so not in the matrix):
+- commuting the operands of one fold `add` (`tot = acc + tot`): IEEE addition is commutative;
+- starting the fold at `-0` instead of `p_0`: `-0` is the identity of `add` for every value that is
+  not subnormal, and a chain result never is (FTZ);
+- any reordering of exactly 2 segments, and a swap of the first two, `(-0 + p1) + p0 == p0 + p1`.
+  That is why M4 swaps segments 1 and 2.
+
+Some mutants are only live on some inputs. M5 is the identity for f32 activations. M6 in decode
+needs more than 8 segments (two rounds). M1 to M4 need at least 3 segments.
+
+## Inputs and the equivalent-mutant filter
+
+For every cell, the test:
+1. checks that the CPU stream (the reference) equals a host model of the definition, and that the
+   GPU equals the CPU;
+2. computes the host model with the **mutated** fold. If the mutated model gives the same bits as
+   the definition on every input of the cell, the cell **fails**: the data is too weak to see that
+   mutant;
+3. runs the GPU under the mutant. Its bits must **equal the mutated model** (so the injection does
+   what its name says), and on every order-sensitive input they must **differ from the
+   reference**, which is the kill.
+
+Inputs:
+- K = 1024 and 2560 (4 and 10 segments; 10 means two decode rounds), plus 800 where the format
+  allows it (a 32-element tail segment);
+- f32 and bf16 activations;
+- n = 40 columns;
+- decode with 2 rows (MoE: 2 tokens x 2 slots), and prefill with 40 rows (32x64 tiles) and 200
+  rows (64x64 tiles, at K = 1024 in f32).
+
+By s mod 4, segment s has magnitude 2^20, 1, the exact negation of segment s - 2 (same weights,
+negated x), or 2^-8. The left fold then cancels the large partials exactly and keeps the 2^-8 one,
+which a different order loses next to a large partial. So reversal, the pairwise tree, the swap,
+the drop and an intermediate bf16 rounding all change the output by far more than one ulp.
+
+## Kill matrix
+
+Every cell is killed by the same assertion in `qmm_mutants.rs::run_consumer`: the GPU-vs-reference
+bit comparison, `assert_ne!(got, against, "mutant survived")`. Its companion,
+`assert_eq!(got, want)` (the kernel mutant equals its host model), passes in every cell. An entry
+reads killed / order-sensitive inputs (of all inputs); "—" means the mutant has no form on that
+schedule, and the cell asserts that the mutant build gives the definition's bits.
+
+| Mutant | Affine dec | Affine pre | Q8_0 dec | Q8_0 pre | Q4_K dec | Q4_K pre | Q6_K dec | Q6_K pre | MoE dec | MoE pre |
+|---|---|---|---|---|---|---|---|---|---|---|
+| M1 reversed | 5/5 (6) | — | 5/5 (6) | — | 3/3 (4) | — | 3/3 (4) | — | 5/5 (6) | — |
+| M2 pairwise | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
+| M3 dropped | 5/5 (6) | 7/7 (7) | 5/5 (6) | 7/7 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 5/5 (5) | 5/5 (6) | 6/6 (6) |
+| M4 swapped | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
+| M5 rounded | 3/3 (6) | 3/3 (7) | 3/3 (6) | 3/3 (7) | 2/2 (4) | 2/2 (5) | 2/2 (4) | 2/2 (5) | 3/3 (6) | 3/3 (6) |
+| M6 no restart | 2/2 (6) | 7/7 (7) | 2/2 (6) | 7/7 (7) | 2/2 (4) | 5/5 (5) | 2/2 (4) | 5/5 (5) | 2/2 (6) | 6/6 (6) |
+| R1 ref. reversed | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
+
+Kill rates over live cells (a cell is live when the mutant has a form on that schedule):
+
+| Operator family | Live cells | Killed | Rate | No form |
+|---|---|---|---|---|
+| MLX affine `quantized_matmul` | 13 | 13 | 100% | 1 (M1 prefill) |
+| GGUF `gguf_matmul` (Q8_0, Q4_K, Q6_K) | 39 | 39 | 100% | 3 (M1 prefill) |
+| MoE `gather_qmatmul` | 13 | 13 | 100% | 1 (M1 prefill) |
+| All (kernel mutants M1 to M6) | 55 | 55 | 100% | 5 |
+| All (with R1) | 65 | 65 | 100% | 5 |
+
+Adding a consumer path means adding its rows to `MATRIX`. `matrix_covers_the_family_and_every_cell`
+checks that every (mutant, consumer) has exactly one row, and that every op or kernel name in the
+consumers paragraph of FP_CONTRACT's "Quantised matmul family" section maps to killed cells. A new
+name there fails the test until it is added.
+
+The existing suites, for comparison, measured by compiling the *whole* library with
+`#define RX_MUTANT n` (both schedules at once) and running `tests/quant.rs`, `gguf_quant.rs` and
+`moe_ops.rs`:
+- M1 to M6 all fail `fused_qmatmul_equals_unfused_and_dequantize_matches_oracle` (through "GPU and
+  CPU streams differ"), `gathered_quantized_matmul_equals_per_row_quantized_matmul` and
+  `gguf_matmul_equals_unfused_on_both_streams`;
+- M2 to M6 also fail `tiled_qmatmul_edges_both_configurations`;
+- M3 and M6 also fail `gguf_matmul_batched_and_strided_inputs`.
+
+Those suites carry no cell structure and no proof of order sensitivity, so a weaker data change
+could hide a mutant again. The matrix is the gate.
+
+## Other contract-violating mutants
+
+These need more than a fold define. They are covered elsewhere:
+- **Contraction on.** Removing `#pragma METAL fp contract(off)` from the prelude fails the policy
+  test `msl_uses_owned_transcendentals_and_contract_pragmas`. Its behaviour is covered by
+  `fp_probe::contraction_is_off`, which `make check` runs. Measured (2026-12, M3 Ultra): with the
+  pragma flipped to `contract(fast)`, `contraction_is_off` fails, but no test of the quantised family
+  changes a bit, because the family has no contractible `a*b + c`: every product is an explicit
+  `fma` and the fold is plain adds. Compiler flags (fast math, `-ffp-contract=fast`, other
+  `CompileOptions`) are not source and are covered by `CompileOptions::bit_exact()` and
+  `make fpcheck` / `fpcheck --full`.
+- **A Metal library `exp` instead of the owned one.** The policy test bans library
+  transcendentals in MSL source, so this mutant cannot be written without failing `make check`. The
+  quantised family calls no transcendental.
+- **A flush skipped.** The quantised family has no software flush: FTZ/DAZ come from the hardware
+  `fma`/`add`, measured by `fp_probe::ftz_tininess_is_detected_before_rounding` and
+  `arithmetic_matches_reference_ops`, and by fpcheck. The software bit-flushes (max, argmax, top-k
+  comparisons) are covered by those ops' own suites.
