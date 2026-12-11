@@ -311,7 +311,6 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/array.rs", 1394, 63_835),
     ("crates/rustmlx/src/hf_to_gguf/metadata.rs", 1088, 46_137),
     ("crates/rustmlx/src/lora.rs", 1085, 52_082),
-    ("crates/reference/src/gguf_quant.rs", 1069, 47_483),
     ("crates/rustmlx/tests/lora.rs", 1331, 71_885),
     ("docs/FP_CONTRACT.md", 1300, 111_304),
     ("docs/ROADMAP.md", 1046, 79_836),

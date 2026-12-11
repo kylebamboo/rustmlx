@@ -267,7 +267,9 @@ Public module (`rustmlx::lora::*`), used by `nn.rs` only through `Module`, `Lora
   `StepStats`, `LoraTrainer`, `base_arrays`.
 Effort: 40 min.
 
-### 6. `crates/reference/src/gguf_quant.rs` (1069 lines, 14k tokens): now
+### 6. `crates/reference/src/gguf_quant.rs` (1069 lines, 14k tokens): done
+
+Done: root 462 lines / 19.5 KB, `weighted.rs` 212 / 8.2 KB, `tests.rs` 403 / 18.5 KB.
 
 663 lines of encoders, 406 of unit tests.
 - `gguf_quant/tests.rs` (406): the test module, verbatim (`#[cfg(test)] mod tests;`). The
