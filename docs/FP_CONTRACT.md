@@ -1046,6 +1046,91 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   forward; gradients == hand-built graphs and finite differences; the plan cache hits across routings;
   mutation checks listed there.
 
+## Linear attention (gated delta rule; `reference::linear_attention` ↔ `linear_attention.metal`; `rustmlx::linear`)
+
+The Qwen3.5 hybrid decoder (sources and the HF comparison: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md)).
+Notation: `R(x)` = store-then-load in the activation dtype dt; `+ − · / fma rsqrt` are `reference::ops`;
+`exp`, `log` the owned `exp_f32`/`log_f32`; `neg` the sign-bit flip. Everything except the recurrence is a
+graph of contracted ops (so GPU == CPU by construction, and fusion never changes it); the recurrence is one
+primitive, `Prim::GatedDeltaRule`.
+
+Shared definitions (f32, each op rounded once):
+- `silu(x) = x / (1 + exp(neg(x)))` (the SwiGLU gate's definition); `sigmoid(x) = 1 / (1 + exp(neg(x)))`.
+- `softplus(x) = where(x > 20, x, log(1 + exp(x)))` (PyTorch's threshold 20; there is no `log1p`, see
+  LINEAR_ATTENTION.md for the difference below x ≈ −17).
+- **Zero-centred RMSNorm** (every Qwen3.5 decoder norm, and q/k norm): the stored weight w is applied as
+  `w1 = f32(w) + 1`, computed once at load (one f32 rounding); `y = R(rms_norm(f32(x), w1))` with the RMSNorm
+  definition above run in f32, so the only rounding to dt is the last one.
+
+**Linear-attention layer**, input `h` [B, T, D] in dt, with Hk key heads of dim Dk, Hv value heads of dim Dv
+(Hv a multiple of Hk), C = 2·Hk·Dk + Hv·Dv conv channels, kernel K:
+1. `qkv = Linear(h)` [B, T, C], `z = Linear(h)` [B, T, Hv·Dv], `b = Linear(h)`, `a = Linear(h)` [B, T, Hv]
+   (dense or quantised `Linear`, dt).
+2. **Conv.** `xp = concat(conv_state, qkv)` along time, [B, K−1+T, C] (bit moves; the state starts as +0).
+   `c[t, ch] = R(acc)` with `acc = f32(xp[t, ch]) · f32(w[ch, 0])`, then for j = 1..K−1 in order
+   `acc = acc + f32(xp[t+j, ch]) · f32(w[ch, j])` (a product and a sum, each rounded; no fma). `w` is the
+   `[C, 1, K]` checkpoint tensor as [C, K]: tap K−1 multiplies the current token (PyTorch's
+   cross-correlation). Then `u = R(silu(f32(c)))`. The new conv state is `xp[T .. T+K−1]` (bit move).
+3. `q, k, v` = the three consecutive channel ranges of u, as [B, T, Hk, Dk], [B, T, Hk, Dk], [B, T, Hv, Dv].
+4. **L2 norm** (f32, not rounded to dt): for x = f32(q) and x = f32(k), per head
+   `s = tree-sum(x_i · x_i)` (the fixed tree over Dk), `r = rsqrt(s + 1e-6)`, `x̂_i = x_i · r`; then
+   `q̂_i = x̂_i · σ` with `σ = rsqrt(f32(Dk))` (correctly rounded).
+5. **Gates** (f32): `β = f32(R(sigmoid(f32(b))))` (rounded to dt once, as HF's bf16 sigmoid);
+   `g = A · softplus(f32(a) + f32(dt_bias))` with `A = neg(exp(f32(A_log)))` computed once at load;
+   `α = exp(g)`.
+6. **The recurrence** (`Prim::GatedDeltaRule`, the definition; one call may cover any T ≥ 1 tokens). State
+   `S` [B, Hv, Dv, Dk] in f32: row (h, j) is value column j of head h (HF's `S[.., i, j]` is our
+   `S[.., j, i]`). Value head h reads key head `κ = h / (Hv / Hk)`. For each (b, h, j) independently, for
+   t = 0..T−1 in order, with `k = k̂[b, t, κ]`, `q = q̂[b, t, κ]`, `a = α[b, t, h]`, `β_t = β[b, t, h]`,
+   `v_j = f32(v[b, t, h, j])`:
+   1. **decay first:** `s_i = S[j, i] · a` for every i (one rounding).
+   2. **read** `kv = Σ_i s_i · k_i` as 32 lanes and a butterfly: lane l (0..31) owns
+      `i = l, l + 32, l + 64, …` (< Dk) and computes `p_l = fma(s_i, k_i, p_l)` over its i in ascending
+      order from `p_l = +0` (a lane with no i keeps +0); then the xor butterfly over the 32 lanes, offsets
+      16, 8, 4, 2, 1 in that order, `p[l] = p[l] + p[l ^ off]`; `kv = p[0]`.
+   3. `δ = (v_j − kv) · β_t` (a subtraction, then a product).
+   4. **update:** `S[j, i] = fma(k_i, δ, s_i)` (one rounding per element).
+   5. **output:** `y[b, t, h, j]` = the same lane/butterfly sum of `S[j, i] · q_i` over the updated state
+      (`o_l = fma(S[j, i], q_i, o_l)` from +0, then the butterfly).
+   Both y and the final S are stored as f32 (canonical NaN). Splitting the tokens over several calls, the
+   state stored in between, gives the same bits as one call (f32 stores are exact; NaN stays NaN): **cached
+   decode == prefill** by construction.
+7. **Output.** `o = R(y)` (one rounding to dt); per value head over Dv, `n = R(rms_norm(o, 1))` (= R(x · r)),
+   `m = R(n · w_norm)` (dt product), `out = R(f32(m) · silu(f32(z)))`; then `out_proj`. These are HF's
+   rounding points (`Qwen3_5RMSNormGated`).
+
+**Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
+hd features are the query and the last hd the gate. q and k get the zero-centred RMSNorm over hd, then RoPE
+over the first `rd = int(hd · partial_rotary_factor)` features only (tables of "RoPE" with dims = rd, split-half
+pairs `(i, i + rd/2)`; features ≥ rd pass through). The model's mRoPE sections reduce to this for text
+(all three position streams are equal). Attention is the default exact attention (scale `hd^-0.5`), then
+`o = R(o · R(sigmoid(f32(gate))))` and `o_proj`.
+
+**Prefill is the recurrence.** No chunked (WY/UT-transform) form is used: it sums in a different order and is
+not bit-identical to step 6. Prefill runs the same per-column sequential loop; it is parallel over (b, h, j)
+and sequential over t.
+
+**Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
+4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
+for all T steps, loads its N values of q̂ and k̂ per step, and runs steps 1-5 with the shared butterfly
+(`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **In place:** when the state
+input is an evaluated row-major array at offset 0 whose buffer nothing else holds or binds and is large enough,
+the scheduler hands that buffer to the node as its output (each lane reads its state elements before writing
+them, and nothing else reads them), as `write_slice` does for the KV cache; the CPU stream always writes a new
+buffer. The donated buffer is declared as the node's write.
+
+**Not in v1.** Autodiff through `Prim::GatedDeltaRule` is refused (`Error::Unsupported`); the conv, gates and
+norms are differentiable graphs. LoRA targets on linear-attention layers are refused. MoE hybrids
+(Qwen3.5-MoE, Qwen3-Next) are refused at load.
+
+- **Evidence:** `rustmlx/tests/linear_attention.rs`: the recurrence GPU == CPU == an independent hand-written
+  oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
+  v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a
+  multiple of 32, Hv = 2·Hk), chunked calls == one call; the in-place path equals the copying one; a layer
+  (conv, norms, gates) GPU == CPU == a per-token host oracle; a synthetic hybrid model GPU == CPU logits and
+  cached decode == prefill; oracle mutants (S^T k chain reversed, butterfly order reversed, decay after the
+  update, conv taps reversed, no L2 norm, no output gate, no attention gate) are each detected.
+
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit
   manipulation before comparing, as max, argmax and the comparison ops above already do. Hardware may
