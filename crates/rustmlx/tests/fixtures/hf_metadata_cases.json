@@ -1,0 +1,8416 @@
+{
+"cases": [
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.finetune",
+"str",
+"0.6b"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.finetune",
+"str",
+"0.6b"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Meta-Llama-3.1-8B-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Meta Llama 3.1 8B Instruct"
+],
+[
+"general.finetune",
+"str",
+"8b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Meta-Llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Meta-Llama-3.1-8B-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Meta Llama 3.1 8B Instruct"
+],
+[
+"general.finetune",
+"str",
+"Instruct"
+],
+[
+"general.basename",
+"str",
+"Meta-Llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"8B"
+]
+]
+},
+{
+"dir": "Meta-Llama-3.1-8B-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Meta Llama 3.1 8B Instruct"
+],
+[
+"general.finetune",
+"str",
+"8b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Meta-Llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Mistral-7B-Instruct-v0.2",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mistral 7B Instruct v0.2"
+],
+[
+"general.version",
+"str",
+"v0.2"
+],
+[
+"general.finetune",
+"str",
+"7b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Mistral"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Mistral-7B-Instruct-v0.2",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mistral 7B Instruct v0.2"
+],
+[
+"general.version",
+"str",
+"v0.2"
+],
+[
+"general.finetune",
+"str",
+"Instruct"
+],
+[
+"general.basename",
+"str",
+"Mistral"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "Mistral-7B-Instruct-v0.2",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mistral 7B Instruct v0.2"
+],
+[
+"general.version",
+"str",
+"v0.2"
+],
+[
+"general.finetune",
+"str",
+"7b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Mistral"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "llama-7b-32k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 7b 32k"
+],
+[
+"general.finetune",
+"str",
+"7b-32k"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "llama-7b-32k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 7b 32k"
+],
+[
+"general.finetune",
+"str",
+"32k"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "llama-7b-32k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 7b 32k"
+],
+[
+"general.finetune",
+"str",
+"7b-32k"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "bloom-7b1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Bloom 7b1"
+],
+[
+"general.finetune",
+"str",
+"7.1b"
+],
+[
+"general.basename",
+"str",
+"bloom"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "bloom-7b1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Bloom 7b1"
+],
+[
+"general.basename",
+"str",
+"bloom"
+],
+[
+"general.size_label",
+"str",
+"7.1B"
+]
+]
+},
+{
+"dir": "bloom-7b1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Bloom 7b1"
+],
+[
+"general.finetune",
+"str",
+"7.1b"
+],
+[
+"general.basename",
+"str",
+"bloom"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Qwen2.5-Coder-1.5B-Instruct-GGUF",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen2.5 Coder 1.5B Instruct GGUF"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Instruct-GGUF"
+],
+[
+"general.basename",
+"str",
+"Qwen2.5-Coder"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen2.5-Coder-1.5B-Instruct-GGUF",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen2.5 Coder 1.5B Instruct GGUF"
+],
+[
+"general.finetune",
+"str",
+"Instruct-GGUF"
+],
+[
+"general.basename",
+"str",
+"Qwen2.5-Coder"
+],
+[
+"general.size_label",
+"str",
+"1.5B"
+]
+]
+},
+{
+"dir": "Qwen2.5-Coder-1.5B-Instruct-GGUF",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen2.5 Coder 1.5B Instruct GGUF"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Instruct-GGUF"
+],
+[
+"general.basename",
+"str",
+"Qwen2.5-Coder"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "tiny-qwen3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Tiny Qwen3"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "tiny-qwen3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Tiny Qwen3"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "tiny-qwen3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Tiny Qwen3"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Phi-3-mini-4k-instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 3 Mini 4k Instruct"
+],
+[
+"general.finetune",
+"str",
+"4k-instruct"
+],
+[
+"general.basename",
+"str",
+"Phi-3"
+],
+[
+"general.size_label",
+"str",
+"mini"
+]
+]
+},
+{
+"dir": "Phi-3-mini-4k-instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 3 Mini 4k Instruct"
+],
+[
+"general.finetune",
+"str",
+"4k-instruct"
+],
+[
+"general.basename",
+"str",
+"Phi-3"
+],
+[
+"general.size_label",
+"str",
+"mini"
+]
+]
+},
+{
+"dir": "Phi-3-mini-4k-instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 3 Mini 4k Instruct"
+],
+[
+"general.finetune",
+"str",
+"4k-instruct"
+],
+[
+"general.basename",
+"str",
+"Phi-3"
+],
+[
+"general.size_label",
+"str",
+"mini"
+]
+]
+},
+{
+"dir": "Mixtral-8x7B-v0.1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mixtral 8x7B v0.1"
+],
+[
+"general.version",
+"str",
+"v0.1"
+],
+[
+"general.basename",
+"str",
+"Mixtral"
+],
+[
+"general.size_label",
+"str",
+"8x7B"
+]
+]
+},
+{
+"dir": "Mixtral-8x7B-v0.1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mixtral 8x7B v0.1"
+],
+[
+"general.version",
+"str",
+"v0.1"
+],
+[
+"general.basename",
+"str",
+"Mixtral"
+],
+[
+"general.size_label",
+"str",
+"8x7B"
+]
+]
+},
+{
+"dir": "Mixtral-8x7B-v0.1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Mixtral 8x7B v0.1"
+],
+[
+"general.version",
+"str",
+"v0.1"
+],
+[
+"general.basename",
+"str",
+"Mixtral"
+],
+[
+"general.size_label",
+"str",
+"8x7B"
+]
+]
+},
+{
+"dir": "Qwen3-30B-A3B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 30B A3B"
+],
+[
+"general.finetune",
+"str",
+"30b"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"A3B"
+]
+]
+},
+{
+"dir": "Qwen3-30B-A3B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 30B A3B"
+],
+[
+"general.finetune",
+"str",
+"30b"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"A3B"
+]
+]
+},
+{
+"dir": "Qwen3-30B-A3B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 30B A3B"
+],
+[
+"general.finetune",
+"str",
+"30b"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"A3B"
+]
+]
+},
+{
+"dir": "gpt2-xl",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gpt2 Xl"
+],
+[
+"general.basename",
+"str",
+"gpt2"
+],
+[
+"general.size_label",
+"str",
+"xl"
+]
+]
+},
+{
+"dir": "gpt2-xl",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gpt2 Xl"
+],
+[
+"general.basename",
+"str",
+"gpt2"
+],
+[
+"general.size_label",
+"str",
+"xl"
+]
+]
+},
+{
+"dir": "gpt2-xl",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gpt2 Xl"
+],
+[
+"general.basename",
+"str",
+"gpt2"
+],
+[
+"general.size_label",
+"str",
+"xl"
+]
+]
+},
+{
+"dir": "my_model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My_Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "my_model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My_Model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "my_model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My_Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-q4_k_m",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Q4_K_M"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-q4_k_m",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Q4_K_M"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-q4_k_m",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Q4_K_M"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-BF16",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model BF16"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-BF16",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model BF16"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-BF16",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model BF16"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "v2-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"v2 Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "v2-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"v2 Model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "v2-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"v2 Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "iter10-foo",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Iter10 Foo"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "iter10-foo",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Iter10 Foo"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "iter10-foo",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Iter10 Foo"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "--a--b--",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "--a--b--",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "--a--b--",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "My Model 7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model 7B"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "My Model 7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model 7B"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "My Model 7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model 7B"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Llama-2-7b-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.finetune",
+"str",
+"7b-hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Llama-2-7b-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.finetune",
+"str",
+"hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "Llama-2-7b-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.finetune",
+"str",
+"7b-hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "deepseek-coder-6.7b-base",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Deepseek Coder 6.7b Base"
+],
+[
+"general.finetune",
+"str",
+"6.7b-base"
+],
+[
+"general.basename",
+"str",
+"deepseek-coder"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "deepseek-coder-6.7b-base",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Deepseek Coder 6.7b Base"
+],
+[
+"general.finetune",
+"str",
+"base"
+],
+[
+"general.basename",
+"str",
+"deepseek-coder"
+],
+[
+"general.size_label",
+"str",
+"6.7B"
+]
+]
+},
+{
+"dir": "deepseek-coder-6.7b-base",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Deepseek Coder 6.7b Base"
+],
+[
+"general.finetune",
+"str",
+"6.7b-base"
+],
+[
+"general.basename",
+"str",
+"deepseek-coder"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "SmolLM2-135M-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"SmolLM2 135M Instruct"
+],
+[
+"general.finetune",
+"str",
+"Instruct"
+],
+[
+"general.basename",
+"str",
+"SmolLM2"
+],
+[
+"general.size_label",
+"str",
+"135M"
+]
+]
+},
+{
+"dir": "SmolLM2-135M-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"SmolLM2 135M Instruct"
+],
+[
+"general.finetune",
+"str",
+"135m-Instruct"
+],
+[
+"general.basename",
+"str",
+"SmolLM2"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "SmolLM2-135M-Instruct",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"SmolLM2 135M Instruct"
+],
+[
+"general.finetune",
+"str",
+"135m-Instruct"
+],
+[
+"general.basename",
+"str",
+"SmolLM2"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "falcon-40b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Falcon 40b"
+],
+[
+"general.finetune",
+"str",
+"40b"
+],
+[
+"general.basename",
+"str",
+"falcon"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "falcon-40b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Falcon 40b"
+],
+[
+"general.finetune",
+"str",
+"40b"
+],
+[
+"general.basename",
+"str",
+"falcon"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "falcon-40b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Falcon 40b"
+],
+[
+"general.finetune",
+"str",
+"40b"
+],
+[
+"general.basename",
+"str",
+"falcon"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "t5-small",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"T5 Small"
+],
+[
+"general.basename",
+"str",
+"t5"
+],
+[
+"general.size_label",
+"str",
+"small"
+]
+]
+},
+{
+"dir": "t5-small",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"T5 Small"
+],
+[
+"general.basename",
+"str",
+"t5"
+],
+[
+"general.size_label",
+"str",
+"small"
+]
+]
+},
+{
+"dir": "t5-small",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"T5 Small"
+],
+[
+"general.basename",
+"str",
+"t5"
+],
+[
+"general.size_label",
+"str",
+"small"
+]
+]
+},
+{
+"dir": "Qwen3-Embedding-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 Embedding 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3-Embedding"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "Qwen3-Embedding-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 Embedding 0.6B"
+],
+[
+"general.finetune",
+"str",
+"0.6b"
+],
+[
+"general.basename",
+"str",
+"Qwen3-Embedding"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "Qwen3-Embedding-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 Embedding 0.6B"
+],
+[
+"general.finetune",
+"str",
+"0.6b"
+],
+[
+"general.basename",
+"str",
+"Qwen3-Embedding"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Yi-1.5-9B-Chat-16K",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Yi 1.5 9B Chat 16K"
+],
+[
+"general.finetune",
+"str",
+"9b-Chat-16k"
+],
+[
+"general.basename",
+"str",
+"Yi-1.5"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Yi-1.5-9B-Chat-16K",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Yi 1.5 9B Chat 16K"
+],
+[
+"general.finetune",
+"str",
+"Chat-16k"
+],
+[
+"general.basename",
+"str",
+"Yi-1.5"
+],
+[
+"general.size_label",
+"str",
+"9B"
+]
+]
+},
+{
+"dir": "Yi-1.5-9B-Chat-16K",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Yi 1.5 9B Chat 16K"
+],
+[
+"general.finetune",
+"str",
+"9b-Chat-16k"
+],
+[
+"general.basename",
+"str",
+"Yi-1.5"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "gemma-2-2b-it",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gemma 2 2b It"
+],
+[
+"general.finetune",
+"str",
+"2b-it"
+],
+[
+"general.basename",
+"str",
+"gemma-2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "gemma-2-2b-it",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gemma 2 2b It"
+],
+[
+"general.finetune",
+"str",
+"it"
+],
+[
+"general.basename",
+"str",
+"gemma-2"
+],
+[
+"general.size_label",
+"str",
+"2B"
+]
+]
+},
+{
+"dir": "gemma-2-2b-it",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Gemma 2 2b It"
+],
+[
+"general.finetune",
+"str",
+"2b-it"
+],
+[
+"general.basename",
+"str",
+"gemma-2"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "OLMo-7B-0424",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"OLMo 7B 0424"
+],
+[
+"general.version",
+"str",
+"0424"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"OLMo"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "OLMo-7B-0424",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"OLMo 7B 0424"
+],
+[
+"general.version",
+"str",
+"0424"
+],
+[
+"general.basename",
+"str",
+"OLMo"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "OLMo-7B-0424",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"OLMo 7B 0424"
+],
+[
+"general.version",
+"str",
+"0424"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"OLMo"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "TinyLlama-1.1B-Chat-v1.0",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"TinyLlama 1.1B Chat v1.0"
+],
+[
+"general.version",
+"str",
+"v1.0"
+],
+[
+"general.finetune",
+"str",
+"Chat"
+],
+[
+"general.basename",
+"str",
+"TinyLlama"
+],
+[
+"general.size_label",
+"str",
+"1.1B"
+]
+]
+},
+{
+"dir": "TinyLlama-1.1B-Chat-v1.0",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"TinyLlama 1.1B Chat v1.0"
+],
+[
+"general.version",
+"str",
+"v1.0"
+],
+[
+"general.finetune",
+"str",
+"Chat"
+],
+[
+"general.basename",
+"str",
+"TinyLlama"
+],
+[
+"general.size_label",
+"str",
+"1.1B"
+]
+]
+},
+{
+"dir": "TinyLlama-1.1B-Chat-v1.0",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"TinyLlama 1.1B Chat v1.0"
+],
+[
+"general.version",
+"str",
+"v1.0"
+],
+[
+"general.finetune",
+"str",
+"1.1b-Chat"
+],
+[
+"general.basename",
+"str",
+"TinyLlama"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "stablelm-zephyr-3b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Stablelm Zephyr 3b"
+],
+[
+"general.finetune",
+"str",
+"3b"
+],
+[
+"general.basename",
+"str",
+"stablelm-zephyr"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "stablelm-zephyr-3b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Stablelm Zephyr 3b"
+],
+[
+"general.basename",
+"str",
+"stablelm-zephyr"
+],
+[
+"general.size_label",
+"str",
+"3B"
+]
+]
+},
+{
+"dir": "stablelm-zephyr-3b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Stablelm Zephyr 3b"
+],
+[
+"general.finetune",
+"str",
+"3b"
+],
+[
+"general.basename",
+"str",
+"stablelm-zephyr"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "a3b-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A3B Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "a3b-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A3B Model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "a3b-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A3B Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Qwen-7B-Chat-Int4",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen 7B Chat Int4"
+],
+[
+"general.finetune",
+"str",
+"7b-Chat-Int4"
+],
+[
+"general.basename",
+"str",
+"Qwen"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen-7B-Chat-Int4",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen 7B Chat Int4"
+],
+[
+"general.finetune",
+"str",
+"Chat-Int4"
+],
+[
+"general.basename",
+"str",
+"Qwen"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "Qwen-7B-Chat-Int4",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen 7B Chat Int4"
+],
+[
+"general.finetune",
+"str",
+"7b-Chat-Int4"
+],
+[
+"general.basename",
+"str",
+"Qwen"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "llama-3.1-70b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3.1 70b"
+],
+[
+"general.finetune",
+"str",
+"70b"
+],
+[
+"general.basename",
+"str",
+"llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "llama-3.1-70b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3.1 70b"
+],
+[
+"general.finetune",
+"str",
+"70b"
+],
+[
+"general.basename",
+"str",
+"llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "llama-3.1-70b",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3.1 70b"
+],
+[
+"general.finetune",
+"str",
+"70b"
+],
+[
+"general.basename",
+"str",
+"llama-3.1"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model.v1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model.V1"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model.v1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model.V1"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model.v1",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model.V1"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": ".hidden-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+".Hidden 7B"
+],
+[
+"general.finetune",
+"str",
+".hidden-7b"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": ".hidden-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+".Hidden 7B"
+],
+[
+"general.finetune",
+"str",
+".hidden"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": ".hidden-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+".Hidden 7B"
+],
+[
+"general.finetune",
+"str",
+".hidden-7b"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Model-1_5B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1_5B"
+],
+[
+"general.finetune",
+"str",
+"1.5b"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-1_5B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1_5B"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"1.5B"
+]
+]
+},
+{
+"dir": "Model-1_5B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1_5B"
+],
+[
+"general.finetune",
+"str",
+"1.5b"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "CodeLlama-34b-Python-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"CodeLlama 34b Python Hf"
+],
+[
+"general.finetune",
+"str",
+"34b-Python-hf"
+],
+[
+"general.basename",
+"str",
+"CodeLlama"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "CodeLlama-34b-Python-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"CodeLlama 34b Python Hf"
+],
+[
+"general.finetune",
+"str",
+"34b-Python-hf"
+],
+[
+"general.basename",
+"str",
+"CodeLlama"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "CodeLlama-34b-Python-hf",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"CodeLlama 34b Python Hf"
+],
+[
+"general.finetune",
+"str",
+"34b-Python-hf"
+],
+[
+"general.basename",
+"str",
+"CodeLlama"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "phi-1_5",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 1_5"
+],
+[
+"general.finetune",
+"str",
+"1_5"
+],
+[
+"general.basename",
+"str",
+"phi"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "phi-1_5",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 1_5"
+],
+[
+"general.finetune",
+"str",
+"1_5"
+],
+[
+"general.basename",
+"str",
+"phi"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "phi-1_5",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Phi 1_5"
+],
+[
+"general.finetune",
+"str",
+"1_5"
+],
+[
+"general.basename",
+"str",
+"phi"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Ünïcode-7B-chät",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Ünïcode 7B Chät"
+],
+[
+"general.finetune",
+"str",
+"7b-chät"
+],
+[
+"general.basename",
+"str",
+"Ünïcode"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Ünïcode-7B-chät",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Ünïcode 7B Chät"
+],
+[
+"general.finetune",
+"str",
+"chät"
+],
+[
+"general.basename",
+"str",
+"Ünïcode"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "Ünïcode-7B-chät",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Ünïcode 7B Chät"
+],
+[
+"general.finetune",
+"str",
+"7b-chät"
+],
+[
+"general.basename",
+"str",
+"Ünïcode"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "日本語-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"日本語 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"日本語"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "日本語-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"日本語 7B"
+],
+[
+"general.basename",
+"str",
+"日本語"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "日本語-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"日本語 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"日本語"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "qwen3b-x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3B X"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "qwen3b-x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3B X"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "qwen3b-x",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3B X"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Llama-3-8B-Instruct-v1.2.3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3 8B Instruct v1.2.3"
+],
+[
+"general.version",
+"str",
+"v1.2.3"
+],
+[
+"general.finetune",
+"str",
+"8b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Llama-3"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Llama-3-8B-Instruct-v1.2.3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3 8B Instruct v1.2.3"
+],
+[
+"general.version",
+"str",
+"v1.2.3"
+],
+[
+"general.finetune",
+"str",
+"Instruct"
+],
+[
+"general.basename",
+"str",
+"Llama-3"
+],
+[
+"general.size_label",
+"str",
+"8B"
+]
+]
+},
+{
+"dir": "Llama-3-8B-Instruct-v1.2.3",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 3 8B Instruct v1.2.3"
+],
+[
+"general.version",
+"str",
+"v1.2.3"
+],
+[
+"general.finetune",
+"str",
+"8b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Llama-3"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Model-7B-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 7B 7B"
+],
+[
+"general.finetune",
+"str",
+"7b-7b"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-7B-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 7B 7B"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "Model-7B-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 7B 7B"
+],
+[
+"general.finetune",
+"str",
+"7b-7b"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-small-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Small 1B"
+],
+[
+"general.basename",
+"str",
+"model-small"
+],
+[
+"general.size_label",
+"str",
+"1B"
+]
+]
+},
+{
+"dir": "model-small-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Small 1B"
+],
+[
+"general.basename",
+"str",
+"model-small"
+],
+[
+"general.size_label",
+"str",
+"1B"
+]
+]
+},
+{
+"dir": "model-small-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Small 1B"
+],
+[
+"general.finetune",
+"str",
+"1b"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"small"
+]
+]
+},
+{
+"dir": "model-large",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Large"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"large"
+]
+]
+},
+{
+"dir": "model-large",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Large"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"large"
+]
+]
+},
+{
+"dir": "model-large",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Large"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"large"
+]
+]
+},
+{
+"dir": "IQ4_XS-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"IQ4_XS Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "IQ4_XS-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"IQ4_XS Model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "IQ4_XS-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"IQ4_XS Model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-iq4_xs",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Iq4_Xs"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-iq4_xs",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Iq4_Xs"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-iq4_xs",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model Iq4_Xs"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "foo-fp16-bar",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo Fp16 Bar"
+],
+[
+"general.finetune",
+"str",
+"bar"
+],
+[
+"general.basename",
+"str",
+"foo"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "foo-fp16-bar",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo Fp16 Bar"
+],
+[
+"general.finetune",
+"str",
+"bar"
+],
+[
+"general.basename",
+"str",
+"foo"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "foo-fp16-bar",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo Fp16 Bar"
+],
+[
+"general.finetune",
+"str",
+"bar"
+],
+[
+"general.basename",
+"str",
+"foo"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Foo-V2-chat-lora-vision",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo V2 Chat Lora Vision"
+],
+[
+"general.finetune",
+"str",
+"chat-lora-vision"
+],
+[
+"general.basename",
+"str",
+"Foo-V2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Foo-V2-chat-lora-vision",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo V2 Chat Lora Vision"
+],
+[
+"general.finetune",
+"str",
+"chat-lora-vision"
+],
+[
+"general.basename",
+"str",
+"Foo-V2"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "Foo-V2-chat-lora-vision",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Foo V2 Chat Lora Vision"
+],
+[
+"general.finetune",
+"str",
+"chat-lora-vision"
+],
+[
+"general.basename",
+"str",
+"Foo-V2"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "MODEL-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"MODEL 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"MODEL"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "MODEL-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"MODEL 7B"
+],
+[
+"general.basename",
+"str",
+"MODEL"
+],
+[
+"general.size_label",
+"str",
+"7B"
+]
+]
+},
+{
+"dir": "MODEL-7B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"MODEL 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"MODEL"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "7B-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"7B Model"
+],
+[
+"general.finetune",
+"str",
+"7B-model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "7B-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"7B Model"
+],
+[
+"general.finetune",
+"str",
+"7B-model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "7B-model",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"7B Model"
+],
+[
+"general.finetune",
+"str",
+"7B-model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-0.5k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 0.5k"
+],
+[
+"general.finetune",
+"str",
+"0.5k"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-0.5k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 0.5k"
+],
+[
+"general.finetune",
+"str",
+"0.5k"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-0.5k",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 0.5k"
+],
+[
+"general.finetune",
+"str",
+"0.5k"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-2T",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 2T"
+],
+[
+"general.finetune",
+"str",
+"2t"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-2T",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 2T"
+],
+[
+"general.finetune",
+"str",
+"2t"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-2T",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 2T"
+],
+[
+"general.finetune",
+"str",
+"2t"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "model-1M-ctx",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1M Ctx"
+],
+[
+"general.finetune",
+"str",
+"1m-ctx"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "model-1M-ctx",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1M Ctx"
+],
+[
+"general.finetune",
+"str",
+"1m-ctx"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "model-1M-ctx",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 1M Ctx"
+],
+[
+"general.finetune",
+"str",
+"ctx"
+],
+[
+"general.basename",
+"str",
+"model"
+],
+[
+"general.size_label",
+"str",
+"1M"
+]
+]
+},
+{
+"dir": "model-v1.0-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model v1.0 1B"
+],
+[
+"general.basename",
+"str",
+"model-v1.0"
+],
+[
+"general.size_label",
+"str",
+"1B"
+]
+]
+},
+{
+"dir": "model-v1.0-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model v1.0 1B"
+],
+[
+"general.basename",
+"str",
+"model-v1.0"
+],
+[
+"general.size_label",
+"str",
+"1B"
+]
+]
+},
+{
+"dir": "model-v1.0-1B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model v1.0 1B"
+],
+[
+"general.finetune",
+"str",
+"1b"
+],
+[
+"general.basename",
+"str",
+"model-v1.0"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Qwen3-4B-Instruct-2507",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 4B Instruct 2507"
+],
+[
+"general.version",
+"str",
+"2507"
+],
+[
+"general.finetune",
+"str",
+"4b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-4B-Instruct-2507",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 4B Instruct 2507"
+],
+[
+"general.version",
+"str",
+"2507"
+],
+[
+"general.finetune",
+"str",
+"Instruct"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"4B"
+]
+]
+},
+{
+"dir": "Qwen3-4B-Instruct-2507",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 4B Instruct 2507"
+],
+[
+"general.version",
+"str",
+"2507"
+],
+[
+"general.finetune",
+"str",
+"4b-Instruct"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "a-b-c-d",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B C D"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "a-b-c-d",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 7241732096,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B C D"
+],
+[
+"general.size_label",
+"str",
+"7.2B"
+]
+]
+},
+{
+"dir": "a-b-c-d",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 1234567,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B C D"
+],
+[
+"general.size_label",
+"str",
+"1.2M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 13B Chat"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "Qwen/Qwen3-0.6B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.organization",
+"str",
+"Qwen"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Qwen/Qwen3-0.6B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.organization",
+"str",
+"Qwen"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "Qwen/Qwen3-0.6B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.organization",
+"str",
+"Qwen"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "meta-llama/Llama-2-7b-hf",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.organization",
+"str",
+"Meta Llama"
+],
+[
+"general.finetune",
+"str",
+"7b-hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "meta-llama/Llama-2-7b-hf",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.organization",
+"str",
+"Meta Llama"
+],
+[
+"general.finetune",
+"str",
+"7b-hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "meta-llama/Llama-2-7b-hf",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Llama 2 7b Hf"
+],
+[
+"general.organization",
+"str",
+"Meta Llama"
+],
+[
+"general.finetune",
+"str",
+"7b-hf"
+],
+[
+"general.basename",
+"str",
+"Llama-2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "/abs/path/to/model-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "/abs/path/to/model-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "/abs/path/to/model-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 13B Chat"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "./local-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Local 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"local"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "./local-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Local 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"local"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "./local-7B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Local 7B"
+],
+[
+"general.finetune",
+"str",
+"7b"
+],
+[
+"general.basename",
+"str",
+"local"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "../x/y",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "../x/y",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Synthetic"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "../x/y",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Model 13B Chat"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "org/",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "org/",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "org/",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "/x",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "/x",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "/x",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"X"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "Org-Name/Some-Model-v2-1.5B-Chat",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org Name"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org-Name/Some-Model-v2-1.5B-Chat",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org Name"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "Org-Name/Some-Model-v2-1.5B-Chat",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org Name"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "just-a-name-13B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Just A Name 13B"
+],
+[
+"general.finetune",
+"str",
+"13b"
+],
+[
+"general.basename",
+"str",
+"just-a-name"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "just-a-name-13B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Just A Name 13B"
+],
+[
+"general.finetune",
+"str",
+"13b"
+],
+[
+"general.basename",
+"str",
+"just-a-name"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "just-a-name-13B",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Just A Name 13B"
+],
+[
+"general.finetune",
+"str",
+"13b"
+],
+[
+"general.basename",
+"str",
+"just-a-name"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "My Model",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "My Model",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Model-13B-chat",
+"name_or_path": "My Model",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"My Model"
+],
+[
+"general.finetune",
+"str",
+"13b-chat"
+],
+[
+"general.basename",
+"str",
+"Model"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "# Model\n\nSome text.\n",
+"readme_key": "no_front_matter",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "# Model\n\nSome text.\n",
+"readme_key": "no_front_matter",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlibrary_name: transformers\nlicense: apache-2.0\nlicense_link: https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE\npipeline_tag: text-generation\nbase_model:\n- Qwen/Qwen3-0.6B-Base\n---\n\n# Qwen3-0.6B\n",
+"readme_key": "qwen",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.license.link",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B Base"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B-Base"
+],
+[
+"general.tags",
+"strs",
+[
+"text-generation"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlibrary_name: transformers\nlicense: apache-2.0\nlicense_link: https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE\npipeline_tag: text-generation\nbase_model:\n- Qwen/Qwen3-0.6B-Base\n---\n\n# Qwen3-0.6B\n",
+"readme_key": "qwen",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.license.link",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B Base"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B-Base"
+],
+[
+"general.tags",
+"strs",
+[
+"text-generation"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlanguage:\n- en\n- de\n- fr\n- no\nlibrary_name: transformers\nlicense: llama3.1\npipeline_tag: text-generation\ntags:\n- facebook\n- meta\n- pytorch\n- llama\n- llama-3\nextra_gated_prompt: >-\n  ### LLAMA 3.1 COMMUNITY LICENSE AGREEMENT\n\n  Llama 3.1 Version Release Date: July 23, 2024\nextra_gated_fields:\n  First Name: text\n  Last Name: text\n  Date of birth: date_picker\n  Country: country\n  Affiliation: text\n  geo: ip_location\n  By clicking Submit below I accept the terms of the license: checkbox\nextra_gated_description: >-\n  The information you provide will be collected.\nextra_gated_button_content: Submit\n---\n\n## Model Information\n",
+"readme_key": "llama",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"llama3.1"
+],
+[
+"general.tags",
+"strs",
+[
+"facebook",
+"meta",
+"pytorch",
+"llama",
+"llama-3",
+"text-generation"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en",
+"de",
+"fr",
+"no"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlanguage:\n- en\n- de\n- fr\n- no\nlibrary_name: transformers\nlicense: llama3.1\npipeline_tag: text-generation\ntags:\n- facebook\n- meta\n- pytorch\n- llama\n- llama-3\nextra_gated_prompt: >-\n  ### LLAMA 3.1 COMMUNITY LICENSE AGREEMENT\n\n  Llama 3.1 Version Release Date: July 23, 2024\nextra_gated_fields:\n  First Name: text\n  Last Name: text\n  Date of birth: date_picker\n  Country: country\n  Affiliation: text\n  geo: ip_location\n  By clicking Submit below I accept the terms of the license: checkbox\nextra_gated_description: >-\n  The information you provide will be collected.\nextra_gated_button_content: Submit\n---\n\n## Model Information\n",
+"readme_key": "llama",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"llama3.1"
+],
+[
+"general.tags",
+"strs",
+[
+"facebook",
+"meta",
+"pytorch",
+"llama",
+"llama-3",
+"text-generation"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en",
+"de",
+"fr",
+"no"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nmodel_name: Card Model\nmodel_creator: Some Lab\nmodel_type: llama\nversion: \"2.1\"\norganization: Lab Org\ndescription: 'A model, for ''tests'''\nfinetune: chat\nsize_label: 3x7B\nurl: https://example.com/paper\ndoi: 10.1000/xyz\nuuid: 1234-abcd\nrepo_url: https://example.com/repo\n---\n",
+"readme_key": "names",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Card Model"
+],
+[
+"general.author",
+"str",
+"Some Lab"
+],
+[
+"general.version",
+"str",
+"2.1"
+],
+[
+"general.organization",
+"str",
+"Lab Org"
+],
+[
+"general.finetune",
+"str",
+"chat"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.description",
+"str",
+"A model, for 'tests'"
+],
+[
+"general.size_label",
+"str",
+"3x7B"
+],
+[
+"general.source.url",
+"str",
+"https://example.com/paper"
+],
+[
+"general.source.doi",
+"str",
+"10.1000/xyz"
+],
+[
+"general.source.uuid",
+"str",
+"1234-abcd"
+],
+[
+"general.source.repo_url",
+"str",
+"https://example.com/repo"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nmodel_name: Card Model\nmodel_creator: Some Lab\nmodel_type: llama\nversion: \"2.1\"\norganization: Lab Org\ndescription: 'A model, for ''tests'''\nfinetune: chat\nsize_label: 3x7B\nurl: https://example.com/paper\ndoi: 10.1000/xyz\nuuid: 1234-abcd\nrepo_url: https://example.com/repo\n---\n",
+"readme_key": "names",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Card Model"
+],
+[
+"general.author",
+"str",
+"Some Lab"
+],
+[
+"general.version",
+"str",
+"2.1"
+],
+[
+"general.organization",
+"str",
+"Lab Org"
+],
+[
+"general.finetune",
+"str",
+"chat"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.description",
+"str",
+"A model, for 'tests'"
+],
+[
+"general.size_label",
+"str",
+"3x7B"
+],
+[
+"general.source.url",
+"str",
+"https://example.com/paper"
+],
+[
+"general.source.doi",
+"str",
+"10.1000/xyz"
+],
+[
+"general.source.uuid",
+"str",
+"1234-abcd"
+],
+[
+"general.source.repo_url",
+"str",
+"https://example.com/repo"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname:\nmodel_name: Fallback Name # comment\nauthor: ~\nmodel_author: \"Quoted \\\"Author\\\" \\u00e9\"\n---\n",
+"readme_key": "names_null",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Fallback Name"
+],
+[
+"general.author",
+"str",
+"Quoted \"Author\" é"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname:\nmodel_name: Fallback Name # comment\nauthor: ~\nmodel_author: \"Quoted \\\"Author\\\" \\u00e9\"\n---\n",
+"readme_key": "names_null",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Fallback Name"
+],
+[
+"general.author",
+"str",
+"Quoted \"Author\" é"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: Card Name\nmodel_name: Other Name\nmodel_author: First\nmodel_creator: Second\nbasename: base-a\nmodel_type: qwen3\n---\n",
+"readme_key": "names_both",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Card Name"
+],
+[
+"general.author",
+"str",
+"First"
+],
+[
+"general.basename",
+"str",
+"base-a"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: Card Name\nmodel_name: Other Name\nmodel_author: First\nmodel_creator: Second\nbasename: base-a\nmodel_type: qwen3\n---\n",
+"readme_key": "names_both",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Card Name"
+],
+[
+"general.author",
+"str",
+"First"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"base-a"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\n  - https://huggingface.co/meta-llama/Meta-Llama-3-8B-v2\n  - https://huggingface.co/a/b/tree/main\n  - ssh://host/repo\n  - Qwen/Qwen2.5-7B-Instruct\n  - plain-model-7B\n  - a model with spaces\n  - 42\ndatasets: [HuggingFaceH4/ultrachat_200k, 'https://huggingface.co/datasets/x', local-data-v3]\n---\n",
+"readme_key": "base_urls",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.base_model.count",
+"u32",
+7
+],
+[
+"general.base_model.0.name",
+"str",
+"Meta Llama 3 8B v2"
+],
+[
+"general.base_model.0.version",
+"str",
+"v2"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Meta Llama"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/meta-llama/Meta-Llama-3-8B-v2"
+],
+[
+"general.base_model.1.repo_url",
+"str",
+"https://huggingface.co/a/b/tree/main"
+],
+[
+"general.base_model.2.repo_url",
+"str",
+"ssh://host/repo"
+],
+[
+"general.base_model.3.name",
+"str",
+"Qwen2.5 7B Instruct"
+],
+[
+"general.base_model.3.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.3.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
+],
+[
+"general.base_model.4.name",
+"str",
+"Plain Model 7B"
+],
+[
+"general.base_model.5.name",
+"str",
+"A Model With Spaces"
+],
+[
+"general.dataset.count",
+"u32",
+3
+],
+[
+"general.dataset.0.name",
+"str",
+"Ultrachat_200K"
+],
+[
+"general.dataset.0.organization",
+"str",
+"HuggingFaceH4"
+],
+[
+"general.dataset.0.repo_url",
+"str",
+"https://huggingface.co/HuggingFaceH4/ultrachat_200k"
+],
+[
+"general.dataset.1.name",
+"str",
+"X"
+],
+[
+"general.dataset.1.organization",
+"str",
+"Datasets"
+],
+[
+"general.dataset.1.repo_url",
+"str",
+"https://huggingface.co/datasets/x"
+],
+[
+"general.dataset.2.name",
+"str",
+"Local Data v3"
+],
+[
+"general.dataset.2.version",
+"str",
+"v3"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\n  - https://huggingface.co/meta-llama/Meta-Llama-3-8B-v2\n  - https://huggingface.co/a/b/tree/main\n  - ssh://host/repo\n  - Qwen/Qwen2.5-7B-Instruct\n  - plain-model-7B\n  - a model with spaces\n  - 42\ndatasets: [HuggingFaceH4/ultrachat_200k, 'https://huggingface.co/datasets/x', local-data-v3]\n---\n",
+"readme_key": "base_urls",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.base_model.count",
+"u32",
+7
+],
+[
+"general.base_model.0.name",
+"str",
+"Meta Llama 3 8B v2"
+],
+[
+"general.base_model.0.version",
+"str",
+"v2"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Meta Llama"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/meta-llama/Meta-Llama-3-8B-v2"
+],
+[
+"general.base_model.1.repo_url",
+"str",
+"https://huggingface.co/a/b/tree/main"
+],
+[
+"general.base_model.2.repo_url",
+"str",
+"ssh://host/repo"
+],
+[
+"general.base_model.3.name",
+"str",
+"Qwen2.5 7B Instruct"
+],
+[
+"general.base_model.3.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.3.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
+],
+[
+"general.base_model.4.name",
+"str",
+"Plain Model 7B"
+],
+[
+"general.base_model.5.name",
+"str",
+"A Model With Spaces"
+],
+[
+"general.dataset.count",
+"u32",
+3
+],
+[
+"general.dataset.0.name",
+"str",
+"Ultrachat_200K"
+],
+[
+"general.dataset.0.organization",
+"str",
+"HuggingFaceH4"
+],
+[
+"general.dataset.0.repo_url",
+"str",
+"https://huggingface.co/HuggingFaceH4/ultrachat_200k"
+],
+[
+"general.dataset.1.name",
+"str",
+"X"
+],
+[
+"general.dataset.1.organization",
+"str",
+"Datasets"
+],
+[
+"general.dataset.1.repo_url",
+"str",
+"https://huggingface.co/datasets/x"
+],
+[
+"general.dataset.2.name",
+"str",
+"Local Data v3"
+],
+[
+"general.dataset.2.version",
+"str",
+"v3"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model: Qwen/Qwen3-8B\ndataset: some/dataset-v1.5\nlicense: [mit, apache-2.0]\ntags: single-tag\nlanguages: [en]\nlanguage: zh\n---\n",
+"readme_key": "base_str",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"mit,apache-2.0"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 8B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-8B"
+],
+[
+"general.dataset.count",
+"u32",
+1
+],
+[
+"general.dataset.0.name",
+"str",
+"Dataset v1.5"
+],
+[
+"general.dataset.0.version",
+"str",
+"v1.5"
+],
+[
+"general.dataset.0.organization",
+"str",
+"Some"
+],
+[
+"general.dataset.0.repo_url",
+"str",
+"https://huggingface.co/some/dataset-v1.5"
+],
+[
+"general.tags",
+"strs",
+[
+"single-tag"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en",
+"zh"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model: Qwen/Qwen3-8B\ndataset: some/dataset-v1.5\nlicense: [mit, apache-2.0]\ntags: single-tag\nlanguages: [en]\nlanguage: zh\n---\n",
+"readme_key": "base_str",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"mit,apache-2.0"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 8B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-8B"
+],
+[
+"general.dataset.count",
+"u32",
+1
+],
+[
+"general.dataset.0.name",
+"str",
+"Dataset v1.5"
+],
+[
+"general.dataset.0.version",
+"str",
+"v1.5"
+],
+[
+"general.dataset.0.organization",
+"str",
+"Some"
+],
+[
+"general.dataset.0.repo_url",
+"str",
+"https://huggingface.co/some/dataset-v1.5"
+],
+[
+"general.tags",
+"strs",
+[
+"single-tag"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en",
+"zh"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\ndatasets: []\ntags: 5\nlicense: other\nlicense_name: custom-license\n---\n",
+"readme_key": "base_null",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"other"
+],
+[
+"general.license.name",
+"str",
+"custom-license"
+],
+[
+"general.base_model.count",
+"u32",
+0
+],
+[
+"general.dataset.count",
+"u32",
+0
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\ndatasets: []\ntags: 5\nlicense: other\nlicense_name: custom-license\n---\n",
+"readme_key": "base_null",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"other"
+],
+[
+"general.license.name",
+"str",
+"custom-license"
+],
+[
+"general.base_model.count",
+"u32",
+0
+],
+[
+"general.dataset.count",
+"u32",
+0
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlicense: mit\nlicense: apache-2.0\n# a comment\ntags:\n  - a  # trailing\n  - 'b # not a comment'\n  - \"c\"\n---\n",
+"readme_key": "dupes",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.tags",
+"strs",
+[
+"a",
+"b # not a comment",
+"c"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlicense: mit\nlicense: apache-2.0\n# a comment\ntags:\n  - a  # trailing\n  - 'b # not a comment'\n  - \"c\"\n---\n",
+"readme_key": "dupes",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.tags",
+"strs",
+[
+"a",
+"b # not a comment",
+"c"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\r\nlicense: mit\r\nbasename: CRLF-Base\r\n---\r\n",
+"readme_key": "crlf",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"CRLF-Base"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"mit"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\r\nlicense: mit\r\nbasename: CRLF-Base\r\n---\r\n",
+"readme_key": "crlf",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"CRLF-Base"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"mit"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlicense: bsd\nsize_label: 99B\n",
+"readme_key": "unterminated",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"99B"
+],
+[
+"general.license",
+"str",
+"bsd"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlicense: bsd\nsize_label: 99B\n",
+"readme_key": "unterminated",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"99B"
+],
+[
+"general.license",
+"str",
+"bsd"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\n---\n# x\n",
+"readme_key": "empty_fm",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\n---\n# x\n",
+"readme_key": "empty_fm",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlicense: mit\ntags:\n\t- tabbed\n---\n",
+"readme_key": "tabs",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"mit"
+],
+[
+"general.tags",
+"strs",
+[
+"tabbed"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlicense: mit\ntags:\n\t- tabbed\n---\n",
+"readme_key": "tabs",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"mit"
+],
+[
+"general.tags",
+"strs",
+[
+"tabbed"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\n- a\n- b\n---\n",
+"readme_key": "list_top",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\n- a\n- b\n---\n",
+"readme_key": "list_top",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nwidget:\n  - text: \"hi\"\n    example_title: x\nmodel-index:\n- name: foo\n  results:\n  - task:\n      type: text-generation\nlicense: gpl-3.0\n---\n",
+"readme_key": "widget_skip",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"gpl-3.0"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nwidget:\n  - text: \"hi\"\n    example_title: x\nmodel-index:\n- name: foo\n  results:\n  - task:\n      type: text-generation\nlicense: gpl-3.0\n---\n",
+"readme_key": "widget_skip",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"gpl-3.0"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [yes, 'yes']\n---\n",
+"readme_key": "bools",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string array general.tags: [True, 'yes']"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [yes, 'yes']\n---\n",
+"readme_key": "bools",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string array general.tags: [True, 'yes']"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ndescription: |\n  multi\n  line\n---\n",
+"readme_key": "desc_block",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.description",
+"str",
+"multi\nline\n"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ndescription: |\n  multi\n  line\n---\n",
+"readme_key": "desc_block",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.description",
+"str",
+"multi\nline\n"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nversion: 1.0\n---\n",
+"readme_key": "version_float",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string general.version: 1.0"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nversion: 1.0\n---\n",
+"readme_key": "version_float",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string general.version: 1.0"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\n  - name: Foo\n    organization: Bar\n---\n",
+"readme_key": "base_dict",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Foo"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Bar"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\n  - name: Foo\n    organization: Bar\n---\n",
+"readme_key": "base_dict",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Foo"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Bar"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nversion: 2024-01-02\n---\n",
+"readme_key": "date",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string general.version: datetime.date(2024, 1, 2)"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nversion: 2024-01-02\n---\n",
+"readme_key": "date",
+"total": 596049920,
+"model_name": null,
+"refuse": true,
+"error": "non-string general.version: datetime.date(2024, 1, 2)"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "﻿---\nlicense: mit\n---\n",
+"readme_key": "bom",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "﻿---\nlicense: mit\n---\n",
+"readme_key": "bom",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": "Qwen/Qwen3-0.6B",
+"readme": "---\nlibrary_name: transformers\nlicense: apache-2.0\nlicense_link: https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE\npipeline_tag: text-generation\nbase_model:\n- Qwen/Qwen3-0.6B-Base\n---\n\n# Qwen3-0.6B\n",
+"readme_key": "qwen",
+"total": 596049920,
+"model_name": "Override Name",
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Override Name"
+],
+[
+"general.organization",
+"str",
+"Qwen"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.license.link",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B Base"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B-Base"
+],
+[
+"general.tags",
+"strs",
+[
+"text-generation"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": null,
+"readme": null,
+"readme_key": "none",
+"total": 596049920,
+"model_name": "",
+"refuse": false,
+"keys": [
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Mixtral-8x7B-v0.1",
+"name_or_path": null,
+"readme": "---\nmodel_name: Card Model\nmodel_creator: Some Lab\nmodel_type: llama\nversion: \"2.1\"\norganization: Lab Org\ndescription: 'A model, for ''tests'''\nfinetune: chat\nsize_label: 3x7B\nurl: https://example.com/paper\ndoi: 10.1000/xyz\nuuid: 1234-abcd\nrepo_url: https://example.com/repo\n---\n",
+"readme_key": "names",
+"total": 7241732096,
+"model_name": "x",
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"x"
+],
+[
+"general.author",
+"str",
+"Some Lab"
+],
+[
+"general.version",
+"str",
+"2.1"
+],
+[
+"general.organization",
+"str",
+"Lab Org"
+],
+[
+"general.finetune",
+"str",
+"chat"
+],
+[
+"general.basename",
+"str",
+"llama"
+],
+[
+"general.description",
+"str",
+"A model, for 'tests'"
+],
+[
+"general.size_label",
+"str",
+"3x7B"
+],
+[
+"general.source.url",
+"str",
+"https://example.com/paper"
+],
+[
+"general.source.doi",
+"str",
+"10.1000/xyz"
+],
+[
+"general.source.uuid",
+"str",
+"1234-abcd"
+],
+[
+"general.source.repo_url",
+"str",
+"https://example.com/repo"
+]
+]
+}
+],
+"scalars": [
+[
+"1",
+"int",
+null
+],
+[
+"-1",
+"int",
+null
+],
+[
+"+1",
+"int",
+null
+],
+[
+"0x1f",
+"int",
+null
+],
+[
+"0b10",
+"int",
+null
+],
+[
+"017",
+"int",
+null
+],
+[
+"08",
+"str",
+"08"
+],
+[
+"1_000",
+"int",
+null
+],
+[
+"1:30",
+"int",
+null
+],
+[
+"1:60",
+"str",
+"1:60"
+],
+[
+"190:20:30",
+"int",
+null
+],
+[
+"1.5",
+"float",
+null
+],
+[
+"1.",
+"float",
+null
+],
+[
+".5",
+"float",
+null
+],
+[
+"-.5",
+"str",
+"-.5"
+],
+[
+"+.5",
+"str",
+"+.5"
+],
+[
+"1e3",
+"str",
+"1e3"
+],
+[
+"1.0e+3",
+"float",
+null
+],
+[
+"1.0e3",
+"str",
+"1.0e3"
+],
+[
+"1.e-3",
+"float",
+null
+],
+[
+".inf",
+"float",
+null
+],
+[
+"-.Inf",
+"float",
+null
+],
+[
+"+.INF",
+"float",
+null
+],
+[
+".nan",
+"float",
+null
+],
+[
+"-.nan",
+"str",
+"-.nan"
+],
+[
+".NaN",
+"float",
+null
+],
+[
+"yes",
+"bool",
+null
+],
+[
+"Yes",
+"bool",
+null
+],
+[
+"YES",
+"bool",
+null
+],
+[
+"yEs",
+"str",
+"yEs"
+],
+[
+"no",
+"bool",
+null
+],
+[
+"on",
+"bool",
+null
+],
+[
+"Off",
+"bool",
+null
+],
+[
+"true",
+"bool",
+null
+],
+[
+"TRUE",
+"bool",
+null
+],
+[
+"y",
+"str",
+"y"
+],
+[
+"n",
+"str",
+"n"
+],
+[
+"~",
+"NoneType",
+null
+],
+[
+"null",
+"NoneType",
+null
+],
+[
+"Null",
+"NoneType",
+null
+],
+[
+"nUll",
+"str",
+"nUll"
+],
+[
+"",
+"NoneType",
+null
+],
+[
+"0.6B",
+"str",
+"0.6B"
+],
+[
+"apache-2.0",
+"str",
+"apache-2.0"
+],
+[
+"llama3.1",
+"str",
+"llama3.1"
+],
+[
+"v1",
+"str",
+"v1"
+],
+[
+"1:3.5",
+"float",
+null
+],
+[
+"12:30:00.5",
+"float",
+null
+],
+[
+"0",
+"int",
+null
+],
+[
+"00",
+"int",
+null
+],
+[
+"-0",
+"int",
+null
+],
+[
+"0o17",
+"str",
+"0o17"
+],
+[
+"0x",
+"str",
+"0x"
+],
+[
+"0b",
+"str",
+"0b"
+],
+[
+"_1",
+"str",
+"_1"
+],
+[
+"1__2",
+"int",
+null
+],
+[
+"3.14.15",
+"str",
+"3.14.15"
+],
+[
+"'quoted'",
+"str",
+"quoted"
+],
+[
+"\"dq\"",
+"str",
+"dq"
+],
+[
+"a b",
+"str",
+"a b"
+],
+[
+"a #b",
+"str",
+"a"
+],
+[
+"a#b",
+"str",
+"a#b"
+],
+[
+"text-generation",
+"str",
+"text-generation"
+],
+[
+"1_000.5",
+"float",
+null
+],
+[
+"._5",
+"str",
+"._5"
+],
+[
+"._",
+"str",
+"._"
+],
+[
+"=",
+"error",
+null
+],
+[
+"<<",
+"error",
+null
+],
+[
+"12e3",
+"str",
+"12e3"
+]
+]
+}

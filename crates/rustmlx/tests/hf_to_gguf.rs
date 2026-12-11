@@ -155,7 +155,7 @@ fn converted_models_load_with_bit_identical_logits() {
         (HfArch::Qwen3, Dtype::F32, true, GgmlType::F32),
         (HfArch::Qwen3, Dtype::BF16, false, GgmlType::BF16),
     ] {
-        // no dashes: the converter derives basename/finetune from dashed directory names
+        // no dashes: the keys checked below assume no basename/finetune from the directory name
         let tag = format!("{arch:?}{dt:?}{}", if tied { "tied" } else { "" }).to_lowercase();
         let dir = make_dir(&tag, arch, dt, tied);
         let ot = lossless_outtype(&dir).unwrap();
@@ -349,8 +349,9 @@ fn pre_tokenizer_fingerprints_match_hugging_face() {
 
 /// A real directory against `convert_hf_to_gguf.py`: `RUSTMLX_HF_DIR` (a supported checkpoint)
 /// and `RUSTMLX_HF_GGUF_{F16,BF16,F32}` (any subset): the converter's outputs of it with that
-/// `--outtype`. Whole files must be byte-identical (the directory name must give no
-/// basename/size/finetune heuristics, and there must be no README model card). Also checks the
+/// `--outtype`, run on the same directory path (the name keys come from its last component, its
+/// README.md model card and config.json's `_name_or_path`). Whole files must be byte-identical.
+/// Also checks the
 /// F16/BF16/F32-lossless one loads with logits bit-identical to the directory.
 #[test]
 #[ignore = "needs RUSTMLX_HF_DIR and RUSTMLX_HF_GGUF_* (convert_hf_to_gguf.py outputs)"]

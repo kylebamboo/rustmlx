@@ -416,11 +416,48 @@ reproduce:
   implementation and a zero-dependency SHA-256; it matches Hugging Face `tokenizers` on the Qwen3
   tokenizer and the Llama 3 and Qwen test fixtures. `--pre llama-bpe|qwen2` (ours only) names the
   pre-tokenizer for a tokenizer whose fingerprint is not in the table (the converter refuses those).
-- **`general.name` and friends** (`metadata.py` 240-604): we write `id_to_title(directory name)` (or
-  `--name`) and `size_label` from the parameter count (`utility.py` 21). The converter also derives
-  `general.basename`/`finetune`/`version`/`size_label` from a dashed directory name, `_name_or_path`
-  and a README model card; we do not port those heuristics, so those keys differ for such
-  directories (everything else still matches).
+- **`general.name` and friends** (`hf_to_gguf::metadata`, a port of gguf-py `metadata.py`
+  `Metadata.load` / `apply_metadata_heuristic` / `get_model_id_components` / `id_to_title` /
+  `set_gguf_meta_model`, and `base.py` `prepare_metadata`). First set wins:
+  1. The `README.md` model card's YAML front matter: `name`/`model_name`, `author`/`model_author`/
+     `model_creator`, `version`, `organization`, `description`, `finetune`, `basename`/`model_type`,
+     `size_label`, `url`/`doi`/`uuid`/`repo_url` (written as `general.source.*`), `license` (a list
+     joined by `,`), `license_name`, `license_link`; `tags` + `pipeline_tag` and `languages` +
+     `language` are appended; `base_model` and `datasets` (strings, Hugging Face ids or URLs) become
+     `general.base_model.N.*` / `general.dataset.N.*` with a count.
+  2. `_name_or_path` in `config.json`, if it has at most one `/`: the name (title-cased), the
+     organization, and the basename, finetune, version and size label from its dashed parts.
+  3. The directory's last path component as given (Python's `Path.name`: `.` gives an empty name,
+     which is not written), parsed the same way.
+
+  `--name` then replaces `general.name` only, and `general.size_label` falls back to the parameter
+  count (`utility.py` 21). The dashed-name parser follows the Python rules exactly: version parts
+  (`v1.2`, `iter3`, `2507`), quant types (`Q4_K_M`, `BF16`), size labels after the first part
+  (`7B`, `8x7B`, `A3B`, `small`, ...; `7b1` → `7.1B`; a size more than 7/8 away from the parameter
+  count is a context length and joins the finetune, lower-cased), `chat`/`instruct`/`vision`/
+  `lora` finetunes, and the basename from the leading parts. Empty strings are not written.
+
+  **YAML.** We read a subset of YAML: top-level `key: value` lines with plain, quoted or one-line
+  `[flow]` values, and block sequences of scalars, typed as PyYAML's `safe_load` types them
+  (`yes`, `1.0`, `0x1f` are not strings), with the converter's two text fixes (`- no` quoted, tabs
+  to two spaces). Keys the converter does not read are skipped without being parsed (nested
+  `model-index`, `widget`, `extra_gated_*` block scalars). A key it does read whose value is
+  outside the subset (block scalar `|`/`>`, nested mapping, multi-line scalar, a mapping as a
+  `base_model` entry, a date-like scalar) is **refused** with an error, as is a non-string where
+  the converter would write a string (it crashes on those). Character classes are ASCII where
+  Python's are Unicode (`\d`, `isdecimal`), which only matters for non-ASCII digits in a name.
+
+  **Evidence.** `scripts/gen_hf_metadata_fixtures.py` runs gguf-py's code on 259 cases (59 dashed
+  directory names × 3 parameter counts, 12 `_name_or_path` values, 23 model cards including
+  Qwen3- and Llama-3.1-style ones, CRLF, BOM, duplicates, `--name`) and 69 YAML scalars; the unit
+  test `hf_to_gguf::metadata::agrees_with_gguf_py` gets the same keys, values and order on all 249
+  the converter writes, and refuses the 10 it crashes on or we do not parse. Eight synthetic
+  checkpoints with such names, cards and `_name_or_path` values convert to whole files
+  byte-identical to `convert_hf_to_gguf.py --outtype f16` (with its fingerprint check patched for
+  the synthetic tokenizers). 14 mutants of the port (title-case exception, bloom notation, the 7/8
+  rule, word-size removal, trailing-version basename, the `/` count, key order, the Norway fix,
+  card key priority, base-model repo URL, non-string entries, empty strings, the size-label
+  fallback, canonicalised directory names) are all caught by that test.
 - **Refused**: other architectures, MoE, RoPE scaling (including llama3's generated `rope_freqs`
   tensor), sentencepiece (`tokenizer.model`) or byte-fallback tokenizers, rerankers and
   sentence-transformers directories, multimodal or quantised checkpoints, unknown tensors.
@@ -638,6 +675,7 @@ Every model has 40 or 80 Q5_0 `ffn_down` tensors (Q4_K fallback) and, under Q4_K
 | Qwen3-Embedding-0.6B weights as an f16 HF directory (Qwen3 tokenizer) | `convert_hf_to_gguf.py --outtype f16` | whole file identical (1,197,624,960 bytes) |
 | the same weights as bf16 | `--outtype f16`, `bf16`, `f32` | whole files identical |
 | synthetic llama (F16, untied, permuted Q/K, sampling config, chat template), qwen2 (BF16, tied, biases), qwen3 (F32 tied; BF16 untied) | `--outtype f16/bf16/f32` (fingerprint patched: synthetic tokenizers) | 12 / 12 whole files identical |
+| synthetic llama/qwen2/qwen3 with dashed names (`Qwen3-0.6B-Instruct-v2`, `Meta-Llama-3.1-8B-Instruct`, `tiny-7b-32k`, `Mixtral-8x7B-v0.1`, ...), Qwen3- and Llama-3.1-style model cards, base models, datasets and `_name_or_path` values | `--outtype f16` (fingerprint patched) | 8 / 8 whole files identical |
 | the f16 directory, `--type q4_k_m --imatrix` | `convert_hf_to_gguf.py` + `llama-quantize --imatrix` | whole file identical |
 
 The real-weight directories were built from the F16 GGUF (no bf16 HF checkpoint of a supported
@@ -675,4 +713,7 @@ RUSTMLX_LLAMA_QUANTIZE=$(which llama-quantize) cargo test --release -p rustmlx -
 # safetensors: convert_hf_to_gguf.py in a throwaway venv (transformers 4.57.6, torch, llama.cpp's gguf-py)
 python convert_hf_to_gguf.py <dir> --outtype f16 --outfile /tmp/theirs.gguf
 RUSTMLX_HF_DIR=<dir> RUSTMLX_HF_GGUF_F16=/tmp/theirs.gguf cargo test --release -p rustmlx --test hf_to_gguf -- --ignored --nocapture
+# name / model-card metadata oracle (gguf-py from a llama.cpp checkout; PyYAML, numpy)
+PYTHONPATH=<llama.cpp>/gguf-py python scripts/gen_hf_metadata_fixtures.py crates/rustmlx/tests/fixtures
+cargo test --release -p rustmlx --lib agrees_with_gguf_py -- --nocapture
 ```
