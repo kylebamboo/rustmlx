@@ -58,6 +58,37 @@ README = {
     "base_dict": "---\nbase_model:\n  - name: Foo\n    organization: Bar\n---\n",
     "date": "---\nversion: 2024-01-02\n---\n",
     "bom": "\ufeff---\nlicense: mit\n---\n",
+    # values on the next (indented) line(s): plain scalars folded as PyYAML does
+    "next_line": "---\nbase_model:\n  Qwen/Qwen3-0.6B\ntags:\n  single-tag\nlanguage:\n  en\nlicense:\n  apache-2.0\n---\n",
+    "next_line_quoted": "---\nbase_model:\n  'Qwen/Qwen3-0.6B'\nname:\n  \"Quoted Name\"\n---\n",
+    "folded": "---\nname: Folded\n  Model   Name\ndescription:\n  first line\n\n\n  third  \n    deeper - item [x] &y 'q' | ?z :w a:b\nlicense:\n  mit # trailing\n# comment\ntags:\n  a\n\n  b\nbase_model:\n    org/deep\n  -model-7B\n---\n",
+    "folded_comment_end": "---\nmodel_name:\n  A\n  B # c\n# d\n\nauthor: # c\n  Someone\n---\n",
+    "null_cont": "---\nname: null\n  more\nauthor: ~\n---\n",
+    "tags_map": "---\ntags:\n  a: b\n  c:\n  - d\n  'e': f\nlicense: mit\n---\n",
+    "flow_ok": "---\ntags: [-a, a:b, 'x?y']\n---\n",
+    "flow_pair": "---\ntags: [?a]\n---\n",
+    # PyYAML errors (the converter fails)
+    "err_comment_mid": "---\nname:\n  A # c\n  B\n---\n",
+    "err_comment_line": "---\nname:\n  A\n# c\n  B\n---\n",
+    "err_colon_cont": "---\nbase_model:\n  a\n  b: c\n---\n",
+    "err_colon_end": "---\ntags:\n  a\n  b:\n---\n",
+    "err_map_then_plain": "---\ntags:\n  a: b\n  c\n---\n",
+    "err_col0_after": "---\nname:\n  A\n- b\n---\n",
+    "err_cont_quoted": "---\nname: \"a\"\n  b\n---\n",
+    "err_next_quoted_cont": "---\nname:\n  \"a\"\n  b\n---\n",
+    "err_comma": "---\nname: ,x\n---\n",
+    "err_bracket": "---\nname: ]x\n---\n",
+    "err_brace": "---\nlicense: }x\n---\n",
+    "err_quoted_key": "---\n\"name\":x\n---\n",
+    "err_quoted_key_seq": "---\ntags:\n  - \"a\":b\n---\n",
+    "err_quoted_key_map": "---\ntags:\n  'a':b\n---\n",
+    "err_flow_q": "---\ntags: [a?b]\n---\n",
+    "err_flow_br": "---\ntags: [a[b]]\n---\n",
+    "err_flow_cb": "---\ntags: [a{b}]\n---\n",
+    "err_flow_close": "---\ntags: [a}]\n---\n",
+    "err_flow_pipe": "---\ntags: [|a]\n---\n",
+    "err_flow_dash": "---\ntags: [- a]\n---\n",
+    "err_flow_colon": "---\ntags: [:a]\n---\n",
 }
 REFUSE = {"bools", "desc_block", "version_float", "base_dict", "date"}  # outside our subset / not strings
 
@@ -65,7 +96,9 @@ SCALARS = ["1", "-1", "+1", "0x1f", "0b10", "017", "08", "1_000", "1:30", "1:60"
            "+.5", "1e3", "1.0e+3", "1.0e3", "1.e-3", ".inf", "-.Inf", "+.INF", ".nan", "-.nan", ".NaN", "yes", "Yes", "YES",
            "yEs", "no", "on", "Off", "true", "TRUE", "y", "n", "~", "null", "Null", "nUll", "", "0.6B", "apache-2.0",
            "llama3.1", "v1", "1:3.5", "12:30:00.5", "0", "00", "-0", "0o17", "0x", "0b", "_1", "1__2", "3.14.15",
-           "'quoted'", "\"dq\"", "a b", "a #b", "a#b", "text-generation", "1_000.5", "._5", "._", "=", "<<", "12e3"]
+           "'quoted'", "\"dq\"", "a b", "a #b", "a#b", "text-generation", "1_000.5", "._5", "._", "=", "<<", "12e3",
+           ",x", "]x", "}x", "{x", "?x", ":x", "-x", "a:b", "a?b[c]{d}", "[a?b]", "[a[b]]", "[a{b}]", "[a}]", "[|a]", "[- a]",
+           "[:a]", "[,]", "- x", "? x", ": x"]
 
 
 def run_case(root, dirname, nop, readme, total, model_name):

@@ -433,7 +433,10 @@ reproduce:
   2. `_name_or_path` in `config.json`, if it has at most one `/`: the name (title-cased), the
      organization, and the basename, finetune, version and size label from its dashed parts.
   3. The directory's last path component as given (Python's `Path.name`: `.` gives an empty name,
-     which is not written), parsed the same way.
+     which is not written), parsed the same way. So `--input .` (or `dir/.`) takes nothing from
+     the directory's real name, exactly as `convert_hf_to_gguf.py .` does; without a card or
+     `_name_or_path` it writes no `general.name`. Pass `--name NAME`, or the directory's real
+     path (`--input ../my-model`, `--input "$PWD"`), to get one.
 
   `--name` then replaces `general.name` only, and `general.size_label` falls back to the parameter
   count (`utility.py` 21). The dashed-name parser follows the Python rules exactly: version parts
@@ -445,18 +448,26 @@ reproduce:
   **YAML.** We read a subset of YAML: top-level `key: value` lines with plain, quoted or one-line
   `[flow]` values, and block sequences of scalars, typed as PyYAML's `safe_load` types them
   (`yes`, `1.0`, `0x1f` are not strings), with the converter's two text fixes (`- no` quoted, tabs
-  to two spaces). Keys the converter does not read are skipped without being parsed (nested
-  `model-index`, `widget`, `extra_gated_*` block scalars). A key it does read whose value is
-  outside the subset (block scalar `|`/`>`, nested mapping, multi-line scalar, a mapping as a
-  `base_model` entry, a date-like scalar) is **refused** with an error, as is a non-string where
-  the converter would write a string (it crashes on those). Character classes are ASCII where
+  to two spaces). A plain value may also start on, or continue onto, indented lines
+  (`base_model:` then `  Qwen/Qwen3-0.6B`); it is folded as PyYAML's `scan_plain` folds it (lines
+  trimmed, one line break → a space, `n` blank lines → `n` newlines, a comment ends it). An
+  indented block whose first line is `key:` is a nested mapping. Keys the converter does not read
+  are skipped without being parsed (nested `model-index`, `widget`, `extra_gated_*` block
+  scalars). A key it does read whose value is outside the subset (block scalar `|`/`>`, nested
+  mapping, multi-line quoted or flow scalar, a mapping as a `base_model` entry, a date-like
+  scalar) or that PyYAML rejects (a value starting with `,`, `]` or `}`, a quoted key followed by
+  `:` and no space, a flow item containing `?`, `[`, `{` or `}`, text after a comment inside a
+  multi-line scalar, `key: value` on a continuation line) is **refused** with an error, as is a
+  non-string where the converter would write a string (it crashes on those). Character classes are ASCII where
   Python's are Unicode (`\d`, `isdecimal`), which only matters for non-ASCII digits in a name.
 
-  **Evidence.** `scripts/gen_hf_metadata_fixtures.py` runs gguf-py's code on 259 cases (59 dashed
-  directory names × 3 parameter counts, 12 `_name_or_path` values, 23 model cards including
-  Qwen3- and Llama-3.1-style ones, CRLF, BOM, duplicates, `--name`) and 69 YAML scalars; the unit
-  test `hf_to_gguf::metadata::agrees_with_gguf_py` gets the same keys, values and order on all 249
-  the converter writes, and refuses the 10 it crashes on or we do not parse. Eight synthetic
+  **Evidence.** `scripts/gen_hf_metadata_fixtures.py` runs gguf-py's code on 317 cases (59 dashed
+  directory names × 3 parameter counts, 12 `_name_or_path` values, 52 model cards including
+  Qwen3- and Llama-3.1-style ones, CRLF, BOM, duplicates, values on the next line, folded
+  multi-line scalars, 21 cards PyYAML rejects, `--name`) and 89 YAML scalars; the unit test
+  `hf_to_gguf::metadata::agrees_with_gguf_py` gets the same keys, values and order on all 263
+  the converter writes outside the cards marked as beyond our subset, and refuses the other 54
+  (50 it crashes on, 4 we do not parse). Eight synthetic
   checkpoints with such names, cards and `_name_or_path` values convert to whole files
   byte-identical to `convert_hf_to_gguf.py --outtype f16` (with its fingerprint check patched for
   the synthetic tokenizers). 14 mutants of the port (title-case exception, bloom notation, the 7/8
