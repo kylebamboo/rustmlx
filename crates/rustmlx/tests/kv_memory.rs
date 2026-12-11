@@ -61,6 +61,7 @@ fn model_on(layers: usize, kv_heads: usize, dev: Device) -> LlamaModel {
         vocab_size: V,
         rms_norm_eps: 1e-6,
         rope_theta: 1e6,
+        rope_scaling: Default::default(),
         tie_word_embeddings: Some(true),
         quantization: None,
         moe: None,

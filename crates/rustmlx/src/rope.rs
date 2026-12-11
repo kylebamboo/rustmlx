@@ -1,0 +1,201 @@
+//! RoPE configuration: the frequency-scaling scheme of a config (`rope_scaling` /
+//! `rope_parameters`), the rotary-dims validator, and the cos/sin tables of a forward.
+//! The arithmetic is `reference::rope`; its definition is docs/FP_CONTRACT_ROPE.md.
+
+use crate::json::Json;
+use crate::{Array, Device, Error, Result};
+pub use reference::rope::Scaling;
+
+fn cfg_err(m: impl std::fmt::Display) -> Error {
+    crate::nn::cfg_err(m)
+}
+
+/// The rotary dims `head_dim * partial_rotary_factor` (factor 1 when `None`), which must be
+/// an exact integer (never truncated), even, and in `2..=head_dim`.
+pub fn rotary_dim(head_dim: usize, partial_rotary_factor: Option<f64>) -> Result<usize> {
+    let f = partial_rotary_factor.unwrap_or(1.0);
+    let rd = head_dim as f64 * f;
+    let bad = |why: &str| Err(cfg_err(format!("partial_rotary_factor {f} with head_dim {head_dim} gives {rd} rotary dims: {why}")));
+    if !rd.is_finite() || rd.fract() != 0.0 {
+        return bad("not an integer");
+    }
+    if rd < 2.0 || rd > head_dim as f64 {
+        return bad("need 2 <= rotary dims <= head_dim");
+    }
+    let rd = rd as usize;
+    if !rd.is_multiple_of(2) {
+        return bad("odd");
+    }
+    Ok(rd)
+}
+
+/// `partial_rotary_factor` of a text config: top level, else in `rope_parameters`; a null
+/// counts as absent; anything else that is not a number is an error.
+pub fn partial_rotary_factor(t: &Json) -> Result<Option<f64>> {
+    let rp = t.get("rope_parameters").filter(|r| !r.is_null());
+    match t.get("partial_rotary_factor").filter(|v| !v.is_null()).or_else(|| rp.and_then(|r| r.get("partial_rotary_factor")).filter(|v| !v.is_null())) {
+        None => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| cfg_err(format!("partial_rotary_factor {} is not a number", v.to_json()))),
+    }
+}
+
+/// The RoPE scaling of a text config (docs/FP_CONTRACT_ROPE.md, "Config resolution"):
+/// `rope_parameters`, else `rope_scaling`; type `rope_type`, else `type`, else `default`.
+/// `default` is the identity; `linear`, `dynamic`, `llama3` and `yarn` are resolved to their
+/// parameters; any other type, or a missing or invalid parameter, is an error.
+pub fn scaling_from_config(t: &Json) -> Result<Scaling> {
+    let rp = t.get("rope_parameters").filter(|r| !r.is_null());
+    let rs = t.get("rope_scaling").filter(|r| !r.is_null());
+    let ty = |o: &Json| -> Result<String> {
+        match o.get("rope_type").filter(|v| !v.is_null()).or_else(|| o.get("type").filter(|v| !v.is_null())) {
+            None => Ok("default".into()),
+            Some(v) => v.as_str().map(str::to_string).ok_or_else(|| cfg_err(format!("rope type {} is not a string", v.to_json()))),
+        }
+    };
+    let Some(o) = rp.or(rs) else { return Ok(Scaling::None) };
+    let kind = ty(o)?;
+    if let (Some(a), Some(b)) = (rp, rs)
+        && ty(a)? != ty(b)?
+    {
+        return Err(cfg_err(format!("rope_parameters type {:?} and rope_scaling type {:?} disagree", ty(a)?, ty(b)?)));
+    }
+    // a number, or None if absent or null
+    let num = |o: &Json, k: &str| -> Result<Option<f64>> {
+        match o.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() => Ok(Some(x)),
+                _ => Err(cfg_err(format!("rope {k} {} is not a finite number", v.to_json()))),
+            },
+        }
+    };
+    let positive = |k: &str, x: Option<f64>| -> Result<f64> {
+        match x {
+            Some(x) if x > 0.0 => Ok(x),
+            Some(x) => Err(cfg_err(format!("rope {kind} {k} {x} must be > 0"))),
+            None => Err(cfg_err(format!("rope {kind} needs {k}"))),
+        }
+    };
+    let max_pos = || positive("max_position_embeddings", num(t, "max_position_embeddings")?);
+    let orig = || -> Result<f64> {
+        let k = "original_max_position_embeddings";
+        match (num(o, k)?, num(t, k)?) {
+            (Some(a), Some(b)) if a != b => Err(cfg_err(format!("{k} {a} in the rope parameters and {b} in the config disagree"))),
+            (Some(a), _) | (None, Some(a)) => positive(k, Some(a)),
+            (None, None) => max_pos(),
+        }
+    };
+    let factor = || positive("factor", num(o, "factor")?);
+    match kind.as_str() {
+        "default" => Ok(Scaling::None),
+        "linear" => Ok(Scaling::Linear { factor: factor()? }),
+        "dynamic" => Ok(Scaling::Dynamic { factor: factor()?, max_position_embeddings: max_pos()? }),
+        "llama3" => {
+            let (lo, hi) = (positive("low_freq_factor", num(o, "low_freq_factor")?)?, positive("high_freq_factor", num(o, "high_freq_factor")?)?);
+            if hi <= lo {
+                return Err(cfg_err(format!("rope llama3 needs high_freq_factor {hi} > low_freq_factor {lo}")));
+            }
+            Ok(Scaling::Llama3 { factor: factor()?, low_freq_factor: lo, high_freq_factor: hi, original_max_position_embeddings: orig()? })
+        }
+        "yarn" => {
+            let l0 = orig()?;
+            let factor = match num(o, "factor")? {
+                Some(f) => positive("factor", Some(f))?,
+                None => max_pos()? / l0,
+            };
+            // HF: `beta_fast or 32`, `beta_slow or 1`, `mscale and mscale_all_dim` (0 counts as absent)
+            let nz = |k: &str| -> Result<Option<f64>> { Ok(num(o, k)?.filter(|&x| x != 0.0)) };
+            let truncate = match o.get("truncate").filter(|v| !v.is_null()) {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| cfg_err(format!("rope yarn truncate {} is not a bool", v.to_json())))?,
+            };
+            let attention_factor = match num(o, "attention_factor")? {
+                Some(a) => positive("attention_factor", Some(a))?,
+                None => match (nz("mscale")?, nz("mscale_all_dim")?) {
+                    (Some(m), Some(ma)) => reference::rope::yarn_mscale(factor, m) / reference::rope::yarn_mscale(factor, ma),
+                    _ => reference::rope::yarn_mscale(factor, 1.0),
+                },
+            };
+            if !(attention_factor.is_finite() && attention_factor > 0.0) {
+                return Err(cfg_err(format!("rope yarn attention factor {attention_factor} must be finite and > 0")));
+            }
+            Ok(Scaling::Yarn {
+                factor,
+                original_max_position_embeddings: l0,
+                beta_fast: nz("beta_fast")?.unwrap_or(32.0),
+                beta_slow: nz("beta_slow")?.unwrap_or(1.0),
+                truncate,
+                attention_factor,
+            })
+        }
+        other => Err(Error::Unsupported(format!("rope type {other:?} (supported: default, linear, dynamic, llama3, yarn)"))),
+    }
+}
+
+/// `rope_theta`: top level (older configs), else in `rope_parameters` (transformers v5).
+/// Required: a missing base is an error, not a default.
+pub fn theta_from_config(t: &Json) -> Result<f64> {
+    let rp = t.get("rope_parameters").filter(|r| !r.is_null());
+    t.get("rope_theta")
+        .or_else(|| rp.and_then(|r| r.get("rope_theta")))
+        .and_then(Json::as_f64)
+        .ok_or_else(|| cfg_err("missing rope_theta (top level or rope_parameters)"))
+}
+
+/// The RoPE checks of a decoder config: a dense model's `partial_rotary_factor` is validated
+/// ([`rotary_dim`]) and then refused unless it is the identity (no dense architecture we load
+/// uses partial RoPE); a hybrid's rotary dims (`hybrid_rotary`) come from its own loader.
+/// Then the scaling must suit the rotary dims ([`check_dims`]).
+pub(crate) fn check_config(t: &Json, head_dim: usize, hybrid_rotary: Option<usize>, scaling: &Scaling) -> Result<()> {
+    let rotary = match hybrid_rotary {
+        Some(rd) => rd,
+        None => {
+            let rd = rotary_dim(head_dim, partial_rotary_factor(t)?)?;
+            if rd != head_dim {
+                return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dims) on a dense model")));
+            }
+            rd
+        }
+    };
+    check_dims(scaling, rotary)
+}
+
+/// Checks that `scaling` can run with `dims` rotary features (dynamic NTK needs more than 2).
+pub fn check_dims(scaling: &Scaling, dims: usize) -> Result<()> {
+    if matches!(scaling, Scaling::Dynamic { .. }) && dims <= 2 {
+        return Err(cfg_err(format!("rope dynamic needs more than 2 rotary dims, got {dims}")));
+    }
+    Ok(())
+}
+
+/// Uploads the tables of `inv` (see `reference::rope::tables_from_inv_freq`) after checking
+/// every angle stays within the owned sin/cos range.
+pub(crate) fn upload(offset: u32, t: usize, inv: &[f64], scale: f64, amp: f64, device: Device) -> Result<(Array, Array)> {
+    let max_inv = inv.iter().fold(0.0f64, |m, &x| if x > m { x } else { m });
+    let last = if t == 0 { 0.0 } else { (offset as f64 + (t - 1) as f64) * scale };
+    let finite = inv.iter().all(|&x| x.is_finite() && x > 0.0) && scale.is_finite() && scale > 0.0 && amp.is_finite() && amp > 0.0;
+    let angle = last * max_inv;
+    if !finite || angle > reference::rope::SIN_COS_MAX_ARG {
+        return Err(Error::InvalidArgument(format!(
+            "rope tables for positions {offset}..{offset}+{t} (scale {scale}): |angle| up to {angle} out of range (max {})",
+            reference::rope::SIN_COS_MAX_ARG
+        )));
+    }
+    let (c, s) = reference::rope::tables_from_inv_freq(offset, t, inv, scale, amp);
+    let half = inv.len();
+    Ok((Array::from_slice(&c, &[t, half], device)?, Array::from_slice(&s, &[t, half], device)?))
+}
+
+/// RoPE cos/sin tables `[t, dims/2]` (F32 on `device`) of a scaling scheme for positions
+/// `offset..offset + t`; `seq_len` is the forward's sequence length (read by dynamic NTK).
+pub fn scaled_tables(offset: u32, t: usize, dims: usize, base: f64, scaling: &Scaling, seq_len: u64, device: Device) -> Result<(Array, Array)> {
+    if dims == 0 || !dims.is_multiple_of(2) {
+        return Err(Error::InvalidArgument(format!("rope dims must be even and > 0, got {dims}")));
+    }
+    if !(base.is_finite() && base > 1.0) {
+        return Err(Error::InvalidArgument(format!("rope base {base} must be finite and > 1")));
+    }
+    check_dims(scaling, dims)?;
+    let inv = reference::rope::inv_freq(dims, base, scaling, seq_len);
+    upload(offset, t, &inv, 1.0, scaling.attention_factor(), device)
+}

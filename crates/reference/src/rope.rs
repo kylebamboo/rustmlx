@@ -5,6 +5,8 @@
 //!    inv_freq_i`, then cos/sin rounded to f32. Computed with the owned f64 `exp`/`ln`/
 //!    `sin_cos` below, which use only IEEE + - * / (no libm, no fma), so the tables are
 //!    bit-identical on every IEEE-754 platform and OS. They are uploaded as input data.
+//!    Frequency scaling (linear, dynamic NTK, llama3, YaRN) changes `inv_freq_i`, and YaRN
+//!    multiplies the tables by its attention factor (docs/FP_CONTRACT_ROPE.md).
 //! 2. **Rotation (the GPU-mirrored spec, f32 `ops`):** for each pair (x1, x2) with table
 //!    (c, s): `y1 = x1*c - x2*s`, `y2 = x2*c + x1*s`, each product separately rounded.
 //!    Pairs are (i, i + dims/2) (split-half) or (2i, 2i+1) (traditional/interleaved);
@@ -127,27 +129,156 @@ pub fn sin_cos_f64(x: f64) -> (f64, f64) {
     }
 }
 
+/// floor(x) for |x| < 2^51 (exact; NaN propagates).
+pub fn floor_f64(x: f64) -> f64 {
+    let r = rint_f64(x);
+    if r > x { r - 1.0 } else { r }
+}
+
+/// ceil(x) for |x| < 2^51 (exact; NaN propagates).
+pub fn ceil_f64(x: f64) -> f64 {
+    let r = rint_f64(x);
+    if r < x { r + 1.0 } else { r }
+}
+
+/// The f64 nearest pi.
+pub const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
+
+// ---------------------------------------------------------------------------------------
+// Frequency scaling (docs/FP_CONTRACT_ROPE.md, "Inverse frequencies")
+
+/// A RoPE frequency-scaling scheme with its parameters resolved from a config (see
+/// `rustmlx::rope::scaling_from_config`). Each variant's inverse frequencies and attention
+/// factor are pinned op for op in docs/FP_CONTRACT_ROPE.md.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Scaling {
+    /// Plain RoPE (`default`, `mrope`).
+    #[default]
+    None,
+    /// `inv_j = e_j / factor`.
+    Linear { factor: f64 },
+    /// Dynamic NTK-aware: the base grows with the sequence length once it exceeds
+    /// `max_position_embeddings`.
+    Dynamic { factor: f64, max_position_embeddings: f64 },
+    /// Llama 3.1: smooth per-frequency interpolation.
+    Llama3 { factor: f64, low_freq_factor: f64, high_freq_factor: f64, original_max_position_embeddings: f64 },
+    /// YaRN: a ramp between interpolated and extrapolated frequencies, and an attention
+    /// factor applied to the tables.
+    Yarn { factor: f64, original_max_position_embeddings: f64, beta_fast: f64, beta_slow: f64, truncate: bool, attention_factor: f64 },
+}
+
+impl Scaling {
+    /// The factor cos and sin are multiplied by (YaRN's `mscale`); 1 for every other scheme.
+    pub fn attention_factor(&self) -> f64 {
+        match self {
+            Scaling::Yarn { attention_factor, .. } => *attention_factor,
+            _ => 1.0,
+        }
+    }
+}
+
+/// YaRN's `g(s, m)`: 1 for s <= 1, else `((0.1 * m) * ln s) + 1`.
+pub fn yarn_mscale(s: f64, m: f64) -> f64 {
+    if s <= 1.0 { 1.0 } else { ((0.1 * m) * ln_f64(s)) + 1.0 }
+}
+
+/// The default inverse frequencies `e_j = exp(-((2j) / d) * ln base)`, j < d/2.
+pub fn default_inv_freq(dims: usize, base: f64) -> Vec<f64> {
+    let ln_base = ln_f64(base);
+    (0..dims / 2).map(|j| exp_f64(-((2 * j) as f64 / dims as f64) * ln_base)).collect()
+}
+
+/// The inverse frequencies of `scaling` for `dims` rotary features. `seq_len` is the
+/// sequence length L of the forward (read by `Dynamic` only).
+pub fn inv_freq(dims: usize, base: f64, scaling: &Scaling, seq_len: u64) -> Vec<f64> {
+    let e = default_inv_freq(dims, base);
+    let d = dims as f64;
+    match *scaling {
+        Scaling::None => e,
+        Scaling::Linear { factor } => e.iter().map(|&x| x / factor).collect(),
+        Scaling::Dynamic { factor, max_position_embeddings: m } => {
+            let l = seq_len as f64;
+            if l <= m {
+                return e;
+            }
+            let r = ((factor * l) / m) - (factor - 1.0);
+            let b = base * exp_f64((d / (d - 2.0)) * ln_f64(r));
+            default_inv_freq(dims, b)
+        }
+        Scaling::Llama3 { factor, low_freq_factor: lo, high_freq_factor: hi, original_max_position_embeddings: l0 } => {
+            let (w_lo, w_hi) = (l0 / lo, l0 / hi);
+            e.iter()
+                .map(|&x| {
+                    let wl = (2.0 * PI) / x;
+                    if wl < w_hi {
+                        x
+                    } else if wl > w_lo {
+                        x / factor
+                    } else {
+                        let s = ((l0 / wl) - lo) / (hi - lo);
+                        (((1.0 - s) * x) / factor) + (s * x)
+                    }
+                })
+                .collect()
+        }
+        Scaling::Yarn { factor, original_max_position_embeddings: l0, beta_fast, beta_slow, truncate, .. } => {
+            let two_ln_base = 2.0 * ln_f64(base);
+            let corr = |b: f64| (d * ln_f64(l0 / ((b * 2.0) * PI))) / two_ln_base;
+            let (mut lo, mut hi) = (corr(beta_fast), corr(beta_slow));
+            if truncate {
+                (lo, hi) = (floor_f64(lo), ceil_f64(hi));
+            }
+            let lo = if lo > 0.0 { lo } else { 0.0 };
+            if hi > d - 1.0 {
+                hi = d - 1.0;
+            }
+            if lo == hi {
+                hi += 0.001;
+            }
+            e.iter()
+                .enumerate()
+                .map(|(j, &x)| {
+                    let lin = (j as f64 - lo) / (hi - lo);
+                    let ramp = lin.clamp(0.0, 1.0); // NaN-propagating, as torch.clamp
+                    let xf = 1.0 - ramp;
+                    ((x / factor) * (1.0 - xf)) + (x * xf)
+                })
+                .collect()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Tables and rotation
+
+/// cos/sin tables for positions `offset .. offset + t` from the inverse frequencies `inv`
+/// (one per rotary pair): `angle = (pos * scale) * inv_j`, then `flush(f32(amp * cos))`
+/// and `flush(f32(amp * sin))`. Each table is [t, inv.len()], row-major, f32.
+pub fn tables_from_inv_freq(offset: u32, t: usize, inv: &[f64], scale: f64, amp: f64) -> (Vec<f32>, Vec<f32>) {
+    let mut cos = Vec::with_capacity(t * inv.len());
+    let mut sin = Vec::with_capacity(t * inv.len());
+    for p in 0..t {
+        let pos = (offset as f64 + p as f64) * scale;
+        for &f in inv {
+            let (s, c) = sin_cos_f64(pos * f);
+            cos.push(crate::fp::flush((amp * c) as f32)); // RNE; flushed to match GPU operand DAZ
+            sin.push(crate::fp::flush((amp * s) as f32));
+        }
+    }
+    (cos, sin)
+}
 
 /// cos/sin tables for positions `offset .. offset + t` and `dims` rotary features
 /// (`dims` even). Each table is [t, dims/2], row-major, f32. `scale` multiplies positions
 /// (linear position scaling); use 1.0 for none.
 pub fn tables(offset: u32, t: usize, dims: usize, base: f64, scale: f64) -> (Vec<f32>, Vec<f32>) {
-    let half = dims / 2;
-    let ln_base = ln_f64(base);
-    let inv_freq: Vec<f64> = (0..half).map(|i| exp_f64(-((2 * i) as f64 / dims as f64) * ln_base)).collect();
-    let mut cos = Vec::with_capacity(t * half);
-    let mut sin = Vec::with_capacity(t * half);
-    for p in 0..t {
-        let pos = (offset as f64 + p as f64) * scale;
-        for &f in &inv_freq {
-            let (s, c) = sin_cos_f64(pos * f);
-            cos.push(crate::fp::flush(c as f32)); // RNE; flushed to match GPU operand DAZ
-            sin.push(crate::fp::flush(s as f32));
-        }
-    }
-    (cos, sin)
+    tables_from_inv_freq(offset, t, &default_inv_freq(dims, base), scale, 1.0)
+}
+
+/// The tables of a scaling scheme: [`inv_freq`] and the scheme's attention factor, with
+/// position scale 1. `seq_len` as in [`inv_freq`].
+pub fn scaled_tables(offset: u32, t: usize, dims: usize, base: f64, scaling: &Scaling, seq_len: u64) -> (Vec<f32>, Vec<f32>) {
+    tables_from_inv_freq(offset, t, &inv_freq(dims, base, scaling, seq_len), 1.0, scaling.attention_factor())
 }
 
 /// Rotate one position's feature vector `x` (length d >= dims) with table rows `c`, `s`
@@ -220,5 +351,15 @@ mod tests {
         let (c, s) = ([0.0, 1.0], [1.0, 0.0]); // pair 0 rotated by 90 deg, pair 1 by 0
         assert_eq!(rotate(&x, &c, &s, 4, false), vec![-3.0, 2.0, 1.0, 4.0, 9.0]);
         assert_eq!(rotate(&x, &c, &s, 4, true), vec![-2.0, 1.0, 3.0, 4.0, 9.0]);
+    }
+
+    #[test]
+    fn owned_floor_and_ceil_are_exact() {
+        for x in [-3.0, -2.5, -0.5, -0.0, 0.0, 0.25, 0.5, 1.0, 1.5, 2.5, 3.0, 7.999_999_999, 1e15 + 0.5, -1e15 - 0.5] {
+            assert_eq!(floor_f64(x), x.floor(), "floor {x}");
+            assert_eq!(ceil_f64(x), x.ceil(), "ceil {x}"); // values: the sign of a zero may differ
+        }
+        assert!(floor_f64(f64::NAN).is_nan() && ceil_f64(f64::NAN).is_nan());
+        assert_eq!(PI, std::f64::consts::PI);
     }
 }

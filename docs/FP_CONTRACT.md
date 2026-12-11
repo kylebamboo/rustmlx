@@ -137,15 +137,10 @@ separate primitive (contraction is off):
 
 ## RoPE (`reference::rope` ↔ `rope.metal`)
 
-- **Tables are input data, computed on the host:** `inv_freq_i = exp(-(2i/dims) · ln(base))`,
-  `angle = (pos · scale) · inv_freq_i`, then cos/sin rounded to f32 (RNE) and flushed. Everything is
-  computed with owned f64 `exp`/`ln`/`sin_cos` written with IEEE `+ - * /` only (no libm, no fma). The
-  range reduction uses the fdlibm 4-piece π/2 split, valid to |angle| ≤ 1.6e6. So the tables are
-  bit-identical on every IEEE-754 platform and OS. Accuracy: exp/ln ≤ 1e-14 relative, sin/cos ≤ 1e-12
-  absolute, and f32 tables within 1 ULP of libm (fewer than 64 of 524k entries differ).
-- **Rotation (GPU-mirrored):** `y1 = x1·c − x2·s`, `y2 = x2·c + x1·s`, each product rounded
-  separately. Pairs are `(i, i+dims/2)` (split-half) or `(2i, 2i+1)` (traditional). Features at index
-  ≥ dims pass through (load, then store).
+Pinned in its own file: [FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md). Tables are input data, computed on
+the host in f64 with owned `exp`/`ln`/`sin_cos` (IEEE `+ − · /` only; |angle| ≤ 1.6e6), including the
+frequency scaling schemes (linear, dynamic NTK, llama3, YaRN and its attention factor) and the rotary-dims
+rule; the rotation `y1 = x1·c − x2·s`, `y2 = x2·c + x1·s` (each product rounded) is the GPU-mirrored kernel.
 
 ## bf16/f16 model path
 

@@ -162,6 +162,7 @@ impl Gguf {
             vocab_size,
             rms_norm_eps: eps as f32,
             rope_theta,
+            rope_scaling: Default::default(),
             tie_word_embeddings: Some(self.info("output.weight").is_none()),
             quantization: None,
             moe: None,
