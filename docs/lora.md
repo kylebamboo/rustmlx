@@ -84,6 +84,10 @@ names, full module paths or `"all-linear"`; `rank_pattern`/`alpha_pattern` keys 
 modes other than `"none"`, and any other non-default PEFT field. Unknown tensors, missing A/B pairs and
 shape mismatches are `Format` errors.
 
+Moving adapters between rustmlx and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
+underlying PEFT and Unsloth facts, with sources, are in [LORA_INTEROP.md](LORA_INTEROP.md). On MoE
+models adapters attach to attention only: see [moe.md](moe.md).
+
 ## Choosing r and alpha
 
 - Start with r = 8 or 16 on q/k/v/o. Adding the MLP (`--mlp`) gives more capacity for new knowledge or

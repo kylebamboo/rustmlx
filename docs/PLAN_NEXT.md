@@ -9,7 +9,7 @@ Priority: the four "very important" capabilities in `docs/ROADMAP.md` come first
 compatibility (GGUF), LoRA/QLoRA training, long context, and decode speed vs llama.cpp. Items below
 serve them: E and D feed long context; C feeds LoRA.
 
-## Documentation restructure (scheduled right after the LoRA and MoE merges)
+## Documentation restructure (done)
 
 The README becomes a landing page; usage moves to focused guides, one source of truth per topic.
 - `README.md`: one paragraph on what rustmlx is (a bit-exact Metal runtime), a 30-second install
@@ -27,6 +27,19 @@ The README becomes a landing page; usage moves to focused guides, one source of 
 - `docs/contract.md`: a short version of the T2 rules, linking to the full FP_CONTRACT.md.
 - Examples referenced from each guide: `generate.rs` (exists), a LoRA training example, and a
   PEFT-adapter loading example.
+- Done: `README.md` (landing page), `docs/inference.md`, `docs/lora.md` (was LORA.md),
+  `docs/unsloth.md`, `docs/moe.md`, `docs/contract.md`, and `docs/developing.md` (crate layout,
+  engineering rules and checks, moved out of the README). Loading a PEFT adapter is
+  `generate --adapter`, so it has no separate example.
+
+## Precision policy
+
+Training and inference arithmetic stays f32 (widen exactly, compute in f32, round once); quantised or
+bf16 weights are widened exactly. Mixed-precision compute (bf16/f16 matmuls or reductions) would
+change roundings and break GPU == CPU. It may come later only as an explicit opt-in (e.g.
+`--precision bf16`) with its own weaker contract ("within N ULP" or "not bit-exact"), only after the
+exact path is solid, and never as the default. The memory savings come from quantised base weights
+plus small f32 adapters.
 
 ## Ground rules (all five areas)
 - **T2 by construction.** Every new op has a `reference` twin. Every fused or derived kernel is

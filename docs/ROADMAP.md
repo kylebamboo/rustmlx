@@ -105,7 +105,7 @@ Left:
 
 ### LoRA / QLoRA (item 2)
 
-Done (user guide: [LORA.md](LORA.md); arithmetic: FP_CONTRACT "LoRA"):
+Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
 - `rustmlx::lora`: adapters on q/k/v/o (default r 8, alpha 16) and optionally gate/up/down, on
   frozen dense, MLX-quantised or GGUF base layers; stacked q/k/v and gate/up stay stacked, with
   adapters on the slices. `y = R(f32(base) − ((f32(x) Aᵀ) (−B)ᵀ)·s)`: the form makes B = 0 adapters

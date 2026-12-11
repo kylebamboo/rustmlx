@@ -1,0 +1,68 @@
+# Developing rustmlx
+
+## Crates
+
+- `crates/metal`: the FFI boundary and the only crate allowed `unsafe`. It has a private Objective-C
+  runtime module, plus safe RAII wrappers: device, queue, bounds-checked buffers (zero-copy
+  included), runtime MSL compilation, pipelines, encoders, and sysctl queries.
+- `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
+  reductions, quantisation formats, random numbers, sorting.
+- `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
+  binary.
+- `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`).
+- `crates/rustmlx`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
+  GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `moe`, `lora`,
+  GGUF and safetensors I/O, and the tokenizer.
+
+```rust
+use rustmlx::{Array, Device};
+let a = Array::from_slice(&data, &[1024, 256], Device::Gpu)?.t(); // non-contiguous view
+let b = Array::from_slice(&bias, &[1024], Device::Gpu)?;          // broadcasts
+let y = (&a + &b).exp().sum(-1);                                  // lazy graph
+let gpu = y.to_vec()?;                                            // eval on the GPU
+// the same graph built on Device::Cpu gives identical bits
+```
+
+## Engineering rules
+
+These are enforced mechanically, not just by convention: `[workspace.lints]` in `Cargo.toml`
+(compiler and clippy) and `crates/policy`, which covers source checks clippy can't express:
+path-only dependencies, `objc_msgSend` confined to one file, no Metal math-library calls in MSL,
+and reference math only through `ops`.
+
+- **Zero external crates**, including macros. Small local declarative macros are fine.
+- **`unsafe` lives only in `crates/metal`** (`unsafe_code = "deny"` everywhere else). Raw `objc_msgSend` is
+  reinterpreted in one private module, and no raw object pointer reaches the public API. Every unsafe block
+  has a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`). Each `Send`/`Sync` impl is justified in
+  the crate-level thread-safety audit.
+- **Errors are `Result`**, with no `unwrap`/`expect` in library code (`clippy::unwrap_used`, `expect_used`).
+  Shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do;
+  every op has a `try_*` form.
+- **Reference arithmetic goes only through `reference::ops`.** Kernels mirror the same op sequence.
+- **Explicit graph and devices:** `eval()` is explicit and devices are explicit, with no hidden
+  default-device state.
+- **Gates:**
+  - bit-exact tests for every kernel, with a mutation check showing each test catches a non-equivalent
+    change;
+  - leak tests on the eval path;
+  - `fpcheck --full` for any FP or compiler-flag change;
+  - AddressSanitizer on the host side.
+- **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) before code.**
+
+## Checks
+
+```
+make check          # clippy (all rules denied) + policy + full test suite; the pre-commit hook (`make hooks`)
+make all            # + fpcheck --full, 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
+cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
+cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
+```
+
+Real-model tests are `#[ignore]` and read model paths from environment variables
+(`RUSTMLX_MODEL_DIR`, `RUSTMLX_GGUF`, `RUSTMLX_MOE_DIR`, ...). Dev-only Python oracles (`scripts/`)
+run in throwaway virtual environments and are never dependencies.
+
+## Benchmarks
+
+`examples/bench_decode.rs`, `bench_prefill.rs` (`--profile` for GPU time per kernel class),
+`bench_gguf.rs`, `bench_matmul.rs`, and `device_info.rs` (GPU limits and the buffer-pool cap).
