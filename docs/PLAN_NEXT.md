@@ -188,6 +188,11 @@ generalises it.
   Deterministic training is a distinguishing property worth demonstrating.
 
 ## D. KV-cache quantisation (opt-in model variant)
+Status: done as designed (group 64 pinned, 32 allowed; one packed u32 row per (token, KV head) holding
+values and parameters). Measured against the design's expectation: decode attention turned out
+latency-bound (sequential P·V chains), not bandwidth-bound, so 8-bit saves 47% of KV memory but
+does not speed attention up (15-25% slower decode). Quality gate numbers, the sliding window with
+sinks and chunked prefill: ROADMAP "Long context".
 - **Definition:** on write, each (token, KV head) row of `head_dim` is quantised in groups (32 or
   64; 8-bit, later 4-bit) with MLX's affine scheme, computed on the GPU with the same ops as
   `reference::quant::quantize`: exact min/max selection, then `div`, `rint`, clamp. Attention is

@@ -35,6 +35,7 @@ println!("{}", tok.decode(&out, true)?);
 | MLX safetensors | dense f32/f16/bf16, MLX affine 4/8-bit |
 | GGUF | F32/F16/BF16, Q8_0, Q4_K, Q6_K, so standard Q4_K_M files load; other types are refused with a clear error |
 | Generation | greedy and seeded sampling (temperature, top-k, top-p), identical on GPU and CPU |
+| Long context | sliding-window KV cache with attention sinks, 8-bit KV cache, chunked prefill: opt-in modes, each its own exact model ([inference.md](docs/inference.md#long-context)) |
 | Training | LoRA/QLoRA on frozen dense or quantised weights, batching, gradient accumulation; PEFT/Unsloth adapter files |
 
 ## Guides

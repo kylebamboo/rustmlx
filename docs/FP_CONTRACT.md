@@ -853,7 +853,8 @@ shared caches across sequences (PLAN_NEXT E).
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
-window ≥ length == full cache; quantised attention == attention over the dequantised copy; chunked == one-shot
+window ≥ length == full cache; quantised attention == attention over the dequantised copy; the multi-row schedule == the per-row kernels
+(with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
 prefill on synthetic models in every mode; bounded live buffers over 10k+ decode steps; the mutation checks
 listed there.
 

@@ -54,6 +54,63 @@ In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
   in effect, and `rustmlx::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
   at once). The `device_info` example prints all of this.
 
+## Long context
+
+The KV cache has a default mode and opt-in modes. **Every opt-in mode is a different model**: its
+logits are not the full model's, and its distance from it is measured (below), never assumed. Each
+mode is exact on its own terms: GPU and CPU give identical bits, and so do chunked and one-shot
+prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes".
+
+| Flag (`generate`) | API (`KvCacheConfig`) | Effect |
+|---|---|---|
+| (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 32768, then grow by 32768 |
+| `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
+| `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
+| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only |
+| `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
+
+```rust
+use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+let cfg = KvCacheConfig { window: Some(32768), sinks: 4, quant: Some(KvQuant::Q8), ..Default::default() };
+let mut cache = model.new_cache_with(cfg)?;
+let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, |_| {})?;
+let est = model.kv_estimate(ids.len() + 256, &cfg); // bytes/token, rows, bytes
+```
+
+Before generating, `generate` estimates the KV memory for the prompt plus max-tokens
+(`kvcache::estimate`) and refuses a context whose KV plus weights exceed 90% of Metal's recommended
+working set (or of physical memory, if smaller; `kvcache::check_memory`).
+
+**KV bytes per token** (K + V, all layers; one stored row per token and KV head):
+
+| Model | layers x KV heads x head_dim | bf16 | q8 | 32k context, bf16 / q8 | 128k context, bf16 / q8 |
+|---|---|---|---|---|---|
+| Qwen3-VL-4B | 36 x 8 x 128 | 147,456 B (144 KiB) | 78,336 B (76.5 KiB) | 4.8 / 2.6 GB | 19.3 / 10.3 GB |
+| Qwen3-VL-30B-A3B (MoE) | 48 x 4 x 128 | 98,304 B (96 KiB) | 52,224 B (51 KiB) | 3.2 / 1.7 GB | 12.9 / 6.8 GB |
+
+A window of W tokens with S sinks caps this at `S + W + chunk` rows per layer whatever the context:
+for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
+
+**Measured** (M3 Ultra, 4B model; full table, MoE numbers and method in
+[ROADMAP.md](ROADMAP.md) "Long context"; `examples/bench_long.rs`, `kv_quality.rs`):
+
+| Context | full | q8 | window 32k + 4 sinks |
+|---|---|---|---|
+| 8k | 29.7 tok/s decode, 2.4 GB KV | 25.0 tok/s, 1.3 GB | 29.3 tok/s, 2.4 GB |
+| 32k | 13.3 tok/s, 9.7 GB | 10.5 tok/s, 5.1 GB | 13.1 tok/s, 4.9 GB |
+| 128k | FULL128K_SHORT | 3.1 tok/s, 12.8 GB | 13.2 tok/s, 4.9 GB |
+
+- **q8** halves KV memory but decodes 15-25% slower: decode attention here is bound by its
+  sequential P·V chains, not by memory bandwidth, and dequantising lengthens each step. Quality
+  against the bf16 cache: mean KL 4e-3 to 1.7e-2 nats per token, top-1 agreement about 97.8%,
+  perplexity unchanged, but about 0.5% of positions change by more than 1 nat. Use it when memory is
+  the limit. (`q4` is an experiment: perplexity 6.5 → 48.7.)
+- **A window** keeps decode speed and memory constant however long the context; keys outside it are
+  forgotten (window 1024 + 4 sinks: mean KL 0.15 nats, perplexity 6.48 → 7.14 on a 4k-token text).
+- **Chunked prefill** bounds activation memory; it never changes the result. Very long full-mode
+  prompts are slow to prefill (128k tokens: about 40 tok/s); window mode prefills 128k at about
+  250 tok/s.
+
 ## Troubleshooting
 
 - **"GGUF tensor ... is Q5_K: supported quantised types are ..."**: the file uses a quantisation type
