@@ -577,7 +577,7 @@ fn unsupported_models_are_clear_errors() {
     assert!(matches!(with(&[("qwen3.attention.head_count_kv", Md::U32(3))], "kv3").model_config(), Err(Error::Format(_))));
     assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
     assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
-    // an unsupported quantised type (Q4_0): a clear Unsupported naming it, not a misread
+    // an unsupported quantised type (IQ2_XXS): a clear Unsupported naming it, not a misread
     let g = gguf::parse_header(&bytes).unwrap();
     let mut tensors: Vec<T> = g
         .tensors
@@ -585,9 +585,10 @@ fn unsupported_models_are_clear_errors() {
         .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
         .collect();
     let q = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_up.weight").unwrap();
-    q.ty = GgmlType::Q4_0;
-    q.data = vec![0; F * D / 32 * 18];
-    let p = tmp("q4_0.gguf");
+    q.ty = GgmlType::IQ2_XXS;
+    q.dims = vec![256, 1];
+    q.data = vec![0; 66];
+    let p = tmp("iq2_xxs.gguf");
     let refs: Vec<(String, Md)> = g
         .metadata
         .iter()
@@ -604,7 +605,7 @@ fn unsupported_models_are_clear_errors() {
     let refs: Vec<(&str, Md)> = refs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
     match Gguf::open(&p, Device::Gpu).unwrap().load_model() {
-        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("Q4_0"), "{m}"),
+        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("IQ2_XXS") && m.contains("Q5_K"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("quantised tensor accepted"),
     }
@@ -664,6 +665,31 @@ fn q6_k_blocks(r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
     out
 }
 
+/// Random blocks of the other formats for [rows, k]: random bytes, with every f16 field set
+/// to a moderate value (d, dmin in [2^-12, 2^-10]; the Q4_1/Q5_1 min in [-2^-4, -2^-6]).
+fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    use rustmlx::GgufFormat as G;
+    // (byte offset, is a min) of each f16 field
+    let fields: &[(usize, bool)] = match fmt {
+        G::Q5K => &[(0, false), (2, false)],
+        G::Q3K => &[(108, false)],
+        G::Q2K => &[(80, false), (82, false)],
+        G::Q4_0 | G::Q5_0 | G::IQ4NL | G::IQ4XS => &[(0, false)],
+        G::Q4_1 | G::Q5_1 => &[(0, false), (2, true)],
+        other => unreachable!("{other:?}"),
+    };
+    let mut out = vec![];
+    for _ in 0..rows * k / fmt.block_elems() {
+        let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| (r.next_u32() & 0xff) as u8).collect();
+        for &(o, min) in fields {
+            let v = if min { -r.uniform(1.0 / 64.0, 1.0 / 16.0) } else { r.uniform(1.0 / 4096.0, 1.0 / 1024.0) };
+            b[o..o + 2].copy_from_slice(&(Dtype::F16.store(v) as u16).to_le_bytes());
+        }
+        out.extend(b);
+    }
+    out
+}
+
 /// Builds models whose 2-D weights are stored quantised as `fmt(name)` says, and checks them
 /// against the same weights dequantised to dense f32 arrays: identical logits on both
 /// streams. Llama also exercises the un-permutation of quantised Q/K rows.
@@ -682,16 +708,13 @@ fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::Gg
                         GgufFormat::Q8_0 => q8_0_blocks(&mut r, s[0], s[1]),
                         GgufFormat::Q4K => q4_k_blocks(&mut r, s[0], s[1]),
                         GgufFormat::Q6K => q6_k_blocks(&mut r, s[0], s[1]),
+                        other => other_blocks(other, &mut r, s[0], s[1]),
                     };
                     (f, raw)
                 })
             })
             .collect();
-        let ggml = |f: GgufFormat| match f {
-            GgufFormat::Q8_0 => GgmlType::Q8_0,
-            GgufFormat::Q4K => GgmlType::Q4_K,
-            GgufFormat::Q6K => GgmlType::Q6_K,
-        };
+        let ggml = |f: GgufFormat| GgmlType::from_id(f.ggml_type()).unwrap();
         let by_name: std::collections::HashMap<&str, &(GgufFormat, Vec<u8>)> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
         let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("{tag}-{arch:?}"), dims, &|n, _| by_name.get(n).map(|(f, b)| (ggml(*f), b.clone())));
         let g = Gguf::open(&qpath, Device::Cpu).unwrap();
@@ -737,5 +760,25 @@ fn k_quant_gguf_model_equals_dequantised_dense() {
         } else {
             GgufFormat::Q4K
         }
+    });
+}
+
+/// Every supported format in one D = 256 model (Qwen3 and Llama): the embedding, the 7
+/// projections of each layer and `lm_head` take `GgufFormat::ALL` in turn, so each of the 12
+/// formats is used at least once, the new ones (Q5_K first) for the embedding and layer 0.
+#[test]
+fn all_types_gguf_model_equals_dequantised_dense() {
+    use rustmlx::GgufFormat;
+    const KINDS: [&str; 7] = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    quantised_model_case(WIDE, "mix", &|n| {
+        let i = if n.contains("embed_tokens") {
+            0
+        } else if n.contains("lm_head") {
+            1 + 7 * L
+        } else {
+            let layer: usize = n.split('.').nth(2).unwrap().parse().unwrap();
+            1 + 7 * layer + KINDS.iter().position(|k| n.contains(k)).unwrap()
+        };
+        GgufFormat::ALL[(i + 3) % GgufFormat::ALL.len()]
     });
 }
