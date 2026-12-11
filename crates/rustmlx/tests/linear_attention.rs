@@ -827,8 +827,11 @@ fn kv_estimate_counts_linear_states() {
     let mut cache = m.new_cache();
     m.forward(&tokens(20, 1), &mut cache, true).unwrap().eval().unwrap();
     let est = m.kv_estimate(20, 20, &Default::default());
-    assert_eq!(cache.bytes(), est.bytes, "stored bytes != estimate");
-    let states = 6 * ((KC - 1) * C * 2 + HV * DV * DK * 4);
+    // each state buffer is page-rounded in the estimate (as allocated); `bytes()` is exact
+    let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
+    let exact = 6 * ((KC - 1) * C * 2 + HV * DV * DK * 4);
+    let states = 6 * (page((KC - 1) * C * 2) + page(HV * DV * DK * 4 + HV * DV * 4));
+    assert_eq!(cache.bytes() + states - exact, est.bytes, "stored bytes != estimate");
     let dims = rustmlx::kvcache::KvDims { layers: 2, heads: H, kv_heads: HKV, head_dim: HD, dt: Dtype::BF16 };
     let attn_only = rustmlx::kvcache::estimate(&dims, 20, 20, &Default::default());
     assert_eq!(est.bytes, attn_only.bytes + states);

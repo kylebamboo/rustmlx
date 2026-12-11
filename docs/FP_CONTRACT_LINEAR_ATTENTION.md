@@ -67,6 +67,14 @@ pairs `(i, i + rd/2)`; features ≥ rd pass through). The model's mRoPE sections
 not bit-identical to step 6. Prefill runs the same per-column sequential loop; it is parallel over (b, h, j)
 and sequential over t.
 
+**The recurrence is the only definition and the only schedule allowed to run.** A chunkwise (or any other)
+fast path for prefill may be added only with a proof that it gives **identical bits** to step 6 for every
+input: an exhaustive bit comparison of the state update and the outputs, plus mutation checks showing that
+the comparison catches order changes. "Close" is not acceptable. A path with different bits is a contract
+change: a new pinned definition, written here first, and an explicit opt-in (as flash attention is), never the
+default. Guard: `crates/policy` (`gated_delta_rule_has_one_schedule`) fails if `linear_attention.metal` gains a
+second kernel.
+
 **Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
 4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
 for all T steps, loads its N values of q̂ and k̂ per step (issued one token ahead: the same loads, earlier),

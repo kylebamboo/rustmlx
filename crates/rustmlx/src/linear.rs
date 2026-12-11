@@ -457,9 +457,14 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize
     for l in &m.layers {
         if let crate::nn::Mixer::Linear(la) = &l.mixer {
             let c = &la.cfg;
+            // each state is its own buffer, rounded up to a page as allocated
             let s = c.num_v_heads * c.v_head_dim * c.k_head_dim * 4;
-            stored = stored.saturating_add((c.conv_kernel - 1) * c.conv_dim() * dt.size() + s);
-            transient = transient.saturating_add(2 * s + t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
+            let conv = (c.conv_kernel - 1) * c.conv_dim() * dt.size();
+            let bucket = crate::alloc::bucket;
+            // after a decode step S shares its buffer with that step's output row
+            stored = stored.saturating_add(bucket(conv) + bucket(s + c.num_v_heads * c.v_head_dim * 4));
+            let packed = s.saturating_add(t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
+            transient = transient.saturating_add(bucket(packed) + bucket(s));
         }
     }
     let chunked = config.chunk().is_some_and(|c| context > c);

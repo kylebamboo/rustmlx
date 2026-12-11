@@ -433,11 +433,10 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 
 ## Hybrid linear attention (Qwen3.5; v1 done)
 
-Qwen3.5 text decoders (Gated DeltaNet + gated attention, dense) run bit-exactly on both streams, with the
-recurrent states in the KV cache (atomic chunked calls; window/quant modes apply to the attention layers).
-API, tests, mutation checks, real-model results (0.8B GPU == CPU, HF agreement, 9B speed), llama.cpp
-comparison and open issues: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Next: a
-matrix-vector schedule for dense bf16 decode (9B: 5.3 tok/s vs llama.cpp's 37.9).
+Qwen3.5 decoders (Gated DeltaNet + gated attention) run bit-exactly on both streams, states in the KV
+cache. Tests, real-model results and open issues: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and
+results". Next: dense bf16 matvec decode (9B: 5.3 tok/s, llama.cpp 37.9). Rule: the recurrence is the only
+schedule; a faster prefill needs a proof of identical bits (FP_CONTRACT_LINEAR_ATTENTION.md).
 
 ## Done
 

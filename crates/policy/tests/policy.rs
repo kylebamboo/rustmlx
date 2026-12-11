@@ -425,3 +425,18 @@ fn size_scanner_sees_the_workspace() {
     assert_eq!(class("crates/rustmlx/src/tokenizer/unicode_tables.rs"), Some(None));
     assert!(all.iter().filter(|(_, c)| c.is_some()).count() > 120, "expected the workspace files");
 }
+
+/// docs/FP_CONTRACT_LINEAR_ATTENTION.md: the gated delta rule's recurrence is the only schedule
+/// allowed to run. `linear_attention.metal` holds exactly one kernel (the recurrence, one
+/// instantiation per number of state elements per lane), so a second schedule, e.g. a chunkwise
+/// prefill, cannot appear without changing this check and the contract.
+#[test]
+fn gated_delta_rule_has_one_schedule() {
+    let f = root().join("crates/kernels/src/msl/linear_attention.metal");
+    let code: Vec<(usize, String)> = code_lines(&f);
+    let kernels = code.iter().filter(|(_, l)| l.contains("[[kernel]]")).count();
+    assert_eq!(kernels, 1, "linear_attention.metal must have exactly one kernel (the recurrence)");
+    for (n, l) in code.iter().filter(|(_, l)| l.contains("RX_INSTANTIATE(")) {
+        assert!(l.contains("\"gdr_f32_e") && l.contains(", rx_gdr_f32,"), "line {n}: only the recurrence may be instantiated: {l}");
+    }
+}
