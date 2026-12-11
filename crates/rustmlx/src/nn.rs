@@ -359,6 +359,11 @@ impl Linear {
 pub struct Embedding(Linear);
 
 impl Embedding {
+    /// The table as a layer (also the tied output projection).
+    pub fn linear(&self) -> &Linear {
+        &self.0
+    }
+
     /// Rows for `tokens` (all must be < vocab size), shape [T, D].
     pub fn forward(&self, tokens: &[u32], device: Device) -> Result<Array> {
         let v = self.0.out_features();
@@ -497,6 +502,8 @@ pub struct LlamaModel {
     /// `None`: tied to the embedding.
     pub lm_head: Option<Linear>,
     pub device: Device,
+    /// A LoRA adapter applied by every forward (`None`: the base model).
+    pub adapter: Option<crate::lora::LoraAdapter>,
 }
 
 impl LlamaModel {
@@ -565,7 +572,7 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device })
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None })
     }
 
     pub fn new_cache(&self) -> KvCache {
@@ -574,18 +581,49 @@ impl LlamaModel {
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
     /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
-    /// arrays are evaluated together with the logits).
+    /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
+    /// is applied (docs/FP_CONTRACT.md "LoRA").
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
+        let x = self.hidden(tokens, Some(cache))?;
+        let t = tokens.len();
+        let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
+        self.logits_from_hidden(&x)
+    }
+
+    /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
+    /// without a KV cache: the training path. Bit-identical to the rows a cached prefill
+    /// computes (attention reads the keys directly instead of a cache view).
+    pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
+        self.hidden(tokens, None)
+    }
+
+    /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
+    /// op is per row, so any subset of rows gives the bits of the full forward's rows.
+    pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
+        let x = self.norm.forward(x)?;
+        match &self.lm_head {
+            Some(h) => h.forward(&x),
+            None => self.embed.0.forward(&x),
+        }
+    }
+
+    fn hidden(&self, tokens: &[u32], cache: Option<&mut KvCache>) -> Result<Array> {
         let c = &self.config;
         let t = tokens.len();
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
-        if cache.layers.len() != self.layers.len() {
-            return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.layers.len(), self.layers.len())));
+        let offset = match &cache {
+            Some(cache) if cache.layers.len() != self.layers.len() => {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.layers.len(), self.layers.len())));
+            }
+            Some(cache) => cache.len,
+            None => 0,
+        };
+        if let Some(ad) = &self.adapter {
+            ad.check_model(self)?;
         }
         let dev = self.device;
-        let offset = cache.len;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let (cos, sin) = crate::rope_tables(off32, t, c.head_dim, c.rope_theta, 1.0, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
@@ -594,10 +632,12 @@ impl LlamaModel {
         // new per-layer keys/values, committed to `cache` only if the whole forward succeeds
         let mut new_kv = Vec::with_capacity(self.layers.len());
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
-        for (layer, kv) in self.layers.iter().zip(&cache.layers) {
+        for (i, layer) in self.layers.iter().enumerate() {
+            let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
+            use crate::lora::Module as M;
             let a = &layer.attn;
             let h = layer.input_norm.forward(&x)?;
-            let qkv = a.qkv.forward(&h)?;
+            let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
             let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
                 let y = y.try_reshape(&[1, t, n, c.head_dim])?;
@@ -610,43 +650,49 @@ impl LlamaModel {
             let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
-            let need = offset + t;
-            let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
-                match buf {
-                    Some(b) if b.shape()[2] >= need => Array::try_write_slice(b, new, 2, offset),
-                    _ => {
-                        // (re)allocate: zeros of the new capacity, old rows, then the new ones
-                        let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
-                        let zeros = Array::scalar(0.0, dev)?.try_astype(new.dtype())?.try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.try_contiguous()?;
-                        let grown = match buf {
-                            Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
-                            _ => zeros,
-                        };
-                        Array::try_write_slice(&grown, new, 2, offset)
-                    }
+            let o = match cache.as_deref() {
+                None => Array::try_attention(&q, &k, &v, scale, mask)?,
+                Some(cache) => {
+                    let need = offset + t;
+                    let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
+                        match buf {
+                            Some(b) if b.shape()[2] >= need => Array::try_write_slice(b, new, 2, offset),
+                            _ => {
+                                // (re)allocate: zeros of the new capacity, old rows, then the new ones
+                                let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
+                                let zeros = Array::scalar(0.0, dev)?.try_astype(new.dtype())?.try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.try_contiguous()?;
+                                let grown = match buf {
+                                    Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
+                                    _ => zeros,
+                                };
+                                Array::try_write_slice(&grown, new, 2, offset)
+                            }
+                        }
+                    };
+                    let (kb, vb) = match &cache.layers[i] {
+                        Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
+                        None => (append(None, &k)?, append(None, &v)?),
+                    };
+                    let o = Array::try_attention(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
+                    new_kv.push(Some((kb, vb)));
+                    o
                 }
             };
-            let (kb, vb) = match kv {
-                Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
-                None => (append(None, &k)?, append(None, &v)?),
-            };
-            let o = Array::try_attention(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
-            new_kv.push(Some((kb, vb)));
             let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
-            x = add(&x, &a.o.forward(&o)?)?;
+            let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+            x = add(&x, &yo)?;
             let h = layer.post_attn_norm.forward(&x)?;
-            x = add(&x, &layer.mlp.forward(&h)?)?;
+            let gu = crate::lora::adapt_all(layer.mlp.gate_up.forward(&h)?, &h, &[lora(M::Gate), lora(M::Up)])?;
+            let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
+            let s = Array::try_swiglu(g, u)?;
+            let [yd] = crate::lora::adapt_all(vec![layer.mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
+            x = add(&x, &yd)?;
         }
-        let x = x.try_reshape(&[t, c.hidden_size])?;
-        let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
-        let x = self.norm.forward(&x)?;
-        let logits = match &self.lm_head {
-            Some(h) => h.forward(&x)?,
-            None => self.embed.0.forward(&x)?,
-        };
-        cache.layers = new_kv;
-        cache.len += t;
-        Ok(logits)
+        if let Some(cache) = cache {
+            cache.layers = new_kv;
+            cache.len += t;
+        }
+        x.try_reshape(&[t, c.hidden_size])
     }
 
     /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or

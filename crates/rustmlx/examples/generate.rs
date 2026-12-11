@@ -3,13 +3,14 @@
 //! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
 //! (default 0). The same seed gives the same text on every run and on `--cpu`.
 //!
-//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> "<prompt>" [max-tokens]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
 //! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
 //! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
-//! file. Arguments after `--` are never read as flags.
+//! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
+//! saved in PEFT's layout (e.g. by the `lora_train` example).
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::random::{Key, SamplingParams};
@@ -20,12 +21,13 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let usage = || -> ! {
-        eprintln!("usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--] <model-dir> <prompt> [max-tokens]");
+        eprintln!("usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--] <model-dir> <prompt> [max-tokens]");
         std::process::exit(2)
     };
     let (mut flags, mut pos) = (vec![], vec![]);
     let mut params = SamplingParams::default();
     let mut seed = 0u64;
+    let mut adapter: Option<String> = None;
     let mut only_pos = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -54,6 +56,7 @@ fn main() -> Result<()> {
                 "--top-k" => params.top_k = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
                 "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--adapter" => adapter = Some(value),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -81,13 +84,16 @@ fn main() -> Result<()> {
 
     let t0 = Instant::now();
     // a model directory (safetensors + tokenizer.json) or a single .gguf file
-    let (tok, model) = if dir.extension().is_some_and(|e| e == "gguf") {
+    let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(dir, device)?;
         (Tokenizer::from_gguf(&g)?, g.load_model()?)
     } else {
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
-    eprintln!("loaded in {:.2?} ({} layers, {:?})", t0.elapsed(), model.config.num_layers, device);
+    if let Some(a) = &adapter {
+        model.adapter = Some(rustmlx::lora::LoraAdapter::load(a, &model)?);
+    }
+    eprintln!("loaded in {:.2?} ({} layers, {:?}{})", t0.elapsed(), model.config.num_layers, device, if adapter.is_some() { ", with LoRA adapter" } else { "" });
 
     let text = if flags.iter().any(|a| a == "--raw") {
         prompt.to_string()

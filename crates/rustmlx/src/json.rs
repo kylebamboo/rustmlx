@@ -423,6 +423,12 @@ impl Json {
     pub fn from_u64(v: u64) -> Json {
         Json::Number(Number(v.to_string()))
     }
+
+    /// A number from a finite f64, written in Rust's shortest round-trip form (`16.0` is
+    /// written `16`); `None` for inf and NaN, which JSON cannot represent.
+    pub fn from_f64(v: f64) -> Option<Json> {
+        v.is_finite().then(|| Json::Number(Number(format!("{v}"))))
+    }
 }
 
 /// Append `s` as a JSON string literal.

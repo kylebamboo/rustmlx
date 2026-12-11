@@ -194,6 +194,13 @@ const REQUESTED_KEEP: usize = 4096;
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
+static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
+
+fn count_bytes(delta: isize) {
+    let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+    PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+}
 
 /// Every pool operation leaves it consistent (single push/pop plus its byte update under
 /// the same guard), so a poisoned lock is recovered rather than propagated.
@@ -224,6 +231,7 @@ impl Storage {
         };
         let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
         PEAK.fetch_max(live, Ordering::Relaxed);
+        count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
         Ok(Storage { buf: Some(buf), pooled: true })
     }
 
@@ -234,6 +242,7 @@ impl Storage {
         check_buffer_bytes(mem.len())?; // HostMem lengths are whole pages
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
+        count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
         Ok(Storage { buf: Some(buf), pooled: false })
     }
 
@@ -281,6 +290,7 @@ impl Drop for Storage {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         let Some(buf) = self.buf.take() else { return };
+        LIVE_BYTES.fetch_sub(isize::try_from(buf.len()).unwrap_or(isize::MAX), Ordering::Relaxed);
         if !self.pooled {
             return;
         }
@@ -348,9 +358,21 @@ pub fn peak_buffers() -> isize {
     PEAK.load(Ordering::Relaxed)
 }
 
-/// Reset [`peak_buffers`] to the current live count.
+/// Bytes of the buffers currently owned by arrays (page-rounded; includes mapped weight
+/// files; not counting free-list entries).
+pub fn live_bytes() -> isize {
+    LIVE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Highest [`live_bytes`] since the last [`reset_peak`].
+pub fn peak_bytes() -> isize {
+    PEAK_BYTES.load(Ordering::Relaxed)
+}
+
+/// Reset [`peak_buffers`] and [`peak_bytes`] to the current live values.
 pub fn reset_peak() {
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+    PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Bytes sitting in the free lists.

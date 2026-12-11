@@ -102,3 +102,25 @@ impl AdamW {
         self.m.iter().chain(&self.v).collect()
     }
 }
+
+/// Global gradient norm (docs/FP_CONTRACT.md "Autodiff", gradient norm): `sqrt(S)` with
+/// `S = tree-sum([s_1, .., s_P])` over the tensors in the given order and
+/// `s_p = tree-sum(f32(g_p) * f32(g_p))` over each tensor's elements in row-major order
+/// (one flattened row, the fixed reduction tree). A 0-d f32 graph: bit-identical on both
+/// streams. `Err` for an empty list.
+pub fn grad_norm(grads: &[Array]) -> Result<Array> {
+    let Some(first) = grads.first() else {
+        return Err(Error::InvalidArgument("grad_norm of no tensors".into()));
+    };
+    let dev = first.device();
+    let mut parts = vec![];
+    for g in grads {
+        if g.device() != dev {
+            return Err(Error::InvalidArgument("grad_norm: tensors on different devices".into()));
+        }
+        let g = g.try_astype(Dtype::F32)?.try_reshape(&[g.size()])?;
+        parts.push(bin(&g, &g, BinaryOp::Mul)?.try_sum(-1)?.try_reshape(&[1])?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Array::try_concatenate(&refs, 0)?.try_sum(-1)?.try_sqrt()
+}

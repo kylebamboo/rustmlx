@@ -11,8 +11,9 @@
 //! contributions are added in input order. The same program therefore produces the same
 //! gradient bits every run, on the GPU and the CPU alike (docs/FP_CONTRACT.md).
 //!
-//! **Rules.** Fused primitives are differentiated through the graphs that define them
-//! (attention, SwiGLU), so fused and unfused forms have identical gradients. Index inputs
+//! **Rules.** Fused attention is differentiated through the graph that defines it, so fused
+//! and unfused forms have identical gradients. SwiGLU has an explicit derivative (finite for
+//! every finite input; the defining graph's is NaN once `exp(-gate)` overflows). Index inputs
 //! (u32) and quantised weights have no gradient. The graph must be unevaluated when `vjp`
 //! walks it: an array evaluated inside `f` has dropped the record of how it was computed,
 //! so it acts as a constant, and no gradient flows through it (undetectable afterwards;
@@ -304,10 +305,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             let (_, gs) = vjp(|p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]), &inputs[..3], std::slice::from_ref(g))?;
             gs.into_iter().map(Some).collect()
         }
-        Prim::SwiGlu => {
-            let (_, gs) = vjp(|p| Ok(vec![unfused_swiglu(&p[0], &p[1])?]), &inputs[..2], std::slice::from_ref(g))?;
-            gs.into_iter().map(Some).collect()
-        }
+        Prim::SwiGlu => swiglu_vjp(&inputs[0], &inputs[1], g)?,
     })
 }
 
@@ -365,12 +363,22 @@ pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mas
     s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
 }
 
-/// The graph that defines fused SwiGLU: astype(silu(g32) * u32, dt), silu(x) = x / (1 + exp(x * -1)).
-pub(crate) fn unfused_swiglu(gate: &Array, up: &Array) -> Result<Array> {
-    let (dt, dev) = (gate.dtype(), gate.device());
+/// SwiGLU's derivative in f32, rounded once to each input's dtype (docs/FP_CONTRACT.md,
+/// autodiff): with `x = f32(gate)`, `e = exp(x * -1)`, `d = 1 + e`, `s = 1 / d`:
+/// `d up = g * (x / d)` and `d gate = ((g * f32(up)) * s) * (1 + x * (1 - s))`. Finite for
+/// every finite x: when e overflows, s = +0 and x / d = -0, where differentiating the
+/// defining graph multiplies 0 by e = inf.
+fn swiglu_vjp(gate: &Array, up: &Array, g: &Array) -> Result<Vec<Option<Array>>> {
     let f = Dtype::F32;
-    let (g32, u32_) = (gate.try_astype(f)?, up.try_astype(f)?);
-    let e = g32.try_binary(&constant(-1.0, f, dev)?, BinaryOp::Mul)?.try_exp()?;
-    let d = constant(1.0, f, dev)?.try_binary(&e, BinaryOp::Add)?;
-    g32.try_binary(&d, BinaryOp::Div)?.try_binary(&u32_, BinaryOp::Mul)?.try_astype(dt)
+    let dev = gate.device();
+    let (x, u, gy) = (gate.try_astype(f)?, up.try_astype(f)?, g.try_astype(f)?);
+    let one = constant(1.0, f, dev)?;
+    let e = x.try_binary(&constant(-1.0, f, dev)?, BinaryOp::Mul)?.try_exp()?;
+    let d = one.try_binary(&e, BinaryOp::Add)?;
+    let s = one.try_binary(&d, BinaryOp::Div)?;
+    let du = gy.try_binary(&x.try_binary(&d, BinaryOp::Div)?, BinaryOp::Mul)?;
+    let ds = one.try_binary(&x.try_binary(&one.try_binary(&s, BinaryOp::Sub)?, BinaryOp::Mul)?, BinaryOp::Add)?;
+    let dx = gy.try_binary(&u, BinaryOp::Mul)?.try_binary(&s, BinaryOp::Mul)?.try_binary(&ds, BinaryOp::Mul)?;
+    Ok(vec![Some(dx.try_astype(gate.dtype())?), Some(du.try_astype(up.dtype())?)])
 }
+
