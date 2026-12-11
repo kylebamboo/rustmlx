@@ -77,6 +77,14 @@ impl KvCache {
         Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n], whole, linear: self.linear.clone() })
     }
 
+    /// The checkpoint of a call that runs as one chunk of `t` tokens: [`KvCache::checkpoint`]
+    /// then [`KvCache::begin_chunk`] (a hybrid's multi-token call, which `forward` evaluates).
+    pub(crate) fn checkpoint_chunk(&self, t: usize) -> Result<Checkpoint> {
+        let mut ck = self.checkpoint()?;
+        self.begin_chunk(&mut ck, t)?;
+        Ok(ck)
+    }
+
     /// Before a chunk of `t` tokens: note the stores it starts from and save (evaluated
     /// copies of) the ring rows it will overwrite that are visible at the checkpoint:
     /// positions `j` in `[max(S, len0 + 1 - W), len0)` with `j + R` in this chunk, `len0` the

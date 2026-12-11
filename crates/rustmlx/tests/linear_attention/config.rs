@@ -103,6 +103,25 @@ pub(crate) fn partial_rotary_factor_defaults_to_a_quarter_and_null_is_absent() {
     assert_eq!(cfg(r#","partial_rotary_factor":null"#, ""), 4);
 }
 
+/// Review finding: the hybrid loader truncated `head_dim * factor` itself; it now shares the
+/// dense loader's validator (`rope::rotary_dim`), so a non-integer (or odd) rotary dim is a load
+/// error, not a silently truncated rotation.
+#[test]
+pub(crate) fn hybrid_rotary_dims_use_the_shared_validator() {
+    let parse = |prf: &str| {
+        let s = format!(
+            r#"{{"text_config":{{"model_type":"qwen3_5_text","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":16,
+            "intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_parameters":{{"rope_type":"default","rope_theta":1e4,"partial_rotary_factor":{prf}}},
+            "layer_types":["full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":4,"linear_num_key_heads":1,"linear_num_value_heads":1,"linear_value_head_dim":4}}}}"#
+        );
+        rustmlx::nn::Config::from_json(&rustmlx::json::parse_bytes(s.as_bytes()).unwrap()).map(|c| c.hybrid.unwrap().rotary_dim)
+    };
+    assert_eq!(parse("0.25").unwrap(), 4);
+    for bad in ["0.3", "0.1875", "\"x\""] {
+        assert!(parse(bad).is_err(), "partial_rotary_factor {bad} (16 dims) must be refused");
+    }
+}
+
 /// Review finding: the gated RMSNorm's ones vector took the conv weight's dtype, so a checkpoint
 /// with an f32 conv weight and bf16 activations failed at forward. The conv widens its weights
 /// to f32 anyway, so the same values stored in f32 give the same bits.

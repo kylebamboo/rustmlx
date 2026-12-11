@@ -496,18 +496,12 @@ pub struct Block {
 }
 
 impl Block {
-    /// The softmax attention, if this is a full-attention layer.
+    /// The softmax attention of a full-attention layer.
     pub fn attn(&self) -> Option<&Attention> {
-        match &self.mixer {
-            Mixer::Attention(a) => Some(a),
-            Mixer::Linear(_) => None,
-        }
+        if let Mixer::Attention(a) = &self.mixer { Some(a) } else { None }
     }
     pub fn attn_mut(&mut self) -> Option<&mut Attention> {
-        match &mut self.mixer {
-            Mixer::Attention(a) => Some(a),
-            Mixer::Linear(_) => None,
-        }
+        if let Mixer::Attention(a) = &mut self.mixer { Some(a) } else { None }
     }
 }
 
@@ -662,15 +656,13 @@ impl LlamaModel {
     /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
     /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
     /// prefill). Such a chunked call is atomic: if any chunk fails, the cache is rolled back
-    /// to its state before the call (its length and every row still visible; in window mode
-    /// with cached context, each chunk first saves the visible ring rows it overwrites, at
-    /// most `W - 1` per layer over the call; on the CPU the call holds its starting stores
-    /// whole instead; see `KvEstimate::checkpoint_bytes`).
+    /// to its state before the call (docs/inference.md; `KvEstimate::checkpoint_bytes`).
     ///
     /// A call that runs as one chunk (decode steps, and every call when the mode has no
     /// chunk) is not atomic: it extends `cache` as it builds the lazy graph and the caller's
     /// evaluation computes the new rows. If that evaluation fails, the cache holds the call's
-    /// pending rows: evaluate them again (retry) or discard the cache.
+    /// pending rows: evaluate them again or discard the cache. (A hybrid's multi-token call
+    /// evaluates here, with its linear states, and is atomic.)
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
         self.forward_in(tokens, cache, last_only, None)
     }
@@ -709,13 +701,18 @@ impl LlamaModel {
             }
             return out;
         }
-        let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
-        let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
-        let y = self.logits_from_hidden(&x)?;
-        if t > 1 && self.config.hybrid.is_some() {
-            crate::linear::eval_with_states(&y, cache)?; // (see there)
+        let ck = if t > 1 && self.config.hybrid.is_some() { Some(cache.checkpoint_chunk(t)?) } else { None };
+        let run = |cache: &mut KvCache| -> Result<Array> {
+            let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
+            let y = self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })?;
+            ck.is_some().then(|| crate::linear::eval_with_states(&y, cache)).transpose()?;
+            Ok(y)
+        };
+        let out = run(cache);
+        if let (Err(_), Some(ck)) = (&out, ck) {
+            cache.rollback(ck);
         }
-        Ok(y)
+        out
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
