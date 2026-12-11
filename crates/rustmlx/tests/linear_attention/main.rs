@@ -24,6 +24,13 @@ mod kv_cache;
 mod config;
 mod real;
 
+/// One test at a time: the decode plan-reuse test counts plan-cache misses, and the cache
+/// (process-wide, bounded) clears itself when other tests' graphs fill it.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use recurrence::*;
 use layer::*;
 use model::*;

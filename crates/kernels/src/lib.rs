@@ -478,24 +478,30 @@ impl Context {
     }
 
     /// Compile generated kernels `(name, key, source)` not cached yet, all in one library
-    /// ([`generated_source`] plus each generated source); bit-exact options. A kernel whose
-    /// pipeline violates the dispatch contract (SIMD width 32, at least THREADGROUP threads) is
-    /// marked failed ([`Context::generated_failed`]) instead of failing the batch.
+    /// ([`generated_source`] plus each generated source); bit-exact options. Failures are
+    /// remembered per kernel ([`Context::generated_failed`]), never for a kernel another call
+    /// already stored: a kernel whose function or pipeline cannot be made, or that violates
+    /// the dispatch contract (SIMD width 32, at least THREADGROUP threads), and kernels of one
+    /// name with different keys in the batch, are marked failed and the others kept. Only a
+    /// library that does not build fails the call (and marks the batch's unstored kernels).
     pub fn compile_generated(&self, kernels: &[(String, Vec<u8>, String)]) -> Result<()> {
-        let missing: Vec<&(String, Vec<u8>, String)> = {
+        let (missing, collided) = {
             let map = self.generated.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen: HashMap<&str, &[u8]> = HashMap::new();
-            let mut v = vec![];
+            let mut collided: Vec<String> = vec![];
+            let mut v: Vec<&(String, Vec<u8>, String)> = vec![];
             for k in kernels {
                 let (n, key, _) = k;
-                if let Some((stored, _)) = map.get(n) {
-                    if stored != key {
-                        return Err(Error::Internal(format!("generated kernel name collision: {n}")));
-                    }
+                // a stored kernel of another key: the caller's lookup reports that collision
+                if map.contains_key(n) {
                     continue;
                 }
                 match seen.get(n.as_str()) {
-                    Some(&other) if other != key.as_slice() => return Err(Error::Internal(format!("generated kernel name collision: {n}"))),
+                    Some(&other) if other != key.as_slice() => {
+                        if !collided.contains(n) {
+                            collided.push(n.clone());
+                        }
+                    }
                     Some(_) => {}
                     None => {
                         seen.insert(n, key);
@@ -503,8 +509,10 @@ impl Context {
                     }
                 }
             }
-            v
+            v.retain(|k| !collided.contains(&k.0));
+            (v, collided)
         };
+        self.mark_generated_failed(collided);
         if missing.is_empty() {
             return Ok(());
         }
@@ -515,9 +523,24 @@ impl Context {
             src.push('\n');
             src.push_str(k);
         }
-        let lib = self.device.new_library_with_source(&src, &CompileOptions::bit_exact()?)?;
+        let lib = match CompileOptions::bit_exact().and_then(|o| self.device.new_library_with_source(&src, &o)) {
+            Ok(lib) => lib,
+            Err(e) => {
+                let stored = self.generated.lock().unwrap_or_else(|e| e.into_inner());
+                let unstored: Vec<String> = missing.iter().map(|k| k.0.clone()).filter(|n| !stored.contains_key(n)).collect();
+                drop(stored);
+                self.mark_generated_failed(unstored);
+                return Err(e);
+            }
+        };
         for (name, key, _) in missing {
-            let p = Arc::new(self.device.new_compute_pipeline(&lib.function(name)?)?);
+            let p = match lib.function(name).and_then(|f| self.device.new_compute_pipeline(&f)) {
+                Ok(p) => Arc::new(p),
+                Err(_) => {
+                    self.mark_generated_failed([name.clone()]);
+                    continue;
+                }
+            };
             if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < THREADGROUP {
                 // this kernel's regions run unfused (or re-planned without what made the kernel
                 // too large); the batch's other kernels are kept

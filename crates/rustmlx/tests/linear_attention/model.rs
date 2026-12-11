@@ -84,6 +84,7 @@ pub(crate) fn all_logits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
 
 #[test]
 pub(crate) fn pure_linear_model_gpu_eq_cpu() {
+    let _g = super::serial();
     let dir = synth_model(&[true; 4], 1, "pure");
     let toks = tokens(23, 1);
     let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -95,6 +96,7 @@ pub(crate) fn pure_linear_model_gpu_eq_cpu() {
 
 #[test]
 pub(crate) fn hybrid_3_to_1_model_gpu_eq_cpu() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 2, "hybrid");
     let toks = tokens(29, 2);
     let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -107,6 +109,7 @@ pub(crate) fn hybrid_3_to_1_model_gpu_eq_cpu() {
 /// planning inputs), with the logits of a decode planned afresh every step.
 #[test]
 pub(crate) fn hybrid_decode_steps_reuse_the_fusion_plan() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 3, "plan");
     let toks = tokens(14, 3);
     super::decode_plan::check(&dir, &toks[..5], &toks[5..], |_| false);
@@ -120,6 +123,7 @@ pub(crate) fn linear_states(m: &LlamaModel, cache: &rustmlx::nn::KvCache) -> Vec
 
 #[test]
 pub(crate) fn chunk_boundaries_and_decode_equal_one_call() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 3, "chunks");
     let toks = tokens(37, 3);
     for dev in [Device::Gpu, Device::Cpu] {
@@ -146,6 +150,7 @@ pub(crate) fn chunk_boundaries_and_decode_equal_one_call() {
 
 #[test]
 pub(crate) fn long_decode_500_states_gpu_eq_cpu() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 4, "long");
     let toks = tokens(505, 4);
     let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -205,6 +210,7 @@ pub(crate) fn hand_forward(m: &LlamaModel, w: &Weights, toks: &[u32], gate: bool
 
 #[test]
 pub(crate) fn hybrid_model_equals_hand_forward_and_attention_mutants() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 5, "hand");
     let toks = tokens(17, 5);
     for dev in [Device::Gpu, Device::Cpu] {

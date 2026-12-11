@@ -172,6 +172,7 @@ pub(crate) const SHAPES: [GdrDims; 6] = [
 
 #[test]
 pub(crate) fn gdr_gpu_eq_cpu_eq_oracle_random() {
+    let _g = super::serial();
     for (n, &d) in SHAPES.iter().enumerate() {
         check_all(&inputs(d, 10 + n as u64), &format!("{d:?}"));
     }
@@ -181,6 +182,7 @@ pub(crate) fn gdr_gpu_eq_cpu_eq_oracle_random() {
 /// (linear_attention.metal), which would read past empty inputs.
 #[test]
 pub(crate) fn gdr_refuses_zero_tokens() {
+    let _g = super::serial();
     let ok = GdrDims { b: 1, t: 1, hk: 1, hv: 1, dk: 4, dv: 2 };
     let x = inputs(ok, 5);
     for dev in [Device::Cpu, Device::Gpu] {
@@ -196,12 +198,14 @@ pub(crate) fn gdr_refuses_zero_tokens() {
 
 #[test]
 pub(crate) fn gdr_long_sequence() {
+    let _g = super::serial();
     let d = GdrDims { b: 1, t: 300, hk: 1, hv: 2, dk: 64, dv: 8 };
     check_all(&inputs(d, 77), "T = 300");
 }
 
 #[test]
 pub(crate) fn gdr_adversarial_inputs() {
+    let _g = super::serial();
     let d = GdrDims { b: 1, t: 24, hk: 2, hv: 4, dk: 40, dv: 6 };
     let sub = f32::from_bits(0x0000_0123);
     let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, sub, -sub, 1e30, -1e30, 1.0];
@@ -268,6 +272,7 @@ pub(crate) fn run_split(x: &Inputs, cuts: &[usize], dev: Device) -> (Vec<u32>, V
 
 #[test]
 pub(crate) fn gdr_chunked_calls_equal_one_call() {
+    let _g = super::serial();
     let d = GdrDims { b: 1, t: 41, hk: 2, hv: 4, dk: 40, dv: 8 };
     let x = inputs(d, 5);
     for dev in [Device::Gpu, Device::Cpu] {
@@ -282,6 +287,7 @@ pub(crate) fn gdr_chunked_calls_equal_one_call() {
 /// place, so a re-run after a failed eval is harmless) equal one CPU call.
 #[test]
 pub(crate) fn gdr_gpu_decode_steps_equal_one_cpu_call() {
+    let _g = super::serial();
     let d = GdrDims { b: 1, t: 16, hk: 1, hv: 2, dk: 64, dv: 8 };
     let x = inputs(d, 6);
     let gpu = run_split(&x, &(1..16).collect::<Vec<_>>(), Device::Gpu);
@@ -290,6 +296,7 @@ pub(crate) fn gdr_gpu_decode_steps_equal_one_cpu_call() {
 
 #[test]
 pub(crate) fn gdr_mutants_are_detected() {
+    let _g = super::serial();
     let mut caught = vec![];
     for &d in &[GdrDims { b: 1, t: 9, hk: 1, hv: 2, dk: 128, dv: 8 }, GdrDims { b: 1, t: 9, hk: 2, hv: 2, dk: 40, dv: 8 }] {
         let x = inputs(d, 3);
@@ -307,6 +314,7 @@ pub(crate) fn gdr_mutants_are_detected() {
 /// numeric drift of the f32 recurrence against an f64 one from the same inputs.
 #[test]
 pub(crate) fn gdr_long_decode_drift_vs_f64() {
+    let _g = super::serial();
     let d = GdrDims { b: 1, t: 500, hk: 1, hv: 2, dk: 128, dv: 16 };
     let x = inputs(d, 2024);
     let (hv, dv, dk) = (d.hv, d.dv, d.dk);

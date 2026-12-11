@@ -14,6 +14,13 @@ use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, Device, quantize, safetensors};
 use std::path::{Path, PathBuf};
 
+/// One test at a time: the decode plan-reuse test counts plan-cache misses, and the cache
+/// (process-wide, bounded) clears itself when other tests' graphs fill it.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const D: usize = 64;
 const H: usize = 4;
 const HKV: usize = 2;
@@ -149,6 +156,7 @@ const TOKENS: [u32; 9] = [3, 17, 95, 0, 42, 42, 7, 60, 1];
 
 #[test]
 fn streams_agree_and_cached_decode_equals_prefill() {
+    let _g = serial();
     for (style, quant) in [(Style::Qwen3, false), (Style::Qwen3, true), (Style::Qwen2, false), (Style::Qwen2, true)] {
         let s = synth(style, 300 + quant as u64);
         let d = write(&s, style, quant, false, &format!("a{}{}", style == Style::Qwen3, quant));
@@ -179,6 +187,7 @@ fn streams_agree_and_cached_decode_equals_prefill() {
 /// prefill, and steady-state steps write the cache in place.
 #[test]
 fn cached_decode_across_capacity_growth() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 305);
     let d = write(&s, Style::Qwen3, true, false, "grow");
     let toks: Vec<u32> = (0..262).map(|i| (i * 7 + 3) % V as u32).collect();
@@ -209,6 +218,7 @@ fn cached_decode_across_capacity_growth() {
 /// different role), and the growth changes the cache's structure.
 #[test]
 fn decode_steps_reuse_the_fusion_plan() {
+    let _g = serial();
     for quant in [false, true] {
         let s = synth(Style::Qwen3, 306 + quant as u64);
         let d = write(&s, Style::Qwen3, quant, false, &format!("plan{quant}"));
@@ -224,6 +234,7 @@ fn decode_steps_reuse_the_fusion_plan() {
 /// separate instead of failing.
 #[test]
 fn projection_stacking() {
+    let _g = serial();
     use rustmlx::nn::{Linear, Projections};
     let g = Device::Gpu;
     let lin = |n: usize, bias_dt: Option<Dtype>| Linear::Dense {
@@ -242,6 +253,7 @@ fn projection_stacking() {
 
 #[test]
 fn quantised_model_equals_its_dequantised_dense_twin() {
+    let _g = serial();
     for style in [Style::Qwen3, Style::Qwen2] {
         let s = synth(style, 310);
         let twin = |dense_dequant: bool, name: &str| write_with(&s, &Opts { quant: true, dense_dequant, cfg: config(style, !dense_dequant), f32: true, ..Opts::default() }, name);
@@ -297,6 +309,7 @@ fn hand_forward(s: &Synth, tokens: &[u32], dev: Device) -> Array {
 
 #[test]
 fn model_equals_hand_written_forward() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 320);
     let d = write(&s, Style::Qwen3, false, false, "hand");
     for dev in [Device::Gpu, Device::Cpu] {
@@ -307,6 +320,7 @@ fn model_equals_hand_written_forward() {
 
 #[test]
 fn bad_inputs_are_errors() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 330);
     let d = write(&s, Style::Qwen3, false, false, "bad");
     let m = LlamaModel::load(&d, Device::Gpu).unwrap();
@@ -323,6 +337,7 @@ fn bad_inputs_are_errors() {
 
 #[test]
 fn mixed_precision_quantisation_uses_per_module_overrides() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 340);
     let special = Some(("model.layers.0.mlp.down_proj", 64, 8));
     let with_override = config(Style::Qwen3, true).replace(
@@ -358,6 +373,7 @@ fn mixed_precision_quantisation_uses_per_module_overrides() {
 
 #[test]
 fn config_variants() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 350);
     let d = write(&s, Style::Qwen3, false, false, "cfg");
     let base = logits(&d, Device::Gpu, &TOKENS);
@@ -395,6 +411,7 @@ fn config_variants() {
 /// the whole call's length (max_position_embeddings 4 < the 9 tokens, so it is active).
 #[test]
 fn scaled_rope_models() {
+    let _g = serial();
     use rustmlx::kvcache::KvCacheConfig;
     let s = synth(Style::Qwen3, 352);
     let d = write(&s, Style::Qwen3, false, false, "scaled");
@@ -420,6 +437,7 @@ fn scaled_rope_models() {
 
 #[test]
 fn weight_files_follow_the_index() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 360);
     let d = write(&s, Style::Qwen3, false, false, "idx");
     let base = logits(&d, Device::Gpu, &TOKENS);
@@ -442,6 +460,7 @@ fn weight_files_follow_the_index() {
 
 #[test]
 fn failed_forwards_leave_the_cache_intact() {
+    let _g = serial();
     let s = synth(Style::Qwen3, 370);
     let d = write(&s, Style::Qwen3, false, false, "cache");
     let full = logits(&d, Device::Cpu, &TOKENS);
@@ -465,6 +484,7 @@ fn failed_forwards_leave_the_cache_intact() {
 /// tokens on GPU and CPU and on every run; temperature 0 is greedy decoding.
 #[test]
 fn seeded_sampling_is_identical_on_both_streams_and_across_runs() {
+    let _g = serial();
     use rustmlx::random::{Key, SamplingParams};
     let s = synth(Style::Qwen3, 500);
     let d = write(&s, Style::Qwen3, true, false, "sampling");
@@ -507,6 +527,7 @@ fn seeded_sampling_is_identical_on_both_streams_and_across_runs() {
 #[test]
 #[ignore]
 fn real_model_seeded_sampling_streams_agree() {
+    let _g = serial();
     use rustmlx::random::{Key, SamplingParams};
     let dir = PathBuf::from(std::env::var("RUSTMLX_MODEL_DIR").expect("set RUSTMLX_MODEL_DIR"));
     let tok = rustmlx::tokenizer::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
@@ -525,6 +546,7 @@ fn real_model_seeded_sampling_streams_agree() {
 #[test]
 #[ignore]
 fn real_model_streams_agree_and_answers() {
+    let _g = serial();
     let dir = PathBuf::from(std::env::var("RUSTMLX_MODEL_DIR").expect("set RUSTMLX_MODEL_DIR"));
     let tok = rustmlx::tokenizer::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
     let short = tok.encode("<|im_start|>user\nHi<|im_end|>", false).unwrap();
@@ -547,6 +569,7 @@ fn real_model_streams_agree_and_answers() {
 #[test]
 #[ignore]
 fn real_model_cached_decode_equals_prefill() {
+    let _g = serial();
     let mut ran = 0;
     for var in ["RUSTMLX_MODEL_DIR", "RUSTMLX_GGUF", "RUSTMLX_MOE_DIR"] {
         let Ok(path) = std::env::var(var) else { continue };

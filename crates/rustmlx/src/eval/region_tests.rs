@@ -129,6 +129,67 @@ fn matvec_prologue_over_the_pipeline_limit_is_replanned() {
     }
 }
 
+/// The planned regions of one eval on this thread: (kernel name, member positions, head) each,
+/// and the eval's dispatches.
+type Region = (String, Vec<usize>, Option<(usize, HeadKind)>);
+type Planned = (Vec<Region>, usize);
+fn planned(y: &Array) -> Planned {
+    let got: Rc<RefCell<Vec<Region>>> = Rc::default();
+    let g = got.clone();
+    BEFORE_DISPATCH.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |regions: &[Option<RegionRun>]| {
+            g.borrow_mut().extend(regions.iter().flatten().map(|r| (r.spec.name.clone(), r.spec.members.clone(), r.spec.head)));
+        }))
+    });
+    let d = dispatches(|| eval(&[y]).unwrap());
+    BEFORE_DISPATCH.with(|h| h.borrow_mut().take());
+    let v = got.borrow().clone();
+    (v, d)
+}
+
+/// Review fix: a matvec prologue kernel that failed in an earlier eval (marked failed, as
+/// `compile_generated` marks one that breaks the dispatch contract) is re-planned exactly as when
+/// it failed: the prologue fuses on its own and the matvec region runs without it, on every
+/// fresh plan and on a cached hit (verified against a fresh plan in debug builds). Before, a
+/// later fresh plan ran the whole region per node: the schedule depended on history.
+#[test]
+fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
+    let (k, n) = (40, 28); // a structure of its own (its kernel is marked failed for good)
+    let build = || {
+        let dev = Device::Gpu;
+        let gu = leaf(2 * k, &[1, 2 * k], 1.0, dev).try_neg().unwrap();
+        let (g, u) = (gu.try_slice(-1, 0, k).unwrap(), gu.try_slice(-1, k, 2 * k).unwrap());
+        let x = g.try_binary(&u, BinaryOp::Mul).unwrap().try_binary(&g, BinaryOp::Add).unwrap();
+        let y = x.try_matmul(&leaf(k * n, &[n, k], 2.0, dev).t()).unwrap();
+        y.try_binary(&leaf(n, &[n], 3.0, dev), BinaryOp::Add).unwrap().try_relu().unwrap()
+    };
+    let unfused = build();
+    eval_with(&[&unfused], EvalOptions { fuse: false }).unwrap();
+    let want = unfused.to_bits().unwrap();
+    clear_plan_cache();
+    let y = build();
+    let (whole, d) = planned(&y);
+    assert_eq!((y.to_bits().unwrap() == want, d), (true, 2));
+    let pro = whole.iter().find(|(_, _, h)| matches!(h, Some((j, HeadKind::Matvec1)) if *j > 0)).map(|r| r.0.clone()).unwrap();
+    crate::context().unwrap().mark_generated_failed([pro]);
+    let mut plans = vec![];
+    for fresh in [true, false, true] {
+        if fresh {
+            clear_plan_cache();
+        }
+        let y = build();
+        let s0 = plan::plan_cache_thread_stats();
+        plans.push(planned(&y));
+        let s1 = plan::plan_cache_thread_stats();
+        assert_eq!(y.to_bits().unwrap(), want);
+        if cfg!(debug_assertions) {
+            assert_eq!(s1.2 - s0.2, s1.0 - s0.0, "a hit verified against a fresh plan");
+        }
+    }
+    assert_eq!(plans[0].1, 3, "the sign flip, the prologue region, the matvec region: {plans:?}");
+    assert!(plans.iter().all(|p| *p == plans[0]), "{plans:?}");
+}
+
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
 /// (the plain dispatch refuses it through the same `kernels::row_len`); one at the bound does.
 /// Broadcast views: nothing is allocated.
