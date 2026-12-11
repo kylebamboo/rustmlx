@@ -67,24 +67,12 @@ impl Pre {
 
 thread_local! {
     static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SKIP_HYBRID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Checkpoints taken on this thread so far (tests: one per atomic call, never nested).
 #[doc(hidden)]
 pub fn checkpoints_taken() -> usize {
     TAKEN.get()
-}
-
-/// Measurement only (the memory tests): on this thread, a hybrid's unchunked multi-token call
-/// takes no checkpoint, so it is not atomic. Never set outside a measurement.
-#[doc(hidden)]
-pub fn set_skip_hybrid_checkpoint(skip: bool) {
-    SKIP_HYBRID.set(skip);
-}
-
-pub(crate) fn skip_hybrid_checkpoint() -> bool {
-    SKIP_HYBRID.get()
 }
 
 impl KvCache {
