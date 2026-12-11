@@ -105,7 +105,7 @@ mod mini_gguf {
 /// and == the independent decoder, and (with `f32_path`, llama.cpp's F32 copy of the same
 /// file) the number of weights that differ from llama.cpp's `dequantize_row_*`. The tensors
 /// of the first and last layers and `output` also run on the CPU stream and through the decode
-/// matvec and a tiled prefill (== the dequantised dense matmul, bit for bit). Returns
+/// matvec and a tiled prefill (== the contract's unfused segmented graph, bit for bit). Returns
 /// (format, tensors, weights, weights differing from llama.cpp) per format present.
 fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(GgufFormat, usize, usize, usize)> {
     let reference = f32_path.map(|p| (mini_gguf::read(p), p));

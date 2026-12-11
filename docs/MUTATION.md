@@ -51,7 +51,6 @@ so the plan cache and the fused-kernel cache are not touched. The policy test
 | M4 | segments 1 and 2 swapped, `((p0 + p2) + p1) + p3` | yes | yes (one held partial) |
 | M5 | running fold rounded to the activation dtype after every add | yes | yes |
 | M6 | a segment chain not restarted at +0 | a lane's chain continues from its segment of the previous round | a thread's chain continues across the boundary |
-| R1 | the reference: `seg_dot` folding in descending segment order | the oracle side: a test-only alternate oracle, compared with the GPU's definition bits (no library code is mutated) | same |
 
 **Equivalent mutants** (same bits on every input; not live, so not in the matrix):
 - commuting the operands of one fold `add` (`tot = acc + tot`): IEEE addition is commutative;
@@ -63,25 +62,41 @@ so the plan cache and the fused-kernel cache are not touched. The policy test
 Some mutants are only live on some inputs. M5 is the identity for f32 activations. M6 in decode
 needs more than 8 segments (two rounds). M1 to M4 need at least 3 segments.
 
+**The reference side** is not in the matrix. A `seg_dot` that folds in another order fails the
+matrix's own `reference == host model of the definition` assertion on every order-sensitive input,
+and `reference::linalg`'s unit test `seg_dot_segments_and_fold`. Verified once (2026-12) by
+rewriting `seg_dot` to fold in descending segment order: the unit test failed (after a partials
+`1e8, -1e8, 4` case was added; before that it passed), and so did every cell function of
+`qmm_mutants.rs` ("the reference != the host model"), `quant.rs`, `gguf_quant` and `moe_ops.rs`
+(GPU != CPU).
+
 ## Inputs and the equivalent-mutant filter
 
-For every cell, the test:
-1. checks that the CPU stream (the reference) equals a host model of the definition, and that the
-   GPU equals the CPU;
-2. computes the host model with the **mutated** fold. If the mutated model gives the same bits as
-   the definition on every input of the cell, the cell **fails**: the data is too weak to see that
-   mutant;
-3. runs the GPU under the mutant. Its bits must **equal the mutated model** (so the injection does
-   what its name says), and on every order-sensitive input they must **differ from the
-   reference**, which is the kill.
+On every input the test checks that the CPU stream (the reference) equals a host model of the
+definition, and that the definition's GPU bits pass the consumer suites' comparisons: GPU == the
+CPU stream (`on_both`), and == `support/qmm.rs`'s host oracle and its unfused graph evaluated on the
+CPU (`check_def`; per expert for MoE, which is what `moe_ops.rs`'s per-row reference computes).
+Each cell then proves three things:
+- **(a) the input is order-sensitive.** The host model with the **mutated** fold differs from the
+  definition on at least one input of the cell, else the cell **fails**: the data is too weak to
+  see that mutant (the equivalent-mutant filter);
+- **(b) the injected GPU mutant computes the mutated function**: its bits equal the mutated model
+  on every input;
+- **(c) the suites' comparisons catch it**: on every order-sensitive input, each of those three
+  comparisons, run on the mutant's bits, reports a mismatch.
+
+(a) and (b), with `reference == model`, already imply that the GPU-vs-CPU comparison fails. The
+oracle and the unfused graph are separate implementations, so (c) is a real check for them.
 
 Inputs:
 - K = 1024 and 2560 (4 and 10 segments; 10 means two decode rounds), plus 800 where the format
   allows it (a 32-element tail segment);
 - f32 and bf16 activations;
 - n = 40 columns;
-- decode with 2 rows (MoE: 2 tokens x 2 slots), and prefill with 40 rows (32x64 tiles) and 200
-  rows (64x64 tiles, at K = 1024 in f32).
+- decode with 2 rows (MoE: 2 tokens x 2 slots);
+- prefill with 40 rows (32x64 tiles) and, at K = 1024 in f32, 200 rows (64x64 tiles). For MoE the
+  second case is 160 tokens x 2 slots over 3 experts: about 213 rows per expert, above
+  `GATHER_SMALL_ROWS_PER_EXPERT`, so the bucketed path takes its 64-row tiles.
 
 By s mod 4, segment s has magnitude 2^20, 1, the exact negation of segment s - 2 (same weights,
 negated x), or 2^-8. The left fold then cancels the large partials exactly and keeps the 2^-8 one,
@@ -90,31 +105,28 @@ the drop and an intermediate bf16 rounding all change the output by far more tha
 
 ## Kill matrix
 
-Every cell is killed by the same assertion in `qmm_mutants.rs::run_consumer`: the GPU-vs-reference
-bit comparison, `assert_ne!(got, against, "mutant survived")`. Its companion,
-`assert_eq!(got, want)` (the kernel mutant equals its host model), passes in every cell. An entry
-reads killed / order-sensitive inputs (of all inputs); "—" means the mutant has no form on that
-schedule, and the cell asserts that the mutant build gives the definition's bits.
+In every cell, (b) holds on every input, and on every order-sensitive input all three suite
+comparisons report the mismatch (`qmm_mutants.rs::run_consumer`). An entry reads caught /
+order-sensitive inputs (of all inputs); "—" means the mutant has no form on that schedule, and the
+cell asserts that the mutant build gives the definition's bits.
 
 | Mutant | Affine dec | Affine pre | Q8_0 dec | Q8_0 pre | Q4_K dec | Q4_K pre | Q6_K dec | Q6_K pre | MoE dec | MoE pre |
 |---|---|---|---|---|---|---|---|---|---|---|
 | M1 reversed | 5/5 (6) | — | 5/5 (6) | — | 3/3 (4) | — | 3/3 (4) | — | 5/5 (6) | — |
-| M2 pairwise | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
-| M3 dropped | 5/5 (6) | 7/7 (7) | 5/5 (6) | 7/7 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 5/5 (5) | 5/5 (6) | 6/6 (6) |
-| M4 swapped | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
-| M5 rounded | 3/3 (6) | 3/3 (7) | 3/3 (6) | 3/3 (7) | 2/2 (4) | 2/2 (5) | 2/2 (4) | 2/2 (5) | 3/3 (6) | 3/3 (6) |
-| M6 no restart | 2/2 (6) | 7/7 (7) | 2/2 (6) | 7/7 (7) | 2/2 (4) | 5/5 (5) | 2/2 (4) | 5/5 (5) | 2/2 (6) | 6/6 (6) |
-| R1 ref. reversed | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 5/5 (6) |
+| M2 pairwise | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 6/6 (7) |
+| M3 dropped | 5/5 (6) | 7/7 (7) | 5/5 (6) | 7/7 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 5/5 (5) | 5/5 (6) | 7/7 (7) |
+| M4 swapped | 5/5 (6) | 6/6 (7) | 5/5 (6) | 6/6 (7) | 3/3 (4) | 4/4 (5) | 3/3 (4) | 4/4 (5) | 5/5 (6) | 7/7 (7) |
+| M5 rounded | 3/3 (6) | 3/3 (7) | 3/3 (6) | 3/3 (7) | 2/2 (4) | 2/2 (5) | 2/2 (4) | 2/2 (5) | 3/3 (6) | 3/3 (7) |
+| M6 no restart | 2/2 (6) | 7/7 (7) | 2/2 (6) | 7/7 (7) | 2/2 (4) | 5/5 (5) | 2/2 (4) | 5/5 (5) | 2/2 (6) | 7/7 (7) |
 
-Kill rates over live cells (a cell is live when the mutant has a form on that schedule):
+Rates over live cells (a cell is live when the mutant has a form on that schedule):
 
-| Operator family | Live cells | Killed | Rate | No form |
+| Operator family | Live cells | Caught | Rate | No form |
 |---|---|---|---|---|
-| MLX affine `quantized_matmul` | 13 | 13 | 100% | 1 (M1 prefill) |
-| GGUF `gguf_matmul` (Q8_0, Q4_K, Q6_K) | 39 | 39 | 100% | 3 (M1 prefill) |
-| MoE `gather_qmatmul` | 13 | 13 | 100% | 1 (M1 prefill) |
-| All (kernel mutants M1 to M6) | 55 | 55 | 100% | 5 |
-| All (with R1) | 65 | 65 | 100% | 5 |
+| MLX affine `quantized_matmul` | 11 | 11 | 100% | 1 (M1 prefill) |
+| GGUF `gguf_matmul` (Q8_0, Q4_K, Q6_K) | 33 | 33 | 100% | 3 (M1 prefill) |
+| MoE `gather_qmatmul` | 11 | 11 | 100% | 1 (M1 prefill) |
+| All | 55 | 55 | 100% | 5 |
 
 Adding a consumer path means adding its rows to `MATRIX`. `matrix_covers_the_family_and_every_cell`
 checks that every (mutant, consumer) has exactly one row, and that every op or kernel name in the

@@ -5,17 +5,28 @@
 //! schedule, and `rx_mm_tiles`, the tiled one) by a test-only context
 //! (`kernels::Context::new_fold_mutant`, `#define RX_MUTANT n`), and run through every consumer of
 //! those kernels (MLX affine `quantized_matmul`, `gguf_matmul` in Q8_0 / Q4_K / Q6_K, MoE
-//! `gather_qmatmul`) in the decode and prefill schedules. Per cell of [`MATRIX`]:
-//! - the CPU stream (the reference) == a host model of the definition, and the GPU == the CPU;
-//! - **equivalent-mutant filter**: the host model *with the mutated fold* must give different bits
-//!   from the definition on at least one input, else the inputs are too weak and the test fails;
-//! - the GPU under the mutant == that mutated model bit for bit (the injection does what it says),
-//!   hence **!= the reference** on every order-sensitive input: the mutant is killed.
+//! `gather_qmatmul`) in the decode and prefill schedules. On every input, the CPU stream (the
+//! reference) == a host model of the definition, and the GPU == the CPU. Each cell of [`MATRIX`]
+//! then proves:
+//! - (a) **the input is order-sensitive**: the host model *with the mutated fold* gives different
+//!   bits from the definition on at least one input (else the inputs are too weak and the test
+//!   fails: the equivalent-mutant filter);
+//! - (b) **the injected GPU mutant computes the mutated function**: its bits == that model's;
+//! - (c) **the consumer suites' own comparisons catch it**: on every order-sensitive input, each
+//!   check `tests/quant.rs`, `gguf_quant` and `moe_ops` apply to a fused output (GPU == the CPU
+//!   stream; == `support/qmm.rs`'s host oracle; == its unfused graph, evaluated on the CPU) is
+//!   run on the mutant's bits and must report a mismatch. All three pass on the definition's GPU
+//!   bits first, so a mismatch is the mutant's doing.
 //!
-//! `RefReversed` mutates the oracle side instead (a test-only `seg_dot` folding in descending
-//! segment order): the GPU must differ from it. Equivalent (never live) mutants, not listed:
-//! commuting the operands of one fold `add`, a fold started at `-0` instead of `p_0`, and any
-//! reordering of exactly 2 segments, or of the first two (`(-0 + p1) + p0 == p0 + p1`).
+//! (a) and (b) already imply (c) for the CPU stream; the oracle and the unfused graph are separate
+//! implementations, so for them (c) is a real check.
+//!
+//! The reference side is not mutated here: a `seg_dot` that folds in another order fails the
+//! `reference == host model` assertion above on every order-sensitive input, and
+//! `reference::linalg`'s unit test (verified once with a reversed `seg_dot`: docs/MUTATION.md).
+//! Equivalent (never live) mutants, not listed: commuting the operands of one fold `add`, a fold
+//! started at `-0` instead of `p_0`, and any reordering of exactly 2 segments, or of the first
+//! two (`(-0 + p1) + p0 == p0 + p1`).
 //!
 //! Inputs force order sensitivity: K = 1024 and 2560 (4 and 10 segments; 10 needs two
 //! matrix-vector rounds) and, where the format allows, 800 (a 32-element tail segment). Segment
@@ -23,6 +34,9 @@
 //! weights, negated x) or 2^-8 by s mod 4: the left fold cancels the large partials exactly and
 //! keeps the 2^-8 one, which is lost if added next to a large one; so any other order, a dropped
 //! segment or an intermediate bf16 rounding changes the result by far more than one ulp.
+
+#[path = "support/qmm.rs"]
+mod qmm;
 
 use kernels::Context;
 use reference::dtype::Dtype;
@@ -52,21 +66,18 @@ enum Mutant {
     Rounded,
     /// M6: a segment chain not restarted at +0 (continues the previous chain of its accumulator).
     NoRestart,
-    /// The oracle mutated instead: `seg_dot` folding in descending segment order.
-    RefReversed,
 }
 
 impl Mutant {
-    /// `RX_MUTANT` of a kernel mutant.
-    fn define(self) -> Option<u32> {
+    /// Its `RX_MUTANT`.
+    fn define(self) -> u32 {
         match self {
-            Reversed => Some(1),
-            Pairwise => Some(2),
-            Dropped => Some(3),
-            Swapped => Some(4),
-            Rounded => Some(5),
-            NoRestart => Some(6),
-            RefReversed => None,
+            Reversed => 1,
+            Pairwise => 2,
+            Dropped => 3,
+            Swapped => 4,
+            Rounded => 5,
+            NoRestart => 6,
         }
     }
 }
@@ -90,7 +101,7 @@ enum Sched {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Expect {
-    /// Must be killed (and must equal its host model).
+    /// Live: (a) to (c) of the module docs must hold.
     Killed,
     /// No form on this schedule (a streaming left fold cannot be reversed without buffering
     /// every partial): the mutant build must give the definition's bits.
@@ -135,14 +146,9 @@ const MATRIX: &[(Mutant, Consumer, Expect, Expect)] = &[
     (NoRestart, Q4K, Killed, Killed),
     (NoRestart, Q6K, Killed, Killed),
     (NoRestart, Moe, Killed, Killed),
-    (RefReversed, Affine, Killed, Killed),
-    (RefReversed, Q8_0, Killed, Killed),
-    (RefReversed, Q4K, Killed, Killed),
-    (RefReversed, Q6K, Killed, Killed),
-    (RefReversed, Moe, Killed, Killed),
 ];
 
-const MUTANTS: [Mutant; 7] = [Reversed, Pairwise, Dropped, Swapped, Rounded, NoRestart, RefReversed];
+const MUTANTS: [Mutant; 6] = [Reversed, Pairwise, Dropped, Swapped, Rounded, NoRestart];
 const CONSUMERS: [Consumer; 5] = [Affine, Q8_0, Q4K, Q6K, Moe];
 
 /// One fold-mutant context per `RX_MUTANT`, built once per process (each compiles the library).
@@ -226,11 +232,17 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
     let mut v = vec![];
     for &k in ks {
         for dt in [Dtype::F32, Dtype::BF16] {
-            // decode: 2 rows (matrix-vector); prefill: 40 rows (32x64 tiles), plus 200 rows (64x64
-            // tiles) at K = 1024 in f32
+            // decode: 2 rows (matrix-vector); prefill: 40 rows (32x64 tiles), plus at K = 1024 in f32
+            // 200 rows (64x64 tiles; MoE: 320 rows, over GATHER_SMALL_ROWS_PER_EXPERT per expert)
             let row_counts: &[usize] = match sched {
                 Decode => &[2],
-                Prefill if k == 1024 && dt == Dtype::F32 && consumer != Moe => &[40, 200],
+                Prefill if k == 1024 && dt == Dtype::F32 => {
+                    if consumer == Moe {
+                        &[40, 320]
+                    } else {
+                        &[40, 200]
+                    }
+                }
                 Prefill => &[40],
             };
             for &m in row_counts {
@@ -271,7 +283,8 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
             Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
         }
         Moe => {
-            // decode: 2 tokens x 2 slots (4 rows, matrix-vector); prefill: 20 x 2 (bucketed tiles)
+            // decode: 2 tokens x 2 slots (4 rows, matrix-vector); prefill: 20 x 2 (bucketed 32-row
+            // tiles) and 160 x 2 (about 213 rows per expert: 64-row tiles)
             let (e, slots, t) = (3usize, 2usize, if m <= 4 { 2 } else { m / 2 });
             let (x, w) = (activations(r, t * slots, k), weights(r, e * n, k));
             let (g, c, w32) = affine_planes(&w, e * n, k, dt, group, bits);
@@ -322,7 +335,6 @@ fn fold(p: &[f32], m: Option<Mutant>, round: usize, dt: Dtype) -> f32 {
     let mut order: Vec<usize> = (0..n).collect();
     match m {
         Some(Reversed) => order = (0..n).step_by(round).flat_map(|s0| (s0..n.min(s0 + round)).rev()).collect(),
-        Some(RefReversed) => order.reverse(),
         Some(Dropped) => order.retain(|&s| s != 1),
         Some(Swapped) if n >= 3 => order.swap(1, 2),
         _ => {}
@@ -357,8 +369,40 @@ fn model(c: &Case, m: Option<Mutant>, sched: Sched) -> Vec<u32> {
 
 // ---- the matrix --------------------------------------------------------------------------
 
-/// Runs every cell of `consumer`; returns one line per cell: (mutant, schedule, killed cases /
-/// order-sensitive cases / cases).
+/// `f(x rows, weight matrix)` applied per weight matrix (expert) to the rows that use it, the
+/// outputs put back in row order.
+fn by_expert(c: &Case, f: impl Fn(&[f32], &[f32]) -> Vec<u32>) -> Vec<u32> {
+    let (k, n) = (c.k, c.n);
+    let mut y = vec![0u32; c.expert.len() * n];
+    for e in 0..=c.expert.iter().copied().max().unwrap_or(0) {
+        let rows: Vec<usize> = (0..c.expert.len()).filter(|&r| c.expert[r] == e).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let xs: Vec<f32> = rows.iter().flat_map(|&r| c.x[r * k..(r + 1) * k].iter().copied()).collect();
+        let out = f(&xs, &c.w[e * n * k..(e + 1) * n * k]);
+        for (i, &r) in rows.iter().enumerate() {
+            y[r * n..(r + 1) * n].copy_from_slice(&out[i * n..(i + 1) * n]);
+        }
+    }
+    y
+}
+
+/// What the consumer suites compare a fused output with: the CPU stream (`on_both`), and
+/// `support/qmm.rs`'s host oracle and unfused graph (`check_def`; the MoE suite's per-row
+/// reference is the same function per expert). Names and expected bits.
+fn suite_comparisons(c: &Case, cpu: &[u32]) -> Vec<(&'static str, Vec<u32>)> {
+    let (k, n, dt) = (c.k, c.n, c.dt);
+    let oracle = by_expert(c, |x, w| qmm::oracle(x, w, k, dt));
+    let unfused = by_expert(c, |x, w| {
+        let xa = x_array(x, &[x.len() / k, k], dt, Device::Cpu);
+        qmm::unfused(&xa, &Array::from_slice(w, &[n, k], Device::Cpu).unwrap(), dt).to_bits().unwrap()
+    });
+    vec![("GPU == CPU stream", cpu.to_vec()), ("== support/qmm.rs oracle", oracle), ("== support/qmm.rs unfused graph", unfused)]
+}
+
+/// Runs every cell of `consumer`; returns one line per cell: (mutant, schedule, inputs on which
+/// the suite comparisons caught it / order-sensitive inputs / inputs).
 fn run_consumer(consumer: Consumer) -> Vec<String> {
     let mut report = vec![];
     for sched in [Decode, Prefill] {
@@ -372,41 +416,40 @@ fn run_consumer(consumer: Consumer) -> Vec<String> {
             let truth = model(c, None, sched);
             assert_eq!(cpu, truth, "the reference != the host model of the definition: {}", c.tag);
             let gpu = (c.build)(Device::Gpu).to_bits().unwrap();
-            assert_eq!(gpu, cpu, "GPU != CPU: {}", c.tag);
-            for (m, expect, killed, sensitive) in tally.iter_mut() {
+            let suite = suite_comparisons(c, &cpu);
+            for (name, bits) in &suite {
+                assert_eq!(&gpu, bits, "the definition fails `{name}`: {}", c.tag);
+            }
+            for (m, expect, caught, sensitive) in tally.iter_mut() {
                 let want = model(c, Some(*m), sched);
                 let cell = format!("{m:?} x {consumer:?} x {sched:?}: {}", c.tag);
-                // (the output under test, what it is compared with): the kernel mutant against the
-                // reference, or the definition's GPU bits against the mutated oracle
-                let (got, against) = match m.define() {
-                    None => (gpu.clone(), want.clone()),
-                    Some(def) => {
-                        let y = (c.build)(Device::Gpu);
-                        rustmlx::eval_with_fold_mutant(mutant_ctx(def), &[&y]).unwrap();
-                        let got = y.to_bits().unwrap();
-                        match expect {
-                            Killed => assert_eq!(got, want, "the kernel mutant != its host model ({cell})"),
-                            NoForm => assert_eq!(got, cpu, "a mutant without a form changed the bits ({cell})"),
-                        }
-                        (got, cpu.clone())
-                    }
-                };
-                if *expect == Killed && want != truth {
+                let y = (c.build)(Device::Gpu);
+                rustmlx::eval_with_fold_mutant(mutant_ctx(m.define()), &[&y]).unwrap();
+                let got = y.to_bits().unwrap();
+                if *expect == NoForm {
+                    assert_eq!(got, cpu, "a mutant without a form changed the bits ({cell})");
+                    continue;
+                }
+                // (b) the injected kernel computes the mutated function
+                assert_eq!(got, want, "the kernel mutant != its host model ({cell})");
+                // (a) on an order-sensitive input, (c) every suite comparison reports a mismatch
+                if want != truth {
                     *sensitive += 1;
-                    // the kill: the bit-exact GPU-vs-reference comparison fails
-                    assert_ne!(got, against, "mutant survived ({cell})");
-                    *killed += 1;
+                    for (name, bits) in &suite {
+                        assert_ne!(&got, bits, "`{name}` did not catch the mutant ({cell})");
+                    }
+                    *caught += 1;
                 }
             }
         }
-        for (m, expect, killed, sensitive) in tally {
+        for (m, expect, caught, sensitive) in tally {
             if expect == Killed {
                 assert!(
                     sensitive > 0,
                     "{m:?} x {consumer:?} x {sched:?}: the test data is too weak (the mutated fold equals the definition on every input)"
                 );
             }
-            report.push(format!("{m:?} x {consumer:?} x {sched:?}: {expect:?}, killed on {killed}/{sensitive} order-sensitive of {} inputs", cases.len()));
+            report.push(format!("{m:?} x {consumer:?} x {sched:?}: {expect:?}, caught on {caught}/{sensitive} order-sensitive of {} inputs", cases.len()));
         }
     }
     eprintln!("{}", report.join("\n"));

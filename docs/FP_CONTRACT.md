@@ -291,7 +291,8 @@ For one output `y[i, n]` with activation row `x` (dtype T, length K) and quantis
    segments. Equivalent forms (same bits for every input): starting from `acc = -0` (the identity of
    `add` for every value that is not f32-subnormal, including ±0, ±inf and NaN, and a chain result is
    never subnormal under FTZ; kernels use it), and either operand order of one `add` (IEEE addition is
-   commutative). Every other order is a different function: the kill matrix is docs/MUTATION.md.
+   commutative), so any order of exactly 2 segments or of the first two. Orders that move a later
+   segment differ on some inputs (kill matrix: docs/MUTATION.md).
 5. **Store.** `y = R_T(acc)`: the only rounding to T.
 
 So `y = R_T(fold_s chain_s(load(x_k), dequant_f32(w_k)))`, and for K ≤ 256 `y = R_T(chain_k(...))`, the old
