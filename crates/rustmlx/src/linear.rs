@@ -440,6 +440,20 @@ pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKi
     }
 }
 
+/// A hybrid's multi-token call of `t` tokens that runs as one chunk at the top level
+/// (`atomic = Some(t)`) builds and evaluates its logits with the new linear states inside
+/// `forward`, so it is atomic: a one-chunk checkpoint, rolled back on any error. Otherwise `run`
+/// just builds the lazy logits (decode steps; a chunked call's chunks, under its checkpoint).
+pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<usize>, run: impl FnOnce(&mut crate::kvcache::KvCache) -> Result<Array>) -> Result<Array> {
+    let Some(t) = atomic else { return run(cache) };
+    let ck = (!crate::kvcache::skip_hybrid_checkpoint()).then(|| cache.checkpoint_chunk(t)).transpose()?;
+    let out = run(cache).and_then(|y| eval_with_states(&y, cache).map(|()| y));
+    if let (Err(_), Some(ck)) = (&out, ck) {
+        cache.rollback(ck);
+    }
+    out
+}
+
 /// Evaluate `y` with every array `cache` holds (a multi-token call's new linear states are not
 /// inputs of its logits; left pending they would pin each layer's conv input and `[S | y]`).
 pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Result<()> {
@@ -455,8 +469,17 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
     let dt = activation_dtype(m.embed.linear());
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device };
-    let est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
-    state_estimate(m, dt, prompt, context, config, usage).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
+    let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
+    let Some((b, ck, tr)) = state_estimate(m, dt, prompt, context, config, usage) else { return est };
+    // a later unchunked multi-token call is atomic on a hybrid too: on the CPU stream in window
+    // mode its checkpoint holds the whole KV stores (at most what they store), not only a
+    // chunked call's
+    if usage == crate::kvcache::KvUse::MultiTurn && config.window.is_some() && m.device == crate::Device::Cpu {
+        let extra = est.bytes.saturating_sub(est.checkpoint_bytes);
+        est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(extra);
+        est.peak_bytes = est.peak_bytes.saturating_add(extra);
+    }
+    est.with_linear_states(b, ck, tr)
 }
 
 /// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
@@ -492,10 +515,10 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize
             transient = transient.saturating_add(bucket(packed).saturating_add(bucket(s)));
         }
     }
-    // only a call on a cache that already has states holds them: a later chunked call
-    // (`MultiTurn`); the first call starts from no states
-    let chunked = usage == crate::kvcache::KvUse::MultiTurn && config.chunk().is_some_and(|c| context > c);
-    (stored > 0).then_some((stored, if chunked { stored } else { 0 }, if t > 1 { transient } else { 0 }))
+    // every later multi-token call (`MultiTurn`), chunked or not, holds the pre-call states for
+    // its rollback; the first call starts from none, and decode steps take no checkpoint
+    let later = usage == crate::kvcache::KvUse::MultiTurn;
+    (stored > 0).then_some((stored, if later { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
 
 #[cfg(test)]

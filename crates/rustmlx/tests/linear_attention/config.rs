@@ -118,7 +118,7 @@ pub(crate) fn hybrid_rotary_dims_use_the_shared_validator() {
     };
     assert_eq!(parse("0.25").unwrap(), 4);
     for bad in ["0.3", "0.1875", "\"x\""] {
-        assert!(parse(bad).is_err(), "partial_rotary_factor {bad} (16 dims) must be refused");
+        assert!(matches!(parse(bad), Err(rustmlx::Error::Format(_))), "partial_rotary_factor {bad} (16 dims): a format error");
     }
 }
 

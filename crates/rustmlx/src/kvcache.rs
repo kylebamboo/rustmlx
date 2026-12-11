@@ -28,6 +28,8 @@ pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 use std::sync::Arc;
 
 mod checkpoint;
+pub use checkpoint::{checkpoints_taken, set_skip_hybrid_checkpoint};
+pub(crate) use checkpoint::skip_hybrid_checkpoint;
 mod estimate;
 pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate};
 

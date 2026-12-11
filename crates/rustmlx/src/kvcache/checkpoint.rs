@@ -65,11 +65,34 @@ impl Pre {
     }
 }
 
+thread_local! {
+    static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SKIP_HYBRID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Checkpoints taken on this thread so far (tests: one per atomic call, never nested).
+#[doc(hidden)]
+pub fn checkpoints_taken() -> usize {
+    TAKEN.get()
+}
+
+/// Measurement only (the memory tests): on this thread, a hybrid's unchunked multi-token call
+/// takes no checkpoint, so it is not atomic. Never set outside a measurement.
+#[doc(hidden)]
+pub fn set_skip_hybrid_checkpoint(skip: bool) {
+    SKIP_HYBRID.set(skip);
+}
+
+pub(crate) fn skip_hybrid_checkpoint() -> bool {
+    SKIP_HYBRID.get()
+}
+
 impl KvCache {
     /// Prepare to undo a forward that runs as several chunks, each evaluated and committed in
     /// turn. Evaluates the stores first (a previous unchunked call may have left them
     /// pending), so every chunk starts from evaluated stores.
     pub(crate) fn checkpoint(&self) -> Result<Checkpoint> {
+        TAKEN.set(TAKEN.get() + 1);
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
         let cpu = |l: &&(Array, Array)| self.config.window.is_some() && l.0.device() == Device::Cpu;
