@@ -514,16 +514,19 @@ on both streams by construction. These definitions pin the graph.
   with `n_k` targets, `n = Σ n_k` (< 2^24): `S_k = nll_sum(M_k)` and `G_k = ∇ S_k` (the sum's gradient,
   seed 1, no division), each evaluated on its own. Accumulate in micro-batch order with f32 adds, starting
   from the first: `acc_1 = G_1`, `acc_k = add(acc_{k−1}, G_k)`, and likewise `S = S_1 + … + S_N`
-  (sequential f32 adds). Then **once**: `g = div(acc_N, f32(n))` per element and the reported
-  `loss = div(S, f32(n))`. `grad_norm(g)` is reported and AdamW steps once on g.
-  - **Not bit-equal to one batch of the same sequences**, nor (even for N = 1) to `step_batch`, by rounding:
-    one batch's weight gradients are one flattened chain over all rows, here a sum of per-micro-batch
-    chains; its loss is one tree, here per-micro-batch trees then adds; its 1/n is the backward seed, here a
-    final division. All are the same value in exact arithmetic. With N = 1 the reported loss does equal the
-    batch loss (same `div(sum, n)` graph).
+  (sequential f32 adds). Then **once**, with `c = div(1, f32(n))` (an f32 division in the graph, so the
+  same rounding on both streams): `g = mul(acc_N, c)` per element and the reported `loss = mul(S, c)`.
+  Then `grad_norm(g)` (the norm of the accumulated, scaled gradient: the place where gradient clipping
+  would go, never per micro-batch), and one AdamW step on g. Training computes in f32 throughout (adapters,
+  gradients, optimizer); there is no reduced-precision compute path.
+  - In real arithmetic this is the per-token mean over the whole window: the same value as one batch of all
+    N micro-batches' sequences. **It is not bit-equal to it**, nor (even for N = 1) to `step_batch`, by
+    rounding: one batch's weight gradients are one flattened chain over all rows, here a sum of
+    per-micro-batch chains; its loss is one tree and a division, here per-micro-batch trees, adds and a
+    multiply by a rounded reciprocal; its 1/n is the backward seed, here a final multiply.
   - **Guaranteed:** the result is a fixed graph of the micro-batch list (order, sequences, masks), so it is
     identical on GPU and CPU and on every run, independent of how evaluations are split (each micro-batch is
-    evaluated separately to bound memory), and equal to the hand-built graph above bit for bit. Swapping two
+    evaluated separately to bound memory), and equal to the hand-built graph above bit for bit. Swapping
     micro-batches can change bits (f32 addition is commutative but not associative, so the order of three or
     more matters).
 - **Evidence.** `rustmlx/tests/lora.rs`: B = 0 adapters on every module give the base logits bit for
