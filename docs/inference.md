@@ -38,9 +38,9 @@ In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 
 | | |
 |---|---|
-| Decode | about 50 tok/s at short context, about 30 tok/s at 8k |
+| Decode | about 64 tok/s at short context (50 before the qmatvec and scheduling work of December 2026), about 30 tok/s at 8k |
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
-| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 90 tok/s decode |
+| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 96 / 102 tok/s decode, about 2250 / 2050 tok/s prefill at 512 tokens; llama.cpp on the same files: see ROADMAP, "Performance analysis" |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 41 tok/s decode, 665-740 tok/s prefill |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine.
