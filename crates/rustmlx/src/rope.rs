@@ -10,10 +10,47 @@ fn cfg_err(m: impl std::fmt::Display) -> Error {
     crate::nn::cfg_err(m)
 }
 
-/// The rotary dims `head_dim * partial_rotary_factor` (factor 1 when `None`), which must be
-/// an exact integer (never truncated), even, and in `2..=head_dim`.
-pub fn rotary_dim(head_dim: usize, partial_rotary_factor: Option<f64>) -> Result<usize> {
-    let f = partial_rotary_factor.unwrap_or(1.0);
+/// The default `partial_rotary_factor` of every text `model_type` the loaders accept, used when
+/// a config does not set it (data only; f64 so that `head_dim * factor` is exact). Qwen3.5
+/// hybrids rotate a quarter of each head (HF configuration_qwen3_5.py); every dense
+/// architecture we load rotates all of it. A new architecture needs an entry here
+/// (`model_types_the_loaders_accept_have_a_partial_factor` in crates/policy checks the loaders).
+pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
+    ("llama", 1.0),
+    ("mistral", 1.0),
+    ("qwen2", 1.0),
+    ("qwen2_moe", 1.0),
+    ("qwen3", 1.0),
+    ("qwen3_moe", 1.0),
+    ("qwen3_vl", 1.0),
+    ("qwen3_vl_text", 1.0),
+    ("qwen3_vl_moe", 1.0),
+    ("qwen3_vl_moe_text", 1.0),
+    ("qwen3_5", 0.25),
+    ("qwen3_5_text", 0.25),
+];
+
+/// The table's factor for `model_type`, if it has one ([`DEFAULT_PARTIAL_FACTORS`]).
+pub fn default_partial_factor(model_type: &str) -> Option<f64> {
+    DEFAULT_PARTIAL_FACTORS.iter().find(|(m, _)| *m == model_type).map(|&(_, f)| f)
+}
+
+/// The partial factor of a text config: its own value if it sets one (null = absent), else
+/// the table's for its `model_type`, else a config error naming the type.
+pub fn resolve_partial_factor(t: &Json) -> Result<f64> {
+    if let Some(f) = partial_rotary_factor(t)? {
+        return Ok(f);
+    }
+    let mt = t.get("model_type").and_then(Json::as_str);
+    mt.and_then(default_partial_factor).ok_or_else(|| {
+        cfg_err(format!("no partial_rotary_factor, and model_type {mt:?} has no default (known: {:?}); set partial_rotary_factor", DEFAULT_PARTIAL_FACTORS.iter().map(|(m, _)| *m).collect::<Vec<_>>()))
+    })
+}
+
+/// The rotary dims `head_dim * partial_rotary_factor`, which must be an exact integer (never
+/// truncated), even, and in `2..=head_dim`.
+pub fn rotary_dim(head_dim: usize, partial_rotary_factor: f64) -> Result<usize> {
+    let f = partial_rotary_factor;
     let rd = head_dim as f64 * f;
     let bad = |why: &str| Err(cfg_err(format!("partial_rotary_factor {f} with head_dim {head_dim} gives {rd} rotary dims: {why}")));
     if !rd.is_finite() || rd.fract() != 0.0 {
@@ -168,7 +205,7 @@ pub(crate) fn check_config(t: &Json, head_dim: usize, hybrid_rotary: Option<usiz
     let rotary = match hybrid_rotary {
         Some(rd) => rd,
         None => {
-            let rd = rotary_dim(head_dim, partial_rotary_factor(t)?)?;
+            let rd = rotary_dim(head_dim, resolve_partial_factor(t)?)?;
             if rd != head_dim {
                 return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dims) on a dense model")));
             }

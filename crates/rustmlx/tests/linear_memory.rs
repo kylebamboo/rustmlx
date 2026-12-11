@@ -33,12 +33,12 @@ const DK: usize = 128;
 const DV: usize = 128;
 const KC: usize = 4;
 
-fn model() -> LlamaModel {
+fn model_on(dev: Device) -> LlamaModel {
     let mut r = Rng::new(3);
     let mut w = std::collections::HashMap::new();
     let mut add = |name: String, shape: &[usize], scale: f32, dt: Dtype| {
         let v: Vec<f32> = (0..shape.iter().product()).map(|_| r.uniform(-scale, scale)).collect();
-        w.insert(name, Array::from_slice(&v, shape, Device::Gpu).unwrap().astype(dt));
+        w.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(dt));
     };
     let bf = Dtype::BF16;
     let c = 2 * HK * DK + HV * DV;
@@ -83,7 +83,7 @@ fn model() -> LlamaModel {
         kinds.join(",")
     );
     let config = Config::from_json(&rustmlx::json::parse_bytes(json.as_bytes()).unwrap()).unwrap();
-    LlamaModel::from_weights(config, &Weights::from_arrays(w), Device::Gpu).unwrap()
+    LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
 
 fn tokens(n: usize, seed: u32) -> Vec<u32> {
@@ -242,4 +242,79 @@ fn unchunked_prefill_leaves_only_the_cache_and_the_logits() {
     assert_eq!(held, cache.bytes() + logits, "pending state graphs pinned extra buffers");
     assert!(cache.bytes() >= states, "the states are in KvCache::bytes");
     assert!(m.kv_estimate(300, 300, &KvCacheConfig::default(), KvUse::PromptThenDecode).bytes >= cache.bytes());
+}
+
+fn model() -> LlamaModel {
+    model_on(Device::Gpu)
+}
+
+/// Review findings (round 3): a chunked hybrid call took a second, nested checkpoint per chunk
+/// (each chunk is a multi-token call), and the estimate did not count the checkpoint a later
+/// UNCHUNKED multi-token hybrid call takes (the pre-call states; on the CPU in window mode the
+/// whole KV stores). Measured: the same call with and without its checkpoint (the measurement
+/// switch `set_skip_hybrid_checkpoint` for the unchunked call; the same parts as separate calls
+/// without checkpoints for the chunked one). The difference is within the `MultiTurn` checkpoint
+/// estimate, on the GPU and on the CPU in window mode. Exactly one checkpoint per call.
+#[test]
+fn hybrid_call_checkpoints_are_single_and_within_the_estimate() {
+    use rustmlx::kvcache::{checkpoints_taken, set_skip_hybrid_checkpoint};
+    let _g = serial();
+    let window = KvCacheConfig { window: Some(64), sinks: 2, prefill_chunk: Some(16), ..Default::default() };
+    let cases = [
+        (Device::Gpu, "full", KvCacheConfig::default()),
+        (Device::Cpu, "full", KvCacheConfig::default()),
+        (Device::Gpu, "window 64 + 2 sinks", window),
+        (Device::Cpu, "window 64 + 2 sinks", window),
+    ];
+    for (dev, name, cfg) in cases {
+        let m = model_on(dev);
+        let (prefix, call) = (tokens(70, 1), tokens(48, 2));
+        let filled = || {
+            let mut cache = m.new_cache_with(cfg).unwrap();
+            m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+            cache
+        };
+        let est = m.kv_estimate(prefix.len(), prefix.len() + call.len() + 1, &cfg, KvUse::MultiTurn);
+        // an unchunked later call (at most a chunk), the last of the context: with vs without its
+        // checkpoint (a chunked later call cannot happen in this estimate)
+        let short = &call[..8]; // shorter than a chunk: no later chunked call in this estimate
+        let est_short = m.kv_estimate(prefix.len(), prefix.len() + short.len() + 1, &cfg, KvUse::MultiTurn);
+        let unchunked = |skip: bool| {
+            let mut cache = filled();
+            set_skip_hybrid_checkpoint(skip);
+            let n0 = checkpoints_taken();
+            let p = peak_of(|| m.forward(short, &mut cache, false).unwrap().eval().unwrap());
+            set_skip_hybrid_checkpoint(false);
+            (p, checkpoints_taken() - n0)
+        };
+        unchunked(false); // warm up
+        let ((with, n_with), (without, n_without)) = (unchunked(false), unchunked(true));
+        assert_eq!((n_with, n_without), (1, 0), "{dev:?} {name}: checkpoints of an unchunked call");
+        let held = with as isize - without as isize;
+        eprintln!("{dev:?} {name}: unchunked call holds {held} for its checkpoint, estimated {} (states {})", est_short.checkpoint_bytes, state_bytes(true));
+        assert!(held >= 0 && held as usize <= est_short.checkpoint_bytes, "{dev:?} {name}: {held} > estimate {}", est_short.checkpoint_bytes);
+        if cfg.window.is_none() {
+            continue; // (full mode's chunked call: chunked_call_state_copies_are_in_the_estimate)
+        }
+        // a chunked call: exactly one checkpoint, and its peak above the same parts as separate
+        // calls without checkpoints within the estimate
+        let mut cache = filled();
+        let n0 = checkpoints_taken();
+        let one = peak_of(|| m.forward(&call, &mut cache, false).unwrap().eval().unwrap());
+        assert_eq!(checkpoints_taken() - n0, 1, "{dev:?} {name}: checkpoints of a chunked call");
+        let mut split = filled();
+        set_skip_hybrid_checkpoint(true);
+        let parts = peak_of(|| {
+            let mut outs = vec![];
+            for part in call.chunks(16) {
+                let y = m.forward(part, &mut split, false).unwrap();
+                eval_with_cache(&y, &split);
+                outs.push(y);
+            }
+        });
+        set_skip_hybrid_checkpoint(false);
+        let held = one as isize - parts as isize;
+        eprintln!("{dev:?} {name}: chunked call {one}, parts without checkpoints {parts}: held {held}, estimated {}", est.checkpoint_bytes);
+        assert!(held <= est.checkpoint_bytes as isize, "{dev:?} {name}: chunked call holds {held} > estimate {}", est.checkpoint_bytes);
+    }
 }

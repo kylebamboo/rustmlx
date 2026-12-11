@@ -93,7 +93,7 @@ fn write_safetensors(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype
     let d = tmp(name);
     std::fs::create_dir_all(&d).unwrap();
     let cfg = format!(
-        r#"{{"hidden_size":{D},"num_hidden_layers":{L},"num_attention_heads":{H},"num_key_value_heads":{HKV},"head_dim":{HD},
+        r#"{{"model_type":"qwen3","hidden_size":{D},"num_hidden_layers":{L},"num_attention_heads":{H},"num_key_value_heads":{HKV},"head_dim":{HD},
         "intermediate_size":{F},"vocab_size":{V},"rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":{}}}"#,
         arch == Arch::Qwen3
     );

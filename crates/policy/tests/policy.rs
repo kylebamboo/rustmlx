@@ -559,3 +559,32 @@ fn gated_delta_rule_has_one_schedule() {
         assert!(l.contains("\"gdr_f32_e") && l.contains(", rx_gdr_f32,"), "line {n}: only the recurrence may be instantiated: {l}");
     }
 }
+
+/// Every text `model_type` the loaders name (the dense, MoE and hybrid config parsers and the
+/// GGUF/HF architecture maps) has a default partial RoPE factor in `rope::DEFAULT_PARTIAL_FACTORS`,
+/// unless the loader only names it to refuse it: a new architecture cannot be added without
+/// deciding how much of each head it rotates.
+#[test]
+fn model_types_the_loaders_accept_have_a_partial_factor() {
+    let rope = fs::read_to_string(root().join("crates/rustmlx/src/rope.rs")).unwrap();
+    let table = &rope[rope.find("pub const DEFAULT_PARTIAL_FACTORS").unwrap()..];
+    let table = &table[..table.find("];").unwrap()];
+    let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+    let known = quoted(table);
+    assert!(known.contains(&"qwen3".to_string()) && known.contains(&"qwen3_5_text".to_string()), "table parse: {known:?}");
+    // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
+    let refused = ["qwen3_next", "qwen3_5_moe"];
+    let mut v = vec![];
+    for f in ["nn.rs", "moe.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs"] {
+        let p = root().join("crates/rustmlx/src").join(f);
+        for (n, l) in code_lines(&p) {
+            for q in quoted(&l) {
+                let model_type = ["qwen", "llama", "mistral"].iter().any(|p| q.starts_with(p)) && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                if model_type && !known.contains(&q) && !refused.contains(&q.as_str()) {
+                    v.push(format!("crates/rustmlx/src/{f}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));
+                }
+            }
+        }
+    }
+    report(v, "every model_type a loader accepts needs a default partial RoPE factor");
+}
