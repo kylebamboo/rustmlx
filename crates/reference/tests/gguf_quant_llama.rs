@@ -89,3 +89,156 @@ fn encoder_bytes_are_pinned() {
 }
 
 const PINNED: [(&str, u64); 3] = [("q8_0", 0xc537_c1cb_052c_bd8d), ("q4_K", 0x97e7_258a_c814_becd), ("q6_K", 0xd8e8_8326_1003_2378)];
+
+// ---- the weighted (imatrix) path ----------------------------------------------------------
+
+/// Row length of the weighted corpus: 4 super-blocks per row, so a weight vector covers a row
+/// the way llama-quantize's imatrix covers a tensor row.
+const N_PER_ROW: usize = 1024;
+
+/// Per-column importance weights (one per value of a row), of several shapes: imatrix-like
+/// (mean squared activations spread over decades, with dead columns), uniform, one dominant
+/// column per sub-block, steep ramps, and tiny or huge magnitudes. Every value is finite and
+/// >= 0, and products with the corpus stay clear of f32 subnormals.
+pub fn weight_sets() -> Vec<(&'static str, Vec<f32>)> {
+    let mut r = Rng::new(99);
+    let mut sets = vec![];
+    let imat: Vec<f32> = (0..N_PER_ROW)
+        .map(|c| {
+            let u = r.uniform(-1.0, 1.0) + r.uniform(-1.0, 1.0);
+            if c % 97 == 5 { 0.0 } else { (u * 4.0).exp() * 1e-2 }
+        })
+        .collect();
+    sets.push(("imatrix-like", imat));
+    sets.push(("uniform", vec![1.0; N_PER_ROW]));
+    sets.push(("spike", (0..N_PER_ROW).map(|c| if c % 32 == 3 { 1000.0 } else { 0.5 }).collect()));
+    sets.push(("ramp", (0..N_PER_ROW).map(|c| ((c % 256) as f32 + 1.0).powi(2)).collect()));
+    sets.push(("tiny", (0..N_PER_ROW).map(|_| r.uniform(1e-6, 1e-4)).collect()));
+    sets.push(("huge", (0..N_PER_ROW).map(|_| r.uniform(1e3, 1e6)).collect()));
+    sets.push(("sparse", (0..N_PER_ROW).map(|c| if c % 5 == 0 { r.uniform(0.0, 2.0) } else { 0.0 }).collect()));
+    sets
+}
+
+/// `w` (one row's weights) repeated for every row of `n` values.
+fn tile(w: &[f32], n: usize) -> Vec<f32> {
+    (0..n).map(|i| w[i % w.len()]).collect()
+}
+
+fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("rustmlx-quant-harness-w-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fin, fw, fout) = (dir.join("in.f32"), dir.join("w.f32"), dir.join(format!("out.{ty}")));
+    std::fs::write(&fin, x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    std::fs::write(&fw, w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let st = Command::new(harness).arg(ty).arg(&fin).arg(&fout).arg(&fw).arg(N_PER_ROW.to_string()).status().unwrap();
+    assert!(st.success(), "harness failed");
+    std::fs::read(&fout).unwrap()
+}
+
+const WEIGHTED: [(GgufFormat, &str); 3] = [(GgufFormat::Q8_0, "q8_0"), (GgufFormat::Q4K, "q4_K"), (GgufFormat::Q6K, "q6_K")];
+
+#[test]
+#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+fn weighted_encoder_matches_ggml_quantisers() {
+    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let x = corpus(7, 12 * 6 * 40);
+    let mut failed = vec![];
+    for (set, w) in weight_sets() {
+        let wt = tile(&w, x.len());
+        for (fmt, ty) in WEIGHTED {
+            let ours = quantize(fmt, &x, Some(&wt)).unwrap();
+            let theirs = ggml_weighted(&harness, ty, &x, &w);
+            assert_eq!(ours.len(), theirs.len());
+            let bb = fmt.block_bytes();
+            let diff: Vec<usize> = (0..ours.len() / bb).filter(|&b| ours[b * bb..(b + 1) * bb] != theirs[b * bb..(b + 1) * bb]).collect();
+            println!("{set:>12} {ty}: {} of {} blocks differ (first: {:?})", diff.len(), ours.len() / bb, diff.iter().take(8).collect::<Vec<_>>());
+            if !diff.is_empty() {
+                failed.push(format!("{set}/{ty}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
+
+/// The weighted encoder's bytes on `weighted_encoder_matches_ggml_quantisers`'s corpus and
+/// weight sets, pinned as one hash per type (llama.cpp's own output: that ignored test found 0
+/// differing blocks).
+#[test]
+fn weighted_encoder_bytes_are_pinned() {
+    let x = corpus(7, 12 * 6 * 40);
+    let sets = weight_sets();
+    let got: Vec<(&str, u64)> = WEIGHTED
+        .iter()
+        .map(|&(f, n)| {
+            let mut h = Vec::new();
+            for (_, w) in &sets {
+                h.extend(fnv1a(&quantize(f, &x, Some(&tile(w, x.len()))).unwrap()).to_le_bytes());
+            }
+            (n, fnv1a(&h))
+        })
+        .collect();
+    println!("{got:x?}");
+    assert_eq!(got, PINNED_WEIGHTED);
+}
+
+const PINNED_WEIGHTED: [(&str, u64); 3] = [("q8_0", 0xede8_73c2_1f38_446c), ("q4_K", 0x8aaa_b407_8cd8_3ba6), ("q6_K", 0x8a69_b089_ee94_73be)];
+
+/// A stress corpus for llama.cpp's `make_qp_quants` (the weighted 6-bit scale codes): Q4_K
+/// super-blocks whose sub-blocks are constant. A positive constant c gives make_qkx3's exact
+/// `(1/(15/c), 0)` (every candidate has D = 0), a negative one `(0, -c)`, so the 8 scales, 8
+/// mins and their weights `sw_j` (the per-column weights are constant within a sub-block) are
+/// chosen directly. Values and weights are log-uniform over several decades, with repeats.
+/// Returned as one row (x, and that row's weights).
+pub fn qp_stress(seed: u64, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut r = Rng::new(seed);
+    let (mut x, mut w) = (Vec::with_capacity(blocks * 256), Vec::with_capacity(blocks * 256));
+    for b in 0..blocks {
+        let spread = [0.5f32, 2.0, 6.0][b % 3];
+        let mut prev = 1.0f32;
+        for _ in 0..8 {
+            let c = if r.next_u32().is_multiple_of(5) { prev } else { r.uniform(-spread, spread).exp() * 0.01 };
+            prev = c;
+            let sign = if r.next_u32().is_multiple_of(4) { -1.0 } else { 1.0 };
+            let q = r.uniform(-spread, spread).exp();
+            x.extend(std::iter::repeat_n(sign * c, 32));
+            w.extend(std::iter::repeat_n(q, 32));
+        }
+    }
+    (x, w)
+}
+
+const QP_BLOCKS: usize = 20_000;
+
+#[test]
+#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+fn weighted_q4_k_scale_codes_match_ggml() {
+    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let (x, w) = qp_stress(5, QP_BLOCKS);
+    let ours = quantize(GgufFormat::Q4K, &x, Some(&w)).unwrap();
+    let theirs = ggml_weighted_row(&harness, "q4_K", &x, &w, x.len());
+    let diff: Vec<usize> = (0..QP_BLOCKS).filter(|&b| ours[b * 144..(b + 1) * 144] != theirs[b * 144..(b + 1) * 144]).collect();
+    println!("qp-stress q4_K: {} of {QP_BLOCKS} blocks differ (first: {:?})", diff.len(), diff.iter().take(8).collect::<Vec<_>>());
+    assert!(diff.is_empty());
+}
+
+/// `weighted_q4_k_scale_codes_match_ggml`'s bytes, pinned (0 blocks differed from llama.cpp).
+#[test]
+fn weighted_q4_k_scale_codes_are_pinned() {
+    let (x, w) = qp_stress(5, QP_BLOCKS);
+    let h = fnv1a(&quantize(GgufFormat::Q4K, &x, Some(&w)).unwrap());
+    println!("{h:#x}");
+    assert_eq!(h, PINNED_QP);
+}
+
+const PINNED_QP: u64 = 0x582e_8a0d_5bd4_15ca;
+
+fn ggml_weighted_row(harness: &str, ty: &str, x: &[f32], w: &[f32], n_per_row: usize) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("rustmlx-quant-harness-qp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fin, fw, fout) = (dir.join("in.f32"), dir.join("w.f32"), dir.join(format!("out.{ty}")));
+    std::fs::write(&fin, x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    std::fs::write(&fw, w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let st = Command::new(harness).arg(ty).arg(&fin).arg(&fout).arg(&fw).arg(n_per_row.to_string()).status().unwrap();
+    assert!(st.success(), "harness failed");
+    std::fs::read(&fout).unwrap()
+}

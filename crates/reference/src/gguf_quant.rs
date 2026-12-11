@@ -3,8 +3,10 @@
 //! Pinned in docs/FP_CONTRACT.md, "GGUF quantisation (encoder)"; derivation in
 //! docs/QUANTIZE.md. Mirrors llama.cpp's `quantize_row_q8_0_ref`, `quantize_row_q4_K_ref` and
 //! `quantize_row_q6_K_ref` (`ggml/src/ggml-quants.c`, the path `llama-quantize` takes without an
-//! imatrix) op for op, with every `a*b + c` that the Homebrew build of llama.cpp contracts into
-//! an fma written as `ops::fma` and every site it leaves unfused written as `mul` then `add`.
+//! imatrix) and, with importance weights, `quantize_row_q4_K_impl` and `quantize_row_q6_K_impl`
+//! (the `--imatrix` path) op for op, with every `a*b + c` that the Homebrew build of llama.cpp
+//! contracts into an fma written as `ops::fma` and every site it leaves unfused written as `mul`
+//! then `add`.
 //!
 //! Deterministic by construction: only `reference::ops` and exact operations (comparisons,
 //! `abs`, negation, small int <-> f32 conversions, bit extraction). The output is exactly the
@@ -22,9 +24,9 @@ const TENTH: f32 = 0.1;
 /// Quantise `row` (a whole number of blocks; rows may be concatenated) to `fmt`'s GGUF blocks.
 ///
 /// `weights` are optional per-value importance weights (llama.cpp's `quant_weights`, one per
-/// value of `row`, from an imatrix). `None` is the pinned `_ref` path. The weighted path
-/// (`quantize_row_q4_K_impl` / `quantize_row_q6_K_impl`) is not implemented yet: `Some` is an
-/// error for Q4_K and Q6_K, and ignored for Q8_0 exactly as llama.cpp's `quantize_q8_0` ignores it.
+/// value of `row`, e.g. an imatrix's per-column values repeated for every row). `None` is the
+/// `_ref` path; `Some` is the weighted `_impl` path for Q4_K and Q6_K, and is ignored for Q8_0
+/// exactly as llama.cpp's `quantize_q8_0` ignores it. Both paths are pinned in FP_CONTRACT.
 pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     match fmt {
         GgufFormat::Q8_0 => quantize_q8_0(row, weights),
@@ -33,13 +35,17 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
     }
 }
 
-/// Validate optional importance weights (the hook for imatrix quantisation).
-fn no_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<(), String> {
-    match weights {
-        None => Ok(()),
-        Some(w) if w.len() != row.len() => Err(format!("{}: {} weights for {} values", fmt.name(), w.len(), row.len())),
-        Some(_) => Err(format!("{}: importance-weighted (imatrix) quantisation is not implemented yet", fmt.name())),
+/// Validate optional importance weights: one finite value per input value; subnormals read as
+/// zero (DAZ, as for the input).
+fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Option<Vec<f32>>, String> {
+    let Some(w) = weights else { return Ok(None) };
+    if w.len() != row.len() {
+        return Err(format!("{}: {} weights for {} values", fmt.name(), w.len(), row.len()));
     }
+    if let Some(i) = w.iter().position(|v| !v.is_finite()) {
+        return Err(format!("{}: weight {} at index {i} is not finite", fmt.name(), w[i]));
+    }
+    Ok(Some(w.iter().map(|&v| flush(v)).collect()))
 }
 
 /// Check the length and finiteness of `row`; return it with subnormals flushed (DAZ).
@@ -172,12 +178,15 @@ fn make_qkx2(x: &[f32], w: &[f32; 32], l_out: &mut [u8]) -> (f32, f32) {
     (scale, -min)
 }
 
-/// Q4_K super-blocks of `row` (`quantize_row_q4_K_ref`): 144 bytes per 256 values.
-/// `weights` must be `None` for now (see [`quantize`]).
+/// Q4_K super-blocks of `row`: 144 bytes per 256 values. `quantize_row_q4_K_ref` without
+/// weights, `quantize_row_q4_K_impl` with them (see [`quantize`]).
 pub fn quantize_q4_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     let fmt = GgufFormat::Q4K;
-    no_weights(fmt, row, weights)?;
+    let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
+    if let Some(qw) = qw {
+        return quantize_q4_k_weighted(&x, &qw);
+    }
     let mut out = Vec::with_capacity(x.len() / 256 * 144);
     for (b, x) in x.as_chunks::<256>().0.iter().enumerate() {
         let mut big_l = [0u8; 256];
@@ -217,32 +226,241 @@ pub fn quantize_q4_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         }
         let d = scale16(fmt, div(max_scale, 63.0), b, "d")?;
         let dmin = scale16(fmt, div(max_min, 63.0), b, "dmin")?;
+        q4_k_final(x, d, dmin, &sc, &mut big_l); // a zero d*sc keeps make_qkx2's L
+        q4_k_pack(d, dmin, &sc, &big_l, &mut out);
+    }
+    Ok(out)
+}
+
+/// The final Q4_K quants against the stored scales. A sub-block whose `d*sc` is zero keeps the
+/// search's L, as llama.cpp does (it does not reset L).
+fn q4_k_final(x: &[f32; 256], d: u16, dmin: u16, sc: &[u8; 12], big_l: &mut [u8; 256]) {
+    for j in 0..8 {
+        let (s6, m6) = crate::gguf::scale_min_k4(j, sc);
+        let dj = mul(f16_to_f32(d), s6 as f32);
+        if dj == 0.0 {
+            continue;
+        }
+        let dm = mul(f16_to_f32(dmin), m6 as f32);
+        for ii in 0..32 {
+            big_l[32 * j + ii] = nearest_int(div(add(x[32 * j + ii], dm), dj)).clamp(0, 15) as u8;
+        }
+    }
+}
+
+/// Append one Q4_K block: d, dmin, the 12 scale bytes, then 128 bytes of nibbles.
+fn q4_k_pack(d: u16, dmin: u16, sc: &[u8; 12], big_l: &[u8; 256], out: &mut Vec<u8>) {
+    out.extend(d.to_le_bytes());
+    out.extend(dmin.to_le_bytes());
+    out.extend(sc);
+    for c in 0..4 {
+        out.extend((0..32).map(|l| big_l[64 * c + l] | (big_l[64 * c + 32 + l] << 4)));
+    }
+}
+
+// ---- Q4_K with importance weights (`quantize_row_q4_K_impl`) -------------------------------
+
+/// llama.cpp `make_qkx3_quants` for n = 32, nmax = 15, rmin = -0.9, rdelta = 0.05, nstep = 36,
+/// use_mad = false, with explicit weights. Writes L, returns (scale, the_min).
+fn make_qkx3(x: &[f32], w: &[f32; 32], l_out: &mut [u8]) -> (f32, f32) {
+    const NMAX: i32 = 15;
+    const RMIN: f32 = -0.9;
+    const RDELTA: f32 = 0.05;
+    let (mut min, mut max) = (x[0], x[0]);
+    let mut sum_w = w[0];
+    let mut sum_x = mul(sum_w, x[0]);
+    for i in 1..32 {
+        if x[i] < min {
+            min = x[i];
+        }
+        if x[i] > max {
+            max = x[i];
+        }
+        sum_w = add(sum_w, w[i]);
+        sum_x = fma(w[i], x[i], sum_x);
+    }
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max <= min {
+        l_out.fill(0);
+        return (0.0, -min);
+    }
+    let iscale = div(NMAX as f32, sub(max, min));
+    let mut scale = div(1.0, iscale);
+    let mut best = 0.0f32;
+    for i in 0..32 {
+        let l = nearest_int(mul(iscale, sub(x[i], min))).clamp(0, NMAX);
+        l_out[i] = l as u8;
+        let diff = sub(fma(scale, l as f32, min), x[i]);
+        best = fma(w[i], mul(diff, diff), best);
+    }
+    let mut laux = [0u8; 32];
+    for is in 0..=36 {
+        // with the current `min`: an accepted candidate replaces it for the later ones
+        let iscale = div(add(fma(is as f32, RDELTA, RMIN), NMAX as f32), sub(max, min));
+        let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..32 {
+            let v = mul(iscale, sub(x[i], min));
+            let l = if v > 0.0 { nearest_int(if v < NMAX as f32 { v } else { NMAX as f32 }) } else { 0 };
+            laux[i] = l as u8;
+            let lf = l as f32;
+            sum_l = fma(w[i], lf, sum_l);
+            let t = mul(w[i], lf);
+            sum_l2 = fma(t, lf, sum_l2);
+            sum_xl = fma(t, x[i], sum_xl);
+        }
+        let dd = fma(sum_w, sum_l2, -mul(sum_l, sum_l));
+        if dd > 0.0 {
+            let mut this_scale = div(fma(sum_w, sum_xl, -mul(sum_x, sum_l)), dd);
+            let mut this_min = div(fma(sum_l2, sum_x, -mul(sum_l, sum_xl)), dd);
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = div(sum_xl, sum_l2);
+            }
+            let mut cur = 0.0f32;
+            for i in 0..32 {
+                let diff = sub(fma(this_scale, laux[i] as f32, this_min), x[i]);
+                cur = fma(w[i], mul(diff, diff), cur);
+            }
+            if cur < best {
+                l_out.copy_from_slice(&laux);
+                best = cur;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    (scale, -min)
+}
+
+/// llama.cpp `make_qp_quants` for n = 8, nmax = 63: the weighted 6-bit codes of the Q4_K
+/// sub-block scales (or mins) `v` with weights `w`. Writes the codes as the C `uint8_t` stores
+/// them (low 8 bits), returns the super-block scale.
+fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
+    const NMAX: i32 = 63;
+    let max = v.iter().fold(0.0f32, |m, &x| cmax(m, x));
+    if max < GROUP_MAX_EPS {
+        l_out.fill(0);
+        return 0.0;
+    }
+    let mut iscale = div(NMAX as f32, max);
+    for j in 0..8 {
+        l_out[j] = nearest_int(mul(iscale, v[j])) as u8;
+    }
+    // `x - scale*L` is fused as fma(-scale, L, x), with -scale computed as -1/iscale
+    let ns = div(-1.0, iscale);
+    let mut best = 0.0f32;
+    for j in 0..8 {
+        let e = fma(ns, l_out[j] as f32, v[j]);
+        best = fma(mul(w[j], e), e, best);
+    }
+    for is in -4i32..=4 {
+        if is == 0 {
+            continue;
+        }
+        let iscale_is = div(fma(is as f32, TENTH, NMAX as f32), max);
+        let ns = div(-1.0, iscale_is);
+        let mut err = 0.0f32;
         for j in 0..8 {
-            let (s6, m6) = crate::gguf::scale_min_k4(j, &sc);
-            let dj = mul(f16_to_f32(d), s6 as f32);
-            if dj == 0.0 {
-                continue; // keeps make_qkx2's L, as llama.cpp does
+            let l = nearest_int(mul(iscale_is, v[j])).min(NMAX);
+            let e = fma(ns, l as f32, v[j]);
+            err = fma(mul(w[j], e), e, err);
+        }
+        if err < best {
+            best = err;
+            iscale = iscale_is;
+        }
+    }
+    let (mut sumlx, mut suml2) = (0.0f32, 0.0f32);
+    for j in 0..8 {
+        let l = nearest_int(mul(iscale, v[j])).min(NMAX);
+        l_out[j] = l as u8;
+        let lf = l as f32;
+        sumlx = fma(mul(v[j], w[j]), lf, sumlx);
+        suml2 = fma(mul(w[j], lf), lf, suml2);
+    }
+    for _ in 0..5 {
+        let mut changed = false;
+        for j in 0..8 {
+            let lj = l_out[j] as f32;
+            let slx = fma(-mul(v[j], w[j]), lj, sumlx);
+            if slx <= 0.0 || slx.is_nan() {
+                continue;
             }
-            let dm = mul(f16_to_f32(dmin), m6 as f32);
-            for ii in 0..32 {
-                big_l[32 * j + ii] = nearest_int(div(add(x[32 * j + ii], dm), dj)).clamp(0, 15) as u8;
+            let sl2 = fma(-mul(lj, w[j]), lj, suml2);
+            if sl2 <= 0.0 || sl2.is_nan() {
+                continue;
+            }
+            let n = nearest_int(div(mul(v[j], sl2), slx)).min(NMAX);
+            if n == l_out[j] as i32 {
+                continue;
+            }
+            let nf = n as f32;
+            let slx = fma(mul(w[j], v[j]), nf, slx);
+            let sl2 = fma(mul(w[j], nf), nf, sl2);
+            if mul(suml2, mul(slx, slx)) > mul(mul(sumlx, sumlx), sl2) {
+                l_out[j] = n as u8;
+                sumlx = slx;
+                suml2 = sl2;
+                changed = true;
             }
         }
-        out.extend(d.to_le_bytes());
-        out.extend(dmin.to_le_bytes());
-        out.extend(sc);
-        for c in 0..4 {
-            out.extend((0..32).map(|l| big_l[64 * c + l] | (big_l[64 * c + 32 + l] << 4)));
+        if !changed {
+            break;
         }
+    }
+    if suml2 > 0.0 { div(sumlx, suml2) } else { 0.0 }
+}
+
+/// `quantize_row_q4_K_impl`: Q4_K with importance weights `qw`, one per value of `x` (both
+/// already checked and flushed).
+fn quantize_q4_k_weighted(x: &[f32], qw: &[f32]) -> Result<Vec<u8>, String> {
+    let fmt = GgufFormat::Q4K;
+    let mut out = Vec::with_capacity(x.len() / 256 * 144);
+    for (b, (x, qw)) in x.as_chunks::<256>().0.iter().zip(qw.as_chunks::<256>().0).enumerate() {
+        let mut big_l = [0u8; 256];
+        let (mut scales, mut mins, mut sw) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        let sum_x2 = x.iter().fold(0.0f32, |s, &v| add(s, mul(v, v)));
+        let sigma2 = div(mul(2.0, sum_x2), 256.0);
+        for j in 0..8 {
+            let xs = &x[32 * j..32 * j + 32];
+            let w: [f32; 32] = std::array::from_fn(|l| mul(qw[32 * j + l], sqrt(fma(xs[l], xs[l], sigma2))));
+            sw[j] = w.iter().fold(0.0f32, |s, &v| add(s, v));
+            let (s, m) = make_qkx3(xs, &w, &mut big_l[32 * j..32 * j + 32]);
+            if s.is_nan() || m.is_nan() {
+                return Err(format!("{}: block {b}: the scale search overflowed (input too large)", fmt.name()));
+            }
+            (scales[j], mins[j]) = (s, m);
+        }
+        let (mut ls, mut lm) = ([0u8; 8], [0u8; 8]);
+        let d_block = make_qp(&scales, &sw, &mut ls);
+        let m_block = make_qp(&mins, &sw, &mut lm);
+        let mut sc = [0u8; 12];
+        for j in 0..8 {
+            if j < 4 {
+                sc[j] = ls[j];
+                sc[j + 4] = lm[j];
+            } else {
+                // the C stores keep the low 8 bits of `(l >> 4) << 6`
+                sc[j + 4] = (ls[j] & 0xf) | ((lm[j] & 0xf) << 4);
+                sc[j - 4] |= ((ls[j] >> 4) & 3) << 6;
+                sc[j] |= ((lm[j] >> 4) & 3) << 6;
+            }
+        }
+        let d = scale16(fmt, d_block, b, "d")?;
+        let dmin = scale16(fmt, m_block, b, "dmin")?;
+        q4_k_final(x, d, dmin, &sc, &mut big_l); // a zero d*sc keeps make_qkx3's L
+        q4_k_pack(d, dmin, &sc, &big_l, &mut out);
     }
     Ok(out)
 }
 
 // ---- Q6_K -----------------------------------------------------------------------------------
 
-/// llama.cpp `make_qx_quants` for n = 16, nmax = 32, rmse_type = 1, no quant weights
-/// (w = x^2). Writes L (as l + 32), returns the scale.
-fn make_qx(x: &[f32], l_out: &mut [u8]) -> f32 {
+/// llama.cpp `make_qx_quants` for n = 16, nmax = 32, rmse_type = 1: weights `qw` if given (the
+/// imatrix path), else w = x^2. Writes L (as l + 32), returns the scale.
+fn make_qx(x: &[f32], qw: Option<&[f32]>, l_out: &mut [u8]) -> f32 {
     const NMAX: i32 = 32;
     let (mut amax, mut mx) = (0.0f32, 0.0f32);
     for &v in x {
@@ -262,7 +480,7 @@ fn make_qx(x: &[f32], l_out: &mut [u8]) -> f32 {
         for (i, &v) in x.iter().enumerate() {
             let l = nearest_int(mul(iscale, v)).clamp(-NMAX, NMAX - 1);
             ls[i] = l;
-            let w = mul(v, v);
+            let w = qw.map_or_else(|| mul(v, v), |q| q[i]);
             let lf = l as f32;
             sumlx = fma(mul(v, w), lf, sumlx);
             suml2 = fma(mul(w, lf), lf, suml2);
@@ -293,19 +511,20 @@ fn make_qx(x: &[f32], l_out: &mut [u8]) -> f32 {
     scale
 }
 
-/// Q6_K super-blocks of `row` (`quantize_row_q6_K_ref`): 210 bytes per 256 values.
-/// `weights` must be `None` for now (see [`quantize`]).
+/// Q6_K super-blocks of `row`: 210 bytes per 256 values. `quantize_row_q6_K_ref` without
+/// weights, `quantize_row_q6_K_impl` with them (see [`quantize`]).
 pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     let fmt = GgufFormat::Q6K;
-    no_weights(fmt, row, weights)?;
+    let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
     let mut out = Vec::with_capacity(x.len() / 256 * 210);
     for (b, x) in x.as_chunks::<256>().0.iter().enumerate() {
+        let qw = qw.as_ref().map(|q| &q[256 * b..256 * b + 256]);
         let mut big_l = [0u8; 256];
         let mut scales = [0.0f32; 16];
         let (mut max_scale, mut max_abs) = (0.0f32, 0.0f32);
         for ib in 0..16 {
-            let s = make_qx(&x[16 * ib..16 * ib + 16], &mut big_l[16 * ib..16 * ib + 16]);
+            let s = make_qx(&x[16 * ib..16 * ib + 16], qw.map(|q| &q[16 * ib..16 * ib + 16]), &mut big_l[16 * ib..16 * ib + 16]);
             if s.is_nan() {
                 return Err(format!("{}: block {b}: the scale search overflowed (input too large)", fmt.name()));
             }
@@ -502,10 +721,91 @@ mod tests {
             // the largest finite inputs: an error (f16 scale overflow), never garbage
             assert!(quantize(fmt, &vec![f32::MAX; k], None).is_err(), "{fmt:?}");
             assert!(quantize(fmt, &vec![-f32::MAX; k], None).is_err(), "{fmt:?}");
-            // importance weights: length checked; only Q8_0 accepts (and ignores) them for now
+            // importance weights: length and finiteness checked
             let x = vec![0.5; k];
             assert!(quantize(fmt, &x, Some(&[1.0])).is_err());
-            assert_eq!(quantize(fmt, &x, Some(&vec![1.0; k])).is_ok(), fmt == GgufFormat::Q8_0);
+            assert!(quantize(fmt, &x, Some(&vec![1.0; k])).is_ok());
+            if fmt != GgufFormat::Q8_0 {
+                for bad in [f32::NAN, f32::INFINITY] {
+                    let mut w = vec![1.0; k];
+                    w[7] = bad;
+                    let e = quantize(fmt, &x, Some(&w)).unwrap_err();
+                    assert!(e.contains("weight") && e.contains("index 7"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// Importance weights for `rows(..)`: an imatrix-like per-column profile (positive, spread
+    /// over decades, a few zero columns), repeated for every row of 256.
+    fn weights_for(x: &[f32], seed: u64) -> Vec<f32> {
+        let mut r = Rng::new(seed);
+        let col: Vec<f32> = (0..256).map(|c| if c % 61 == 7 { 0.0 } else { mul(r.uniform(0.01, 1.0), r.uniform(0.01, 1.0)) * [1e-3f32, 1.0, 40.0][c % 3] }).collect();
+        (0..x.len()).map(|i| col[i % 256]).collect()
+    }
+
+    /// Q8_0 ignores weights; Q6_K with the weights `x^2` is the unweighted Q6_K (llama.cpp's
+    /// `make_qx_quants` uses `x*x` exactly when it has no weights).
+    #[test]
+    fn weights_identities() {
+        let x = rows(13, 32);
+        let w = weights_for(&x, 1);
+        assert_eq!(quantize(GgufFormat::Q8_0, &x, Some(&w)).unwrap(), q(GgufFormat::Q8_0, &x));
+        let x2: Vec<f32> = x.iter().map(|&v| mul(v, v)).collect();
+        assert_eq!(quantize(GgufFormat::Q6K, &x, Some(&x2)).unwrap(), q(GgufFormat::Q6K, &x));
+        // the weights matter for both k-quants
+        for fmt in [GgufFormat::Q4K, GgufFormat::Q6K] {
+            assert_ne!(quantize(fmt, &x, Some(&w)).unwrap(), q(fmt, &x), "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn weighted_known_blocks() {
+        // zeros stay zero bytes with any weights
+        for fmt in [GgufFormat::Q4K, GgufFormat::Q6K] {
+            assert_eq!(quantize(fmt, &[0.0; 256], Some(&[1.0; 256])).unwrap(), q(fmt, &[0.0; 256]), "{fmt:?}");
+        }
+        // Q4_K constant 1.0, uniform weights: make_qkx3 gives scale 1/15, min 0 for every
+        // sub-block (the search finds nothing strictly better), make_qp gives code 63 from
+        // iscale 63/(1/15), and every L is 15: exact reconstruction as in the plain path
+        let b = quantize(GgufFormat::Q4K, &[1.0; 256], Some(&[1.0; 256])).unwrap();
+        let s: [u8; 12] = b[4..16].try_into().unwrap();
+        assert!((0..8).all(|j| scale_min_k4(j, &s) == (63, 0)), "{s:?}");
+        assert!(b[16..].iter().all(|&v| v == 0xff));
+        assert!(dequant(GgufFormat::Q4K, &b, 256).iter().all(|&v| (v - 1.0).abs() < 1e-3), "{:?}", &dequant(GgufFormat::Q4K, &b, 256)[..4]);
+        // Q6_K constant 1.0 with any uniform weights: the same bytes as the plain path (the
+        // search is scale-invariant in w)
+        assert_eq!(quantize(GgufFormat::Q6K, &[1.0; 256], Some(&[3.0; 256])).unwrap(), q(GgufFormat::Q6K, &[1.0; 256]));
+    }
+
+    /// Weighted Q4_K and Q6_K still put every value on the nearest point of its sub-block's
+    /// grid (the weights move the grid, not the final rounding), and stay deterministic and
+    /// row-separable.
+    #[test]
+    fn weighted_round_trip_is_nearest_grid_point() {
+        let x = rows(17, 64);
+        let w = weights_for(&x, 2);
+        for fmt in [GgufFormat::Q4K, GgufFormat::Q6K] {
+            let raw = quantize(fmt, &x, Some(&w)).unwrap();
+            assert_eq!(raw, quantize(fmt, &x, Some(&w)).unwrap());
+            let per: Vec<u8> = x.chunks(256).zip(w.chunks(256)).flat_map(|(r, wr)| quantize(fmt, r, Some(wr)).unwrap()).collect();
+            assert_eq!(raw, per, "{fmt:?}");
+            let p = repack(fmt, &raw, 1, x.len()).unwrap();
+            let (sub, qmax) = if fmt == GgufFormat::Q4K { (32, 15) } else { (16, 63) };
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (i, &xv) in x.iter().enumerate() {
+                let wv = dequant_f32(fmt, &p, x.len(), 0, i) as f64;
+                let blk = &raw[(i / 256) * fmt.block_bytes()..][..fmt.block_bytes()];
+                let (step, a) = grid(fmt, blk, (i % 256) / sub);
+                let best = (0..=qmax).map(|qq| (xv as f64 - (a + step * qq as f64)).abs()).fold(f64::INFINITY, f64::min);
+                let e = (xv as f64 - wv).abs();
+                assert!(e <= best + step.abs() * 1e-6 + 1e-30, "{fmt:?} element {i}: |{xv} - {wv}| = {e}, nearest {best}");
+                // the weighted error the imatrix path minimises
+                num += w[i] as f64 * e * e;
+                den += w[i] as f64 * (xv as f64).powi(2);
+            }
+            let rms = (num / den).sqrt();
+            assert!(rms < if fmt == GgufFormat::Q4K { 0.12 } else { 0.05 }, "{fmt:?} weighted relative RMS error {rms}");
         }
     }
 

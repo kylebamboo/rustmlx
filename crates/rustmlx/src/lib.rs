@@ -23,6 +23,7 @@ mod gguf_quant;
 pub mod gguf_quantize;
 pub mod gguf_write;
 pub mod grad;
+pub mod imatrix;
 pub mod json;
 pub mod lora;
 pub mod moe;

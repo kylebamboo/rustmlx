@@ -116,19 +116,16 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
     let dense = logits(&src, Device::Cpu);
     for (qt, tag) in [(QuantType::Q8_0, "q8_0"), (QuantType::Q4K, "q4_k"), (QuantType::Q6K, "q6_k"), (QuantType::Q4KM, "q4_k_m")] {
         let out = tmp(&format!("{tag}.gguf"));
-        let report = quantize_gguf(&src, &out, qt, &QuantizeOptions { threads: 3 }).unwrap();
+        let report = quantize_gguf(&src, &out, qt, &QuantizeOptions { threads: 3, ..Default::default() }).unwrap();
         let g = Gguf::open(&out, Device::Cpu).unwrap();
-        // metadata: same keys, order and tags; only file_type and quantization_version change
+        // metadata: same keys, order and tags; general.quantization_version and
+        // general.file_type are removed and appended, as ggml's gguf_set_val_u32 does
         let got = &g.header().metadata;
         let ft = qt.file_type();
-        let mut want = md.clone();
-        want[2].1 = Value::U32(ft);
+        let mut want: Vec<(String, Value)> = md.iter().filter(|(k, _)| k != "general.file_type").cloned().collect();
         want.push(("general.quantization_version".into(), Value::U32(2)));
-        let order = |m: &[(String, Value)]| m.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-        assert_eq!(order(got)[..md.len()], order(&want)[..md.len()], "{tag}");
-        for (k, v) in &want {
-            assert_eq!(g.get(k), Some(v), "{tag} {k}");
-        }
+        want.push(("general.file_type".into(), Value::U32(ft)));
+        assert_eq!(got, &want, "{tag}");
         // tensors: same order, names and dims; types by the rules; bytes = the encoder's
         assert_eq!(g.tensors().len(), t.len());
         for ((spec, v), info) in t.iter().zip(g.tensors()) {
@@ -155,7 +152,7 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
         assert_eq!(report.iter().filter(|r| r.from != r.to).count(), 1 + 7 * L, "{tag}");
         // deterministic: another run (another thread count) gives the same file
         let again = tmp(&format!("{tag}-again.gguf"));
-        quantize_gguf(&src, &again, qt, &QuantizeOptions { threads: 1 }).unwrap();
+        quantize_gguf(&src, &again, qt, &QuantizeOptions { threads: 1, ..Default::default() }).unwrap();
         assert!(std::fs::read(&out).unwrap() == std::fs::read(&again).unwrap(), "{tag}: not deterministic");
         // it loads and runs; GPU == CPU; close to the dense model
         let (gpu, cpu) = (logits(&out, Device::Gpu), logits(&out, Device::Cpu));
