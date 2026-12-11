@@ -131,9 +131,10 @@ separate primitive (contraction is off):
 - Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
   segmentation of the quantised matmul family (next section).
 - Evidence: `tests/matmul.rs` and `tests/matvec.rs` (tile edges, M = 1..5, every dtype and weight
-  layout, batches, K = 0, cancellation, NaN/inf/subnormals, fused epilogues; matvec rows == tiled rows).
-  Mutants caught: k reversed in a tile; for matvec also a -0 or 2^-20 start, K split in two partials,
-  the sum rounded to bf16 per tile.
+  layout, batches, K = 0, cancellation, NaN/inf/subnormals, order-sensitive inputs, fused epilogues;
+  matvec rows == tiled rows). Mutants caught: k reversed in a tile; for matvec also k reversed in a
+  16-byte block, neighbouring columns swapped, a -0 or 2^-20 start, K split in two partials, each
+  tile's partial added to the sum, the sum rounded to T per tile.
 
 ## RoPE (`reference::rope` ↔ `rope.metal`)
 

@@ -142,6 +142,82 @@ fn matvec_adversarial_values() {
     }
 }
 
+/// Order-sensitive inputs: x alternates 2^10 (even k) and a small value (odd k); a column's
+/// even-k weights are +-2^10, as many of each sign in every 8-element block (a 0 for an odd
+/// count in a short last block) in a random order per column and block, its odd-k weights
+/// small and random. The running sum steps between 0 and +-2^20 or +-2^21 (the large products
+/// are exact in every dtype and cancel within each block) while the small products (|p| < 1)
+/// are added exactly at 0 and rounded to a multiple of 1/8 or 1/4 elsewhere. An output is the
+/// sum of those roundings over the whole chain, so it depends on where every small product
+/// falls relative to the large ones: on the exact order, in every column differently.
+fn order_sensitive(r: &mut Rng, m: usize, k: usize, n: usize, dt: Dtype) -> (Vec<u32>, Vec<u32>) {
+    let x = (0..m * k).map(|i| dt.store(if (i % k).is_multiple_of(2) { 1024.0 } else { r.uniform(0.25, 1.0) })).collect();
+    let mut w = Vec::with_capacity(n * k);
+    for _ in 0..n {
+        let mut signs = [1.0f32; 4];
+        for kk in 0..k {
+            if kk.is_multiple_of(8) {
+                // a short last block: as many + as - (and a 0 when odd), so every chain ends
+                // back at 0
+                let nb = (k - kk).min(8).div_ceil(2);
+                signs = [0.0; 4];
+                for (i, s) in signs.iter_mut().take(nb / 2 * 2).enumerate() {
+                    *s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                }
+                for i in (1..nb).rev() {
+                    signs.swap(i, r.next_u32() as usize % (i + 1));
+                }
+            }
+            let v = if kk.is_multiple_of(2) { 1024.0 * signs[kk % 8 / 2] } else { r.uniform(-1.0, 1.0) };
+            w.push(dt.store(v));
+        }
+    }
+    (x, w)
+}
+
+/// One chain `x . w` (f32) from +0 visiting k in `order`: the reference under a schedule
+/// mutant.
+fn chain(x: &[f32], w: &[f32], order: impl Iterator<Item = usize>) -> f32 {
+    order.fold(0.0, |acc, kk| reference::ops::fma(x[kk], w[kk], acc))
+}
+
+/// The order-sensitive inputs make each schedule mutant visible (in the reference itself, so the
+/// GPU tests below have teeth against the same change in the kernel): k reversed within an
+/// 8-element (16-byte) block, two neighbouring columns' chains swapped, the chain split into
+/// two partials added at the end (a start other than +0 is `matvec_chain_starts_at_plus_zero`'s
+/// case, an intermediate rounding the cancellation data's). Then GPU == CPU == reference
+/// through every layout and the tiled rows.
+#[test]
+fn matvec_order_sensitive() {
+    let mut r = Rng::new(65);
+    for dt in FLOATS {
+        for &(m, k, n) in &[(1, 300, 70), (2, 136, 33), (4, 520, 40), (1, 4104, 64)] {
+            let (x, w) = order_sensitive(&mut r, m, k, n, dt);
+            let (xf, wf) = (load(&x, dt), load(&w, dt));
+            let want = oracle(&x, &w, m, k, n, dt);
+            let mut differ = [0usize; 3];
+            for i in 0..m {
+                let xr = &xf[i * k..(i + 1) * k];
+                for c in 0..n {
+                    let wc = &wf[c * k..(c + 1) * k];
+                    let got = |v: f32| dt.store(v) != want[i * n + c];
+                    let block_rev = (0..k).map(|kk| if kk / 8 * 8 + 8 <= k { kk / 8 * 8 + 7 - kk % 8 } else { kk });
+                    differ[0] += usize::from(got(chain(xr, wc, block_rev)));
+                    let other = &wf[(c ^ 1).min(n - 1) * k..((c ^ 1).min(n - 1) + 1) * k];
+                    differ[1] += usize::from(got(chain(xr, other, 0..k)));
+                    let at = k / 2 / 8 * 8;
+                    let split = reference::ops::add(chain(xr, wc, 0..at), chain(xr, wc, at..k));
+                    differ[2] += usize::from(got(split));
+                }
+            }
+            for (what, d) in ["k reversed in a block", "columns swapped", "split partials"].iter().zip(differ) {
+                assert!(d * 4 >= m * n, "{dt:?} M {m} K {k} N {n}: {what} changes only {d} of {} outputs", m * n);
+            }
+            check_layouts(&x, &w, m, k, n, dt, "order-sensitive");
+        }
+    }
+}
+
 /// The chain starts at +0: rows whose products are all -0 (x = +0 against negative weights,
 /// or -0 against positive) give +0, and K = 0 gives +0. A chain started at -0 gives -0 here.
 #[test]

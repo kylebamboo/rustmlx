@@ -4,7 +4,7 @@
 
 use super::NodeEncoder;
 use kernels::MatmulParams;
-use kernels::metal::MTLSize;
+use kernels::metal::{ComputePipeline, Error, MTLSize, Result};
 
 /// Whether a dense matmul with these operands runs the matrix-vector schedule: M rows per
 /// batch entry up to `MatmulParams::MV_MAX_M` (decode: one row per sequence).
@@ -22,9 +22,32 @@ pub(crate) fn kernel(p: &MatmulParams) -> &'static str {
     }
 }
 
-/// Grid of a dense matmul (plain or fused head) for its schedule; the pipeline and buffers
-/// are bound by the caller.
-pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams) {
+/// Threads per threadgroup of the schedule's kernel. The kernels are compiled for exactly
+/// this many (the matrix-vector kernel's consumer and producer roles are fixed by thread
+/// index), so it is not adjustable at dispatch.
+pub(crate) fn threads_per_group(p: &MatmulParams) -> usize {
+    if is_matvec(p) { MatmulParams::MV_THREADS } else { MatmulParams::THREADS_X * MatmulParams::THREADS_Y }
+}
+
+/// `Unsupported` if a pipeline allowing at most `max_threads` threads per threadgroup cannot
+/// run the schedule. Pipeline creation only guarantees `kernels::THREADGROUP` (256); a
+/// register-heavy kernel (a fused matvec head, say) may allow fewer than the matvec's
+/// `MV_THREADS`, and dispatching more than the limit is undefined.
+pub(crate) fn check_threads(p: &MatmulParams, max_threads: usize) -> Result<()> {
+    let need = threads_per_group(p);
+    if need > max_threads {
+        return Err(Error::Unsupported(format!(
+            "{}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}",
+            kernel(p)
+        )));
+    }
+    Ok(())
+}
+
+/// Grid of a dense matmul (plain or fused head) for its schedule, on `pso` (bound by the
+/// caller with the buffers); refused when `pso` cannot run the schedule's threadgroup size.
+pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, pso: &ComputePipeline) -> Result<()> {
+    check_threads(p, pso.max_total_threads_per_threadgroup())?;
     if is_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(MatmulParams::MV_THREADS));
@@ -32,9 +55,38 @@ pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams) {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
     }
+    Ok(())
 }
 
 /// Kernel-class label of a dense matmul node (profile mode).
 pub(crate) fn label(inputs: &[crate::Array]) -> String {
     super::matmul_params(&inputs[0], &inputs[1]).map_or_else(|_| "matmul".into(), |p| kernel(&p).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(m: u32) -> MatmulParams {
+        MatmulParams { a_rs: 64, a_cs: 1, a_bs: 0, a_off: 0, b_rs: 1, b_cs: 64, b_bs: 0, b_off: 0, m, n: 96, k: 64, batch: 1 }
+    }
+
+    /// A pipeline limit below the schedule's threadgroup is refused before any dispatch
+    /// (pipeline creation alone admits 256..MV_THREADS-1); at or above it, accepted.
+    #[test]
+    fn threadgroup_limit_below_the_schedule_is_refused() {
+        for m in [1, 4] {
+            let p = params(m);
+            const { assert!(MatmulParams::MV_THREADS > kernels::THREADGROUP, "the case the guard exists for") };
+            for max in [kernels::THREADGROUP, MatmulParams::MV_THREADS - 1] {
+                let e = check_threads(&p, max).expect_err("a limit below the matvec threadgroup must be refused");
+                assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
+            }
+            assert!(check_threads(&p, MatmulParams::MV_THREADS).is_ok());
+            assert!(check_threads(&p, 1024).is_ok());
+        }
+        let tiled = params(5);
+        assert_eq!(threads_per_group(&tiled), MatmulParams::THREADS_X * MatmulParams::THREADS_Y);
+        assert!(check_threads(&tiled, kernels::THREADGROUP).is_ok());
+    }
 }
