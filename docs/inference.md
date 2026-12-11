@@ -69,6 +69,29 @@ What it means:
 (`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one
 attention call in each mode, and `flash_quality` compares the two modes' outputs on a model).
 
+## Output quality vs llama.cpp
+
+The `eval_ppl` example computes perplexity and KL divergence exactly as llama.cpp's
+`llama-perplexity` does: same chunks and scored tokens, same statistics, and the same
+`--kl-divergence-base` file format, so each tool can score the other engine's logits.
+
+```
+cargo run --release -p rustmlx --example eval_ppl -- -m model.gguf -f wiki.test.raw --chunks 20
+```
+
+Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and caveats in
+[EVAL.md](EVAL.md)):
+
+- On the same weights the two engines' PPL agree to 4 significant digits (995.26 against 995.16
+  with F32 weights).
+- On the same quantised file, rustmlx is measurably closer to the full-precision output for Q8_0,
+  Q4_K_M and Q3_K_M (e.g. Q4_K_M: KLD 0.4082 against 0.4102). The differences are not significant
+  for Q6_K, and llama.cpp is slightly closer for Q2_K. llama.cpp's Metal backend rounds activations,
+  the KV cache and dequantised weights to half precision; rustmlx keeps them in f32.
+- An F16 GGUF runs in f16 activations in rustmlx (MLX semantics), which makes it slightly less
+  exact than llama.cpp's F16 run. Use the F32 file, or a quantised one, as the reference.
+- The differences between the engines are under 1 % of the error that quantisation itself adds.
+
 ## Memory
 
 - Weights are memory-mapped where alignment allows. MLX files with unpadded headers get one aligned
@@ -87,7 +110,7 @@ attention call in each mode, and `flash_quality` compares the two modes' outputs
   it, and Metal caches compiled shaders on disk. The first run after an upgrade pays this again.
 - **Output differs from llama.cpp:** compare with the same input ids. Use `--raw --add-special`
   against `llama-simple`, because some GGUF files ask for an EOS token to be appended. Remaining
-  differences at near-tied logits come from llama.cpp's own arithmetic (e.g. int8 activations); our
+  differences at near-tied logits come from llama.cpp's own arithmetic (half-precision matmul operands on Metal, int8 activations on its CPU backend; see [EVAL.md](EVAL.md)); our
   results are defined by [the contract](contract.md).
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
   approximately.

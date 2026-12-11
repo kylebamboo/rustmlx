@@ -530,7 +530,8 @@ and "Once upon a time, in a small village,".
 
 The Q4_K_M miss ("The capital of France is") agrees for 5 tokens and then flips between `Paris`
 and `巴黎`. This is the near-tie noted in FP_CONTRACT "GGUF quantisation": llama.cpp's k-quant
-matmul quantises activations to 8 bits, ours does not.
+matmul on Metal rounds its operands (activations and dequantised weights) to half precision; ours keeps f32
+(int8 activation quantisation is llama.cpp's CPU backend, not Metal: see docs/EVAL.md).
 
 ### Tests and mutation checks
 

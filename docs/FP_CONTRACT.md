@@ -408,7 +408,8 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   subnormal d) and its f16 paths round to half. Its Q6_K Metal dequantiser computes `d·sc·q - d·sc·32`
   (q unsigned): for finite d every term and the difference are exact, so its f32 values equal ours, but an
   infinite d gives inf - inf = NaN where ours gives ±inf. Its matmuls (`vec_dot_*` with int8-quantised activations on
-  the CPU, reassociated simdgroup sums on Metal) are different computations, so logits agree only to a
+  the CPU; on Metal, half-precision operands (activations and dequantised weights rounded to f16)
+  with reassociated simdgroup sums, see docs/EVAL.md) are different computations, so logits agree only to a
   tolerance. llama.cpp's Metal dequantisers for the other types (`312cf03`), against our f32 values: Q4_0 and
   Q5_0 compute `d·q + md` with `md = -8·d` (`-16·d`) in **half** precision, which overflows to ±inf for
   |d| ≥ 8188 (Q4_0) or 4094 (Q5_0) where ours is finite, and Q4_0/Q4_1 scale the high nibble by `d / 16`
@@ -417,7 +418,8 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   values), but an infinite d gives NaN where ours gives ±inf. Q5_K (`d / 16` in f32, exact), Q5_1, IQ4_NL
   and IQ4_XS compute our values. Every f16 path then rounds to half. Measured on that Q4_K_M file: greedy 20-token continuations equal `llama-simple`'s for 2 of 3
   prompts; the third differs at its first token, a near-tie (our top two logits differ by 0.006 of 27.4),
-  and there `llama-simple` on the F32 copy (the same weights, unquantised activations) gives our tokens.
+  and there `llama-simple` on the F32 copy (the same weights, no half-precision rounding of the
+  quantised path) gives our tokens.
   The other types' files (Q5_K_M, Q5_K_S, Q3_K_M, Q3_K_L, Q2_K, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS),
   same model, 4 prompts each (3 raw ChatML, 1 plain; `generate --raw --add-special`): 43 of 44 greedy
   20-token continuations equal `llama-simple`'s byte for byte; the other (Q2_K, first prompt) diverges at

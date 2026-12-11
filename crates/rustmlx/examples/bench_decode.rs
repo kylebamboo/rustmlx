@@ -31,10 +31,18 @@ fn median(v: &mut [f64]) -> f64 {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let profile = args.iter().any(|a| a == "--profile");
+    // --attn VALUE or --attn=VALUE; any other --flag than --profile is an error
     let attn = match args.iter().position(|a| a == "--attn") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
-        None => rustmlx::AttnImpl::Exact,
+        None => match args.iter().find_map(|a| a.strip_prefix("--attn=")) {
+            Some(v) => v.parse()?,
+            None => rustmlx::AttnImpl::Exact,
+        },
     };
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--attn" && !a.starts_with("--attn=")) {
+        eprintln!("unknown flag {bad}");
+        std::process::exit(2);
+    }
     let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
     let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
     let Some(dir) = pos.first() else {

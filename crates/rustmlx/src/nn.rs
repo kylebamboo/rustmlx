@@ -616,7 +616,8 @@ impl LlamaModel {
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
     /// without a KV cache: the training path. Bit-identical to the rows a cached prefill
-    /// computes (attention reads the keys directly instead of a cache view).
+    /// computes (attention reads the keys directly instead of a cache view). Always uses the
+    /// default exact attention (differentiable), whatever [`LlamaModel::attn_impl`] is.
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
         self.hidden(tokens, 1, None)
     }
@@ -693,7 +694,9 @@ impl LlamaModel {
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
             let o = match cache.as_deref() {
-                None => self.attn_impl.attend(&q, &k, &v, scale, mask)?,
+                // without a cache: the training/loss path, always the default (exact, differentiable)
+                // attention whatever `attn_impl` says; flash is for cached generation
+                None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
                     let need = offset + t;
                     let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {

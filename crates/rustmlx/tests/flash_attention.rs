@@ -466,3 +466,18 @@ fn model_in_flash_mode() {
     assert_eq!("flash".parse::<AttnImpl>().unwrap(), AttnImpl::Flash);
     assert!("fast".parse::<AttnImpl>().is_err());
 }
+
+/// Review fix: the cache-less training/loss path uses the default (differentiable) attention
+/// even on a model set to flash, so LoRA training works on such a model.
+#[test]
+fn training_path_ignores_flash_mode() {
+    use rustmlx::lora::{self, LoraAdapter, LoraConfig, LoraTrainer};
+    let mut m = tiny_model(Device::Gpu, rustmlx::AttnImpl::Exact);
+    let toks: Vec<u32> = (0..12).map(|i| (i * 7 % 50) as u32).collect();
+    let exact = m.hidden_states(&toks).unwrap().to_bits().unwrap();
+    m.attn_impl = rustmlx::AttnImpl::Flash;
+    assert_eq!(m.hidden_states(&toks).unwrap().to_bits().unwrap(), exact, "the training path changed with flash mode");
+    m.adapter = Some(LoraAdapter::new(&m, LoraConfig::default()).unwrap());
+    let mut tr = LoraTrainer::new(&m, 1e-2, 0.0).unwrap();
+    tr.step(&mut m, &toks, &lora::completion_mask(3, toks.len())).unwrap();
+}

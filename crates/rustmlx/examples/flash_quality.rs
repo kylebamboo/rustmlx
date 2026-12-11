@@ -36,6 +36,10 @@ fn main() -> rustmlx::Result<()> {
         std::process::exit(2);
     };
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+    if n == 0 {
+        eprintln!("n must be at least 1");
+        std::process::exit(2);
+    }
     let p = std::path::Path::new(path);
     let (tok, mut model) = if p.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(p, Device::Gpu)?;
@@ -83,13 +87,13 @@ fn main() -> rustmlx::Result<()> {
             prompt,
             outs[0].len(),
             outs[0].len(),
-            pk_sum / lp[0].len() as f64,
+            pk_sum / lp[0].len().max(1) as f64,
             pk_max
         );
     }
     println!(
         "total: identical greedy prefix {agree_prefix}/{total} tokens, same token at {agree_pos}/{total} positions; teacher-forced top-1 agreement {top1}/{kl_n}; KL(exact || flash) mean {:.3e} nats, max {:.3e}",
-        kl_sum / kl_n as f64,
+        kl_sum / kl_n.max(1) as f64,
         kl_max
     );
     Ok(())
