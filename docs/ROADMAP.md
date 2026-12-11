@@ -995,9 +995,8 @@ Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec ==
 | matvec | 139 (728 GB/s) | 281 (717) | 180 (560) | 57 (591) | 40 (209) | 2575 (790) |
 
 - Practical peak: the head reaches 790 GB/s (a 2 GB row sum: 723 GB/s), so wide layers are at the
-  bandwidth bound. Narrow ones are bound by the chain: a consumer step costs about 8.7 ns (K = 4096
-  with N = 32: 36 us), against 3.1 ns for a bare register FMA chain, so K = 4096 takes >= 36 us and
-  K = 12288 >= 107 us whatever N is. M = 4 (`matvec4`): 1.2-1.5x the M = 1 time.
+  bandwidth bound. Narrow ones are not chain-bound in decode (the 8.7 ns "step" is a tile period;
+  [MATMUL_TUNING.md](MATMUL_TUNING.md#decode-matrix-vector-narrow-layers)). M = 4: 1.2-1.5x M = 1.
 - What mattered: dedicated producers. With every thread both loading and chaining, the consumers
   waited on their own loads each tile (1.25-1.5x the time at K = 4096 and 12288). Neutral or slower
   (same bits): register prefetch 2-4 tiles ahead, 16 or 64 columns per threadgroup (64: -5 to -7%
@@ -1013,11 +1012,11 @@ Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec ==
 - Weight relayout at load (output-major blocks) was not built: the staged tiles already read
   whole 128-byte lines and the wide layers sit at the practical peak; a relayout would need a
   rewritten copy (the 9B is memory-mapped, 10.3 GB footprint) and cannot shorten the chains.
-- Left on the table: (1) T2-safe: the consumer step (8.7 vs 3.1 ns), which would move K = 4096 /
-  12288 layers to the bandwidth bound; (2) a contract change: dense split-K with the quantised
-  family's pinned 256-element segments and left fold (chains of 256: every shape bandwidth-bound,
-  est. matvecs 29.7 -> ~21 ms, 9B ~33 tok/s; prefill pays one more accumulator, -2 to -7% as for
-  quantised; every dense model's bits change). Not done: the user's decision.
+- Left on the table: (1) T2-safe: the narrow layers' gap to 790 GB/s (about 1 ms per 9B token;
+  no schedule tried closes it, MATMUL_TUNING.md); (2) a contract change: dense split-K with the
+  quantised family's pinned 256-element segments and left fold (chains of 256: every shape
+  bandwidth-bound, est. matvecs 29.7 -> ~21 ms, 9B ~33 tok/s; prefill pays one more accumulator,
+  -2 to -7% as for quantised; every dense model's bits change). Not done: the user's decision.
 
 ## Portability: M1 to M5
 Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded
