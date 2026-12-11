@@ -678,7 +678,16 @@ impl LlamaModel {
             .to_string();
         let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
         let g = config.quantization.as_ref();
-        let zc = config.hybrid.as_ref().is_some_and(|h| h.zero_centred_norms);
+        // mlx-lm's conversion (`sanitize`) stores conv weights as [C, K, 1] and has already
+        // added 1 to the zero-centred norms: such a checkpoint's norms are applied as stored
+        let mlx_layout = config.hybrid.as_ref().is_some_and(|h| {
+            let first = h.layer_types.iter().position(|&k| k == LayerKind::Linear);
+            first.is_some_and(|i| {
+                let cw = w.get(&format!("{p}layers.{i}.linear_attn.conv1d.weight"));
+                cw.is_ok_and(|a| a.ndim() == 3 && a.shape()[2] == 1 && h.linear.conv_kernel > 1)
+            })
+        });
+        let zc = !mlx_layout && config.hybrid.as_ref().is_some_and(|h| h.zero_centred_norms);
         let norm = |name: &str| -> Result<RmsNorm> {
             let weight = w.get(&format!("{name}.weight"))?;
             // zero-centred (Qwen3.5): 1 + w in f32, once

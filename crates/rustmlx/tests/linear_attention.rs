@@ -633,7 +633,7 @@ fn pure_linear_model_gpu_eq_cpu() {
     let c = LlamaModel::load(&dir, Device::Cpu).unwrap();
     let lg = all_logits(&g, &toks);
     assert!(lg == all_logits(&c, &toks), "pure linear stack: GPU != CPU logits");
-    assert!(lg.iter().all(|&b| f32::from_bits(b).is_finite()));
+    assert!(lg.iter().all(|&b| Dtype::BF16.load(b).is_finite()));
 }
 
 #[test]
@@ -749,6 +749,45 @@ fn hybrid_model_equals_hand_forward_and_attention_mutants() {
     }
 }
 
+/// An mlx-lm conversion stores conv weights as [C, K, 1] and the zero-centred norms already
+/// shifted by 1 (rounded to bf16): it loads with the norms applied as stored, and agrees with
+/// the HF layout up to that bf16 rounding of 1 + w.
+#[test]
+fn mlx_converted_layout_loads() {
+    let dir = synth_model(&HYBRID, 6, "mlx-src");
+    let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
+    let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mlx", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::copy(dir.join("config.json"), out.join("config.json")).unwrap();
+    let names: Vec<String> = w.names().map(str::to_string).collect();
+    let mut arrays = vec![];
+    for n in &names {
+        let a = w.get(n).unwrap();
+        let zc = ["input_layernorm.weight", "post_attention_layernorm.weight", "q_norm.weight", "k_norm.weight"].iter().any(|s| n.ends_with(s)) || n == "model.language_model.norm.weight";
+        let a = if n.ends_with("conv1d.weight") {
+            a.reshape(&[C, KC]).reshape(&[C, KC, 1])
+        } else if zc {
+            (&a.astype(Dtype::F32) + &Array::scalar(1.0, Device::Gpu).unwrap()).astype(Dtype::BF16)
+        } else {
+            a
+        };
+        arrays.push((n.clone(), a));
+    }
+    let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    rustmlx::safetensors::save(out.join("model.safetensors"), &refs, &[("format", "mlx")]).unwrap();
+    let toks = tokens(13, 6);
+    let logits = |d: &PathBuf| {
+        let m = LlamaModel::load(d, Device::Gpu).unwrap();
+        m.forward(&toks, &mut m.new_cache(), false).unwrap().to_vec().unwrap()
+    };
+    let (hf, mlx) = (logits(&dir), logits(&out));
+    for (r, (a, b)) in hf.chunks(V).zip(mlx.chunks(V)).enumerate() {
+        let max = a.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let gap = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(gap <= 0.1 * max, "row {r}: gap {gap} vs row max {max}");
+    }
+}
+
 #[test]
 fn unsupported_hybrids_are_refused() {
     let base = |mt: &str, kinds: &str, extra: &str| {
@@ -811,6 +850,6 @@ fn qwen35_real_gpu_eq_cpu() {
 }
 
 fn argmax(bits: &[u32]) -> u32 {
-    let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+    let v: Vec<f32> = bits.iter().map(|&b| Dtype::BF16.load(b)).collect(); // the checkpoint is bf16
     (0..v.len()).max_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a))).unwrap() as u32
 }

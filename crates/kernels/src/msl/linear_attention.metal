@@ -45,19 +45,34 @@ template <uint NE>
         const uint i = lane + RX_SIMD * e;
         s[e] = i < P.dk ? s_in[row + i] : 0.0f;
     }
-    for (uint t = 0; t < P.t; ++t) {
+    // token t's inputs are loaded during token t-1's arithmetic (software pipelining: the
+    // same loads and the same ops in the same order, only issued earlier)
+    float kk[NE], qq[NE], nk[NE], nq[NE];
+    float a = 0.0f, bt = 0.0f, vj = 0.0f;
+    auto load = [&](uint t, thread float* kd, thread float* qd, thread float& ad, thread float& bd, thread float& vd) {
         const ulong qk = ((ulong(b) * P.t + t) * P.hk + kh) * P.dk;
         const ulong g = (ulong(b) * P.t + t) * P.hv + h;
-        const float a = alpha[g];
-        const float bt = beta[g];
-        const float vj = v[g * P.dv + j];
-        float kk[NE], qq[NE];
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + RX_SIMD * e;
+            kd[e] = i < P.dk ? k[qk + i] : 0.0f;
+            qd[e] = i < P.dk ? q[qk + i] : 0.0f;
+        }
+        ad = alpha[g];
+        bd = beta[g];
+        vd = v[g * P.dv + j];
+    };
+    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+        nk[e] = 0.0f;
+        nq[e] = 0.0f;
+    }
+    load(0, kk, qq, a, bt, vj);
+    for (uint t = 0; t < P.t; ++t) {
+        float na = 0.0f, nb = 0.0f, nv = 0.0f;
+        if (t + 1 < P.t) load(t + 1, nk, nq, na, nb, nv);
         float p = 0.0f;
         _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
             const uint i = lane + RX_SIMD * e;
             if (i < P.dk) {
-                kk[e] = k[qk + i];
-                qq[e] = q[qk + i];
                 s[e] = s[e] * a;
                 p = fma(s[e], kk[e], p);
             }
@@ -73,7 +88,14 @@ template <uint NE>
             }
         }
         o = rx_butterfly_sum(o);
-        if (lane == 0) y[g * P.dv + j] = canon(o);
+        if (lane == 0) y[((ulong(b) * P.t + t) * P.hv + h) * P.dv + j] = canon(o);
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            kk[e] = nk[e];
+            qq[e] = nq[e];
+        }
+        a = na;
+        bt = nb;
+        vj = nv;
     }
     _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
         const uint i = lane + RX_SIMD * e;
