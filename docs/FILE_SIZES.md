@@ -345,7 +345,11 @@ Effort: 30 min each.
   `hf_name`, `unpermute_*` (671–962). A new architecture edits this file: wait if one is in
   flight. Effort: 30 min.
 
-### 12. `crates/metal/src/lib.rs` (865 lines, 38 KB): now
+### 12. `crates/metal/src/lib.rs` (865 lines, 38 KB): done
+
+Done: `lib.rs` 290 lines / 12.1 KB (with the unit tests and every `Send`/`Sync` impl, HostMem's
+included), `device.rs` 162 / 7.2 KB, `compile.rs` 94 / 3.6 KB, `buffer.rs` 187 / 8.7 KB,
+`command.rs` 163 / 7.5 KB.
 
 - `lib.rs` (~270): crate docs and the thread-safety audit, `mod`s, `Error`, `Pod`, the
   `handle!` macro and the handle types, every `unsafe impl Send/Sync` (the audit stays next to
