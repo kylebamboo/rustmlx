@@ -1,7 +1,7 @@
 //! Per-dispatch GPU profiling (diagnostics). When on, every node or fused region runs in its
 //! own command buffer (slower, same bits) and its GPU time is attributed to a kernel-class
-//! label (`alloc::kernel_profile`) and recorded in dispatch order with a detailed label
-//! (`alloc::kernel_trace`).
+//! label (`alloc::kernel_profile`); with tracing also on (`alloc::set_kernel_trace`), it is
+//! recorded in dispatch order with a detailed label (`alloc::kernel_trace`).
 
 use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, QMM_SMALL_MAX_M, QMV_MAX_ROWS, Resolved, flush};
 use crate::array::{Array, Prim};
@@ -12,6 +12,8 @@ use std::sync::{Mutex, PoisonError};
 pub(crate) static PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Profile table: label -> (dispatching nodes, GPU seconds).
 pub(crate) static PROFILE_TABLE: Mutex<Vec<(String, usize, f64)>> = Mutex::new(Vec::new());
+/// Whether profiling also records the trace (it grows per dispatch until drained).
+pub(crate) static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Profile trace: (detailed label, GPU seconds) per node or region, in dispatch order.
 pub(crate) static PROFILE_TRACE: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
 
@@ -19,8 +21,8 @@ pub(super) fn profile_on() -> bool {
     PROFILE.load(Relaxed)
 }
 
-/// Flush and attribute the batch's GPU time to `label` (and `detail` in the trace).
-pub(super) fn profile_flush(label: &str, detail: String, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+/// Flush and attribute the batch's GPU time to `label` (and `detail` in the trace, if tracing).
+pub(super) fn profile_flush(label: &str, detail: Option<String>, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     let t0 = GPU_NANOS.load(Relaxed);
     flush(batch, resolved)?;
     let dt = GPU_NANOS.load(Relaxed).saturating_sub(t0) as f64 * 1e-9;
@@ -33,7 +35,9 @@ pub(super) fn profile_flush(label: &str, detail: String, batch: &mut GpuBatch, r
         None => tab.push((label.to_string(), 1, dt)),
     }
     drop(tab);
-    PROFILE_TRACE.lock().unwrap_or_else(PoisonError::into_inner).push((detail, dt));
+    if let Some(detail) = detail {
+        PROFILE_TRACE.lock().unwrap_or_else(PoisonError::into_inner).push((detail, dt));
+    }
     Ok(())
 }
 
@@ -46,15 +50,18 @@ fn prim_name(p: Prim) -> String {
     }
 }
 
-/// Detailed trace label of a node: class, primitive, shape and dtype.
-pub(super) fn node_detail(label: &str, prim: Prim, node: &Array) -> String {
-    format!("{label} {} {:?} {:?}", prim_name(prim), node.shape(), node.dtype())
+/// Detailed trace label of a node, if tracing: class, primitive, shape and dtype.
+pub(super) fn node_detail(label: &str, prim: Prim, node: &Array) -> Option<String> {
+    TRACE.load(Relaxed).then(|| format!("{label} {} {:?} {:?}", prim_name(prim), node.shape(), node.dtype()))
 }
 
-/// Detailed trace label of a fused region: class, then each member's primitive.
-pub(super) fn region_detail(label: &str, members: &[Array]) -> String {
-    let names: Vec<String> = members.iter().map(|m| m.pending().map_or_else(|| "?".into(), |(p, _)| prim_name(p))).collect();
-    format!("{label} {:?} [{}]", members.last().map(Array::shape).unwrap_or(&[]), names.join(" "))
+/// Detailed trace label of a fused region, if tracing: class, then each member's primitive.
+pub(super) fn region_detail(label: &str, members: &[Array], prims: &[Prim]) -> Option<String> {
+    if !TRACE.load(Relaxed) {
+        return None;
+    }
+    let names: Vec<String> = prims.iter().map(|&p| prim_name(p)).collect();
+    Some(format!("{label} {:?} [{}]", members.last().map(Array::shape).unwrap_or(&[]), names.join(" ")))
 }
 
 /// Kernel-class label of a GPU node (profile mode).
@@ -77,5 +84,34 @@ pub(super) fn prim_label(prim: Prim, inputs: &[Array]) -> String {
         }
         Prim::Binary(_) | Prim::Unary(_) | Prim::Compare(_) | Prim::Where | Prim::Cast | Prim::Copy => "elementwise".into(),
         p => prim_name(p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::alloc::{kernel_profile, kernel_trace, set_kernel_profile, set_kernel_trace};
+    use crate::{Array, Device};
+
+    /// Review finding: profiling recorded a formatted trace line per dispatch that only
+    /// `kernel_trace` drained, so profiling without `--trace` grew without bound. Now the trace
+    /// is recorded only while tracing is on, and toggling tracing clears it.
+    #[test]
+    fn profiling_without_trace_records_no_trace() {
+        let _serial = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let step = || {
+            let x = Array::from_slice(&[1.0, 2.0], &[2], Device::Gpu).unwrap();
+            set_kernel_profile(true);
+            (&x + &x).eval().unwrap();
+            set_kernel_profile(false);
+        };
+        set_kernel_trace(false);
+        step();
+        assert!(!kernel_profile().is_empty(), "profiled");
+        assert!(kernel_trace().is_empty(), "a trace without tracing");
+        set_kernel_trace(true);
+        step();
+        assert!(!kernel_profile().is_empty());
+        set_kernel_trace(false); // clears what was not drained
+        assert!(kernel_trace().is_empty(), "toggling keeps the trace");
     }
 }

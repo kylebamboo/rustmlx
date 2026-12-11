@@ -41,10 +41,28 @@ pub fn resolve_partial_factor(t: &Json) -> Result<f64> {
     if let Some(f) = partial_rotary_factor(t)? {
         return Ok(f);
     }
-    let mt = t.get("model_type").and_then(Json::as_str);
-    mt.and_then(default_partial_factor).ok_or_else(|| {
-        cfg_err(format!("no partial_rotary_factor, and model_type {mt:?} has no default (known: {:?}); set partial_rotary_factor", DEFAULT_PARTIAL_FACTORS.iter().map(|(m, _)| *m).collect::<Vec<_>>()))
-    })
+    let known = DEFAULT_PARTIAL_FACTORS.iter().map(|(m, _)| *m).collect::<Vec<_>>();
+    match t.get("model_type").and_then(Json::as_str) {
+        Some(mt) => default_partial_factor(mt).ok_or_else(|| {
+            cfg_err(format!("model_type {mt:?} is not an architecture rustmlx knows (known: {known:?}), and the config sets no partial_rotary_factor"))
+        }),
+        None => Err(cfg_err(format!("no model_type (in text_config or at the top level) and no partial_rotary_factor (known model types: {known:?})"))),
+    }
+}
+
+/// The text config of a `config.json`: its `text_config` (VL and other wrapper configs), else
+/// the root, given the root's `model_type` when it has none of its own (the type selects the
+/// MoE, hybrid and RoPE defaults). Checked first: an unknown or missing `model_type` without a
+/// `partial_rotary_factor` is refused here, by name, before anything else is parsed.
+pub(crate) fn text_config(root: &Json) -> Result<Json> {
+    let mut t = root.get("text_config").filter(|t| !t.is_null()).unwrap_or(root).clone();
+    let own = t.get("model_type").is_some_and(|m| !m.is_null());
+    if let (Json::Object(kv), false, Some(mt)) = (&mut t, own, root.get("model_type")) {
+        kv.retain(|(k, _)| k != "model_type");
+        kv.push(("model_type".into(), mt.clone()));
+    }
+    resolve_partial_factor(&t)?;
+    Ok(t)
 }
 
 /// The rotary dims `head_dim * partial_rotary_factor`, which must be an exact integer (never

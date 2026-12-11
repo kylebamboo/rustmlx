@@ -3,6 +3,7 @@
 //! docs/FP_CONTRACT.md, "Matmul"), so the choice changes speed, never bits.
 
 use super::NodeEncoder;
+use crate::fuse::HeadKind;
 use kernels::MatmulParams;
 use kernels::metal::{ComputePipeline, Error, MTLSize, Result};
 
@@ -44,10 +45,36 @@ pub(crate) fn check_threads(p: &MatmulParams, max_threads: usize) -> Result<()> 
     Ok(())
 }
 
-/// Grid of a dense matmul (plain or fused head) for its schedule, on `pso` (bound by the
-/// caller with the buffers); refused when `pso` cannot run the schedule's threadgroup size.
-pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, pso: &ComputePipeline) -> Result<()> {
-    check_threads(p, pso.max_total_threads_per_threadgroup())?;
+/// Threads per threadgroup a generated (fused) pipeline allows: its reported limit (a test may
+/// lower it on its own thread, to exercise the fallback).
+pub(crate) fn generated_max_threads(pso: &ComputePipeline) -> usize {
+    let max = pso.max_total_threads_per_threadgroup();
+    #[cfg(test)]
+    let max = GENERATED_LIMIT.with(std::cell::Cell::get).map_or(max, |l| l.min(max));
+    max
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override: a lower `generated_max_threads` on this thread.
+    pub(crate) static GENERATED_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a fused region with this head can run on its generated pipeline. A matrix-vector
+/// head needs `MV_THREADS` per threadgroup, more than pipeline creation guarantees (256): a
+/// register-heavy generated kernel may allow fewer, and then the region runs per node (the
+/// plain matvec kernel), with the same bits. A pure function of the pipeline's reported limit,
+/// decided at planning (and cached with the plan); every other head needs at most 256.
+pub(crate) fn head_fits(head: Option<(usize, HeadKind)>, pso: &ComputePipeline) -> bool {
+    !matches!(head, Some((_, HeadKind::Matvec1 | HeadKind::Matvec4))) || generated_max_threads(pso) >= MatmulParams::MV_THREADS
+}
+
+/// Grid of a dense matmul (plain or fused head) for its schedule, on a bound pipeline allowing
+/// `max_threads` per threadgroup; refused when that cannot run the schedule's threadgroup size.
+/// The plain matvec kernel has no other schedule to fall back to: a device whose limit for it
+/// is below `MV_THREADS` gets this clear `Unsupported` (never a silently different kernel).
+pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) -> Result<()> {
+    check_threads(p, max_threads)?;
     if is_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(MatmulParams::MV_THREADS));
