@@ -189,9 +189,39 @@ fn rope_in_elementwise_regions() {
     }
 }
 
+/// Review fix: the planner counts a rope's cos/sin tables once per table shape, as the
+/// generator binds them. Two ropes of different shapes (an alias view between them) sharing
+/// tables, and `k` wheres adding two externals each: externals 4 + 2k, outputs 1, layout 1, so
+/// k = 12 fills the 31 slots exactly and is one region (counting the tables per rope shape
+/// refused the last where); k = 13 cannot be one region. Either way fused == unfused == CPU.
+#[test]
+fn rope_tables_count_once_per_table_shape() {
+    let _g = serial();
+    let mut r = Rng::new(91);
+    let v: Vec<Vec<f32>> = (0..32).map(|_| data(&mut r, 16, true)).collect();
+    for (k, fused) in [(12usize, 1usize), (13, 2)] {
+        let build = |dev: Device| {
+            let sh = [1usize, 2, 1, 8];
+            let x = leaf(&v[0], &sh, Dtype::F32, dev).try_binary(&leaf(&v[1], &sh, Dtype::F32, dev), BinaryOp::Add).unwrap();
+            let (c, s) = tables(1, 8, true, &mut Rng::new(6), dev);
+            let r1 = x.try_rope(&c, &s, false).unwrap();
+            let r2 = x.try_reshape(&[2, 1, 1, 8]).unwrap().try_rope(&c, &s, false).unwrap().try_reshape(&sh).unwrap();
+            let mut out = r1.try_binary(&r2, BinaryOp::Add).unwrap();
+            for i in 0..k {
+                let cond = leaf(&v[2 + i], &sh, Dtype::F32, dev).try_compare(&leaf(&v[3 + i], &sh, Dtype::F32, dev), rustmlx::CompareOp::Gt).unwrap();
+                cond.eval().unwrap();
+                out = Array::try_where(&cond, &out, &leaf(&v[16 + i], &sh, Dtype::F32, dev)).unwrap();
+            }
+            vec![out]
+        };
+        let (df, _) = same(&format!("k {k}"), &build);
+        assert_eq!(df, fused, "k {k}: fused dispatches");
+    }
+}
+
 /// Where the rule refuses: a norm row that is not a multiple of the rope row (a pair would
-/// leave the norm's row), and prefill (T > 1: the transpose is a real copy, a region
-/// boundary). Same bits, more dispatches.
+/// leave the norm's row), and prefill (T > 1, H > 1: the transpose is a real copy, a region
+/// boundary). Same bits, more dispatches. With one head the transpose is an alias view: fused.
 #[test]
 fn rope_not_fused_across_rows() {
     let _g = serial();
@@ -218,6 +248,17 @@ fn rope_not_fused_across_rows() {
     // the strided copy), not the norm
     assert_eq!(count(&tr, &["fused+RmsNorm", "Rope"]), 0, "prefill: {tr:#?}");
     assert_eq!(count(&tr, &["fused elementwise", "Copy Rope"]), 1, "prefill: {tr:#?}");
+    // one head (H = 1, as an MQA k): moving the size-1 axis is an alias view even for T > 1,
+    // so norm + RoPE is one region in prefill too
+    let (xs, ws) = (data(&mut r, 3 * 64, true), data(&mut r, 64, false));
+    let mqa = |dev: Device| {
+        let x = leaf(&xs, &[1, 3, 1, 64], Dtype::BF16, dev);
+        let (c, s) = tables(3, 32, false, &mut Rng::new(0), dev);
+        vec![qk_norm_rope(&x, &leaf(&ws, &[64], Dtype::BF16, dev), &c, &s, false, false)]
+    };
+    assert_eq!(same("prefill, one head", &mqa).0, 1);
+    let (_, _, tr) = run(&mqa, Device::Gpu, true, true);
+    assert_eq!(count(&tr, &["fused+RmsNorm", "Rope"]), 1, "prefill, one head: {tr:#?}");
 }
 
 /// An elementwise prologue of the matvec that consumes it: `f(g, u) @ Wᵀ (+ residual)` with g, u
@@ -330,5 +371,10 @@ fn decoder_graphs_fuse_where_the_pattern_is() {
         assert_eq!(count(&tr, &["fused+Matvec1", "Binary:Mul:", "Matmul"]), n_attn, "{name}: o-projection prologues\n{tr:#?}");
         let (_, _, tr_off) = run(&build, Device::Gpu, false, true);
         assert_eq!(count(&tr_off, &["Rope"]), 2 * n_attn, "{name}: unfused RoPE dispatches");
+        // its plan is cacheable (no region fell back transiently): building and evaluating the
+        // graph again misses no plan
+        let misses = rustmlx::plan_cache_thread_stats().1;
+        run(&build, Device::Gpu, true, false);
+        assert_eq!(rustmlx::plan_cache_thread_stats().1, misses, "{name}: plan cached");
     }
 }

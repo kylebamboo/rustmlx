@@ -432,7 +432,7 @@ const MAX_LINE_BYTES: usize = 2000;
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
     // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
-    ("crates/rustmlx/src/eval.rs", 1807, 93_061),
+    ("crates/rustmlx/src/eval.rs", 1807, 93_091),
     // + Prim::GatedDeltaRule (hybrid linear attention)
     ("crates/rustmlx/src/array.rs", 1397, 64_024),
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)

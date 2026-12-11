@@ -198,8 +198,9 @@ fn fusible_prim(a: &Array, prim: Prim) -> bool {
 }
 
 /// `users[i]`: in-eval consumers of node i; `keep[i]`: node i is materialised regardless;
-/// `roles[i]`: what node i may be (`role`); `pos`: each node's position in `order`.
-pub(crate) fn plan(order: &[Array], pos: &crate::eval::Positions, users: &[Vec<usize>], keep: &[bool], roles: &[Role]) -> Plan {
+/// `roles[i]`: what node i may be (`role`); `pos`: each node's position in `order`;
+/// `no_prologue`: heads that take no prologue (their kernel with one could not run).
+pub(crate) fn plan(order: &[Array], pos: &crate::eval::Positions, users: &[Vec<usize>], keep: &[bool], roles: &[Role], no_prologue: &[usize]) -> Plan {
     let mut region_of: Vec<Option<usize>> = vec![None; order.len()];
     // working regions: members (order indices); merged regions are emptied
     let mut regions: Vec<Vec<usize>> = vec![];
@@ -226,6 +227,7 @@ pub(crate) fn plan(order: &[Array], pos: &crate::eval::Positions, users: &[Vec<u
             // a head starts its own region, or (a row head) joins the region computing its row
             // input as that region's prologue
             if kinds[idx].is_some_and(HeadKind::takes_prologue)
+                && !no_prologue.contains(&idx)
                 && let Some(r) = pos.get(&inputs[0].ptr_id()).and_then(|&p| region_of[p])
             {
                 let mut members = regions[r].clone();
@@ -339,7 +341,7 @@ fn valid(
     }
     let first = members[0];
     let ids: std::collections::HashSet<*const crate::array::Node> = members.iter().map(|&m| order[m].ptr_id()).collect();
-    // externals as codegen binds them: one buffer per (node, consumer shape); a head's own
+    // externals as codegen binds them: one buffer per (node, shape indexed in); a head's own
     // inputs are bound through its head slots instead
     let mut externals: Vec<(*const crate::array::Node, &[usize])> = vec![];
     for &m in members {
@@ -353,7 +355,9 @@ fn valid(
             if pos.get(&i.ptr_id()).is_some_and(|&p| p >= first) {
                 return false; // computed after the region would run
             }
-            let e = (i.ptr_id(), order[m].shape());
+            // indexed in the consumer's shape, except a rope's tables: in their own (`codegen`)
+            let shape = if ropes[m] && n_in > 0 { i.shape() } else { order[m].shape() };
+            let e = (i.ptr_id(), shape);
             if kinds[m].is_none() && !externals.contains(&e) {
                 externals.push(e);
             }

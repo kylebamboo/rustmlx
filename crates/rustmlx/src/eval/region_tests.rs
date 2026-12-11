@@ -94,6 +94,41 @@ fn matvec_head_over_the_pipeline_limit_runs_per_node() {
     assert_eq!((bits == want, d), (true, 1), "without the limit the region fuses: the test covers it");
 }
 
+/// Review fix: a matvec head whose kernel with a prologue allows fewer than MV_THREADS threads
+/// is planned again without the prologue (the prologue's members still fuse among themselves),
+/// instead of running the whole region per node; below THREADGROUP no generated kernel runs
+/// (per node, no failed eval). Same bits throughout; the plan is cached.
+#[test]
+fn matvec_prologue_over_the_pipeline_limit_is_replanned() {
+    let (k, n) = (36, 44); // a structure of its own (plan cache)
+    // as a model's: a computed projection, its slices g and u, f(g, u) @ Wᵀ + bias, relu
+    let build = |dev: Device| {
+        let gu = leaf(2 * k, &[1, 2 * k], 1.0, dev).try_neg().unwrap();
+        let (g, u) = (gu.try_slice(-1, 0, k).unwrap(), gu.try_slice(-1, k, 2 * k).unwrap());
+        let x = g.try_binary(&u, BinaryOp::Mul).unwrap().try_binary(&g, BinaryOp::Add).unwrap();
+        let y = x.try_matmul(&leaf(k * n, &[n, k], 2.0, dev).t()).unwrap();
+        y.try_binary(&leaf(n, &[n], 3.0, dev), BinaryOp::Add).unwrap().try_relu().unwrap()
+    };
+    let run = |dev: Device, fuse: bool| {
+        let y = build(dev);
+        let d = dispatches(|| eval_with(&[&y], EvalOptions { fuse }).unwrap());
+        (y.to_bits().unwrap(), d)
+    };
+    let (want, unfused) = run(Device::Gpu, false);
+    assert_eq!((want == run(Device::Cpu, false).0, unfused), (true, 6));
+    clear_plan_cache();
+    assert_eq!(run(Device::Gpu, true), (want.clone(), 2), "without a limit: the sign flip, then one region (the test covers it)");
+    // planned, then cached: the prologue (mul, add) fuses; the matvec and its epilogue, whose
+    // kernel does not fit either, run per node (before the fix: all 6 per node)
+    for (limit, d) in [(kernels::THREADGROUP, 5), (kernels::THREADGROUP / 2, unfused)] {
+        clear_plan_cache();
+        matmul::GENERATED_LIMIT.with(|l| l.set(Some(limit)));
+        let got = [run(Device::Gpu, true), run(Device::Gpu, true)];
+        matmul::GENERATED_LIMIT.with(|l| l.set(None));
+        assert_eq!(got, [(want.clone(), d), (want.clone(), d)], "limit {limit}");
+    }
+}
+
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
 /// (the plain dispatch refuses it through the same `kernels::row_len`); one at the bound does.
 /// Broadcast views: nothing is allocated.

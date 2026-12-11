@@ -231,8 +231,25 @@ pub(super) type ReadyRegion = RegionRun;
 /// whether any fallback was transient (members evaluated concurrently), which must not be
 /// cached.
 fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, live: &Liveness) -> (Vec<Option<Arc<RegionSpec>>>, bool) {
+    // a matvec head whose kernel with a prologue cannot run (its pipeline allows too few
+    // threads, or broke the dispatch contract) is planned again without the prologue, so the
+    // prologue's members still fuse among themselves: decided by the pipelines' reported
+    // limits only (deterministic), and at most once per head
+    let mut no_prologue = vec![];
+    loop {
+        let (specs, transient, retry) = plan_once(ctx, order, pos, live, &no_prologue);
+        if retry.is_empty() {
+            return (specs, transient);
+        }
+        no_prologue.extend(retry);
+    }
+}
+
+/// One planning pass (`plan_regions`): the specs, whether a fallback was transient, and the
+/// matvec heads (order indices) whose region with a prologue cannot run.
+fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, live: &Liveness, no_prologue: &[usize]) -> (Vec<Option<Arc<RegionSpec>>>, bool, Vec<usize>) {
     let (users, keep) = (&live.users[..], &live.keep[..]);
-    let plan = crate::fuse::plan(order, pos, users, keep, &live.roles);
+    let plan = crate::fuse::plan(order, pos, users, keep, &live.roles, no_prologue);
     timeline::mark("fuse_plan");
     let mut transient = false;
     let mut sources = vec![];
@@ -288,23 +305,33 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Pos
         ctx.mark_generated_failed(sources.iter().map(|(n, _, _)| n.clone()));
     }
     // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
+    let mut retry = vec![];
     let specs = planned
         .into_iter()
         .map(|p| {
             let (name, members, write, share, ext_refs, head, layout) = p?;
-            match ctx.generated_pipeline(&name) {
-                Ok(pso) if !matmul::head_fits(head, &pso) => None, // runs per node (deterministic)
-                Ok(pso) => Some(Arc::new(RegionSpec { name, members, pso, write, share, ext_refs, head, layout })),
+            let cannot_run = match ctx.generated_pipeline(&name) {
+                Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, members, pso, write, share, ext_refs, head, layout })),
+                Ok(_) => true,
+                // failed compiles and contract violations are marked (permanent)
+                Err(_) if ctx.generated_failed(&name) => true,
                 Err(_) => {
-                    // failed compiles were marked above (permanent); otherwise a concurrent
-                    // clear_kernel_cache removed it: run per node this time only
-                    transient |= !ctx.generated_failed(&name);
-                    None
+                    // a concurrent clear_kernel_cache removed it: run per node this time only
+                    transient = true;
+                    false
                 }
+            };
+            // a matvec head after its region's first member has a prologue: plan it again without
+            if let Some((j, crate::fuse::HeadKind::Matvec1 | crate::fuse::HeadKind::Matvec4)) = head
+                && j > 0
+                && cannot_run
+            {
+                retry.push(members[j]);
             }
+            None
         })
         .collect();
-    (specs, transient)
+    (specs, transient, retry)
 }
 
 /// Structural plan cache: full key -> region specs. Context-global like the kernel cache,

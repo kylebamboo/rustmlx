@@ -60,13 +60,15 @@ thread_local! {
     pub(crate) static GENERATED_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a fused region with this head can run on its generated pipeline. A matrix-vector
-/// head needs `MV_THREADS` per threadgroup, more than pipeline creation guarantees (256): a
-/// register-heavy generated kernel may allow fewer, and then the region runs per node (the
-/// plain matvec kernel), with the same bits. A pure function of the pipeline's reported limit,
-/// decided at planning (and cached with the plan); every other head needs at most 256.
+/// Whether a fused region with this head can run on its generated pipeline. Every region needs
+/// THREADGROUP threads per threadgroup (the contract `compile_generated` checks; restated here so
+/// the test limit reaches it), and a matrix-vector head `MV_THREADS`, more than pipeline creation
+/// guarantees: a register-heavy generated kernel may allow fewer. A region that does not fit is
+/// re-planned without its matvec prologue, or runs per node (the plain kernels), with the same
+/// bits. A pure function of the pipeline's reported limit, decided at planning (and cached).
 pub(crate) fn head_fits(head: Option<(usize, HeadKind)>, pso: &ComputePipeline) -> bool {
-    !matches!(head, Some((_, HeadKind::Matvec1 | HeadKind::Matvec4))) || generated_max_threads(pso) >= MatmulParams::MV_THREADS
+    let max = generated_max_threads(pso);
+    max >= kernels::THREADGROUP && (!matches!(head, Some((_, HeadKind::Matvec1 | HeadKind::Matvec4))) || max >= MatmulParams::MV_THREADS)
 }
 
 /// Grid of a dense matmul (plain or fused head) for its schedule, on a bound pipeline allowing
