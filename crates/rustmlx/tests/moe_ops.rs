@@ -306,3 +306,17 @@ fn route_matches_reference_definition() {
         }
     }
 }
+
+/// Review finding (row-length audit): `moe_bucket` loops `for (b = tid; b <= E; b += RX_TG)`,
+/// which never ends for E near 2^32. The experts count is bounded like a row
+/// (`kernels::MAX_ROW`) when the op is built. Broadcast views: nothing is allocated.
+#[test]
+fn experts_past_the_index_bound_are_refused() {
+    let x = Array::from_slice(&[1.0], &[1, 1, 1], Device::Gpu).unwrap();
+    let ix = Array::from_indices(&[0], &[1, 1], Device::Gpu).unwrap();
+    let w = |e: usize| Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[e, 1, 1]).unwrap();
+    assert!(x.try_gather_matmul(&ix, &w(kernels::MAX_ROW)).is_ok());
+    for bad in [kernels::MAX_ROW + 1, u32::MAX as usize] {
+        assert!(x.try_gather_matmul(&ix, &w(bad)).is_err(), "{bad} experts");
+    }
+}

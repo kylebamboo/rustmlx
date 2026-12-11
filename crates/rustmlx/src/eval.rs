@@ -343,7 +343,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(cb) = self.cb.take() {
-            cb.wait_until_completed();
+            timeline::waited(self.rec.take(), &cb, || cb.wait_until_completed()); // recorded when unwinding too
         }
     }
 }
@@ -1212,7 +1212,7 @@ fn encode_gpu(
             // Row kernels: one threadgroup per row of the row-major input. Buffers:
             // 0 x, 1 y, 2 n, 3 x_off, then op-specific parameters.
             let a = &inputs[0];
-            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+            let row = row_of(a.shape())?; // refused past kernels::MAX_ROW on both devices
             let rows = if matches!(prim, Prim::Reduce(_)) { n } else { n / row.max(1) };
             let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
             let nf = row as f32; // RNE; the reference uses the same conversion
@@ -1777,7 +1777,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         Prim::Reduce(_) | Prim::Softmax | Prim::RmsNorm { .. } | Prim::LayerNorm { .. } => {
             use reference::{norm, reduce};
             let a = &inputs[0];
-            let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+            let row = row_of(a.shape())?; // refused past kernels::MAX_ROW on both devices
             let rows = if matches!(prim, Prim::Reduce(_)) { n } else { n / row.max(1) };
             let xa = bits_of(&ins[0], a)?;
             check(a.shape(), a.strides(), a.offset(), xa.len())?;

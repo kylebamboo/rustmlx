@@ -62,11 +62,12 @@ impl Array {
             && idx.shape() == &self.shape()[..2]
             && idx.device() == self.device()
             && self.shape()[2] == k
-            && u32::try_from(e).is_ok();
+            && kernels::row_len(e).is_ok(); // moe_bucket's `b <= E` loop steps by the threadgroup
         if !ok {
             return Err(invalid(format!(
-                "{what}: x {:?} must be [T, slots, K={k}] with idx U32 [T, slots] on its device; got idx {:?} {:?}",
+                "{what}: x {:?} must be [T, slots, K={k}] with idx U32 [T, slots] on its device and at most {} experts; got idx {:?} {:?}, {e} experts",
                 self.shape(),
+                kernels::MAX_ROW,
                 idx.shape(),
                 idx.dtype()
             )));

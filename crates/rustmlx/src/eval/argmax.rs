@@ -39,7 +39,7 @@ pub(crate) fn encode(
     enc.set_pipeline(&*ctx.pipeline(&format!("argmax_blocks_{}", a.dtype().name()))?);
     enc.set_buffer(0, x.buffer(), 0);
     enc.set_buffer(1, cand.buffer(), 0);
-    enc.set_value(2, u(row)?);
+    enc.set_value(2, kernels::row_len(row)?); // `i += RX_TG` below `hi` <= n must not wrap
     enc.set_value(3, u(a.offset())?);
     enc.set_value(4, u(BLOCK)?);
     enc.set_value(5, u(nb)?);
