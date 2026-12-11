@@ -3,7 +3,9 @@
 //! split into graph building and evaluation, GPU time (`alloc::gpu_seconds`), dispatches per
 //! step, and a hash of one more step's logits bits (must not change when work is only
 //! rescheduled). `--profile` adds a per-kernel-class GPU breakdown of one step; `--trace` also
-//! lists that step's dispatches in order (node or fused region, GPU time each).
+//! lists that step's dispatches in order (node or fused region, GPU time each). `--timeline`
+//! records the host/GPU timeline of 20 more steps (`alloc::set_timeline`) and splits the
+//! median step's wall time into host phases, GPU execution and the idle gaps between them.
 //!
 //! `--attn flash` runs the opt-in flash attention (a different numerical definition: its
 //! logits hash differs from the default's).
@@ -32,6 +34,7 @@ fn median(v: &mut [f64]) -> f64 {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let trace = args.iter().any(|a| a == "--trace");
+    let timeline = args.iter().any(|a| a == "--timeline");
     let profile = trace || args.iter().any(|a| a == "--profile");
     // --attn VALUE or --attn=VALUE; any other --flag than --profile is an error
     let attn = match args.iter().position(|a| a == "--attn") {
@@ -41,14 +44,14 @@ fn main() -> Result<()> {
             None => rustmlx::AttnImpl::Exact,
         },
     };
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--attn" && !a.starts_with("--attn=")) {
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--attn" && !a.starts_with("--attn=")) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
     }
     let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
     let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
     let Some(dir) = pos.first() else {
-        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--attn exact|flash]");
+        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--timeline] [--attn exact|flash]");
         std::process::exit(2);
     };
     let steps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
@@ -90,6 +93,9 @@ fn main() -> Result<()> {
     );
     let logits = m.forward(&[1234], &mut cache, true)?;
     println!("  logits hash {:016x}", fnv(&logits.to_bits()?));
+    if timeline {
+        print_timeline(&m, &mut cache)?;
+    }
     if profile {
         alloc::set_kernel_profile(true);
         let _ = alloc::kernel_profile();
@@ -106,6 +112,140 @@ fn main() -> Result<()> {
         for (label, n, t) in tab {
             println!("    {label:<22} {n:>5} nodes {:>8.3} ms {:>5.1}%", t * 1e3, 100.0 * t / total);
         }
+    }
+    Ok(())
+}
+
+/// Host phases before the first commit: (mark ending the phase, label). Eval's marks
+/// (`eval::timeline`); `fuse_plan` and `codegen` appear only on a plan-cache miss.
+const HOST_PHASES: [(&str, &str); 8] = [
+    ("eval", "graph build (forward + argmax, host)"),
+    ("ordered", "eval: topological + level order"),
+    ("liveness", "eval: liveness + structural key"),
+    ("plan_lookup", "eval: plan cache lookup"),
+    ("fuse_plan", "eval: miss: fuse::plan"),
+    ("codegen", "eval: miss: codegen + layouts"),
+    ("plan_ready", "eval: miss: pipelines"),
+    ("planned", "eval: instantiate regions"),
+];
+
+/// One step's wall time split by the timeline: (label, ms), summing to the wall time.
+fn step_split(marks: &[(&str, f64)], bufs: &[alloc::CbRecord]) -> Option<Vec<(&'static str, f64)>> {
+    let at = |tag: &str| marks.iter().find(|m| m.0 == tag).map(|m| m.1);
+    let (first, last) = (bufs.first()?, bufs.last()?);
+    let ms = |x: f64| x * 1e3;
+    let mut split = vec![];
+    let mut prev = at("step")?;
+    for (tag, label) in HOST_PHASES {
+        let t = at(tag).unwrap_or(prev); // an absent mark: an empty phase
+        split.push((label, ms(t - prev)));
+        prev = t;
+    }
+    let gpu: f64 = bufs.iter().map(|b| b.times.gpu_end - b.times.gpu_start).sum();
+    // idle GPU between consecutive command buffers: starved by the host (the next one was
+    // committed after the previous one ended) or submission latency (committed in time)
+    let (mut starved, mut latency) = (0.0, 0.0);
+    for w in bufs.windows(2) {
+        let gap = (w[1].times.gpu_start - w[0].times.gpu_end).max(0.0);
+        let late = (w[1].committed - w[0].times.gpu_end).clamp(0.0, gap);
+        starved += late;
+        latency += gap - late;
+    }
+    let (flushed, read) = (at("flushed")?, at("read")?);
+    split.extend([
+        ("eval: encode until the first commit", ms(first.committed - prev)),
+        ("first commit -> GPU start", ms(first.times.gpu_start - first.committed)),
+        ("GPU executing (sum of GPUStart..GPUEnd)", ms(gpu)),
+        ("between buffers: host late (GPU starved)", ms(starved)),
+        ("between buffers: committed in time (latency)", ms(latency)),
+        ("last GPU end -> host wait returns", ms(last.wait_end - last.times.gpu_end)),
+        ("wait return -> eval done (Ready, pool)", ms(flushed - last.wait_end)),
+        ("eval done -> to_bits returns (readback)", ms(read - flushed)),
+    ]);
+    Some(split)
+}
+
+/// The floor of one command buffer on this device: an empty one committed and waited for,
+/// back to back and after the GPU idled 4 ms (medians of 100).
+fn print_empty_floor() -> Result<()> {
+    let q = &rustmlx::context()?.queue;
+    for idle in [0u64, 4] {
+        let (mut wall, mut start, mut wake) = (vec![], vec![], vec![]);
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(idle));
+            let cb = q.command_buffer()?;
+            cb.compute_encoder()?.end_encoding();
+            let t0 = alloc::host_time();
+            cb.commit();
+            cb.wait_until_completed();
+            let (t1, ts) = (alloc::host_time(), cb.timestamps());
+            wall.push(t1 - t0);
+            start.push(ts.gpu_start - t0);
+            wake.push(t1 - ts.gpu_end);
+        }
+        println!(
+            "  empty command buffer after {idle} ms idle: commit + wait {:.1} us (commit -> GPU start {:.1}, GPU end -> wake {:.1})",
+            median(&mut wall) * 1e6,
+            median(&mut start) * 1e6,
+            median(&mut wake) * 1e6
+        );
+    }
+    Ok(())
+}
+
+/// Record 20 steps' timelines and print the median step's split (`--timeline`).
+fn print_timeline(m: &LlamaModel, cache: &mut rustmlx::nn::KvCache) -> Result<()> {
+    print_empty_floor()?;
+    let mut steps = vec![];
+    let (h0, m0, _) = rustmlx::plan_cache_stats();
+    for _ in 0..21 {
+        alloc::set_timeline(true);
+        let _ = alloc::timeline();
+        alloc::timeline_mark("step");
+        let y = m.forward(&[1234], cache, true)?.try_argmax(-1)?;
+        y.to_bits()?;
+        alloc::timeline_mark("read");
+        alloc::set_timeline(false);
+        let (marks, bufs) = alloc::timeline();
+        let wall = marks.last().map_or(0.0, |l| l.1) - marks.first().map_or(0.0, |f| f.1);
+        steps.push((wall, marks, bufs));
+    }
+    let (h1, m1, entries) = rustmlx::plan_cache_stats();
+    println!("  plan cache over 21 steps: {} hits, {} misses, {entries} entries", h1 - h0, m1 - m0);
+    steps.remove(0); // warm-up
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (wall, marks, bufs) = &steps[steps.len() / 2];
+    println!("  timeline of the median of {} steps: wall {:.3} ms, {} command buffers", steps.len(), wall * 1e3, bufs.len());
+    if let Some(split) = step_split(marks, bufs) {
+        let total: f64 = split.iter().map(|s| s.1).sum();
+        // each phase's median and range over all the steps, beside the median step's value
+        let all: Vec<Vec<(&str, f64)>> = steps.iter().filter_map(|(_, m, b)| step_split(m, b)).collect();
+        println!("    {:<48} {:>8} {:>8} {:>8} {:>8}", "phase (ms)", "this", "median", "min", "max");
+        for (k, (label, t)) in split.iter().enumerate() {
+            let mut v: Vec<f64> = all.iter().map(|s| s[k].1).collect();
+            v.sort_by(f64::total_cmp);
+            println!("    {label:<48} {t:>8.3} {:>8.3} {:>8.3} {:>8.3}", v[v.len() / 2], v[0], v[v.len() - 1]);
+        }
+        println!("    {:<48} {:>8.3} (wall {:.3})", "sum", total, wall * 1e3);
+    }
+    let t0 = marks.first().map_or(0.0, |f| f.1);
+    let us = |x: f64| (x - t0) * 1e6;
+    for (tag, t) in marks {
+        println!("    mark {tag:<10} {:>9.1} us", us(*t));
+    }
+    for (i, b) in bufs.iter().enumerate() {
+        println!(
+            "    cb{i:<3} {:>4} disp  commit {:>8.1}  sched {:>8.1}..{:>8.1}  gpu {:>8.1}..{:>8.1} ({:>7.1})  wait {:>8.1}..{:>8.1} us",
+            b.dispatches,
+            us(b.committed),
+            us(b.times.kernel_start),
+            us(b.times.kernel_end),
+            us(b.times.gpu_start),
+            us(b.times.gpu_end),
+            (b.times.gpu_end - b.times.gpu_start) * 1e6,
+            us(b.wait_start),
+            us(b.wait_end)
+        );
     }
     Ok(())
 }

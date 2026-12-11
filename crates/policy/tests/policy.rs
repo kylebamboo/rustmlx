@@ -431,8 +431,8 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    // split-K arms + gated-delta-rule arms; profiling and fused-region dispatch moved to eval/
-    ("crates/rustmlx/src/eval.rs", 2195, 111_887), // +33 B: matvec thread-limit guard at the plain and fused dispatch
+    // argsort and two-stage argmax dispatch moved to eval/; + eval timeline marks; + matvec guard
+    ("crates/rustmlx/src/eval.rs", 2143, 109_578),
     // + Prim::GatedDeltaRule (hybrid linear attention)
     ("crates/rustmlx/src/array.rs", 1397, 64_024),
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)

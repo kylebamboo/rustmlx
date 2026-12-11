@@ -62,6 +62,16 @@ pub enum CommandBufferStatus {
     Unknown(usize),
 }
 
+/// A completed command buffer's timestamps ([`CommandBuffer::timestamps`]), in seconds on the
+/// host clock of [`sys::host_time`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct CommandBufferTimes {
+    pub kernel_start: f64,
+    pub kernel_end: f64,
+    pub gpu_start: f64,
+    pub gpu_end: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No Metal device available.
