@@ -157,7 +157,8 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   released at eval's next batch flush (256 MiB of outputs), so at most `ceil(256 MiB / new store)` old stores
   are alive together (two of 128 MiB for the 4B growing past 65536 rows), never more than every layer's;
 - window mode with `KvUse::MultiTurn`: the rollback copies of a later chunked call (below), at most `W - 1`
-  rows per layer, one page-rounded buffer per layer and chunk. `generate` and `bench_long` pass
+  rows per layer, one page-rounded buffer per layer and chunk (on the CPU stream: the call's starting stores,
+  held whole, exactly as allocated; a growth's old buffers are these). `generate` and `bench_long` pass
   `KvUse::PromptThenDecode` (one prompt call, then single-token steps): no later chunked call, no copies;
 - prefill temporaries: in full q8 mode a multi-token call dequantises every cached row of a layer (dense K
   and V at the context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered
@@ -168,7 +169,8 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
 A chunked call is atomic: if a chunk fails (an out-of-range token id, or an out-of-memory during a chunk's
 evaluation), the cache keeps its state from before the call, and a retry gives the same logits as a fresh
 run. In window mode each chunk first saves the still-visible ring rows it will overwrite, so a chunked call
-onto a cache that already holds context keeps up to `W - 1` extra rows per layer until it returns. A call
+onto a cache that already holds context keeps up to `W - 1` extra rows per layer until it returns; on the
+CPU stream (which never writes in place) it keeps the whole stores it started from instead. A call
 that runs as one chunk (every decode step, and every call in full mode without `--prefill-chunk`) is not
 atomic: `forward` extends the cache while building the lazy graph and the caller's evaluation computes the
 new rows. If that evaluation fails, evaluate again (the pending rows are recomputed) or discard the cache.

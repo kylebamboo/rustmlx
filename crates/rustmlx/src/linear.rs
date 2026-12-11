@@ -432,7 +432,7 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     let c = &m.config;
     let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
     let dt = activation_dtype(m.embed.linear());
-    let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt };
+    let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device };
     let est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
     state_estimate(m, dt, prompt, context, config, usage).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
 }

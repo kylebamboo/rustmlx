@@ -1233,8 +1233,8 @@ row, the current call's own rows included, replaced by its dequantised copy. Ker
 dequantise in registers; the result is the same bits. In full mode, single-query calls run the KV-cache kernels
 (for one query at the last position they compute exactly `attention`'s decode row: no trailing keys), and
 multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged (every
-row is visible to the call's rows, so one layer's dense K and V at the context is a transient of that call,
-counted by `kvcache::estimate`).
+row is visible to the call; `kvcache::estimate` counts `ceil(256 MiB / layer) + 1` layers' dense
+K, V: each lives until eval's next flush).
 
 **Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the
 logits of one call over the whole prompt, because every op except attention is row-independent and attention
