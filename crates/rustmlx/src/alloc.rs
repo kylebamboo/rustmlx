@@ -355,6 +355,11 @@ pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
 }
 
+/// Gated-delta-rule evaluations so far that updated their state input's buffer in place.
+pub fn in_place_states() -> usize {
+    crate::eval::IN_PLACE_STATES.load(Ordering::Relaxed)
+}
+
 /// Storages currently owned by arrays (not counting free-list entries).
 pub fn live_buffers() -> isize {
     LIVE.load(Ordering::Relaxed)

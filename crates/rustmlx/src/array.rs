@@ -94,6 +94,9 @@ pub(crate) enum Prim {
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
+    /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
+    /// row-major) -> f32 [state | y]. May update the state input's buffer in place.
+    GatedDeltaRule,
     /// KV cache (docs/FP_CONTRACT.md "KV cache modes"): quantise rows; input x [.., D]
     /// row-major -> U32 [.., row words].
     KvQuantize(reference::kvcache::Quant),

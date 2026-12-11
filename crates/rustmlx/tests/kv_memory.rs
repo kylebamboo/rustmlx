@@ -60,6 +60,7 @@ fn model(layers: usize, kv_heads: usize) -> LlamaModel {
         tie_word_embeddings: Some(true),
         quantization: None,
         moe: None,
+        hybrid: None,
     };
     LlamaModel::from_weights(config, &Weights::from_arrays(w), Device::Gpu).unwrap()
 }

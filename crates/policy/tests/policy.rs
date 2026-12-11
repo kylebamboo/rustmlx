@@ -348,11 +348,16 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    ("crates/rustmlx/src/eval.rs", 2318, 117_888),
-    ("crates/rustmlx/src/array.rs", 1394, 63_835),
-    ("crates/rustmlx/src/lora.rs", 1085, 52_082),
-    ("docs/FP_CONTRACT.md", 1306, 111_849), // quantised matmul fold order pinned (merge-step kill matrix)
-    ("docs/ROADMAP.md", 1046, 79_836),
+    // split-K arms + gated-delta-rule arms and state donation
+    ("crates/rustmlx/src/eval.rs", 2334, 118_758),
+    // + Prim::GatedDeltaRule (hybrid linear attention)
+    ("crates/rustmlx/src/array.rs", 1397, 64_024),
+    // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
+    ("crates/rustmlx/src/lora.rs", 1089, 52_353),
+    // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
+    ("docs/FP_CONTRACT.md", 1312, 112_167),
+    // + short hybrid-linear-attention section
+    ("docs/ROADMAP.md", 1053, 80_291),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).
@@ -455,4 +460,19 @@ fn size_scanner_sees_the_workspace() {
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
     assert_eq!(class("crates/rustmlx/src/tokenizer/unicode_tables.rs"), Some(None));
     assert!(all.iter().filter(|(_, c)| c.is_some()).count() > 120, "expected the workspace files");
+}
+
+/// docs/FP_CONTRACT_LINEAR_ATTENTION.md: the gated delta rule's recurrence is the only schedule
+/// allowed to run. `linear_attention.metal` holds exactly one kernel (the recurrence, one
+/// instantiation per number of state elements per lane), so a second schedule, e.g. a chunkwise
+/// prefill, cannot appear without changing this check and the contract.
+#[test]
+fn gated_delta_rule_has_one_schedule() {
+    let f = root().join("crates/kernels/src/msl/linear_attention.metal");
+    let code: Vec<(usize, String)> = code_lines(&f);
+    let kernels = code.iter().filter(|(_, l)| l.contains("[[kernel]]")).count();
+    assert_eq!(kernels, 1, "linear_attention.metal must have exactly one kernel (the recurrence)");
+    for (n, l) in code.iter().filter(|(_, l)| l.contains("RX_INSTANTIATE(")) {
+        assert!(l.contains("\"gdr_f32_e") && l.contains(", rx_gdr_f32,"), "line {n}: only the recurrence may be instantiated: {l}");
+    }
 }

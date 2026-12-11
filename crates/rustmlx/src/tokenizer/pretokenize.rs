@@ -15,6 +15,8 @@ pub(super) enum Classes {
 }
 
 pub(super) const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen3.5: letters joined with combining marks (`[\p{L}\p{M}]+`), single digits.
+pub(super) const QWEN35_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 pub(super) const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub(super) enum Pattern {
     Qwen,
     /// Llama 3: digit runs of 1..=3.
     Llama3,
+    /// Qwen3.5: as Qwen, with `\p{M}` joined to the letter runs.
+    Qwen35,
     /// GPT-2 (ByteLevel `use_regex`).
     Gpt2,
 }
@@ -84,6 +88,10 @@ impl Classes {
     fn other(self, c: char) -> bool {
         !self.s(c) && !self.l(c) && !self.n(c)
     }
+    /// `\p{M}` (HF's table; only the Qwen3.5 pattern, read from tokenizer.json, uses it).
+    fn m(self, c: char) -> bool {
+        !c.is_ascii() && in_table(unicode_tables::MARK, c)
+    }
     /// Whether `c` matches the contraction letter `want` (ASCII lowercase) case-insensitively.
     fn fold_eq(self, c: char, want: char) -> bool {
         c == want || c.to_ascii_lowercase() == want || (self == Classes::Hf && want == 's' && c == '\u{17f}')
@@ -104,7 +112,10 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
     let is_l = |c: char| cl.l(c);
     let is_n = |c: char| cl.n(c);
     let is_s = |c: char| cl.s(c);
-    let is_other = |c: char| cl.other(c);
+    // Qwen3.5 joins marks to letters: `[\p{L}\p{M}]` runs and `[^\s\p{L}\p{M}\p{N}]`
+    let marks = pattern == Pattern::Qwen35;
+    let is_lm = |c: char| cl.l(c) || (marks && cl.m(c));
+    let is_other = |c: char| cl.other(c) && !(marks && cl.m(c));
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let n = cs.len();
     let at = |i: usize| cs[i].1;
@@ -141,20 +152,21 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
     while i < n {
         let c = at(i);
         let end = match pattern {
-            Pattern::Qwen | Pattern::Llama3 => (|| {
+            Pattern::Qwen | Pattern::Qwen35 | Pattern::Llama3 => (|| {
                 if let Some(e) = contraction(i, true) {
                     return e;
                 }
-                // [^\r\n\p{L}\p{N}]?\p{L}+
-                if !is_crlf(c) && !is_l(c) && !is_n(c) && i + 1 < n && is_l(at(i + 1)) {
-                    return run(i + 1, &is_l);
+                // [^\r\n\p{L}\p{N}]?\p{L}+ (Qwen3.5: [\p{L}\p{M}]+; a mark may also be the
+                // optional first character, which then starts the run itself)
+                if !is_crlf(c) && !is_l(c) && !is_n(c) && i + 1 < n && is_lm(at(i + 1)) {
+                    return run(i + 1, &is_lm);
                 }
-                if is_l(c) {
-                    return run(i, &is_l);
+                if is_lm(c) {
+                    return run(i, &is_lm);
                 }
                 // \p{N} or \p{N}{1,3}
                 if is_n(c) {
-                    let max = if pattern == Pattern::Qwen { 1 } else { 3 };
+                    let max = if pattern == Pattern::Llama3 { 3 } else { 1 };
                     let mut j = i + 1;
                     while j < n && j - i < max && is_n(at(j)) {
                         j += 1;

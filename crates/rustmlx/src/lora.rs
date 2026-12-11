@@ -1052,8 +1052,13 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     };
     lin(model.embed.linear(), &mut v);
     for b in &model.layers {
-        proj(&b.attn.qkv, &mut v);
-        lin(&b.attn.o, &mut v);
+        let (p, o, extra) = match &b.mixer {
+            crate::nn::Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
+            crate::nn::Mixer::Linear(la) => (&la.proj, &la.out, vec![la.conv_w.clone(), la.dt_bias.clone(), la.neg_a.clone(), la.norm_w.clone(), la.ones.clone()]),
+        };
+        proj(p, &mut v);
+        lin(o, &mut v);
+        v.extend(extra);
         match &b.mlp {
             crate::nn::FeedForward::Dense(m) => {
                 proj(&m.gate_up, &mut v);
@@ -1075,7 +1080,6 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             }
         }
         v.extend([b.input_norm.weight.clone(), b.post_attn_norm.weight.clone()]);
-        v.extend(b.attn.q_norm.iter().chain(&b.attn.k_norm).map(|n| n.weight.clone()));
     }
     v.push(model.norm.weight.clone());
     if let Some(h) = &model.lm_head {

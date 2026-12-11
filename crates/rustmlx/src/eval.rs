@@ -435,6 +435,9 @@ fn prim_label(prim: Prim, inputs: &[Array]) -> String {
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Gated-delta-rule evaluations that updated their state input's buffer in place.
+pub(crate) static IN_PLACE_STATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Command buffers committed by eval so far (process-wide; tests and diagnostics).
 pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -597,10 +600,19 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                 // write_slice may take over dest's buffer if nothing else can observe it:
                 // holders = the op's input list + `inputs` here; storage holders = dest's
                 // Ready state + `ins` here (any view, other array or pending GPU use adds more)
-                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]);
-                let out = if donate {
-                    IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    ins[0].clone()
+                // the gated delta rule may take over its state input's buffer the same way
+                // when that buffer is large enough for [state | y]
+                let donor = match prim {
+                    Prim::WriteSlice { .. } => Some(0),
+                    Prim::GatedDeltaRule => Some(5),
+                    _ => None,
+                };
+                let donor = donor.filter(|&i| inputs[i].donatable(2, 2) && !batch.binds(&ins[i]) && ins[i].buffer().len() >= out_bytes);
+                let donate = donor.is_some();
+                let out = if let Some(i) = donor {
+                    let counter = if i == 0 { &IN_PLACE_WRITES } else { &IN_PLACE_STATES };
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ins[i].clone()
                 } else {
                     Arc::new(Storage::alloc(out_bytes)?)
                 };
@@ -1727,6 +1739,9 @@ fn encode_gpu(
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::GatedDeltaRule => {
+            dispatches = crate::linear::encode_gpu((ctx, enc), inputs, ins, out)?;
+        }
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
@@ -2150,6 +2165,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
+        Prim::GatedDeltaRule => crate::linear::run_cpu(inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),

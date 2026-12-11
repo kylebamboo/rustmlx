@@ -165,6 +165,7 @@ impl Gguf {
             tie_word_embeddings: Some(self.info("output.weight").is_none()),
             quantization: None,
             moe: None,
+            hybrid: None,
         };
         Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling })
     }

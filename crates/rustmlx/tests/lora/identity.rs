@@ -64,12 +64,12 @@ fn stacked_and_separate_projections_agree_with_adapters() {
     for k in [Kind::DenseBf16, Kind::Mlx4] {
         let dev = Device::Gpu;
         let (w, mut fused) = build_weights(k, dev);
-        assert!(matches!(fused.layers[0].attn.qkv, Projections::Fused { .. }), "{k:?}: stacked at load");
+        assert!(matches!(fused.layers[0].attn().unwrap().qkv, Projections::Fused { .. }), "{k:?}: stacked at load");
         let (_, mut sep) = build_weights(k, dev);
         let q = sep.config.quantization.clone();
         for (i, layer) in sep.layers.iter_mut().enumerate() {
             let l = |n: &str| Linear::load(&w, &format!("model.layers.{i}.{n}"), q.as_ref()).unwrap();
-            layer.attn.qkv = Projections::Separate(vec![l("self_attn.q_proj"), l("self_attn.k_proj"), l("self_attn.v_proj")]);
+            layer.attn_mut().unwrap().qkv = Projections::Separate(vec![l("self_attn.q_proj"), l("self_attn.k_proj"), l("self_attn.v_proj")]);
             let FeedForward::Dense(mlp) = &mut layer.mlp else { panic!("dense MLP") };
             mlp.gate_up = Projections::Separate(vec![l("mlp.gate_proj"), l("mlp.up_proj")]);
         }

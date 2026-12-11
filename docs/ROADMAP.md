@@ -431,6 +431,13 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
   before summing over k. Ours follows HF's f32 routing and combines in one f32 chain, so greedy
   outputs may differ from mlx-vlm's at near-ties.
 
+## Hybrid linear attention (Qwen3.5; v1 done)
+
+Qwen3.5 decoders (Gated DeltaNet + gated attention) run bit-exactly on both streams, states in the KV
+cache. Tests, real-model results and open issues: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and
+results". Next: dense bf16 matvec decode (9B: 5.3 tok/s, llama.cpp 37.9). Rule: the recurrence is the only
+schedule; a faster prefill needs a proof of identical bits (FP_CONTRACT_LINEAR_ATTENTION.md).
+
 ## Done
 
 - **Phase 0: FP contract.** `docs/FP_CONTRACT.md`, `reference::ops`, `fpcheck` baseline.

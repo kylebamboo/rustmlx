@@ -28,6 +28,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("random.metal", include_str!("msl/random.metal")),
     ("sort.metal", include_str!("msl/sort.metal")),
     ("moe.metal", include_str!("msl/moe.metal")),
+    ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];

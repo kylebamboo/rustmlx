@@ -42,7 +42,7 @@ pub struct KvEstimate {
     pub bytes_per_token: usize,
     /// Storage rows reserved per layer at that context.
     pub rows: usize,
-    /// K + V bytes reserved, all layers.
+    /// K + V bytes reserved, all layers (each store a page-rounded buffer).
     pub bytes: usize,
     /// Old buffers alive while the cache grows to `rows`: 0 if the first call already
     /// allocates them. A growth replaces each layer's K and V store by a larger one; the old
@@ -91,10 +91,11 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     let per_row = cfg.row_bytes(m.head_dim, m.dt);
     let bytes_per_token = 2 * m.layers * m.kv_heads * per_row;
     let rows = cfg.rows_at(context);
-    let bytes = bytes_per_token.saturating_mul(rows);
+    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
+    // each K and V store is one buffer, rounded up to a page as allocated
+    let bytes = (2 * m.layers).saturating_mul(crate::alloc::bucket(store(rows)));
     // the first call allocates rows_at(its tokens) (a chunked one: its first chunk) directly
     let first = cfg.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
-    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
     let growth_bytes = if cfg.rows_at(first) < rows {
         let alive = EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(2 * m.layers);
         alive.saturating_mul(store(rows_before_growth(rows)))

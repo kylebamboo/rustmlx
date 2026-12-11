@@ -13,7 +13,7 @@ pub use crate::kvcache::{KvCache, KvCacheConfig};
 use std::collections::HashMap;
 use std::path::Path;
 
-fn cfg_err(m: impl std::fmt::Display) -> Error {
+pub(crate) fn cfg_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("config.json: {m}"))
 }
 
@@ -36,7 +36,11 @@ pub struct Config {
     pub quantization: Option<Quantization>,
     /// Mixture of experts (Qwen3-MoE, Qwen2-MoE), if `num_experts` > 0.
     pub moe: Option<crate::moe::MoeConfig>,
+    /// Hybrid linear attention (Qwen3.5), if the config has `layer_types`.
+    pub hybrid: Option<HybridConfig>,
 }
+
+pub use crate::linear::{HybridConfig, LayerKind};
 
 /// MLX `quantization` config: default (group, bits) plus per-module overrides
 /// (`"<module>": {group_size, bits}`, or `false` for a module left unquantised).
@@ -108,23 +112,28 @@ impl Config {
             .and_then(Json::as_f64)
             .ok_or_else(|| cfg_err("missing rope_theta (top level or rope_parameters)"))?;
         let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool);
+        let num_layers = need("num_hidden_layers")?;
+        let head_dim = int("head_dim").unwrap_or(hidden_size / num_heads);
+        let moe = crate::moe::MoeConfig::from_json(t)?;
+        let hybrid = crate::linear::hybrid_from_json(t, head_dim, num_layers, moe.is_some())?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
         };
         Ok(Config {
             hidden_size,
-            num_layers: need("num_hidden_layers")?,
+            num_layers,
             num_heads,
             num_kv_heads: int("num_key_value_heads").unwrap_or(num_heads),
-            head_dim: int("head_dim").unwrap_or(hidden_size / num_heads),
+            head_dim,
             intermediate_size: need("intermediate_size")?,
             vocab_size: need("vocab_size")?,
             rms_norm_eps: t.get("rms_norm_eps").and_then(Json::as_f64).ok_or_else(|| cfg_err("missing rms_norm_eps"))? as f32,
             rope_theta,
             tie_word_embeddings: tie,
             quantization,
-            moe: crate::moe::MoeConfig::from_json(t)?,
+            moe,
+            hybrid,
         })
     }
 }
@@ -393,7 +402,12 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
+    /// `rms_norm(x, w)`; with an f32 weight on a narrower `x` (Qwen3.5's zero-centred norms,
+    /// `w = 1 + stored`), the norm runs in f32 and rounds once: `R(rms_norm(f32(x), w))`.
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        if self.weight.dtype() == crate::Dtype::F32 && x.dtype() != crate::Dtype::F32 {
+            return x.try_astype(crate::Dtype::F32)?.try_rms_norm(&self.weight, self.eps)?.try_astype(x.dtype());
+        }
         x.try_rms_norm(&self.weight, self.eps)
     }
 }
@@ -405,6 +419,15 @@ pub struct Attention {
     /// Qwen3: RMSNorm over head_dim of q and k, before RoPE.
     pub q_norm: Option<RmsNorm>,
     pub k_norm: Option<RmsNorm>,
+    /// Qwen3.5: `q_proj` yields [query | gate] per head, and the attention output is
+    /// multiplied by `sigmoid(gate)` before `o_proj`.
+    pub output_gate: bool,
+}
+
+/// A decoder layer's token mixer: softmax attention or Gated DeltaNet.
+pub enum Mixer {
+    Attention(Attention),
+    Linear(Box<crate::linear::GatedDeltaNet>),
 }
 
 pub struct Mlp {
@@ -475,10 +498,26 @@ impl FeedForward {
 }
 
 pub struct Block {
-    pub attn: Attention,
+    pub mixer: Mixer,
     pub mlp: FeedForward,
     pub input_norm: RmsNorm,
     pub post_attn_norm: RmsNorm,
+}
+
+impl Block {
+    /// The softmax attention, if this is a full-attention layer.
+    pub fn attn(&self) -> Option<&Attention> {
+        match &self.mixer {
+            Mixer::Attention(a) => Some(a),
+            Mixer::Linear(_) => None,
+        }
+    }
+    pub fn attn_mut(&mut self) -> Option<&mut Attention> {
+        match &mut self.mixer {
+            Mixer::Attention(a) => Some(a),
+            Mixer::Linear(_) => None,
+        }
+    }
 }
 
 /// Llama-family decoder: Llama, Qwen2 (q/k/v biases), Qwen3 (q/k norms); tied or separate
@@ -519,23 +558,57 @@ impl LlamaModel {
             .to_string();
         let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
         let g = config.quantization.as_ref();
-        let norm = |name: &str| -> Result<RmsNorm> { Ok(RmsNorm { weight: w.get(&format!("{name}.weight"))?, eps: config.rms_norm_eps }) };
+        // mlx-lm's conversion (`sanitize`) stores conv weights as [C, K, 1] and has already
+        // added 1 to the zero-centred norms: such a checkpoint's norms are applied as stored
+        let mlx_layout = config.hybrid.as_ref().is_some_and(|h| {
+            let first = h.layer_types.iter().position(|&k| k == LayerKind::Linear);
+            first.is_some_and(|i| {
+                let cw = w.get(&format!("{p}layers.{i}.linear_attn.conv1d.weight"));
+                cw.is_ok_and(|a| a.ndim() == 3 && a.shape()[2] == 1 && h.linear.conv_kernel > 1)
+            })
+        });
+        let zc = !mlx_layout && config.hybrid.as_ref().is_some_and(|h| h.zero_centred_norms);
+        let norm = |name: &str| -> Result<RmsNorm> {
+            let weight = w.get(&format!("{name}.weight"))?;
+            // zero-centred (Qwen3.5): 1 + w in f32, once
+            let weight = if zc {
+                let w1 = weight.try_astype(crate::Dtype::F32)?.try_binary(&Array::scalar(1.0, device)?, crate::BinaryOp::Add)?;
+                crate::eval(&[&w1])?;
+                w1
+            } else {
+                weight
+            };
+            Ok(RmsNorm { weight, eps: config.rms_norm_eps })
+        };
         let lin = |name: &str| Linear::load(w, name, g);
         let opt_norm = |name: &str| if w.contains(&format!("{name}.weight")) { norm(name).map(Some) } else { Ok(None) };
         let mut layers = vec![];
         for i in 0..config.num_layers {
             let l = format!("{p}layers.{i}");
+            let kind = config.hybrid.as_ref().map_or(LayerKind::Full, |h| h.layer_types[i]);
+            let mixer = match kind {
+                LayerKind::Linear => {
+                    let hy = config.hybrid.as_ref().ok_or_else(|| Error::Internal("linear layer without a hybrid config".into()))?;
+                    Mixer::Linear(Box::new(crate::linear::GatedDeltaNet::load(w, &format!("{l}.linear_attn"), &hy.linear, config.rms_norm_eps, g)?))
+                }
+                LayerKind::Full => {
+                    let output_gate = config.hybrid.as_ref().is_some_and(|h| h.attn_output_gate);
+                    let q = lin(&format!("{l}.self_attn.q_proj"))?;
+                    let want = config.num_heads * config.head_dim * if output_gate { 2 } else { 1 };
+                    if output_gate && q.out_features() != want {
+                        return Err(Error::Format(format!("{l}.self_attn.q_proj has {} outputs; a gated attention needs {want}", q.out_features())));
+                    }
+                    Mixer::Attention(Attention {
+                        qkv: Projections::new(vec![q, lin(&format!("{l}.self_attn.k_proj"))?, lin(&format!("{l}.self_attn.v_proj"))?])?,
+                        o: lin(&format!("{l}.self_attn.o_proj"))?,
+                        q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
+                        k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
+                        output_gate,
+                    })
+                }
+            };
             layers.push(Block {
-                attn: Attention {
-                    qkv: Projections::new(vec![
-                        lin(&format!("{l}.self_attn.q_proj"))?,
-                        lin(&format!("{l}.self_attn.k_proj"))?,
-                        lin(&format!("{l}.self_attn.v_proj"))?,
-                    ])?,
-                    o: lin(&format!("{l}.self_attn.o_proj"))?,
-                    q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
-                    k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
-                },
+                mixer,
                 mlp: match &config.moe {
                     Some(mc) if mc.is_sparse(i) => FeedForward::Moe(Box::new(crate::moe::SparseMoe::load(w, &format!("{l}.mlp"), mc, g)?)),
                     _ => FeedForward::Dense(Mlp {
@@ -583,12 +656,10 @@ impl LlamaModel {
     }
 
     /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
-    /// tokens and which reaches `context` tokens (activations in the dtype of the model's
-    /// norms), used as `usage` says; see [`crate::kvcache::estimate`].
+    /// tokens and which reaches `context` tokens, used as `usage` says ([`crate::kvcache::estimate`];
+    /// hybrids: the attention layers' rows plus the linear layers' constant-size states).
     pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
-        let c = &self.config;
-        let dims = crate::kvcache::KvDims { layers: c.num_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt: self.norm.weight.dtype() };
-        crate::kvcache::estimate(&dims, prompt, context, config, usage)
+        crate::linear::kv_estimate(self, prompt, context, config, usage)
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
@@ -697,25 +768,51 @@ impl LlamaModel {
             None => 0,
         };
         if let Some(ad) = &self.adapter {
+            if self.config.hybrid.is_some() {
+                return Err(Error::Unsupported("LoRA adapters on a hybrid linear-attention model".into()));
+            }
             ad.check_model(self)?;
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-        let (cos, sin) = crate::rope_tables(off32, t, c.head_dim, c.rope_theta, 1.0, dev)?;
+        let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
+        let (cos, sin) = crate::rope_tables(off32, t, rotary, c.rope_theta, 1.0, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
         let mut new_kv = Vec::with_capacity(self.layers.len());
+        let mut new_lin = Vec::with_capacity(self.layers.len());
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
             use crate::lora::Module as M;
-            let a = &layer.attn;
             let h = layer.input_norm.forward(&x)?;
+            let a = match &layer.mixer {
+                Mixer::Attention(a) => a,
+                Mixer::Linear(la) => {
+                    let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
+                    let (y, st) = la.forward(&h, prev.as_ref())?;
+                    new_kv.push(None);
+                    new_lin.push(Some(st));
+                    x = add(&x, &y)?;
+                    let hm = layer.post_attn_norm.forward(&x)?;
+                    x = add(&x, &layer.mlp.forward(&hm)?)?;
+                    continue;
+                }
+            };
             let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
+            // gated attention: per head [query | gate]
+            let (yq, gate) = if a.output_gate {
+                let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
+                let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
+                (qg.try_slice(-1, 0, c.head_dim)?, Some(gate))
+            } else {
+                (yq.clone(), None)
+            };
+            let yq = &yq;
             let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
                 let y = y.try_reshape(&[b, t, n, c.head_dim])?;
                 let y = match norm {
@@ -734,10 +831,15 @@ impl LlamaModel {
                 Some(cache) => {
                     let (o, kv) = cache.attend(i, &q, &k, &v, scale, self.attn_impl)?;
                     new_kv.push(Some(kv));
+                    new_lin.push(None);
                     o
                 }
             };
             let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
+            let o = match &gate {
+                Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
+                None => o,
+            };
             let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
             x = add(&x, &yo)?;
             let h = layer.post_attn_norm.forward(&x)?;
@@ -761,7 +863,7 @@ impl LlamaModel {
             x = add(&x, &yd)?;
         }
         if let Some(cache) = cache {
-            cache.commit(new_kv, t);
+            cache.commit(new_kv, new_lin, t);
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }

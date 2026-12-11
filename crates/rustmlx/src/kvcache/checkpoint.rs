@@ -6,7 +6,8 @@
 //! store, and keep a grown-out-of buffer alive). The checkpoint keeps the length, which
 //! layers were empty, weak handles to the buffers of the stores before the current chunk,
 //! and evaluated copies of the visible ring rows each chunk overwrites. The CPU stream never
-//! writes in place: in window mode it holds the stores at the checkpoint whole instead.
+//! writes in place: in window mode it holds the stores at the checkpoint whole instead. The
+//! linear-attention layers' states (constant size) are held whole.
 
 use super::{KvCache, row_runs};
 use crate::alloc::Storage;
@@ -29,6 +30,9 @@ pub(crate) struct Checkpoint {
     /// stream never writes in place (holding them costs no in-place write) and its
     /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
     whole: Vec<Option<(Array, Array)>>,
+    /// The linear-attention layers' states at the checkpoint (evaluated). Strong handles: the
+    /// call's first chunk cannot update them in place (later chunks can), so they stay intact.
+    linear: super::NewLinear,
 }
 
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
@@ -66,7 +70,7 @@ impl KvCache {
         let n = self.layers.len();
         let cpu = |l: &&(Array, Array)| self.config.window.is_some() && l.0.device() == Device::Cpu;
         let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
-        Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n], whole })
+        Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n], whole, linear: self.linear.clone() })
     }
 
     /// Before a chunk of `t` tokens: note the stores it starts from and save (evaluated
@@ -113,6 +117,7 @@ impl KvCache {
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
         self.len = ck.len;
+        self.linear = ck.linear;
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
         let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))

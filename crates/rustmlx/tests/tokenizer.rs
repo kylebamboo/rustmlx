@@ -47,6 +47,13 @@ fn qwen_style_matches_hf() {
     assert!(ok > 450 && refused > 0, "{ok} matched, {refused} refused");
 }
 
+/// Qwen3.5's pattern joins `\p{M}` to letter runs (`[\p{L}\p{M}]+`, `[^\s\p{L}\p{M}\p{N}]`).
+#[test]
+fn qwen35_style_matches_hf() {
+    let (ok, refused) = check("qwen35");
+    assert!(ok > 350 && refused > 0, "{ok} matched, {refused} refused");
+}
+
 #[test]
 fn llama3_style_matches_hf() {
     assert_eq!(check("llama3").1, 0);

@@ -1260,6 +1260,12 @@ persistent OOM too) keeps the length and visible rows; a retry equals a fresh ru
 multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; the
 mutation checks listed there.
 
+## Linear attention (gated delta rule)
+
+Pinned in its own file: [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md) (the Qwen3.5
+hybrid decoder: `Prim::GatedDeltaRule`, the Gated DeltaNet layer graph, the gated partial-RoPE attention, the
+zero-centred norms, and the recurrent states in the KV cache).
+
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit
   manipulation before comparing, as max, argmax and the comparison ops above already do. Hardware may

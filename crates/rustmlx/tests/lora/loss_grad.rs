@@ -74,7 +74,7 @@ fn hand_loss(m: &LlamaModel, tokens: &[u32], mask: &[bool]) -> rustmlx::Result<A
     let (cos, sin) = rustmlx::rope_tables(0, t, hd, THETA, 1.0, dev)?;
     for (i, b) in m.layers.iter().enumerate() {
         let x1 = x.rms_norm(&b.input_norm.weight, EPS);
-        let Projections::Fused { layer, .. } = &b.attn.qkv else { panic!("stacked") };
+        let Projections::Fused { layer, .. } = &b.attn().unwrap().qkv else { panic!("stacked") };
         let y = x1.matmul(&dense_w(layer).t());
         let (nq, nk) = (h * hd, hkv * hd);
         let yq = adapt(y.slice(-1, 0, nq), &x1, i, Module::Q);
@@ -88,12 +88,12 @@ fn hand_loss(m: &LlamaModel, tokens: &[u32], mask: &[bool]) -> rustmlx::Result<A
             };
             y.transpose(&[0, 2, 1, 3])
         };
-        let q = heads(&yq, h, b.attn.q_norm.as_ref().map(|n| &n.weight)).rope(&cos, &sin, false);
-        let k = heads(&yk, hkv, b.attn.k_norm.as_ref().map(|n| &n.weight)).rope(&cos, &sin, false);
+        let q = heads(&yq, h, b.attn().unwrap().q_norm.as_ref().map(|n| &n.weight)).rope(&cos, &sin, false);
+        let k = heads(&yk, hkv, b.attn().unwrap().k_norm.as_ref().map(|n| &n.weight)).rope(&cos, &sin, false);
         let v = heads(&yv, hkv, None);
         let o = Array::attention(&q, &k, &v, 1.0 / (hd as f32).sqrt(), AttnMask::Causal { offset: 0, window: 0 });
         let o = o.transpose(&[0, 2, 1, 3]).reshape(&[1, t, h * hd]);
-        let yo = adapt(o.matmul(&dense_w(&b.attn.o).t()), &o, i, Module::O);
+        let yo = adapt(o.matmul(&dense_w(&b.attn().unwrap().o).t()), &o, i, Module::O);
         x = &x + &yo;
         let x2 = x.rms_norm(&b.post_attn_norm.weight, EPS);
         let FeedForward::Dense(mlp) = &b.mlp else { panic!("dense MLP") };
@@ -172,7 +172,7 @@ fn zero_b_gradients() {
         m.adapter = Some(LoraAdapter::new(&m, all_modules()).unwrap());
         let params = m.adapter.as_ref().unwrap().params();
         // the frozen weights of layer 0's q projection as extra primals
-        let frozen: Vec<Array> = match &m.layers[0].attn.qkv {
+        let frozen: Vec<Array> = match &m.layers[0].attn().unwrap().qkv {
             Projections::Fused { layer: Linear::Quantized { wq, scales, biases, .. }, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
             Projections::Separate(ls) => match &ls[0] {
                 Linear::Gguf { w, .. } => {

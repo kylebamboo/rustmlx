@@ -204,19 +204,24 @@ impl KvCacheConfig {
 pub struct KvCache {
     config: KvCacheConfig,
     layers: Vec<Option<(Array, Array)>>,
+    /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
+    /// and before the first token). Constant size, whatever the mode or context.
+    linear: NewLinear,
     len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
-    poisoned: bool,
+    pub(crate) poisoned: bool,
 }
 
 /// Per-layer (K, V) stores produced by one forward, committed only if it succeeds.
 pub(crate) type NewKv = Vec<Option<(Array, Array)>>;
+/// Per-layer recurrent states produced by one forward (linear-attention layers).
+pub(crate) type NewLinear = Vec<Option<crate::linear::LinearState>>;
 
 impl KvCache {
     /// An empty cache for `layers` layers (checked against the model in `LlamaModel::new_cache_with`).
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
-        KvCache { config, layers: (0..layers).map(|_| None).collect(), len: 0, poisoned: false }
+        KvCache { config, layers: (0..layers).map(|_| None).collect(), linear: (0..layers).map(|_| None).collect(), len: 0, poisoned: false }
     }
 
     pub fn config(&self) -> &KvCacheConfig {
@@ -241,14 +246,21 @@ impl KvCache {
         self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
     }
 
-    /// Bytes of K and V storage currently reserved, all layers.
+    /// Bytes of K and V storage currently reserved, all layers, plus the linear layers' states.
     pub fn bytes(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, v)| (k.size() + v.size()) * k.dtype().size()).sum()
+        let kv: usize = self.layers.iter().flatten().map(|(k, v)| (k.size() + v.size()) * k.dtype().size()).sum();
+        kv + self.linear.iter().flatten().map(|s| s.conv.size() * s.conv.dtype().size() + s.s.size() * s.s.dtype().size()).sum::<usize>()
+    }
+
+    /// Layer `i`'s recurrent state, if it is a linear-attention layer that has seen tokens.
+    pub fn linear_state(&self, i: usize) -> Option<&crate::linear::LinearState> {
+        self.linear.get(i).and_then(Option::as_ref)
     }
 
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).collect()
+        let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
+        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -258,8 +270,9 @@ impl KvCache {
         self.layers.get(layer)?.as_ref().map(|(k, v)| (k, v))
     }
 
-    pub(crate) fn commit(&mut self, new: NewKv, t: usize) {
+    pub(crate) fn commit(&mut self, new: NewKv, linear: NewLinear, t: usize) {
         self.layers = new;
+        self.linear = linear;
         self.len += t;
     }
 

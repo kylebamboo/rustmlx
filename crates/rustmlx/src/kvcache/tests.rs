@@ -92,6 +92,7 @@ fn model(dev: Device) -> LlamaModel {
         tie_word_embeddings: Some(true),
         quantization: None,
         moe: None,
+        hybrid: None,
     };
     LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }

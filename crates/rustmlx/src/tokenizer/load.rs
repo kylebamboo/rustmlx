@@ -1,7 +1,7 @@
 //! Loading a Hugging Face `tokenizer.json`: `Tokenizer::from_file` / `from_json` and the
 //! post-processor template.
 
-use super::pretokenize::{LLAMA3_PATTERN, QWEN_PATTERN};
+use super::pretokenize::{LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN};
 use super::{AddedToken, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars, fmt_err, unsupported};
 use crate::json::{self, Json};
 use crate::{Error, Result};
@@ -38,6 +38,7 @@ impl Tokenizer {
                 let pat = split_cfg.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
                 let pattern = match pat {
                     Some(QWEN_PATTERN) => Pattern::Qwen,
+                    Some(QWEN35_PATTERN) => Pattern::Qwen35,
                     Some(LLAMA3_PATTERN) => Pattern::Llama3,
                     _ => return Err(unsupported(format!("split pattern {pat:?}"))),
                 };
