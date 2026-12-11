@@ -16,6 +16,7 @@ use crate::layout::{Win, span};
 use crate::json::Json;
 use crate::nn::{Linear, Projections, Quantization, Weights};
 use crate::{BinaryOp, CompareOp, Device, Dtype, Error, Result};
+use kernels::GdrParams;
 use kernels::metal::MTLSize;
 use reference::linear_attention::{GdrDims, LANES, MAX_DK};
 use std::sync::Arc;
@@ -97,8 +98,9 @@ pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncod
         enc.set_buffer(j, s.buffer(), a.offset() * 4);
     }
     enc.set_buffer(6, out.buffer(), 0);
-    let params: Vec<u8> = [d.b, d.t, d.hk, d.hv, d.dk, d.dv].iter().map(|&x| u32_of(x, "dimension")).collect::<Result<Vec<u32>>>()?.iter().flat_map(|x| x.to_ne_bytes()).collect();
-    enc.set_bytes(7, &params);
+    let u = |x| u32_of(x, "dimension");
+    let params = GdrParams { b: u(d.b)?, t: u(d.t)?, hk: u(d.hk)?, hv: u(d.hv)?, dk: u(d.dk)?, dv: u(d.dv)? };
+    enc.set_bytes(7, &params.to_bytes());
     enc.dispatch_threadgroups(MTLSize::new(d.dv.div_ceil(GDR_COLS), d.hv, d.b), MTLSize::x(GDR_COLS * LANES));
     Ok(1)
 }

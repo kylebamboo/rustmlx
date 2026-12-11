@@ -301,7 +301,7 @@ template <typename T, typename F>
                                 constant uint& n_rows [[buffer(3)]],
                                 constant uint& K      [[buffer(4)]],
                                 uint i [[thread_position_in_grid]]) {
-    if (i >= n_rows * K) return;
+    if (i >= n_rows * K) return; // no uint overflow: the host refuses n_rows * K >= 2^32 (eval.rs, Prim::GgufDequantize)
     y[i] = T::store(rx_gguf_at<T, F>(QS, M, i / K, i % K, K));
 }
 

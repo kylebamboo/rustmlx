@@ -548,13 +548,19 @@ fn size_scanner_sees_the_workspace() {
 /// docs/FP_CONTRACT_LINEAR_ATTENTION.md: the gated delta rule's recurrence is the only schedule
 /// allowed to run. `linear_attention.metal` holds exactly one kernel (the recurrence, one
 /// instantiation per number of state elements per lane), so a second schedule, e.g. a chunkwise
-/// prefill, cannot appear without changing this check and the contract.
+/// prefill, cannot appear without changing this check and the contract. The one other entry
+/// point is `gdr_params_layout`, which only echoes the parameter struct for a layout test.
 #[test]
 fn gated_delta_rule_has_one_schedule() {
     let f = root().join("crates/kernels/src/msl/linear_attention.metal");
     let code: Vec<(usize, String)> = code_lines(&f);
     let kernels = code.iter().filter(|(_, l)| l.contains("[[kernel]]")).count();
     assert_eq!(kernels, 1, "linear_attention.metal must have exactly one kernel (the recurrence)");
+    let plain: Vec<&String> = code.iter().map(|(_, l)| l).filter(|l| l.contains("kernel void")).collect();
+    assert!(
+        plain.len() == 1 && plain[0].contains("kernel void gdr_params_layout("),
+        "linear_attention.metal: the only plain `kernel void` is the layout echo: {plain:?}"
+    );
     for (n, l) in code.iter().filter(|(_, l)| l.contains("RX_INSTANTIATE(")) {
         assert!(l.contains("\"gdr_f32_e") && l.contains(", rx_gdr_f32,"), "line {n}: only the recurrence may be instantiated: {l}");
     }

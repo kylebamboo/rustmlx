@@ -308,6 +308,41 @@ impl GatherParams {
     }
 }
 
+/// Flash-attention per-dispatch constants beyond [`AttnParams`]. Mirrors `RxFlashParams` in
+/// flash_attention.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FlashParams {
+    /// Key segments: ceil(tk / SEGMENT).
+    pub nseg: u32,
+    /// 0: write segment partials (decode, nseg > 1); 1: final output.
+    pub mode: u32,
+}
+
+impl FlashParams {
+    pub const MSL_SIZE: usize = 8;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.nseg, self.mode]).0
+    }
+}
+
+/// Gated-delta-rule dimensions. Mirrors `RxGdrParams` in linear_attention.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GdrParams {
+    pub b: u32,
+    pub t: u32,
+    pub hk: u32,
+    pub hv: u32,
+    pub dk: u32,
+    pub dv: u32,
+}
+
+impl GdrParams {
+    pub const MSL_SIZE: usize = 24;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.b, self.t, self.hk, self.hv, self.dk, self.dv]).0
+    }
+}
+
 /// Threads per threadgroup for every dispatch (and the reduction tree's fixed width).
 pub const THREADGROUP: usize = reference::reduce::TG;
 
@@ -626,5 +661,34 @@ mod tests {
         ctx.run_elementwise("kv_params_size", &[&y], 1).unwrap();
         assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![KvParams::MSL_SIZE as u32]);
         assert_eq!(KvParams::default().to_bytes().len(), KvParams::MSL_SIZE);
+    }
+
+    /// Binds `bytes` as the kernel's constant struct and returns what it echoes: the MSL
+    /// `sizeof`, then every field in MSL declaration order.
+    fn echo(ctx: &Context, kernel: &str, bytes: &[u8], fields: usize) -> Vec<u32> {
+        let pso = ctx.pipeline(kernel).unwrap();
+        let y = ctx.empty::<u32>(1 + fields).unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_bytes(0, bytes);
+            enc.set_buffer(1, &y, 0);
+            enc.dispatch_threads(MTLSize::x(1), MTLSize::x(1));
+            Ok(())
+        })
+        .unwrap();
+        y.to_vec(0, 1 + fields).unwrap()
+    }
+
+    /// Size and field order of the all-`u32` structs: distinct values per field, so a reordered,
+    /// inserted or dropped field on either side changes the echo.
+    #[test]
+    fn flash_and_gdr_params_match_msl_layout() {
+        let ctx = Context::new().unwrap();
+        let f = FlashParams { nseg: 11, mode: 22 };
+        assert_eq!(f.to_bytes().len(), FlashParams::MSL_SIZE);
+        assert_eq!(echo(&ctx, "flash_params_layout", &f.to_bytes(), 2), vec![FlashParams::MSL_SIZE as u32, 11, 22]);
+        let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
+        assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
+        assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
     }
 }
