@@ -449,11 +449,13 @@ enum Src {
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
 const GENERATOR_VERSION: u8 = 6;
 
-/// A generated region kernel: its name, `(key, source)` if not cached yet, the externals in
-/// buffer order with the shape class each is indexed in, the class shapes, and the head.
+/// A generated region kernel: its name, full structural key (its identity: the name is a
+/// hash of it), source if not cached yet, the externals in buffer order with the shape class
+/// each is indexed in, the class shapes, and the head.
 pub(crate) struct Generated {
     pub name: String,
-    pub source: Option<(Vec<u8>, String)>,
+    pub key: Vec<u8>,
+    pub source: Option<String>,
     pub externals: Vec<Array>,
     /// Where each external comes from: (member, input index) of its first use.
     pub ext_refs: Vec<(usize, usize)>,
@@ -552,16 +554,24 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
         key.extend([0xc1, x as u8]);
     }
     let name = format!("rx_fused_{:016x}", fnv1a(&key));
+    #[cfg(test)]
+    let name = NAME_OVERRIDE.with(|o| o.borrow().clone()).unwrap_or(name);
     let hs = head.map_or(0, |(_, h)| h.slots());
     if hs + externals.len() + write.iter().filter(|w| **w).count() + 1 > MAX_SLOTS {
         return Err(crate::Error::Internal("fused region exceeds the buffer slots".into()));
     }
     if cached(&name, &key)? {
-        return Ok(Generated { name, source: None, externals, ext_refs, ext_class, classes, head });
+        return Ok(Generated { name, key, source: None, externals, ext_refs, ext_class, classes, head });
     }
     let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, contig: &contig, head, pro: &pro, pro_x, ropes: &ropes };
     let s = msl::source(&region)?;
-    Ok(Generated { name, source: Some((key, s)), externals, ext_refs, ext_class, classes, head })
+    Ok(Generated { name, key, source: Some(s), externals, ext_refs, ext_class, classes, head })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override of every generated kernel's name on this thread (forces name collisions).
+    pub(crate) static NAME_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The class (index into `classes`) of `shape`, added if new.

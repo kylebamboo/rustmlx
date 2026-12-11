@@ -214,6 +214,9 @@ fn print_timeline(m: &LlamaModel, cache: &mut rustmlx::nn::KvCache) -> Result<()
     }
     let (h1, m1, entries) = rustmlx::plan_cache_stats();
     println!("  plan cache over 21 steps: {} hits, {} misses, {entries} entries", h1 - h0, m1 - m0);
+    if let Some(e) = rustmlx::fusion_last_error()? {
+        println!("  last fused-kernel build error: {e}");
+    }
     steps.remove(0); // warm-up
     steps.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (wall, marks, bufs) = &steps[steps.len() / 2];
