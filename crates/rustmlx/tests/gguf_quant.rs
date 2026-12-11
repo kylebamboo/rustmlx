@@ -538,8 +538,10 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
     let mut r = Rng::new(9002);
     for (fmt, ks) in formats() {
         for &k in ks {
-            // n not a multiple of 32; m <= 4 is the matvec, m > 4 the tiled kernel
-            for &(m, n) in &[(1usize, 70usize), (3, 33), (4, 1), (5, 40), (33, 65)] {
+            // n not a multiple of 32; m <= 4 is the matvec, m > 4 the tiled core (32x64 tiles up
+            // to m = 192, 64x64 above: at the largest k only, to bound the test time)
+            let big = if k == ks[ks.len() - 1] { &[(200usize, 70usize)][..] } else { &[] };
+            for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (5, 40), (33, 65)].iter().chain(big) {
                 for adv in [false, true] {
                     let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
                     let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();

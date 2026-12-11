@@ -1432,8 +1432,15 @@ fn encode_gpu(
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
             // same chains either way; the matrix-vector schedule only for few rows (decode)
+            // (the qmatvec schedule), else the tiled core in the small or big configuration,
+            // as quantized_matmul
             let matvec = rows <= QMV_MAX_ROWS;
-            let kind = if matvec { "qmatvec" } else { "qmatmul" };
+            let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
+            let kind = match () {
+                _ if matvec => "qmatvec",
+                _ if small => "qmatmul_small",
+                _ => "qmatmul",
+            };
             enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             for j in 1..3 {
@@ -1443,11 +1450,12 @@ fn encode_gpu(
             enc.set_bytes(4, &p.to_bytes());
             if matvec {
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+            } else if small {
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
             } else {
-                // gguf_qmatmul's own geometry (gguf.metal: RX_GG_T = 32, RX_GG_W = 16)
-                let t = 32;
-                let groups = MTLSize::new((p.n as usize).div_ceil(t), (p.m as usize).div_ceil(t), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(16, 16, 1));
+                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
             }
         }
         Prim::Matmul => {
