@@ -125,8 +125,9 @@ op for op (rope.metal's sequence, the tables read from the same device buffers).
   never leaves the norm row whose r is in hand);
 - with no other rope in its chain (no recursion).
 
-In decode (T = 1) the `[1, T, H, D] → [1, H, T, D]` transpose is an alias view, so q/k-norm + RoPE is one
-dispatch per tensor; in prefill the transpose is a copy, and RoPE fuses with that copy instead.
+In decode (T = 1), and in prefill with one head (H = 1, e.g. an MQA k), the `[1, T, H, D] → [1, H, T, D]`
+transpose moves a size-1 axis: an alias view, so q/k-norm + RoPE is one dispatch per tensor. In prefill with
+H > 1 the transpose is a copy, and RoPE fuses with that copy instead.
 
 ## Evidence
 

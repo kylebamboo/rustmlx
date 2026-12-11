@@ -1,0 +1,401 @@
+//! Fusion planning for one eval, and the structural plan cache (docs/FP_CONTRACT.md "Fusion").
+//!
+//! The cache key holds everything `fuse::plan`, region codegen, layout generation and pipeline
+//! selection read, and nothing else, so a decode step hits the plan of the previous one:
+//! - per node: its primitive code (exact for every primitive fusion can use), input count,
+//!   role (`fuse::Role`: opaque, elementwise, alias view or head kind), each input's position
+//!   in the order or an external's identity, and its keep flag;
+//! - the metadata (dtype, device, shape, strides, offset) of every node whose role is not
+//!   opaque and of every input of such a node: planning, codegen and the layout read exactly
+//!   these (members, externals, head inputs, an alias view's source).
+//!
+//! An opaque node (a KV `write_slice`, the K/V views, attention, argmax, ...) is never a member,
+//! so planning reads only its structure: its varying shape, offset or parameters (write
+//! position, key length, mask offset) are read when it is encoded, as without fusion. A
+//! varying value that reaches a region (an external's offset, a head input's shape) is in the
+//! key: that eval misses and plans afresh. Generated source never holds a size or offset (they
+//! are in the layout bytes and head parameters, bound at dispatch), and a pipeline is chosen
+//! by the generated kernel's structural name, so nothing per step is compiled in.
+//!
+//! Debug builds verify every hit: they plan afresh and require the identical plan.
+
+use super::{matmul, timeline};
+use crate::array::{Array, Device, Node, Prim, State};
+use crate::fuse::Role;
+use kernels::metal::Result;
+use reference::dtype::Dtype;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// The liveness and role of each node of an evaluation order, and the graph's plan-cache key.
+pub(super) struct Liveness {
+    /// in-eval consumers of each node
+    pub users: Vec<Vec<usize>>,
+    /// materialised regardless: a root, or held by anything the graph does not account for
+    /// (optimizer state, user handles): its reference count exceeds `order`'s one plus its
+    /// in-graph consumers'
+    pub keep: Vec<bool>,
+    pub roles: Vec<Role>,
+    pub key: Vec<u64>,
+}
+
+fn meta(key: &mut Vec<u64>, a: &Array) {
+    let dcode = match a.dtype() {
+        Dtype::F32 => 0u64,
+        Dtype::F16 => 1,
+        Dtype::BF16 => 2,
+        Dtype::U32 => 3,
+    };
+    let dev = u64::from(a.device() == Device::Gpu);
+    key.push(dcode | dev << 8 | (a.ndim() as u64) << 16);
+    key.push(a.offset() as u64);
+    key.extend(a.shape().iter().map(|&d| d as u64));
+    key.extend(a.strides().iter().map(|&s| s as u64));
+}
+
+/// Liveness, roles and the key (module docs). Each node's state is read once, under its lock,
+/// without cloning its inputs (so no temporary handle counts as a holder).
+pub(super) fn liveness(order: &[Array], pos: &super::order::Positions, roots: &HashSet<*const Node>) -> Liveness {
+    let n = order.len();
+    let mut users: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut uses: Vec<usize> = vec![0; n];
+    let mut roles: Vec<Role> = Vec::with_capacity(n);
+    // an external's identity (by first appearance) and whether its metadata is in the key yet
+    let mut ext_ids: HashMap<*const Node, (u64, bool), super::order::PtrHash> = HashMap::default();
+    let mut key: Vec<u64> = Vec::with_capacity(n * 8);
+    for (i, a) in order.iter().enumerate() {
+        let state = a.0.state();
+        // a node evaluated concurrently: opaque, no inputs
+        let (prim, inputs, role): (Prim, &[Array], Role) = match &*state {
+            State::Pending { prim, inputs } => (*prim, inputs, crate::fuse::role(a, *prim, inputs)),
+            State::Ready(_) => (Prim::View, &[], Role::Opaque),
+        };
+        let [c0, c1] = crate::fuse::prim_code(prim);
+        let open = role != Role::Opaque;
+        key.push(u64::from(c0) | u64::from(c1) << 8 | (inputs.len() as u64) << 16 | role.code() << 32 | 1 << 63);
+        if open {
+            meta(&mut key, a);
+        }
+        for inp in inputs {
+            if let Some(&p) = pos.get(&inp.ptr_id()) {
+                uses[p] += 1;
+                if users[p].last() != Some(&i) {
+                    users[p].push(i);
+                }
+                key.push(p as u64);
+                // an opaque input of a non-opaque node: planning reads its metadata here
+                if open && roles[p] == Role::Opaque {
+                    meta(&mut key, inp);
+                }
+            } else {
+                let next = ext_ids.len() as u64;
+                let (id, described) = ext_ids.entry(inp.ptr_id()).or_insert((next, false));
+                key.push(*id | 1 << 62);
+                if open && !*described {
+                    *described = true;
+                    meta(&mut key, inp);
+                }
+            }
+        }
+        drop(state);
+        roles.push(role);
+    }
+    let keep: Vec<bool> = order.iter().enumerate().map(|(i, a)| roots.contains(&a.ptr_id()) || a.ref_count() > 1 + uses[i]).collect();
+    key.extend(keep.iter().map(|&k| u64::from(k)));
+    Liveness { users, keep, roles, key }
+}
+
+/// Bound regions: `region_of[i]` for each node, and each region ready to run (None: it runs
+/// per node).
+type Bound = (Vec<Option<usize>>, Vec<Option<RegionRun>>);
+
+/// Plan this eval's regions (from the cache when its key hits) and bind them to its nodes.
+/// Regions only ever change the schedule: a region that cannot run fused (compile or pipeline
+/// failure, a member evaluated concurrently) runs per node. All new kernels of an eval
+/// compile together (one library).
+pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, roots: &HashSet<*const Node>) -> Result<Bound> {
+    // computed before planning, while no temporary handles inflate the reference counts
+    let live = liveness(order, pos, roots);
+    timeline::mark("liveness");
+    let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let cached = plan_cache_get(&live.key);
+    timeline::mark("plan_lookup");
+    let specs: Vec<Option<Arc<RegionSpec>>> = match &cached {
+        Some(specs) => {
+            #[cfg(debug_assertions)]
+            verify_hit(ctx, order, pos, &live, specs)?;
+            specs.as_ref().clone()
+        }
+        None => {
+            let (specs, transient) = plan_regions(ctx, order, pos, &live);
+            // cache only a plan of the whole graph as it was keyed: no node evaluated
+            // concurrently during planning (that would shrink or break regions just once)
+            if !transient && order.iter().all(|a| !a.is_evaluated()) {
+                plan_cache_put(live.key, Arc::new(specs.clone()), generation);
+            }
+            specs
+        }
+    };
+    timeline::mark("plan_ready");
+    // instantiate: the spec's member/external positions on this eval's nodes; a region
+    // whose members were evaluated concurrently runs per node
+    let mut region_of: Vec<Option<usize>> = vec![None; order.len()];
+    let mut regions = Vec::with_capacity(specs.len());
+    for (r, spec) in specs.into_iter().enumerate() {
+        let ready = spec.and_then(|spec| {
+            let members: Vec<Array> = spec.members.iter().map(|&m| order[m].clone()).collect();
+            let (prims, inputs): (Vec<Prim>, Vec<Vec<Array>>) = members.iter().map(|m| m.pending()).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+            let externals = spec.ext_refs.iter().map(|&(m, n)| inputs[m].get(n).cloned()).collect::<Option<Vec<_>>>()?;
+            // the head's inputs and every primitive (the head's parameters), captured now: a
+            // concurrent commit cannot take them away before the dispatch (it recomputes, same bits)
+            let head_inputs = spec.head.map_or(vec![], |(j, _)| inputs[j].clone());
+            Some(RegionRun { spec, members, prims, externals, head_inputs })
+        });
+        if let Some(run) = &ready {
+            for &m in &run.spec.members {
+                region_of[m] = Some(r);
+            }
+        }
+        regions.push(ready);
+    }
+    Ok((region_of, regions))
+}
+
+thread_local! {
+    /// This thread's plan-cache (hits, misses, hits verified against a fresh plan).
+    static LOCAL: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// This thread's plan-cache (hits, misses, hits verified against a fresh plan: debug builds
+/// verify every hit, release builds none). For tests, which run concurrently.
+#[doc(hidden)]
+pub fn plan_cache_thread_stats() -> (usize, usize, usize) {
+    LOCAL.with(std::cell::Cell::get)
+}
+
+/// A cache hit must be exactly the plan a fresh planning makes: plan afresh and compare every
+/// region (kernel, members, write mask, shared views, externals, head, layout bytes); a
+/// mismatch fails the eval. Debug builds only, so the suite's debug run (`make test-debug`)
+/// checks every hit it makes. A fresh plan made while another thread evaluated part of the
+/// graph is not compared (it would not be cached either).
+#[cfg(debug_assertions)]
+fn verify_hit(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, live: &Liveness, cached: &PlanSpecs) -> Result<()> {
+    let (fresh, transient) = plan_regions(ctx, order, pos, live);
+    // as for a put: only a plan of the whole graph as keyed (no node evaluated concurrently)
+    if transient || order.iter().any(Array::is_evaluated) {
+        return Ok(());
+    }
+    let same = |a: &Option<Arc<RegionSpec>>, b: &Option<Arc<RegionSpec>>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (&a.name, &a.members, &a.write, &a.share, &a.ext_refs, a.head, &a.layout) == (&b.name, &b.members, &b.write, &b.share, &b.ext_refs, b.head, &b.layout),
+        _ => false,
+    };
+    if fresh.len() != cached.len() || !fresh.iter().zip(cached.iter()).all(|(a, b)| same(a, b)) {
+        return Err(kernels::metal::Error::Internal("plan cache: a cached plan differs from a fresh plan of the same key".into()));
+    }
+    LOCAL.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+    Ok(())
+}
+
+/// A planned region, independent of the particular nodes: positions of its members in the
+/// evaluation order, its pipeline, write mask, externals as (member, input) references, head
+/// and layout bytes. Determined entirely by the graph's structure (see `liveness`), so it is
+/// reused across evals of structurally identical graphs.
+pub(super) struct RegionSpec {
+    /// the generated kernel's name (its structural key's hash; compared by `verify_hit`)
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub name: String,
+    pub members: Vec<usize>,
+    pub pso: Arc<kernels::metal::ComputePipeline>,
+    /// members the kernel writes
+    pub write: Vec<bool>,
+    /// alias-view members that share the written output of an earlier member (no copy)
+    pub share: Vec<Option<usize>>,
+    pub ext_refs: Vec<(usize, usize)>,
+    pub head: Option<(usize, crate::fuse::HeadKind)>,
+    pub layout: Vec<u8>,
+}
+
+/// A region spec bound to this eval's nodes.
+pub(super) struct RegionRun {
+    pub spec: Arc<RegionSpec>,
+    pub members: Vec<Array>,
+    /// each member's primitive at instantiation (dispatch never reads a member's state)
+    pub prims: Vec<Prim>,
+    pub externals: Vec<Array>,
+    pub head_inputs: Vec<Array>,
+}
+pub(super) type ReadyRegion = RegionRun;
+
+/// Plan regions and build their kernels. Returns the specs (None: runs per node) and
+/// whether any fallback was transient (members evaluated concurrently), which must not be
+/// cached.
+fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, live: &Liveness) -> (Vec<Option<Arc<RegionSpec>>>, bool) {
+    // a matvec head whose kernel with a prologue cannot run (its pipeline allows too few
+    // threads, or broke the dispatch contract) is planned again without the prologue, so the
+    // prologue's members still fuse among themselves: decided by the pipelines' reported
+    // limits only (deterministic), and at most once per head
+    let mut no_prologue = vec![];
+    loop {
+        let (specs, transient, retry) = plan_once(ctx, order, pos, live, &no_prologue);
+        if retry.is_empty() {
+            return (specs, transient);
+        }
+        no_prologue.extend(retry);
+    }
+}
+
+/// One planning pass (`plan_regions`): the specs, whether a fallback was transient, and the
+/// matvec heads (order indices) whose region with a prologue cannot run.
+fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, live: &Liveness, no_prologue: &[usize]) -> (Vec<Option<Arc<RegionSpec>>>, bool, Vec<usize>) {
+    let (users, keep) = (&live.users[..], &live.keep[..]);
+    let plan = crate::fuse::plan(order, pos, users, keep, &live.roles, no_prologue);
+    timeline::mark("fuse_plan");
+    let mut transient = false;
+    let mut sources = vec![];
+    let mut planned = vec![];
+    for r in &plan.regions {
+        let members: Vec<Array> = r.members.iter().map(|&m| order[m].clone()).collect();
+        if members.iter().any(|m| m.pending().is_none()) {
+            transient = true; // evaluated concurrently since planning: run per node
+            planned.push(None);
+            continue;
+        }
+        // a member is needed iff kept or consumed by a node outside its region; a needed alias
+        // view whose source is also materialised shares the source's buffer (as a plain view
+        // would) instead of being written again
+        let mut write: Vec<bool> = r.members.iter().map(|&m| keep[m] || users[m].iter().any(|&u| plan.region_of[u] != plan.region_of[m])).collect();
+        let mut share: Vec<Option<usize>> = vec![None; members.len()];
+        for j in 0..members.len() {
+            if let Some((Prim::View, ins)) = members[j].pending()
+                && let Some(src) = members[..j].iter().position(|m| m.ptr_id() == ins[0].ptr_id())
+                && write[j]
+                && (write[src] || share[src].is_some())
+            {
+                write[j] = false;
+                share[j] = Some(src);
+            }
+        }
+        match crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k)) {
+            Ok(g) if ctx.generated_failed(&g.name) => planned.push(None),
+            Ok(g) => {
+                let layout = match crate::fuse::layout(members[0].size(), &g.classes, &g.externals, &g.ext_class) {
+                    Ok(l) => l,
+                    Err(_) => {
+                        planned.push(None);
+                        continue;
+                    }
+                };
+                if let Some((key, src)) = g.source {
+                    sources.push((g.name.clone(), key, src));
+                }
+                planned.push(Some((g.name, r.members.clone(), write, share, g.ext_refs, g.head, layout)));
+            }
+            Err(_) => {
+                // a member committed concurrently, or a hash collision: run per node, and do
+                // not cache the fallback
+                transient = true;
+                planned.push(None);
+            }
+        }
+    }
+    timeline::mark("codegen");
+    if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
+        // remember the failure (no recompiling every eval) and run these regions per node
+        ctx.mark_generated_failed(sources.iter().map(|(n, _, _)| n.clone()));
+    }
+    // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
+    let mut retry = vec![];
+    let specs = planned
+        .into_iter()
+        .map(|p| {
+            let (name, members, write, share, ext_refs, head, layout) = p?;
+            let cannot_run = match ctx.generated_pipeline(&name) {
+                Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, members, pso, write, share, ext_refs, head, layout })),
+                Ok(_) => true,
+                // failed compiles and contract violations are marked (permanent)
+                Err(_) if ctx.generated_failed(&name) => true,
+                Err(_) => {
+                    // a concurrent clear_kernel_cache removed it: run per node this time only
+                    transient = true;
+                    false
+                }
+            };
+            // a matvec head after its region's first member has a prologue: plan it again without
+            if let Some((j, crate::fuse::HeadKind::Matvec1 | crate::fuse::HeadKind::Matvec4)) = head
+                && j > 0
+                && cannot_run
+            {
+                retry.push(members[j]);
+            }
+            None
+        })
+        .collect();
+    (specs, transient, retry)
+}
+
+/// Structural plan cache: full key -> region specs. Context-global like the kernel cache,
+/// bounded (cleared when full), and dropped by `clear_kernel_cache`.
+pub(super) type PlanSpecs = Arc<Vec<Option<Arc<RegionSpec>>>>;
+/// Hash of the full key -> (full key, specs) entries with that hash.
+type PlanMap = HashMap<u64, Vec<(Vec<u64>, PlanSpecs)>>;
+pub(super) static PLAN_CACHE: std::sync::Mutex<Option<PlanMap>> = std::sync::Mutex::new(None);
+const PLAN_CACHE_MAX: usize = 64;
+/// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
+/// a growing KV length) never hit, so their keys must not accumulate.
+pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
+/// Bumped by every clear: a plan built before a clear is never stored after it.
+pub(super) static PLAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLAN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLAN_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn key_hash(key: &[u64]) -> u64 {
+    key.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+pub(super) fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
+    let guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    // (no early return: an absent cache or bucket is a miss and is counted as one)
+    let hit = guard.as_ref().and_then(|m| m.get(&key_hash(key))).and_then(|b| b.iter().find(|(k, _)| k.as_slice() == key)).map(|(_, v)| v.clone());
+    let counter = if hit.is_some() { &PLAN_HITS } else { &PLAN_MISSES };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (h, m) = (usize::from(hit.is_some()), usize::from(hit.is_none()));
+    LOCAL.with(|c| c.set((c.get().0 + h, c.get().1 + m, c.get().2)));
+    hit
+}
+
+pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
+    if key.len() > PLAN_CACHE_MAX_WORDS / 4 {
+        return; // too large to be worth keeping
+    }
+    let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
+        return; // cleared since this plan was built
+    }
+    let map = guard.get_or_insert_with(HashMap::new);
+    let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
+    if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
+        map.clear();
+    }
+    let bucket = map.entry(key_hash(&key)).or_default();
+    if !bucket.iter().any(|(k, _)| *k == key) {
+        bucket.push((key, specs));
+    }
+}
+
+/// Drop every cached plan (and with it the pipelines they hold).
+pub(crate) fn clear_plan_cache() {
+    let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let dropped = guard.take();
+    drop(guard);
+    drop(dropped);
+}
+
+/// Plan-cache (hits, misses, entries).
+pub fn plan_cache_stats() -> (usize, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let entries = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.values().map(Vec::len).sum());
+    (PLAN_HITS.load(Relaxed), PLAN_MISSES.load(Relaxed), entries)
+}
+

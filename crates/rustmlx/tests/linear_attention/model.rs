@@ -102,6 +102,17 @@ pub(crate) fn hybrid_3_to_1_model_gpu_eq_cpu() {
     assert!(all_logits(&g, &toks) == all_logits(&c, &toks), "hybrid 3:1: GPU != CPU logits");
 }
 
+/// Hybrid decode steps reuse the fusion plan of the step before (the recurrent state's shapes
+/// never change; the attention layers' KV position, view length and mask offset are not
+/// planning inputs), with the logits of a decode planned afresh every step.
+#[test]
+pub(crate) fn hybrid_decode_steps_reuse_the_fusion_plan() {
+    let dir = synth_model(&HYBRID, 3, "plan");
+    let toks = tokens(14, 3);
+    super::decode_plan::check(&dir, &toks[..5], &toks[5..], |_| false);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Snapshot of everything a cache carries for the linear layers: (conv bits, S bits) per layer.
 pub(crate) fn linear_states(m: &LlamaModel, cache: &rustmlx::nn::KvCache) -> Vec<(Vec<u32>, Vec<u32>)> {
     (0..m.layers.len()).filter_map(|i| cache.linear_state(i)).map(|s| (s.conv.to_bits().unwrap(), s.s.to_bits().unwrap())).collect()

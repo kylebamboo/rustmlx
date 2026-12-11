@@ -726,9 +726,9 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   broadcast, slice) are region boundaries.
 - **A head never reads a member of its own region** (its operands must exist before its kernel runs),
   except a prologue head's row input. A node whose input regions cannot merge joins the latest valid one.
-- **Plan cache.** Region plans (with write masks, layouts, pipelines) are cached by a structural key (per
-  node: primitive, dtype, device, shape, strides, offset, keep flag; per input: position, or an external's
-  identity and metadata), compared in full on every hit. Host cost only, never a kernel or a bit.
+- **Plan cache.** Region plans are cached by a key of what planning reads (per node: primitive, role,
+  input positions or external ids, keep flag; metadata of non-opaque nodes and their inputs;
+  `eval/plan.rs`), compared in full; debug builds re-plan each hit. Host cost only, never a bit.
 - **Regions never form across a non-fusible dependency:** every external input precedes the region's
   first member.
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,

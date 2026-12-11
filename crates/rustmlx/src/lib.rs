@@ -43,7 +43,7 @@ pub mod tokenizer;
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
 pub use flash::AttnImpl;
 pub use gguf_quant::{GgufFormat, GgufWeight};
-pub use eval::{plan_cache_stats, EvalOptions, eval, eval_with, graph_stats};
+pub use eval::{plan_cache_stats, plan_cache_thread_stats, EvalOptions, eval, eval_with, graph_stats};
 pub use kernels::metal::{Error, Result};
 pub use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 

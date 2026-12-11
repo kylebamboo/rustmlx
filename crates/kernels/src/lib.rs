@@ -478,7 +478,9 @@ impl Context {
     }
 
     /// Compile generated kernels `(name, key, source)` not cached yet, all in one library
-    /// ([`generated_source`] plus each generated source); bit-exact options.
+    /// ([`generated_source`] plus each generated source); bit-exact options. A kernel whose
+    /// pipeline violates the dispatch contract (SIMD width 32, at least THREADGROUP threads) is
+    /// marked failed ([`Context::generated_failed`]) instead of failing the batch.
     pub fn compile_generated(&self, kernels: &[(String, Vec<u8>, String)]) -> Result<()> {
         let missing: Vec<&(String, Vec<u8>, String)> = {
             let map = self.generated.lock().unwrap_or_else(|e| e.into_inner());
@@ -517,7 +519,10 @@ impl Context {
         for (name, key, _) in missing {
             let p = Arc::new(self.device.new_compute_pipeline(&lib.function(name)?)?);
             if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < THREADGROUP {
-                return Err(Error::Unsupported(format!("{name}: generated pipeline violates the dispatch contract")));
+                // this kernel's regions run unfused (or re-planned without what made the kernel
+                // too large); the batch's other kernels are kept
+                self.mark_generated_failed([name.clone()]);
+                continue;
             }
             self.generated.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), (key.clone(), p));
             self.generated_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

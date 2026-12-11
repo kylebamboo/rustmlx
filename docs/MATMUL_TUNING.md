@@ -306,7 +306,12 @@ Three patterns the region builder (`fuse.rs`) matches on any graph, with no mode
 |---|---|---|
 | `rope(transpose(R(rms_norm(x, w))))`, also with the f32 norm between casts (Qwen3.5) | RoPE joins the RMSNorm head's epilogue: 1 dispatch per q and k instead of 2 | RoPE reads its own and its partner's *rounded* normed value; the partner's is recomputed by the norm body's own store expression with the row's r (`RxNormAt`, `rx_rms_norm_out`), the chain between them (casts, views) member by member (FP_CONTRACT_ROPE.md "Fusion") |
 | RoPE in a headless region (prefill: the transpose copy + RoPE) | 1 dispatch instead of 2 | the same, with the partner's input recomputed from externals |
-| a cheap elementwise region feeding a matvec (M <= 4): the attention-output gate product, linear attention's gated outputs | the matvec's x prologue (`rx_matvec_src_body`): one dispatch | every column group computes x element by element exactly as the region kernel did (stored bits, same ops), then widens it as the plain stager does |
+| a cheap elementwise region feeding a matvec (M <= 4): the product of an output and its gate (the gate itself, a sigmoid or SiLU, is costly and runs in its own region) | the matvec's x prologue (`rx_matvec_src_body`): one dispatch | every column group computes x element by element exactly as the region kernel did (stored bits, same ops), then widens it as the plain stager does |
+
+Which prologues fire (`bench_decode --trace`, one token): the 9B 10 (7 of its 8 attention o_proj
+take `attention × gate`, and 3 of its 24 linear out-projections `norm × gate`), the 0.8B 6 (5 of 6, 1 of
+18). The other linear layers' gate product joins the gated RMSNorm's epilogue instead (equally one
+dispatch fewer); which region it meets first depends on the evaluation order.
 
 The partial-rotary boundary needs nothing special: features >= dims pass through (load, store), and a
 pair never leaves its rope row. A rope joins a norm only when the norm row is a multiple of the rope
@@ -341,9 +346,10 @@ Interleaved A/B (6 rounds, medians, `bench_decode` defaults) against the previou
 
 The 9B saves 16 RoPE dispatches (8 full-attention layers of 32) and 10 prologues; the 0.8B 12 and
 6; the 4B 72 RoPE dispatches. In a dependent chain a norm + RoPE step went from 6.6 to 5.1 us; in the
-models the q and k chains overlap other work, so the GPU gain is 0.1-0.2 ms. The plan is rebuilt on
-every decode step (the plan cache key includes the K/V lengths), so planning is wall time: the 4B's
-72 extra joins cost about 65 us per step, which cancels its GPU gain; on the hybrids the planner
+models the q and k chains overlap other work, so the GPU gain is 0.1-0.2 ms. The plan was then rebuilt on
+every decode step (the plan cache key included the K/V lengths), so planning was wall time: the 4B's
+72 extra joins cost about 65 us per step, which cancelled its GPU gain (decode steps now hit the plan
+cache: `eval/plan.rs`); on the hybrids the planner
 now computes head kinds once and checks prologues on indices, so planning got cheaper. Logits
 hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
 

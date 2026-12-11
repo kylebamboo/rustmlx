@@ -14,6 +14,8 @@
 
 #[path = "support/moe_synth.rs"]
 mod moe_synth;
+#[path = "support/decode_plan.rs"]
+mod decode_plan;
 
 use moe_synth::*;
 use reference::dtype::Dtype;
@@ -205,6 +207,20 @@ fn plan_cache_hits_across_routings() {
     assert_eq!(a, logits(&c, &TOKENS));
     assert_eq!(b, logits(&c, &rev));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// MoE decode steps reuse the fusion plan of the step before (routing is data; the KV
+/// position, view length and mask offset are not planning inputs), with the logits of a
+/// decode planned afresh every step; dense and quantised experts, with and without a
+/// shared expert.
+#[test]
+fn moe_decode_steps_reuse_the_fusion_plan() {
+    let _g = serial();
+    for (k, spec) in [Spec::qwen3(false), Spec::qwen3(true), Spec::qwen2(true)].into_iter().enumerate() {
+        let dir = write(&synth(spec, 720 + k as u64), &format!("plandec{k}"));
+        decode_plan::check(&dir, &TOKENS[..5], &TOKENS[5..14], |_| false);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 fn sum_all(x: &Array) -> Array {
