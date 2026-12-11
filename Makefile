@@ -4,10 +4,10 @@
 CLIPPY_DENY := -D warnings -D clippy::undocumented_unsafe_blocks -D clippy::unwrap_used -D clippy::expect_used
 ASAN_DIR    := target/asan
 
-.PHONY: check lint test fpcheck fpcheck-full exhaustive asan leaks hooks all
+.PHONY: check lint test test-debug fpcheck fpcheck-full exhaustive asan leaks hooks all
 
-## check: lint + full test suite (what the pre-commit hook runs)
-check: lint test
+## check: lint + full test suite in release and debug (what the pre-commit hook runs)
+check: lint test test-debug
 
 ## lint: clippy with every rule denied + source policy checks (no GPU needed)
 lint:
@@ -17,6 +17,11 @@ lint:
 ## test: all tests incl. bit-exact GPU-vs-reference (needs Apple silicon)
 test:
 	cargo test --workspace --release -q
+
+## test-debug: the same suite in the default test profile (debug assertions, overflow checks,
+## incremental codegen units; ~3 min): bits must not depend on the build profile
+test-debug:
+	cargo test --workspace -q
 
 ## fpcheck: fast FP-contract check; fpcheck-full also writes docs/fp-baselines/
 fpcheck:
@@ -45,4 +50,4 @@ hooks:
 	git config core.hooksPath scripts/hooks
 
 ## all: everything, e.g. after a macOS/Xcode update
-all: check fpcheck-full exhaustive asan leaks
+all: check test-debug fpcheck-full exhaustive asan leaks

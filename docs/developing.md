@@ -52,11 +52,16 @@ and reference math only through `ops`.
 ## Checks
 
 ```
-make check          # clippy (all rules denied) + policy + full test suite; the pre-commit hook (`make hooks`)
+make check          # clippy (all rules denied) + policy + full test suite in release and in debug
+                    # (`make test-debug`); the pre-commit hook (`make hooks`)
 make all            # + fpcheck --full, 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
+
+`make test-debug` (`cargo test --workspace`, about 3 minutes) exists because the reference must give
+the same bits in every build profile. Release alone hid an LLVM fold that dropped the NaN
+canonicalisation after `sqrt` (see `reference::ops::sqrt`) and a shift overflow in GGUF dequantisation.
 
 Real-model tests are `#[ignore]` and read model paths from environment variables
 (`RUSTMLX_MODEL_DIR`, `RUSTMLX_GGUF`, `RUSTMLX_MOE_DIR`, ...). Dev-only Python oracles (`scripts/`)
