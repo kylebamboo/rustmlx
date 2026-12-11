@@ -159,3 +159,28 @@ fn frozen_experts_get_no_gradient() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Live buffers during a MoE model forward do not depend on the number of experts: the
+/// packed experts are one storage per file, a dispatch binds a fixed set of buffers, and
+/// the activations' shapes do not involve E. Same 20-token forward with E = 4 and E = 128.
+#[test]
+fn forward_buffer_high_water_is_independent_of_experts() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let toks: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % V as u32).collect();
+    let mut peaks = vec![];
+    for e in [4, 128] {
+        let s = synth(Spec { experts: e, ..spec(Dtype::BF16) }, 802);
+        let dir = write(&s, &format!("bufs{e}"));
+        let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
+        m.forward(&toks, &mut m.new_cache(), false).unwrap().eval().unwrap(); // weights resident
+        let base = rustmlx::alloc::live_buffers();
+        rustmlx::alloc::reset_peak();
+        let l = m.forward(&toks, &mut m.new_cache(), false).unwrap();
+        l.eval().unwrap();
+        peaks.push(rustmlx::alloc::peak_buffers() - base);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    println!("peak live buffers above the resident weights during a forward: E=4 {}, E=128 {}", peaks[0], peaks[1]);
+    assert_eq!(peaks[0], peaks[1], "the buffer high-water depends on E");
+    assert!(peaks[0] <= 200, "documented bound: 200 buffers for this 2-layer forward, got {}", peaks[0]);
+}
