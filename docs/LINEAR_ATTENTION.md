@@ -173,7 +173,7 @@ sizes, `rotary_dim`, `attn_output_gate`, `zero_centred_norms`); `KvCache` keeps 
 linear layer (`KvCache::linear_state(i)`). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
 supported.
 
-What is exact and how it is checked (`tests/linear_attention.rs`):
+What is exact and how it is checked (`tests/linear_attention/`):
 - The recurrence is the definition (no chunked/WY prefill, which sums in another order): prefill runs
   it per value column, parallel over (b, h, j), sequential over tokens. GPU == CPU == an independent
   oracle (HF's [Dk, Dv] state layout), random and adversarial inputs (NaN/inf, decays 0/1/underflow,
@@ -247,6 +247,14 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
   steps and every final conv/S state (`qwen35_real_gpu_eq_cpu`, 146 s, the CPU stream dominating).
   Greedy chat output is coherent ("What is the capital of France? Answer briefly." -> "Paris"; a
   150-token answer on learning languages). Decode 25.8 tok/s, prefill 3750 tok/s at 512 tokens.
+- **Qwen3.5-0.8B in every KV mode** (`qwen35_real_kv_modes_gpu_eq_cpu`, a 51-token chat prompt and
+  8 greedy decode steps): full, window 32 + 4 sinks, Q8 and Q8 + window 32 + 4 sinks, each
+  unchunked and with `prefill_chunk` 16 (the window evicts; with chunk 16 the 48-row ring wraps and
+  each later chunk takes the rollback checkpoint). GPU == CPU bit for bit in all 8 runs: prompt
+  logits, each decode step's logits, the conv/S states of all 18 linear layers, and the visible K/V
+  rows of all 6 attention layers (packed words for Q8). On the GPU, chunked == unchunked and the
+  cached decode == one fresh prefill of the same tokens (logits rows, states and rows) in every
+  mode. 373 s (GPU part 9 s; the 8 CPU runs in parallel threads, 364 s, 16 GB peak RSS).
 - **Agreement with HF transformers 5.27.0** (torch 2.15 CPU, eager attention, HF's torch fallbacks
   for the conv and the chunked delta rule; `scripts/peft_reference.py logits` against
   `examples/peft_logits` on the same 32 ids). With the checkpoint widened to f32 on both sides, rustmlx

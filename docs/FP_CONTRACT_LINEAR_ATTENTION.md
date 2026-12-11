@@ -98,7 +98,7 @@ attention layer have bit-identical states in every mode.
 norms are differentiable graphs. LoRA targets on linear-attention layers are refused. MoE hybrids
 (Qwen3.5-MoE, Qwen3-Next) are refused at load.
 
-- **Evidence:** `rustmlx/tests/linear_attention.rs`: the recurrence GPU == CPU == an independent hand-written
+- **Evidence:** `rustmlx/tests/linear_attention/`: the recurrence GPU == CPU == an independent hand-written
   oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
   v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a
   multiple of 32, Hv = 2·Hk), chunked calls == one call; a re-run after a failed evaluation equals a clean run; a layer
