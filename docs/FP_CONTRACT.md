@@ -536,7 +536,16 @@ on both streams by construction. These definitions pin the graph.
   finite differences at T3 tolerance; the loss equals a host oracle built from `reference::reduce` and
   `reference::ops`; save/load round trips are bit-identical. Mutants caught: `base + s·(h Bᵀ)` (the -0
   test), a loss divided by T or including a prompt position, and a trainer that also updates a base
-  weight.
+  weight. Batches and accumulation (same file): each sequence's logits in a right-padded batch (lengths
+  1-40, pad ids 5 and 77) equal its single forward bit for bit on all six model kinds, GPU and CPU; the
+  batch loss and NLL sum equal a host oracle from single forwards; appending an untargeted sequence or
+  changing the pad id leaves the loss and every gradient bit unchanged; a batch of one equals `step` over
+  10 steps; 10-step batched and accumulated fine-tunes are identical on GPU, CPU and a rerun; the
+  accumulated gradient, loss, norm and update equal the hand-built graph. Mutants caught: a pad counted
+  as a target, left padding, reversed micro-batch order, per-micro-batch means, a division by n instead
+  of the multiply by `div(1, n)`, a partial accumulation kept after a failed `step_accum`. Not testable
+  without fault injection: an optimizer advanced by an evaluation that fails (the trainer advances a copy
+  and commits it only after the evaluation succeeds).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 Sampling is integer arithmetic plus exact selections plus graphs of the ops above, so seeded sampling gives

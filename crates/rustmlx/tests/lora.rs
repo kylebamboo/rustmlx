@@ -1238,7 +1238,7 @@ fn failed_steps_leave_no_trace() {
     assert_eq!(run(true), run(false));
 }
 
-/// Real model, batch 4 vs batch 1 over the same sequences (`RUSTMLX_GGUF`): tokens/s, step time,
+/// Real model, batch 4 vs batch 1 (and 2 x 2 accumulated) over the same sequences (`RUSTMLX_GGUF`): tokens/s, step time,
 /// peak memory and the loss over all pairs after the same number of training tokens.
 /// `RUSTMLX_GGUF=<file> cargo test --release -p rustmlx --test lora real_batch -- --ignored --nocapture`
 #[test]
@@ -1272,7 +1272,8 @@ fn real_model_batch_vs_single() {
         .collect();
     let epochs: usize = std::env::var("RUSTMLX_LORA_EPOCHS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
     let all = lora::Batch::new(data.clone(), 0).unwrap();
-    for bsz in [1usize, 4] {
+    // (sequences per micro-batch, micro-batches per update)
+    for (bsz, accum) in [(1usize, 1usize), (4, 1), (2, 2)] {
         let mut m = g.load_model().unwrap();
         m.adapter = Some(LoraAdapter::new(&m, LoraConfig { seed: 1, ..LoraConfig::default() }).unwrap());
         let before = lora::batch_loss(&m, &all).unwrap().to_vec().unwrap()[0];
@@ -1281,12 +1282,12 @@ fn real_model_batch_vs_single() {
         let (mut times, mut toks) = (vec![], 0usize);
         let t0 = std::time::Instant::now();
         for _ in 0..epochs {
-            for chunk in data.chunks(bsz) {
-                let b = lora::Batch::new(chunk.to_vec(), 0).unwrap();
+            for chunk in data.chunks(bsz * accum) {
+                let mbs: Vec<lora::Batch> = chunk.chunks(bsz).map(|c| lora::Batch::new(c.to_vec(), 0).unwrap()).collect();
                 let ts = std::time::Instant::now();
-                let st = tr.step_batch(&mut m, &b).unwrap();
+                let st = if accum == 1 { tr.step_batch(&mut m, &mbs[0]) } else { tr.step_accum(&mut m, &mbs) }.unwrap();
                 times.push(ts.elapsed().as_secs_f64());
-                toks += b.tokens();
+                toks += mbs.iter().map(|b| b.tokens()).sum::<usize>();
                 assert!(st.loss.is_finite() && st.grad_norm.is_finite() && st.grad_norm > 0.0);
             }
         }
@@ -1295,7 +1296,7 @@ fn real_model_batch_vs_single() {
         let mut sorted = times[1..].to_vec();
         sorted.sort_by(f64::total_cmp);
         println!(
-            "batch {bsz}: {} steps, {toks} tokens in {total:.2} s = {:.0} tokens/s; median step {:.0} ms; peak live buffers {:.0} MiB; loss over all pairs {before:.4} -> {after:.4}",
+            "batch {bsz} x accum {accum}: {} steps, {toks} tokens in {total:.2} s = {:.0} tokens/s; median step {:.0} ms; peak live buffers {:.0} MiB; loss over all pairs {before:.4} -> {after:.4}",
             times.len(),
             toks as f64 / total,
             sorted[sorted.len() / 2] * 1e3,

@@ -7,6 +7,11 @@
 //! every adapter weight are identical on the GPU and the CPU and on every run. A freshly
 //! initialised adapter (B = 0) leaves every logit unchanged, bit for bit.
 //!
+//! Training takes one sequence ([`LoraTrainer::step`]), a right-padded [`Batch`]
+//! ([`LoraTrainer::step_batch`]) or several accumulated micro-batches
+//! ([`LoraTrainer::step_accum`]) per update. The GPU is needed for real models; the CPU stream
+//! is the bit-exact reference for tests on small ones.
+//!
 //! ```no_run
 //! use rustmlx::lora::{completion_mask, LoraAdapter, LoraConfig, LoraTrainer};
 //! # fn f(mut model: rustmlx::nn::LlamaModel, tokens: Vec<u32>, prompt_len: usize) -> rustmlx::Result<()> {
