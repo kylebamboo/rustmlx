@@ -559,8 +559,9 @@ Remaining, in order:
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
 - Kernel tuning (threadgroup sizes, occupancy). Matmul baseline (Phase 2.3, T2 tiled kernel, M3 Ultra):
-  1.8–2.7 TFLOP/s for 1024–4096³ f32/bf16 (`examples/bench_matmul.rs`). Measure MLX on the same machine
-  before claiming any ratio.
+  1.8–2.7 TFLOP/s for 1024–4096³ f32/bf16 (`examples/bench_matmul.rs`); 7.4–9.3 TFLOP/s since the
+  8x4 tile core. Headroom inside T2, the tile grid, fusion and split-K: [MATMUL_TUNING.md](MATMUL_TUNING.md).
+  Measure MLX on the same machine before claiming any ratio.
 - **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Copies make
   "CPU view while a command buffer is in flight" bugs impossible, so start this only when
   one of these is true:
