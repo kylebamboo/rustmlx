@@ -316,8 +316,6 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     ("docs/FP_CONTRACT.md", 1227, 105_102),
     ("docs/ROADMAP.md", 968, 74_128),
     ("docs/QUANTIZE.md", 743, 50_896),
-    // grew in the long-context KV merge (976 lines / 49.9 KB): split per docs/FILE_SIZES.md
-    ("crates/rustmlx/src/kvcache.rs", 976, 49_901),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).

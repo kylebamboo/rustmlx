@@ -121,7 +121,7 @@ use rustmlx::kvcache::{KvCacheConfig, KvQuant};
 let cfg = KvCacheConfig { window: Some(32768), sinks: 4, quant: Some(KvQuant::Q8), ..Default::default() };
 let mut cache = model.new_cache_with(cfg)?;
 let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, |_| {})?;
-let est = model.kv_estimate(ids.len() + 256, &cfg); // bytes/token, rows, bytes
+let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg); // prompt, context: bytes/token, rows, peak
 ```
 
 `--attn flash` combines with the full cache (chunked or not); a window or a quantised cache defines
@@ -130,14 +130,23 @@ its own exact attention, so `--attn flash` with `--kv-window` or `--kv-quant` is
 Before generating, `generate` estimates the peak KV memory for the prompt plus max-tokens
 (`kvcache::estimate`) and refuses a context whose peak KV plus weights exceed 90% of Metal's recommended
 working set (or of physical memory, if smaller; `kvcache::check_memory`). The peak is the stored rows plus:
-- the growth overlap: growing from C to C' rows holds both until the old rows are copied (counted for every
-  layer, an upper bound);
+- the growth overlap, only if the cache grows after its first allocation (a prompt in one call allocates its
+  rows at once; a chunked prompt grows from its first chunk; decode grows step by step): an old store is
+  released at eval's next batch flush (256 MiB of outputs), so at most `ceil(256 MiB / new store)` old stores
+  are alive together (two of 128 MiB for the 4B growing past 65536 rows), never more than every layer's;
+- window mode: the rollback copies of a later chunked call (below), at most `W - 1` rows per layer;
 - prefill temporaries of one layer: in full q8 mode a multi-token call dequantises every cached row of the
-  layer (dense K and V at the context); in window mode the call's key range (at most `S + W + chunk` rows) is
-  gathered dense, and its scores run in blocks of at most 128 MiB.
+  layer (dense K and V at the context); in window mode the call's key range (at most `S + W + chunk - 1`
+  rows) is gathered dense, and its scores and probabilities run in blocks of at most 128 MiB each (one query
+  row when a row is larger).
 
-A chunked call is atomic: if a chunk fails (e.g. an out-of-range token id), the cache keeps its state from
-before the call, and a retry gives the same logits as a fresh run.
+A chunked call is atomic: if a chunk fails (an out-of-range token id, or an out-of-memory during a chunk's
+evaluation), the cache keeps its state from before the call, and a retry gives the same logits as a fresh
+run. In window mode each chunk first saves the still-visible ring rows it will overwrite, so a chunked call
+onto a cache that already holds context keeps up to `W - 1` extra rows per layer until it returns. A call
+that runs as one chunk (every decode step, and every call in full mode without `--prefill-chunk`) is not
+atomic: `forward` extends the cache while building the lazy graph and the caller's evaluation computes the
+new rows. If that evaluation fails, evaluate again (the pending rows are recomputed) or discard the cache.
 
 **KV bytes per token** (K + V, all layers; one stored row per token and KV head):
 

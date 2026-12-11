@@ -2160,7 +2160,7 @@ mod tests {
     /// dispatch per input. 4 concatenates of 2048 inputs = 8192 dispatches must span at least
     /// 2 command buffers (cap 4096); counting nodes would have used 1.
     /// Tests here count process-wide command buffers: run them one at a time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::alloc::fault::GPU_COUNTERS as SERIAL;
 
     /// Review finding: a donated write_slice allocates nothing, but its whole output used to
     /// count toward BATCH_MAX_BYTES, forcing commit-and-wait flushes mid-graph (a decode
