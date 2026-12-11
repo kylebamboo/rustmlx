@@ -32,11 +32,13 @@ pub enum QuantType {
 }
 
 impl QuantType {
-    /// Parse `q8_0`, `q4_k`, `q6_k` or `q4_k_m` (case-insensitive).
+    /// Parse `q8_0`, `q6_k`, `q4_k_m`, `q4_k` (an alias of `q4_k_m`, as in `llama-quantize`) or
+    /// `q4_k_pure` (every tensor Q4_K, as `llama-quantize --pure`), case-insensitive.
     pub fn parse(s: &str) -> Option<QuantType> {
         match s.to_ascii_lowercase().as_str() {
             "q8_0" => Some(QuantType::Q8_0),
-            "q4_k" => Some(QuantType::Q4K),
+            "q4_k" => Some(QuantType::Q4KM),
+            "q4_k_pure" => Some(QuantType::Q4K),
             "q6_k" => Some(QuantType::Q6K),
             "q4_k_m" => Some(QuantType::Q4KM),
             _ => None,
@@ -165,15 +167,22 @@ pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
     let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
     let n_layer = g.get(&format!("{arch}.block_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
     if qt == QuantType::Q4KM {
+        if n_layer == 0 {
+            return Err(Error::Format(format!("q4_k_m needs {arch}.block_count (its layer rules depend on it)")));
+        }
         if !matches!(arch, "llama" | "qwen2" | "qwen3") {
             return Err(Error::Unsupported(format!("q4_k_m mixing rules are implemented for llama, qwen2 and qwen3, not {arch:?}")));
         }
         if g.get(&format!("{arch}.expert_count")).and_then(Value::as_u64).unwrap_or(0) > 1 {
             return Err(Error::Unsupported("q4_k_m: mixture-of-experts rules are not implemented".into()));
         }
-        if arch == "llama" && n_layer == 80 {
-            // LLM_TYPE_70B: llama.cpp raises Q4_K attn_v to Q5_K, which is not implemented
-            return Err(Error::Unsupported("q4_k_m: the 70B attn_v rule needs Q5_K, which is not implemented".into()));
+        // llama.cpp's LLM_TYPE_70B (llama-model.cpp): llama with 80 layers and GQA (80 layers
+        // without GQA is 65B), and qwen2 with 80 layers. Its q4_k_m raises Q4_K attn_v to Q5_K,
+        // which the encoder does not implement: refuse rather than write a different mix.
+        let heads = |k: &str| g.get(&format!("{arch}.attention.{k}")).and_then(Value::as_u64);
+        let gqa = heads("head_count_kv").is_some_and(|kv| Some(kv) != heads("head_count"));
+        if n_layer == 80 && ((arch == "llama" && gqa) || arch == "qwen2") {
+            return Err(Error::Unsupported("q4_k_m: the 70B attn_v rule needs Q5_K encoding, which is not implemented".into()));
         }
     }
     let tied = !tensors.iter().any(|t| category(&t.name) == Category::Output);
@@ -289,6 +298,12 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize) -> Result<Vec<u
 /// Quantise the GGUF at `input` into `output`. Tensors that stay in their type are copied
 /// byte for byte. On error, a partly written `output` is removed.
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
+    // never truncate the input (it is memory-mapped: a truncated mapping faults on read)
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
+        && a == b
+    {
+        return Err(Error::InvalidArgument(format!("output {} is the input file", output.display())));
+    }
     let g = Gguf::open(input, Device::Cpu)?;
     check_required(&g)?;
     let types = plan(&g, qt)?;

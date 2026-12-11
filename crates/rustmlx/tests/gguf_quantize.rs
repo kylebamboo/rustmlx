@@ -114,7 +114,7 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
     let md = metadata("qwen3");
     write_model(&src, &md, &t);
     let dense = logits(&src, Device::Cpu);
-    for (qt, tag) in [(QuantType::Q8_0, "q8_0"), (QuantType::Q4K, "q4_k"), (QuantType::Q6K, "q6_k"), (QuantType::Q4KM, "q4_k_m")] {
+    for (qt, tag) in [(QuantType::Q8_0, "q8_0"), (QuantType::Q4K, "q4_k_pure"), (QuantType::Q6K, "q6_k"), (QuantType::Q4KM, "q4_k_m")] {
         let out = tmp(&format!("{tag}.gguf"));
         let report = quantize_gguf(&src, &out, qt, &QuantizeOptions { threads: 3 }).unwrap();
         let g = Gguf::open(&out, Device::Cpu).unwrap();
@@ -281,4 +281,20 @@ fn agrees_with_llama_quantize() {
         assert_eq!(same, total, "{env}");
     }
     assert!(any, "set at least one RUSTMLX_QUANT_LLAMA_* variable");
+}
+
+/// Review fixes: `q4_k` is llama-quantize's alias of the Q4_K_M mix; the output may not be the
+/// input file; q4_k_m needs block_count.
+#[test]
+fn quantize_cli_semantics() {
+    assert_eq!(QuantType::parse("q4_k"), Some(QuantType::Q4KM));
+    assert_eq!(QuantType::parse("Q4_K_PURE"), Some(QuantType::Q4K));
+    let dir = std::env::temp_dir().join(format!("rustmlx-qcli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("same.gguf");
+    write_model(&p, &metadata("qwen3"), &model(3));
+    let before = std::fs::read(&p).unwrap();
+    let r = rustmlx::gguf_quantize::quantize_gguf(&p, &p, QuantType::Q8_0, &Default::default());
+    assert!(matches!(r, Err(rustmlx::Error::InvalidArgument(_))), "{:?}", r.err());
+    assert_eq!(std::fs::read(&p).unwrap(), before, "the input was modified");
 }

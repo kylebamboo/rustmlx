@@ -1,6 +1,6 @@
 //! Quantise a dense GGUF model to Q8_0, Q4_K, Q6_K or llama.cpp's Q4_K_M mix, on the CPU.
 //!
-//! cargo run --release -p rustmlx --example quantize -- --type q8_0|q4_k|q6_k|q4_k_m --input <model.gguf> --output <out.gguf> [--threads N]
+//! cargo run --release -p rustmlx --example quantize -- --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure --input <model.gguf> --output <out.gguf> [--threads N]
 //!
 //! The input's 2-D weights must be F32, F16 or BF16 (e.g. from `llama-quantize ... F16`, or
 //! llama.cpp's `convert_hf_to_gguf.py --outtype f16`); norms and other 1-D tensors are copied
@@ -13,7 +13,7 @@ use std::time::Instant;
 
 fn main() {
     let usage = || -> ! {
-        eprintln!("usage: quantize --type q8_0|q4_k|q6_k|q4_k_m --input <model.gguf> --output <out.gguf> [--threads N]");
+        eprintln!("usage: quantize --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure --input <model.gguf> --output <out.gguf> [--threads N]");
         std::process::exit(2)
     };
     let (mut ty, mut input, mut output) = (None, None, None);
