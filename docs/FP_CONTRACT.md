@@ -720,7 +720,7 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   members at that index exactly as above. The head's output is written only if needed outside the region.
 - **Prologues.** A sum, RMSNorm or matvec (M <= 4) head may compute its row input in-region (from its
   ancestors only): the shared body gets element i from generated code where it would load it (same tree or
-  chain, same roundings). Each matvec column group computes it (same bits); group 0 writes members.
+  chain, same roundings). Each column group computes it (same bits); group 0 writes members.
 - **Alias views.** A view that addresses element i exactly where its source does (both row-major
   contiguous at offset 0, same size) joins its source's region as a bit move. Other views (transpose,
   broadcast, slice) are region boundaries.
