@@ -89,3 +89,9 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
 pub fn rint(a: f32) -> f32 {
     flush(a).round_ties_even()
 }
+
+/// Round to nearest integer, ties away from zero (C `roundf`; exact operation).
+#[inline]
+pub fn round(a: f32) -> f32 {
+    flush(a).round()
+}

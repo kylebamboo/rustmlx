@@ -34,7 +34,7 @@ guarantees are void until this document has been re-checked.
 | `/` correctly rounded: all 2^32 f16-valued pairs, plus 16M random pairs near the overflow/underflow extremes | `probe::exhaustive` (`fpcheck --full`) |
 | `rsqrt` correctly rounded, all 2^32 inputs (MSL does not promise this; it was measured) | `probe::exhaustive` (`fpcheck --full`) |
 
-Consequence: a reference op may use **only** `reference::ops::{add, sub, mul, div, sqrt, rsqrt, fma, rint}`
+Consequence: a reference op may use **only** `reference::ops::{add, sub, mul, div, sqrt, rsqrt, fma, rint, round}`
 plus exact operations (comparisons, bit manipulation, exact int↔float conversions). Raw f32 `+`/`*` in
 reference code is a bug, because it keeps subnormals that the GPU flushes.
 
@@ -303,7 +303,10 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
 - **Input.** One row of K f32 values (f16/bf16 widened exactly first), K a multiple of the block size. Any
   NaN or ±inf element is an error (llama.cpp would write a block that its own `ggml_validate_row_data`
   rejects). Subnormal inputs read as zero of the same sign (DAZ, as in every op). A block whose stored f16
-  scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error.
+  scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error, and so is a
+  sub-block whose scale search overflows to NaN (possible only for inputs far beyond any f16 scale). Optional
+  per-value importance weights (an imatrix) are accepted by the API; Q8_0 ignores them as llama.cpp does, and
+  Q4_K/Q6_K refuse them until the weighted path is pinned.
 - **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
   `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
   `clamp(l, a, b)` = `max(a, min(b, l))` in integers.
@@ -320,7 +323,8 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
     3. `iscale = div(15, sub(max, min))`, `scale = div(1, iscale)`. For each i:
        `L_i = clamp(nearest_int(mul(iscale, sub(x_i, min))), 0, 15)`,
        `diff = sub(fma(scale, L_i, min), x_i)`, `best = fma(w_i, mul(diff, diff), best)` (from +0).
-    4. For `is` = 0..=20: `iscale = div(add(fma(is, 0.1f, -1), 15), sub(max, min))`;
+    4. For `is` = 0..=20, with the **current** `min` (an accepted candidate replaces it for the later ones):
+       `iscale = div(add(fma(is, 0.1f, -1), 15), sub(max, min))`;
        `l_i = clamp(nearest_int(mul(iscale, sub(x_i, min))), 0, 15)`; from +0:
        `sum_l = fma(w_i, l_i, sum_l)`, `t = mul(w_i, l_i)`, `sum_l2 = fma(t, l_i, sum_l2)`,
        `sum_xl = fma(t, x_i, sum_xl)`. `D = fma(sum_w, sum_l2, -mul(sum_l, sum_l))`. If `D > 0`:
