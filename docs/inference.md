@@ -113,7 +113,7 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 | (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 32768, then grow by 32768 |
 | `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
 | `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
-| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only |
+| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) stores the activation dtype (dtype names such as `bf16` are refused) |
 | `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
 
 ```rust
@@ -127,9 +127,17 @@ let est = model.kv_estimate(ids.len() + 256, &cfg); // bytes/token, rows, bytes
 `--attn flash` combines with the full cache (chunked or not); a window or a quantised cache defines
 its own exact attention, so `--attn flash` with `--kv-window` or `--kv-quant` is refused with an error.
 
-Before generating, `generate` estimates the KV memory for the prompt plus max-tokens
-(`kvcache::estimate`) and refuses a context whose KV plus weights exceed 90% of Metal's recommended
-working set (or of physical memory, if smaller; `kvcache::check_memory`).
+Before generating, `generate` estimates the peak KV memory for the prompt plus max-tokens
+(`kvcache::estimate`) and refuses a context whose peak KV plus weights exceed 90% of Metal's recommended
+working set (or of physical memory, if smaller; `kvcache::check_memory`). The peak is the stored rows plus:
+- the growth overlap: growing from C to C' rows holds both until the old rows are copied (counted for every
+  layer, an upper bound);
+- prefill temporaries of one layer: in full q8 mode a multi-token call dequantises every cached row of the
+  layer (dense K and V at the context); in window mode the call's key range (at most `S + W + chunk` rows) is
+  gathered dense, and its scores run in blocks of at most 128 MiB.
+
+A chunked call is atomic: if a chunk fails (e.g. an out-of-range token id), the cache keeps its state from
+before the call, and a retry gives the same logits as a fresh run.
 
 **KV bytes per token** (K + V, all layers; one stored row per token and KV head):
 

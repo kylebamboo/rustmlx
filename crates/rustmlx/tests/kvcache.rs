@@ -686,3 +686,217 @@ fn rope_tables_are_accurate_and_split_invariant_at_long_positions() {
     assert!(rustmlx::rope_tables(1_600_000, 1, dims, base, 1.0, Device::Cpu).is_ok());
     assert!(rustmlx::rope_tables(1_600_001, 1, dims, base, 1.0, Device::Cpu).is_err());
 }
+
+// ---- review fixes -------------------------------------------------------------------------
+
+/// Bits of every row a query at position `cache.len()` (or later) can still read: per layer,
+/// K and V of each KV head at the visible positions below `len`, in position order.
+fn visible_rows(cache: &rustmlx::nn::KvCache) -> Vec<u32> {
+    let lay = cache.config().layout();
+    let vis = lay.visible(cache.len());
+    let mut out = vec![];
+    for layer in 0..L {
+        let Some((k, v)) = cache.stores(layer) else { continue };
+        for st in [k, v] {
+            let (hkv, rows, e) = (st.shape()[1], st.shape()[2], st.shape()[3]);
+            let bits = st.to_bits().unwrap();
+            for h in 0..hkv {
+                // the last visible position is `len` itself, not written yet
+                for l in 0..vis.n.saturating_sub(1) {
+                    let at = (h * rows + lay.row(vis.pos(l))) * e;
+                    out.extend_from_slice(&bits[at..at + e]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Review finding: a chunked forward evaluates and commits each chunk in turn, so a failure in
+/// a later chunk used to leave the cache advanced past the earlier chunks (a retry appended at
+/// wrong positions). The call is atomic: after the failure the length and every row still
+/// visible are unchanged (in window mode the later chunks overwrite visible ring rows, which the
+/// rollback restores), and a retry gives the bits of a fresh run.
+#[test]
+fn failed_chunked_forward_leaves_the_cache_unchanged() {
+    let _g = serial();
+    let dir = dense_model(17, false, "atomic");
+    let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let c = LlamaModel::load(&dir, Device::Cpu).unwrap();
+    let w = |window, sinks, chunk| KvCacheConfig { window: Some(window), sinks, prefill_chunk: Some(chunk), ..Default::default() };
+    let cfgs = [
+        ("full chunked", KvCacheConfig { prefill_chunk: Some(4), ..Default::default() }),
+        ("q8 full chunked", KvCacheConfig { prefill_chunk: Some(4), quant: Some(KvQuant::Q8), ..Default::default() }),
+        ("window 8 + 2 sinks", w(8, 2, 4)),
+        ("q8 window 6 + 3 sinks", KvCacheConfig { quant: Some(KvQuant::Q8), ..w(6, 3, 2) }),
+    ];
+    let (prefix, good) = (tokens(20, 7), tokens(15, 8));
+    let mut bad = good.clone();
+    bad[14] = V as u32; // out of range: refused while building the last chunk
+    for (m, dev) in [(&g, Device::Gpu), (&c, Device::Cpu)] {
+        for (name, cfg) in cfgs {
+            if dev == Device::Cpu && cfg.quant.is_some() {
+                continue; // (covered on the GPU; the streams agree in every_mode_agrees...)
+            }
+            for last_only in [false, true] {
+                let mut fresh = m.new_cache_with(cfg).unwrap();
+                m.forward(&prefix, &mut fresh, true).unwrap().eval().unwrap();
+                let want = m.forward(&good, &mut fresh, last_only).unwrap().to_bits().unwrap();
+                let want_next = m.forward(&[3], &mut fresh, true).unwrap().to_bits().unwrap();
+
+                let mut cache = m.new_cache_with(cfg).unwrap();
+                m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+                let before = visible_rows(&cache);
+                let err = m.forward(&bad, &mut cache, last_only).unwrap_err();
+                assert!(format!("{err}").contains("token id"), "{err}");
+                assert_eq!(cache.len(), prefix.len(), "{name} {dev:?}: length advanced by a failed call");
+                assert!(before == visible_rows(&cache), "{name} {dev:?}: visible rows changed by a failed call");
+                let got = m.forward(&good, &mut cache, last_only).unwrap().to_bits().unwrap();
+                assert!(got == want, "{name} {dev:?} last_only {last_only}: retry != fresh run");
+                assert!(m.forward(&[3], &mut cache, true).unwrap().to_bits().unwrap() == want_next, "{name} {dev:?}: next step");
+                assert_eq!(cache.len(), prefix.len() + good.len() + 1);
+            }
+            // the checkpoint keeps the in-place updates: a chunked call reuses the cache's
+            // buffers exactly as the same chunks fed as separate calls do (a checkpoint holding
+            // views of the buffers instead of copies would force a copy of the cache)
+            if dev == Device::Gpu {
+                let writes = |split: bool| {
+                    let mut cache = m.new_cache_with(cfg).unwrap();
+                    m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+                    let n0 = rustmlx::alloc::in_place_writes();
+                    if split {
+                        for part in good.chunks(cfg.chunk().unwrap()) {
+                            m.forward(part, &mut cache, false).unwrap().eval().unwrap();
+                        }
+                    } else {
+                        m.forward(&good, &mut cache, false).unwrap().eval().unwrap();
+                    }
+                    rustmlx::alloc::in_place_writes() - n0
+                };
+                let one = writes(false);
+                assert!(one > 0 && one == writes(true), "{name}: {one} in-place writes in one chunked call");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review finding: a multi-row call through a ring needs `R >= W + Tq - 1` (every row reads the
+/// store after all Tq writes); `try_kv_attention` used to check only `R >= W` and returned wrong
+/// attention for smaller rings. Exactly sufficient is accepted (and matches the oracle), one
+/// row short is refused.
+#[test]
+fn kv_attention_refuses_a_ring_too_small_for_the_query_rows() {
+    let _g = serial();
+    let mut r = Rng::new(9);
+    for (s, w, ring) in [(0usize, 5usize, 8usize), (2, 5, 8), (3, 7, 7)] {
+        for quant in [None, Some(KvQuant::Q8)] {
+            let c = Case { h: 4, hkv: 2, d: 64, s, w, ring, quant, dt: Dtype::BF16 };
+            let tq = ring + 1 - w; // R == W + Tq - 1
+            for p0 in [0, s + ring + 3, 5 * (s + ring) + 1] {
+                check_case(&c, p0, tq, &mut r, "exactly sufficient ring");
+            }
+            let p0 = s + ring + 3;
+            let f = fill(&c, p0 + tq, &mut r);
+            let q = arr(&vec![0.5; c.h * (tq + 1) * c.d], &[1, c.h, tq + 1, c.d], c.dt, Device::Gpu);
+            let (k, v) = (store_array(&f.k_store, &c, &f, Device::Gpu), store_array(&f.v_store, &c, &f, Device::Gpu));
+            let lay = KvLayout { sinks: s as u32, window: w as u32, ring: ring as u32 };
+            let err = Array::try_kv_attention(&q, &k, &v, 0.125, p0 as u32, lay, quant).unwrap_err();
+            assert!(format!("{err}").contains("window + Tq - 1"), "{err}");
+        }
+    }
+}
+
+/// Review finding: the window-mode multi-row schedule built its dense scores and probabilities
+/// for all of a call's query rows at once (about 1.1 GB per layer per chunk at W = 32k on a 4B
+/// model). The rows now run in blocks within a scratch budget; rows are independent, so any
+/// blocking gives the same bits (forced here from 1 row per block up to unsplit), on both
+/// streams, in every window mode.
+#[test]
+fn window_prefill_blocks_are_bit_identical_to_one_block() {
+    let _g = serial();
+    let dir = dense_model(18, false, "blocks");
+    let (g, c) = (LlamaModel::load(&dir, Device::Gpu).unwrap(), LlamaModel::load(&dir, Device::Cpu).unwrap());
+    let toks = tokens(41, 9);
+    for (name, cfg) in modes() {
+        if cfg.window.is_none() {
+            continue;
+        }
+        let cfg = KvCacheConfig { prefill_chunk: Some(9), ..cfg };
+        set_query_chunk_rows(0);
+        let one = run(&g, cfg, &toks, None);
+        for rows in [1, 2, 4, 8] {
+            set_query_chunk_rows(rows);
+            assert!(run(&g, cfg, &toks, None) == one, "{name}: blocks of {rows} rows != one block (GPU)");
+            if rows == 2 {
+                assert!(run(&c, cfg, &toks, None) == one, "{name}: blocks of {rows} rows != one block (CPU)");
+            }
+        }
+        set_query_chunk_rows(0);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review finding: the estimate ignored the growth overlap (growing from C to C' rows holds
+/// C + C' rows per layer while the old rows are copied) and the prefill temporaries. Checked at
+/// the growth boundaries, and against the live bytes measured across a real growth step.
+#[test]
+fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
+    let _g = serial();
+    let e = |cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(36, 8, 128, Dtype::BF16, n, cfg);
+    let (full, tok) = (KvCacheConfig::default(), 147_456usize);
+    for (n, rows, from) in [(1, 256, 0), (256, 256, 0), (257, 512, 256), (32_768, 32_768, 16_384), (32_769, 65_536, 32_768), (65_537, 98_304, 65_536)] {
+        let est = e(&full, n);
+        assert_eq!((est.rows, est.bytes, est.growth_bytes), (rows, tok * rows, tok * from), "context {n}");
+        assert_eq!((est.transient_bytes, est.peak_bytes), (0, tok * (rows + from)), "context {n}");
+    }
+    // window 32k + 4 sinks, chunk 512: capped at 33284 rows, grown from 32768
+    let win = KvCacheConfig { window: Some(32_768), sinks: 4, ..Default::default() };
+    let est = e(&win, 1 << 20);
+    assert_eq!((est.rows, est.growth_bytes), (33_284, tok * 32_768));
+    // the gathered key range of one layer (dense K + V) plus two 128 MiB score blocks
+    assert_eq!(est.transient_bytes, 2 * 8 * 33_284 * 128 * 2 + (256 << 20));
+    assert_eq!(est.peak_bytes, est.bytes + est.growth_bytes + est.transient_bytes);
+    // q8 full: one layer's rows dequantised for a multi-row call
+    let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
+    assert_eq!(e(&q8, 100_000).transient_bytes, 2 * 8 * 100_000 * 128 * 2);
+
+    // measured: the live KV bytes across a decode step that grows a full cache from 1024 to
+    // 2048 rows are the estimate's peak (old + new buffers), not its stored bytes
+    let dir = dense_model(19, false, "growth");
+    let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let step_peak = |cache: &mut rustmlx::nn::KvCache| -> usize {
+        let live = rustmlx::alloc::live_bytes();
+        rustmlx::alloc::reset_peak();
+        m.forward(&[5], cache, true).unwrap().eval().unwrap();
+        (rustmlx::alloc::peak_bytes() - live) as usize
+    };
+    let mut cache = m.new_cache();
+    m.forward(&tokens(1000, 1), &mut cache, true).unwrap().eval().unwrap();
+    let activations = step_peak(&mut cache); // no growth: 1000 -> 1001 within 1024 rows
+    m.forward(&tokens(23, 2), &mut cache, true).unwrap().eval().unwrap();
+    let (old, est) = (cache.bytes(), m.kv_estimate(1025, &full));
+    assert_eq!((cache.len(), cache.capacity(), old), (1024, 1024, est.growth_bytes));
+    let kv_peak = step_peak(&mut cache) - activations + old;
+    assert_eq!(cache.capacity(), 2048);
+    // slack: the zero scalar and its cast that pad each grown store (page-rounded, 2 x 4 stores)
+    let page = 16 << 10;
+    assert!(kv_peak >= est.peak_bytes && kv_peak <= est.peak_bytes + 8 * page, "measured KV peak {kv_peak}, estimated {} (stored {})", est.peak_bytes, est.bytes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review finding: `--kv-quant bf16` was accepted as "no quantisation" though it only ever
+/// meant the activation dtype. Only `none`, `q8` and `q4` parse; dtype names get a clear error.
+#[test]
+fn kv_quant_names() {
+    use rustmlx::kvcache::parse_kv_quant;
+    assert_eq!(parse_kv_quant("none").unwrap(), None);
+    assert_eq!(parse_kv_quant("q8").unwrap(), Some(KvQuant::Q8));
+    assert_eq!(parse_kv_quant("q4").unwrap(), Some(KvQuant::Q4));
+    for bad in ["bf16", "f16", "f32"] {
+        let err = format!("{}", parse_kv_quant(bad).unwrap_err());
+        assert!(err.contains("activation dtype") && err.contains("\"none\""), "{bad}: {err}");
+    }
+    assert!(parse_kv_quant("q6").is_err());
+    assert!(parse_kv_quant("").is_err());
+}
