@@ -377,6 +377,23 @@ mod tests {
         }
     }
 
+    /// The two candidate-grid sites that llama.cpp's build fuses give the same iscale numerators
+    /// fused or not, for every grid index: unfusing them is an equivalent form, not a mutant
+    /// (it survives every byte-level test, as this predicts).
+    #[test]
+    fn candidate_grids_do_not_depend_on_fusion() {
+        for is in 0..=20 {
+            let i = is as f32;
+            assert_eq!(add(fma(i, TENTH, -1.0), 15.0), add(add(mul(i, TENTH), -1.0), 15.0), "q4_K {is}");
+        }
+        for is in -9..=9 {
+            let i = is as f32;
+            assert_eq!(fma(i, TENTH, 32.0), add(mul(i, TENTH), 32.0), "q6_K {is}");
+        }
+        // but the fused rmin + rdelta*is alone does differ (is = 7, 9): the + 15 absorbs it
+        assert_ne!(fma(7.0, TENTH, -1.0), add(mul(7.0, TENTH), -1.0));
+    }
+
     #[test]
     fn zero_rows_are_zero_bytes() {
         for fmt in ALL {
