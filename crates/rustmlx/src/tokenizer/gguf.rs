@@ -15,6 +15,8 @@
 //!   all its occurrences, before pre-tokenization (llama.cpp's partition, which can differ
 //!   from HF's leftmost-longest matching when special tokens overlap). Same-length special
 //!   tokens that could overlap, where llama.cpp's order is unspecified, are refused;
+//! - [`Tokenizer::encode_with`] with `parse_special = false` splits out only user-defined
+//!   tokens (attribute USER_DEFINED without CONTROL or UNKNOWN), as llama.cpp does;
 //! - with `add_special_tokens`, BOS is prepended if `tokenizer.ggml.add_bos_token` (default
 //!   true for Llama 3, false for Qwen2) and EOS appended if `add_eos_token`;
 //! - decoding: control and user-defined tokens decode to their raw text.
@@ -89,7 +91,55 @@ fn can_overlap(a: &[u8], b: &[u8]) -> bool {
     (1..n).any(|k| a[a.len() - k..] == b[..k] || b[b.len() - k..] == a[..k])
 }
 
+/// Pre-tokenizer names of the Qwen2 family (no BOS by default) and of Llama 3 (BOS by default).
+const QWEN2_PRES: [&str; 2] = ["qwen2", "deepseek-r1-qwen"];
+const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
+
 impl Tokenizer {
+    /// llama.cpp's BOS decision for the vocabulary in GGUF metadata (`llama_vocab_get_add_bos`
+    /// and `llama_vocab_bos`): the BOS id that tokenizing with `add_special` prepends, or
+    /// `None`. `tokenizer.ggml.add_bos_token` if present, else the pre-tokenizer's default
+    /// (true for Llama 3, false for Qwen2); the id from `tokenizer.ggml.bos_token_id` when it
+    /// is inside the vocabulary, else llama.cpp's BPE default 11. This is what
+    /// [`Tokenizer::adds_bos`] reports for the file's tokenizer, readable without building
+    /// it (e.g. for a vocabulary this type refuses). Without the key, the default is known
+    /// for "gpt2" vocabularies with the pre-tokenizers above only: others are
+    /// `Error::Unsupported`, as is a missing BOS id outside "gpt2".
+    pub fn gguf_bos(h: &Header) -> Result<Option<u32>> {
+        let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+        let string = |k: &str| -> Result<Option<&str>> {
+            get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
+        };
+        let model = string("tokenizer.ggml.model")?.ok_or_else(|| ferr("missing tokenizer.ggml.model"))?;
+        let pre = string("tokenizer.ggml.pre")?;
+        let add_bos = match get("tokenizer.ggml.add_bos_token") {
+            Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
+            None => match pre {
+                Some(p) if model == "gpt2" && QWEN2_PRES.contains(&p) => false,
+                Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
+                _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
+            },
+        };
+        let id = match get("tokenizer.ggml.bos_token_id") {
+            None => None,
+            Some(v) => Some(v.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| ferr("tokenizer.ggml.bos_token_id must be a token id"))?),
+        };
+        if !add_bos {
+            return Ok(None);
+        }
+        let n = get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()).ok_or_else(|| ferr("tokenizer.ggml.tokens must be an array"))?;
+        // an id outside the vocabulary is ignored by llama.cpp (it keeps its default)
+        let bos = match id.filter(|&i| (i as usize) < n) {
+            Some(i) => i,
+            None if model == "gpt2" => 11,
+            None => return Err(unsupported(format!("no usable tokenizer.ggml.bos_token_id, and llama.cpp's default for model {model:?} is not modelled"))),
+        };
+        if bos as usize >= n {
+            return Err(ferr("BOS token id outside the vocabulary"));
+        }
+        Ok(Some(bos))
+    }
+
     /// The tokenizer of an opened GGUF file (see [`Tokenizer::from_gguf_header`]).
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
         Tokenizer::from_gguf_header(g.header())
@@ -107,9 +157,9 @@ impl Tokenizer {
             return Err(unsupported(format!("model {model:?} (only \"gpt2\" byte-level BPE)")));
         }
         let pre = string("tokenizer.ggml.pre")?.ok_or_else(|| unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)"))?;
-        let (pattern, ignore_merges, default_add_bos) = match pre {
-            "qwen2" | "deepseek-r1-qwen" => (Pattern::Qwen, false, false),
-            "llama3" | "llama-v3" | "llama-bpe" => (Pattern::Llama3, true, true),
+        let (pattern, ignore_merges) = match pre {
+            _ if QWEN2_PRES.contains(&pre) => (Pattern::Qwen, false),
+            _ if LLAMA3_PRES.contains(&pre) => (Pattern::Llama3, true),
             _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, deepseek-r1-qwen, llama3, llama-v3, llama-bpe)"))),
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
@@ -149,16 +199,18 @@ impl Tokenizer {
                 Some(v) => v.as_bool().ok_or_else(|| ferr(format!("{k} must be a bool"))),
             }
         };
-        let bos = in_vocab(id_key("tokenizer.ggml.bos_token_id")?).unwrap_or(11);
+        let bos = Tokenizer::gguf_bos(h)?;
         let eos = in_vocab(id_key("tokenizer.ggml.eos_token_id")?).unwrap_or(11);
-        let (add_bos, add_eos) = (flag("tokenizer.ggml.add_bos_token", default_add_bos)?, flag("tokenizer.ggml.add_eos_token", false)?);
-        if (add_bos && bos as usize >= n) || (add_eos && eos as usize >= n) {
-            return Err(ferr("BOS/EOS token id outside the vocabulary"));
+        let add_eos = flag("tokenizer.ggml.add_eos_token", false)?;
+        if add_eos && eos as usize >= n {
+            return Err(ferr("EOS token id outside the vocabulary"));
         }
 
         // special (partitioned) and control (skipped on decode) tokens
         let mut special: Vec<bool> = types.iter().map(|&t| matches!(t, TYPE_CONTROL | TYPE_USER_DEFINED | TYPE_UNKNOWN)).collect();
         let mut control: Vec<bool> = types.iter().map(|&t| t == TYPE_CONTROL).collect();
+        // llama.cpp's UNKNOWN attribute (kept unless a token is forced to USER_DEFINED)
+        let mut unknown: Vec<bool> = types.iter().map(|&t| t == TYPE_UNKNOWN).collect();
         let mut promote = |id: u32| {
             special[id as usize] = true;
             control[id as usize] = true;
@@ -180,6 +232,7 @@ impl Tokenizer {
             if let Some(&i) = vocab.get(*t) {
                 special[i as usize] = true;
                 control[i as usize] = false;
+                unknown[i as usize] = false;
             }
         }
 
@@ -209,7 +262,9 @@ impl Tokenizer {
                 if t.is_empty() {
                     return Err(ferr(format!("special token {i} is empty")));
                 }
-                added.push(AddedToken { content: t.clone(), id: i as u32 });
+                // split even without parse_special: attribute USER_DEFINED without CONTROL
+                // or UNKNOWN (tokenizer_st_partition)
+                added.push(AddedToken { content: t.clone(), id: i as u32, user_defined: !control[i] && !unknown[i] });
             }
         }
         added.sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
@@ -250,8 +305,9 @@ impl Tokenizer {
             empty_ids,
             byte_chars: bc,
             char_bytes,
-            prefix: if add_bos { vec![bos] } else { vec![] },
+            prefix: bos.into_iter().collect(),
             suffix: if add_eos { vec![eos] } else { vec![] },
+            bos,
         })
     }
 }

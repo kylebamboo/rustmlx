@@ -25,12 +25,13 @@ fn check_cases(tok: &Tokenizer, cases_file: &Path) -> usize {
     let mut mismatches = vec![];
     // llama-tokenize adds BOS/EOS only when the model adds BOS (`add_special` in the file)
     let add = j.get("add_special").and_then(Json::as_bool).unwrap();
-    for (key, add_special) in [("cases", false), ("with_special", add)] {
+    // "no_parse_special": llama-tokenize --no-parse-special (only user-defined tokens split)
+    for (key, add_special, parse_special) in [("cases", false, true), ("with_special", add, true), ("no_parse_special", false, false)] {
         for c in j.get(key).and_then(Json::as_array).unwrap() {
             let text = c.get("text").and_then(Json::as_str).unwrap();
-            let got = tok.encode(text, add_special).unwrap();
+            let got = tok.encode_with(text, add_special, parse_special).unwrap();
             if got != ids(c) {
-                mismatches.push(format!("{text:?}: got {got:?}, llama.cpp {:?}", ids(c)));
+                mismatches.push(format!("{key} {text:?}: got {got:?}, llama.cpp {:?}", ids(c)));
             }
             n += 1;
         }
@@ -44,6 +45,7 @@ fn qwen2_gguf_tokenizer_matches_llama_cpp() {
     let g = Gguf::open(fixture("gguf_tok_qwen2.gguf"), Device::Cpu).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     assert!(check_cases(&tok, &fixture("gguf_tok_qwen2_cases.json")) > 1400);
+    assert_eq!(tok.adds_bos(), None);
     // promoted by text: "</s>" (end of generation) and "<|fim_prefix|>" are NORMAL in the file
     let eos = tok.token_to_id("</s>").unwrap();
     assert_eq!(tok.encode("a</s>b", false).unwrap()[1], eos);
@@ -57,6 +59,7 @@ fn llama3_gguf_tokenizer_matches_llama_cpp() {
     let tok = Tokenizer::from_gguf(&g).unwrap();
     assert!(check_cases(&tok, &fixture("gguf_tok_llama3_cases.json")) > 1400);
     assert_eq!(tok.encode("hi", true).unwrap()[0], 0, "BOS added (add_bos_token)");
+    assert_eq!(tok.adds_bos(), Some(0));
 }
 
 /// Tokenizer metadata variations: what is refused and how special tokens are split.
@@ -160,6 +163,48 @@ fn gguf_tokenizer_metadata() {
     let mut smaller = base("llama-bpe", &tokens[..11], &types[..11], &[]);
     smaller.push(("tokenizer.ggml.bos_token_id", Md::U32(9999)));
     assert!(tok_of(&smaller).is_err());
+}
+
+/// `parse_special = false` splits out only tokens whose llama.cpp attribute is USER_DEFINED
+/// without CONTROL or UNKNOWN, after llama.cpp's re-typing by text. The ids are
+/// `llama-tokenize` 1579b02's on the same vocabulary (a tokenizer-only GGUF; with and without
+/// `--no-parse-special`).
+#[test]
+fn parse_special_off_splits_user_defined_tokens_only() {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut extra = 0;
+    for b in 0..256u32 {
+        let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+        tokens.push(char::from_u32(if printable { b } else { extra += 1; 255 + extra }).unwrap().to_string());
+    }
+    // control; user-defined; unknown; user-defined promoted to control (end of generation);
+    // control forced to user-defined (gpt-oss); normal promoted to control (FIM role);
+    // unknown forced to user-defined
+    let specials = [("<s1>", 3), ("<u1>", 4), ("<k1>", 2), ("<|im_end|>", 4), ("<|channel|>", 3), ("<|fim_prefix|>", 1), ("<|message|>", 2)];
+    tokens.extend(specials.iter().map(|(t, _)| t.to_string()));
+    let types: Vec<Md> = (0..256).map(|_| 1).chain(specials.iter().map(|s| s.1)).map(Md::I32).collect();
+    let toks: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let kvs = [
+        ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", Md::Str("qwen2".into())),
+        ("tokenizer.ggml.tokens", strs(&toks)),
+        ("tokenizer.ggml.token_type", Md::Arr(5, types)),
+        ("tokenizer.ggml.merges", strs(&[])),
+    ];
+    let tok = Tokenizer::from_gguf_header(&gguf::parse_header(&build(&kvs, &[], 32)).unwrap()).unwrap();
+    let text = "a<s1>b<u1>c<k1>d<|im_end|>e<|channel|>f<|fim_prefix|>g<|message|>h";
+    let parse: [u32; 15] = [97, 256, 98, 257, 99, 258, 100, 259, 101, 260, 102, 261, 103, 262, 104];
+    let no_parse: [u32; 43] = [
+        97, 60, 115, 49, 62, 98, 257, 99, 60, 107, 49, 62, 100, 60, 124, 105, 109, 95, 101, 110, 100, 124, 62, 101, 260, 102, 60, 124, 102, 105, 109, 95, 112, 114,
+        101, 102, 105, 120, 124, 62, 103, 262, 104,
+    ];
+    assert_eq!(tok.encode(text, false).unwrap(), parse);
+    assert_eq!(tok.encode_with(text, false, true).unwrap(), parse);
+    assert_eq!(tok.encode_with(text, false, false).unwrap(), no_parse);
+    // a tokenizer.json has no llama.cpp attributes: parse_special = false is refused
+    let hf = Tokenizer::from_file(fixture("tokenizer_qwen.json")).unwrap();
+    assert!(matches!(hf.encode_with("x", false, false), Err(Error::Unsupported(_))));
+    assert_eq!(hf.adds_bos(), None);
 }
 
 /// The real file: llama-tokenize's ids on the fixture corpus, its config, a clear error
