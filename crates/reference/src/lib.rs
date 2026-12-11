@@ -17,6 +17,7 @@ pub mod gguf;
 pub mod gguf_quant;
 pub mod index;
 pub mod linalg;
+pub mod linear_attention;
 pub mod math;
 pub mod moe;
 pub mod norm;

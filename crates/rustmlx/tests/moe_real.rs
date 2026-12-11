@@ -58,7 +58,7 @@ fn real_moe_attention_norm_training() {
     let mut m = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let seq = tok.encode("The quick brown fox jumps over the lazy dog, and the zebra quietly watches from afar.", false).unwrap();
     let n = seq.len() - 1;
-    let params = |m: &LlamaModel| -> Vec<Array> { m.layers.iter().flat_map(|l| [l.attn.q_norm.as_ref().unwrap().weight.clone(), l.attn.k_norm.as_ref().unwrap().weight.clone()]).collect() };
+    let params = |m: &LlamaModel| -> Vec<Array> { m.layers.iter().flat_map(|l| [l.attn().unwrap().q_norm.as_ref().unwrap().weight.clone(), l.attn().unwrap().k_norm.as_ref().unwrap().weight.clone()]).collect() };
     let mut p = params(&m);
     let mut opt = AdamW::new(&p, 1e-2, 0.0).unwrap();
     let tgt = Array::from_indices(&seq[1..], &[n], Device::Gpu).unwrap();
@@ -81,8 +81,8 @@ fn real_moe_attention_norm_training() {
         losses.push(lv);
         p = newp;
         for (layer, w) in m.layers.iter_mut().zip(p.chunks(2)) {
-            layer.attn.q_norm.as_mut().unwrap().weight = w[0].clone();
-            layer.attn.k_norm.as_mut().unwrap().weight = w[1].clone();
+            layer.attn_mut().unwrap().q_norm.as_mut().unwrap().weight = w[0].clone();
+            layer.attn_mut().unwrap().k_norm.as_mut().unwrap().weight = w[1].clone();
         }
     }
     assert!(losses[4] < losses[0], "loss falls: {losses:?}");

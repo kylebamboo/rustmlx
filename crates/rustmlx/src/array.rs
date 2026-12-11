@@ -94,6 +94,9 @@ pub(crate) enum Prim {
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
+    /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
+    /// row-major) -> f32 [state | y]. May update the state input's buffer in place.
+    GatedDeltaRule,
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }
@@ -482,6 +485,12 @@ impl Array {
         if self.is_row_major() {
             return Ok(self.clone());
         }
+        Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+
+    /// A row-major copy in a buffer of its own, even if `self` is already row-major (e.g. to
+    /// let a large buffer that `self` views go).
+    pub fn try_copy(&self) -> Result<Array> {
         Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
     }
 

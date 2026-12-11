@@ -1095,9 +1095,11 @@ Shared definitions (f32, each op rounded once):
    Both y and the final S are stored as f32 (canonical NaN). Splitting the tokens over several calls, the
    state stored in between, gives the same bits as one call (f32 stores are exact; NaN stays NaN): **cached
    decode == prefill** by construction.
-7. **Output.** `o = R(y)` (one rounding to dt); per value head over Dv, `n = R(rms_norm(o, 1))` (= R(x · r)),
-   `m = R(n · w_norm)` (dt product), `out = R(f32(m) · silu(f32(z)))`; then `out_proj`. These are HF's
-   rounding points (`Qwen3_5RMSNormGated`).
+7. **Output.** `o = R(y)` (one rounding to dt); per value head over Dv, `n = R(rms_norm(o, 1))` (= R(x · r));
+   `m = f32(n) · w_norm` in the promoted dtype: kept in f32 when the weight is stored in f32 (as in the
+   published checkpoints), `R(n · w_norm)` when it is stored in dt; `out = R(f32(m) · silu(f32(z)))`; then
+   `out_proj`. These are HF's rounding points (`Qwen3_5RMSNormGated` under PyTorch type promotion, with the
+   checkpoint's dtypes; HF loaded in bf16 rounds that weight and `A_log` to bf16 first).
 
 **Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
 hd features are the query and the last hd the gate. q and k get the zero-centred RMSNorm over hd, then RoPE

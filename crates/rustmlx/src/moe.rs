@@ -261,7 +261,7 @@ fn bits_of(st: &Storage, a: &Array) -> Result<Win<u32>> {
 
 /// Run `f(i)` for i in 0..n on a few threads, results in index order (each result is
 /// computed independently, so the split never changes a bit).
-fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Result<Vec<T>> {
+pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Result<Vec<T>> {
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16).min(n.max(1));
     let chunk = n.div_ceil(threads).max(1);
     std::thread::scope(|s| {

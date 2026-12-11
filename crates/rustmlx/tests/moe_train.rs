@@ -34,8 +34,8 @@ fn spec(dtype: Dtype) -> Spec {
 fn params(m: &LlamaModel) -> Vec<Array> {
     let mut p = vec![];
     for l in &m.layers {
-        let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &l.attn.qkv else { panic!("dense stacked qkv expected") };
-        let Linear::Dense { w: o, .. } = &l.attn.o else { panic!("dense o_proj expected") };
+        let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &l.attn().unwrap().qkv else { panic!("dense stacked qkv expected") };
+        let Linear::Dense { w: o, .. } = &l.attn().unwrap().o else { panic!("dense o_proj expected") };
         p.push(w.clone());
         p.push(o.clone());
     }
@@ -44,10 +44,10 @@ fn params(m: &LlamaModel) -> Vec<Array> {
 
 fn set_params(m: &mut LlamaModel, p: &[Array]) {
     for (l, pp) in m.layers.iter_mut().zip(p.chunks(2)) {
-        if let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &mut l.attn.qkv {
+        if let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &mut l.attn_mut().unwrap().qkv {
             *w = pp[0].clone();
         }
-        if let Linear::Dense { w, .. } = &mut l.attn.o {
+        if let Linear::Dense { w, .. } = &mut l.attn_mut().unwrap().o {
             *w = pp[1].clone();
         }
     }
