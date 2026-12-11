@@ -912,7 +912,7 @@ on both streams by construction. These definitions pin the graph.
     evaluated separately to bound memory), and equal to the hand-built graph above bit for bit. Swapping
     micro-batches can change bits (f32 addition is commutative but not associative, so the order of three or
     more matters).
-- **Evidence.** `rustmlx/tests/lora.rs`: B = 0 adapters on every module give the base logits bit for
+- **Evidence.** `rustmlx/tests/lora/`: B = 0 adapters on every module give the base logits bit for
   bit on GPU and CPU for dense bf16, MLX 4-bit and GGUF Q8_0/Q4_K/Q6_K models, and an adapted layer
   keeps a -0 base output; a 20-step fine-tune of a quantised model gives identical losses and adapter
   bits on GPU, CPU and a second run; adapter gradients equal a hand-written graph bit for bit and

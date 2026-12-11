@@ -243,7 +243,11 @@ Private helpers used across the new files (`unary_op`, `reduce_axes`, `axis_last
 `along_axis`, `check_sortable`) become `pub(super)`; `new`, `view` stay in the root and need
 nothing. Hotspot: the `Prim` enum and new op constructors (hybrid attention). Effort: 1 h.
 
-### 4. `crates/rustmlx/tests/lora.rs` (1331 lines, 20k tokens): now
+### 4. `crates/rustmlx/tests/lora.rs` (1331 lines, 20k tokens): done
+
+Done: `tests/lora/main.rs` 232 lines / 9.0 KB, `identity.rs` 82 / 4.5 KB, `loss_grad.rs` 205 /
+10.9 KB, `training.rs` 62 / 3.5 KB, `files.rs` 246 / 15.3 KB, `batching.rs` 369 / 20.4 KB,
+`real.rs` 149 / 8.4 KB. Test names gain their module prefix (`identity::...`).
 
 Becomes a directory test crate, `tests/lora/main.rs`, so the binary stays `lora`
 (`cargo test --test lora` unchanged):
