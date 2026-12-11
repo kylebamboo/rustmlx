@@ -27,6 +27,7 @@ pub mod grad;
 pub mod hf_to_gguf;
 pub mod imatrix;
 pub mod json;
+pub mod kvcache;
 pub mod lora;
 pub mod moe;
 pub mod nn;

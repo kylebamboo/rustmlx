@@ -1696,6 +1696,9 @@ fn encode_gpu(
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
         }
+        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
+            dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
@@ -2111,6 +2114,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         }
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
+        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

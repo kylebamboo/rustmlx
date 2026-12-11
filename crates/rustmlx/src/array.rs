@@ -94,6 +94,23 @@ pub(crate) enum Prim {
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
+    /// KV cache (docs/FP_CONTRACT.md "KV cache modes"): quantise rows; input x [.., D]
+    /// row-major -> U32 [.., row words].
+    KvQuantize(reference::kvcache::Quant),
+    /// KV cache: the dense rows [B, Hkv, N, D] (node dtype) of a quantised store view
+    /// [B, Hkv, N, row words] (rows contiguous, heads evenly spaced).
+    KvDequantize(reference::kvcache::Quant),
+    /// KV cache attention; inputs [q [B,H,Tq,D] row-major, k store, v store], each store a
+    /// row-major [B, Hkv, rows, D] (dtype) or [B, Hkv, rows, row words] (U32, quantised).
+    KvAttention { scale_bits: u32, offset: u32, layout: reference::kvcache::Layout, quant: Option<reference::kvcache::Quant> },
+    /// KV cache, multi-row calls: the probabilities [B, Hkv, G·Tq, nu] from rounded dot
+    /// products (input, same shape) over a gathered key range: key position j at column j
+    /// (j < sinks) or j - shift; +0 at invisible columns.
+    KvSoftmaxDots { scale_bits: u32, offset: u32, layout: reference::kvcache::Layout, shift: u32, tq: u32 },
+    /// KV cache, multi-row calls: inputs [o (a matmul P x V) [B, Hkv, G·Tq, D], P, values
+    /// [B, Hkv, nu, D]]: o, with every zero or NaN element recomputed as the chain over the
+    /// visible columns only.
+    KvPvFix { offset: u32, layout: reference::kvcache::Layout, shift: u32, tq: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

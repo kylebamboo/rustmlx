@@ -227,6 +227,121 @@ Left:
 - Adapters for models whose decoder prefix is not `model.` (e.g. VL checkpoints'
   `model.language_model.`): names are always written as `model.layers...`.
 
+### Long context (item 3)
+
+Status: KV cache modes done (plan D, plus a sliding window with sinks and chunked prefill). Semantics:
+FP_CONTRACT "KV cache modes"; user guide: [inference.md](inference.md#long-context).
+
+Done:
+- `rustmlx::kvcache`: `KvCacheConfig { window, sinks, quant, prefill_chunk }`, `KvCache` (moved out of
+  `nn`), `LlamaModel::new_cache_with`, `kv_estimate`, `generate_sampled_in`; `kvcache::estimate` and
+  `check_memory` (weights + KV above 90% of the recommended working set is refused). `generate` gains
+  `--kv-window`, `--kv-sinks`, `--kv-quant q8`, `--prefill-chunk`. Works for every model `LlamaModel`
+  runs (dense, MoE, MLX safetensors, GGUF).
+- **Window W with S sinks** (a different model): visible keys `{j < S} ∪ {p - j < W}`, keys keep their
+  original RoPE positions (StreamingLLM re-positioning not done). Ring storage of `S + W + chunk` rows per
+  layer, evicted rows reused; reads through the position map in logical order (no copies). Softmax tree
+  slot = key position, so a window cache with S = 0 equals the full cache with the `AttnMask` window mask
+  bit for bit (decode rows; tested). Decode: three-stage KV kernels; multi-row calls: gathered key range,
+  dot products and P x V as matmuls, the per-row softmax kernel, and an exact fix of the only outputs the
+  matmul's invisible +0 steps can change (zeros and NaNs).
+- **Quantised KV** (a different model): per (token, KV head) row, MLX affine 8-bit in groups of 64 (32
+  allowed), `quant::quantize`'s formula on the GPU, packed with the parameters in one u32 row (136 bytes
+  instead of 256 for head_dim 128 bf16); attention defined over the dequantised cache. 4-bit runs (tests
+  cover it) but is an experiment, not a supported mode.
+- **Chunked prefill**: `forward` splits calls longer than the mode's chunk and evaluates the cache between
+  chunks. Window and quantised-window modes: chunked == one call, exactly. Full modes: exact up to the sign
+  of an FTZ-produced zero output (a one-shot row takes trailing masked steps); identical in every test.
+- Full-mode growth: doubling up to 32768 rows, then +32768 (a doubled 128k cache reserved 256k rows).
+- Tests (`tests/kvcache.rs`, 13): quantise/dequantise == reference == `quant::quantize`; KV attention ==
+  an independent visible-set oracle (full masked softmax over 0..=p) in every layout, dtype and storage, at
+  p = S, W, S + W, the ring end and 7 wraps, +-1; split dispatches; window == full + mask; quantised ==
+  attention over the dequantised copy; multi-row schedule == per-row (with forced -0 and 0 x inf cases);
+  models: 8 modes x {bf16, 4-bit weights} GPU == CPU == chunks of 1, 2, 3, 7, 16; window >= length ==
+  full; 700-token decode through 50+ ring wraps GPU == CPU; MoE in window mode; live bytes and buffers
+  constant over 10,200 window-mode decode steps (bf16 and q8); config errors and estimates; RoPE tables
+  at positions to 1M within 1 ULP of f64 libm and split-invariant.
+- Mutations caught: window off-by-one (`p - W` for `p + 1 - W`), sinks omitted, ring read in physical
+  order (runs swapped), round-half-up instead of rint in the quantiser, a ring without the chunk margin
+  (chunked != one call), tree slot = compact index instead of position, a dropped `i0` in split
+  dispatches, the zero fix and the NaN fix of the multi-row schedule.
+
+Measurements (M3 Ultra, synthetic prompt, 16 decode steps; taken before merging main's concurrent
+encoding and flash work; other agents shared the GPU, so +-15%):
+
+`bench_long <model> <context> 16 [mode]`: prefill of a synthetic prompt (chunks of 2048; window modes
+512), then decode. "Attention" is the profiled GPU time per decode token in attention (all layers).
+KV is the storage reserved; peak live includes the weights (4.4 GB for the 4B model, 17.6 GB for the MoE).
+
+| Model, context | Mode | Prefill | Decode | Attention / token | KV reserved | Peak live |
+|---|---|---|---|---|---|---|
+| 4B, 8k | full | 758 tok/s (10.8 s) | 29.7 tok/s | 14.7 ms | 2.42 GB | 7.1 GB |
+| 4B, 8k | q8 | 767 tok/s | 25.0 tok/s | 19.9 ms | 1.28 GB | 5.9 GB |
+| 4B, 8k | window 32k + 4 sinks | 708 tok/s | 29.3 tok/s | 15.5 ms | 2.42 GB | 7.1 GB |
+| 4B, 32k | full | 327 tok/s (100 s) | 13.3 tok/s | 55.3 ms | 9.66 GB | 14.3 GB |
+| 4B, 32k | q8 | 320 tok/s | 10.5 tok/s | 74.9 ms | 5.13 GB | 9.8 GB |
+| 4B, 32k | window 32k + 4 sinks | 377 tok/s | 13.1 tok/s | 57.1 ms | 4.91 GB | 11.6 GB |
+| 4B, 32k | window 8k + 4 sinks | 590 tok/s | 29.1 tok/s | 15.7 ms | 1.28 GB | 6.5 GB |
+| 4B, 128k | window 32k + 4 sinks | 249 tok/s (527 s) | 13.2 tok/s | 57.0 ms | 4.91 GB | 11.8 GB |
+| 4B, 128k | q8 | 40 tok/s (3237 s) | 3.1 tok/s | 304 ms | 12.8 GB | 17.6 GB |
+| 4B, 128k | full | 41 tok/s (3191 s) | 4.0 tok/s | 227 ms | 24.2 GB | 29.2 GB |
+| 30B-A3B MoE, 32k | full | 241 tok/s (136 s) | 10.4 tok/s | 72.9 ms | 6.44 GB | 25.3 GB |
+| 30B-A3B MoE, 32k | q8 | 249 tok/s | 8.1 tok/s | 99.4 ms | 3.42 GB | 22.2 GB |
+
+Full-mode KV reserved is above the context because growth rounds up (32k + 16 tokens reserve 64k rows;
+128k + 16 reserve 160k). The window rows stay at `S + W + chunk` = 33,284 at 32k and at 128k: decode speed
+and memory at 128k equal those at 32k.
+
+Findings:
+- **Decode attention is latency-bound, not bandwidth-bound.** At 32k keys one layer's decode attention
+  takes 1.5-1.6 ms of GPU time for 134 MB of bf16 K+V (about 85 GB/s): the P·V stage is one sequential FMA
+  chain per output (the contract's key order), 4096 chains of 32k steps. Halving the bytes (q8) does not
+  speed it up; dequantising in the chain makes each step longer: q8 attention 2.06 ms vs 1.60 ms dense at
+  32k (`bench_kv_attention`). So q8 saves memory (47%) at a decode cost of 15-25%. A tiled scores variant
+  (keys staged in threadgroup memory, shared by the GQA heads) was slower and dropped. Faster decode
+  attention needs a different, contract-level P·V order (e.g. split-K with a pinned combine), which is a
+  new definition, not a schedule.
+- **Full-mode prefill at 128k is slow (40 tok/s, 54 min).** The existing prefill attention schedule sizes
+  its score scratch at 128 MB, which at 128k keys is 16 query rows per pass; every P·V output is one
+  sequential chain over all keys, so each pass has few, very long chains. A scratch that grows with the
+  key count (more rows per pass), or the window mode (249 tok/s at 128k), avoids it. That schedule lives
+  in eval.rs / attention.metal and is left to the performance work.
+- Window prefill used per-row kernels at first (265 tok/s at 8k); the matmul schedule brought it to the
+  full model's speed (560-710 tok/s at 8k). Its transient memory is two [H, chunk, S + W + chunk] matrices
+  (about 2 x 1.1 GB for W = 32k, chunk 512).
+- Nothing broke at 128k: buffers (a layer's 128k bf16 K is 268 MB; the largest transient is a 1.1 GB window-prefill matrix) are far below
+  `maxBufferLength`; every u32 index in the KV kernels covers 1M-token caches (elements per store
+  `Hkv · rows · D` < 2^32 up to 4M rows); positions are u32. RoPE tables are refused beyond |pos| = 1.6e6
+  (the owned sin/cos range reduction), so contexts end at 1.6M positions.
+
+Quality gate (q8 vs bf16 KV): measured with `kv_quality` on the 4B model, 4096 tokens of real
+text (teacher-forced, chunks of 512), and 100-token greedy runs from five chat prompts.
+
+| Text | Mode | KL(full ‖ mode) mean | KL > 1 nat | Top-1 agreement | Perplexity full → mode |
+|---|---|---|---|---|---|
+| libjpeg.txt (libjpeg-turbo docs) | q8 | 1.66e-2 nats (max 11.6) | 0.5% of positions | 97.70% | 6.478 → 6.425 |
+| this repository's ROADMAP.md (held out: written after the model) | q8 | 4.14e-3 nats (max 7.1) | not recorded | 97.88% | 23.60 → 23.55 |
+| libjpeg.txt | q4 (experiment) | 2.17 nats | not recorded | 43.1% | 6.478 → 48.7 |
+| libjpeg.txt | window 1024 + 4 sinks | 0.15 nats (0.20 past position 1024) | not recorded | 91.1% | 6.478 → 7.139 |
+| libjpeg.txt, first 2048 tokens | window 100000 (covers all) | 0 (bit-identical) | 0 | 100% | equal |
+
+Greedy, q8 vs bf16 KV over 100 tokens: identical prefix 54, 5, 39, 39, 22 tokens (31.8 on average),
+position-wise agreement 42% (divergence then compounds). Q8 is near-neutral on average (perplexity
+unchanged or slightly lower), but not uniformly: about 0.5% of positions move by more than 1 nat, in
+both directions (e.g. a year digit after "Copyright (C) 1994-2": bf16 0.55, q8 0.997; a code
+identifier: bf16 0.94, q8 < 0.001). Groups of 32 instead of 64 do not change this (KL 2.5e-2 vs 2.2e-2
+on 2048 tokens), so it is not one outlier dimension per group. Q4 is unusable as is.
+
+Open issues:
+- Decode attention speed (above). Q8 does not pay for itself in speed on this chip.
+- Window-mode multi-row memory (the two dot/probability matrices) grows with W x chunk; a smaller chunk
+  bounds it.
+- Full-mode prefill attention at very long contexts is quadratic (the existing prefill schedule).
+- **Paged attention for multi-sequence serving (plan E): out of scope here.** It needs the `KvPool`
+  design review (shared mutable pool, block tables, copy-on-write prefixes) first.
+- **The `qwen4exp` architecture: out of scope.** A local GGUF of it is a hybrid SSM + sparse-attention
+  MoE, which needs its own architecture work (state-space layers have no KV cache in this sense).
+
 ## Mixture of experts (v1: frozen experts; done)
 
 Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustmlx::moe`):
