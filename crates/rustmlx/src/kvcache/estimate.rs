@@ -6,6 +6,7 @@
 
 use super::{KV_MIN_CAPACITY, KV_GROWTH_STEP, KvCacheConfig, block_rows};
 use crate::{Dtype, Error, Result};
+use kernels::metal::PAGE_SIZE;
 
 /// Eval's batch flush (`BATCH_MAX_BYTES` in eval.rs): once the outputs since the last flush
 /// reach this many bytes, eval waits for them and the inputs they consumed are released.
@@ -23,6 +24,17 @@ pub struct KvDims {
     pub dt: Dtype,
 }
 
+/// How a cache is used after its first call: whether [`estimate`] must allow for the
+/// rollback copies of a later chunked call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KvUse {
+    /// One prompt call, then single-token decode steps (`generate`, `bench_long`): no later
+    /// call runs as several chunks, so no rollback copies.
+    PromptThenDecode,
+    /// Later calls of any length (multi-turn chat): a later chunked call saves ring rows.
+    MultiTurn,
+}
+
 /// KV memory of a model at a context length in a mode (see [`estimate`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KvEstimate {
@@ -30,7 +42,7 @@ pub struct KvEstimate {
     pub bytes_per_token: usize,
     /// Storage rows reserved per layer at that context.
     pub rows: usize,
-    /// K + V bytes reserved, all layers.
+    /// K + V bytes reserved, all layers (each store a page-rounded buffer).
     pub bytes: usize,
     /// Old buffers alive while the cache grows to `rows`: 0 if the first call already
     /// allocates them. A growth replaces each layer's K and V store by a larger one; the old
@@ -38,16 +50,20 @@ pub struct KvEstimate {
     /// `ceil(256 MiB / new store)` old stores (of at most the previous capacity) are alive
     /// together, and never more than every layer's two.
     pub growth_bytes: usize,
-    /// Window mode: the ring rows a later chunked call (more than `chunk` tokens) saves so a
-    /// failure can be rolled back: rows still visible when the call starts that its chunks
-    /// overwrite, at most `min(W - 1, (context - S - chunk - 1) / 2, context - prompt -
-    /// chunk - 1)` per layer. 0 in full mode (rows below the length are never rewritten).
+    /// Window mode with [`KvUse::MultiTurn`]: the ring rows a later chunked call (more than
+    /// `chunk` tokens) saves so a failure can be rolled back: rows still visible when the
+    /// call starts that its chunks overwrite, at most `min(W - 1, (context - S - chunk -
+    /// 1) / 2, context - prompt - chunk - 1)` per layer, saved as one buffer per layer and
+    /// chunk (each rounded up to a 16 KiB page). 0 in full mode (rows below the length are
+    /// never rewritten) and with [`KvUse::PromptThenDecode`].
     pub checkpoint_bytes: usize,
-    /// Temporaries of one layer's multi-row (prefill) KV attention beyond the stores: full
+    /// Temporaries of the multi-row (prefill) KV attention beyond the stores. Per layer: full
     /// quantised mode dequantises every cached row of the layer to dense K and V; window mode
     /// gathers the call's key range (at most `S + W + chunk - 1` rows, dequantised when
     /// quantised) and runs the scores and probabilities in blocks (two blocks of at most
-    /// 128 MiB, or of one query row when a row is larger).
+    /// 128 MiB, or of one query row when a row is larger). A layer's temporaries are released
+    /// at eval's next batch flush (256 MiB of outputs) after its attention, so the next
+    /// layers' overlap them: `ceil(256 MiB / per layer) + 1` layers, at most every layer.
     pub transient_bytes: usize,
     /// `bytes + growth_bytes + checkpoint_bytes + transient_bytes`: what [`check_memory`]
     /// counts.
@@ -70,15 +86,16 @@ pub(super) fn rows_before_growth(rows: usize) -> usize {
 /// then reaches `context` tokens, in mode `cfg`. Full mode reserves
 /// [`KvCacheConfig::rows_at`] rows; window mode at most `S + W + chunk`. The peak adds the
 /// growth overlap, the rollback copies of a chunked call and the prefill attention
-/// temporaries (see [`KvEstimate`]).
-pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig) -> KvEstimate {
+/// temporaries (see [`KvEstimate`]); `usage` says whether later chunked calls happen.
+pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, usage: KvUse) -> KvEstimate {
     let per_row = cfg.row_bytes(m.head_dim, m.dt);
     let bytes_per_token = 2 * m.layers * m.kv_heads * per_row;
     let rows = cfg.rows_at(context);
-    let bytes = bytes_per_token.saturating_mul(rows);
+    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
+    // each K and V store is one buffer, rounded up to a page as allocated
+    let bytes = (2 * m.layers).saturating_mul(crate::alloc::bucket(store(rows)));
     // the first call allocates rows_at(its tokens) (a chunked one: its first chunk) directly
     let first = cfg.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
-    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
     let growth_bytes = if cfg.rows_at(first) < rows {
         let alive = EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(2 * m.layers);
         alive.saturating_mul(store(rows_before_growth(rows)))
@@ -86,17 +103,19 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig) 
         0
     };
     let c = cfg.chunk().unwrap_or(context);
-    let checkpoint_bytes = match cfg.window {
-        Some(w) => {
+    let checkpoint_bytes = match (cfg.window, usage) {
+        (Some(w), KvUse::MultiTurn) => {
             let lim = context.saturating_sub(cfg.sinks + c + 1) / 2;
             let saved = w.saturating_sub(1).min(lim).min(context.saturating_sub(prompt).saturating_sub(c + 1));
-            bytes_per_token.saturating_mul(saved)
+            // one buffer per layer and chunk that saves (the rows can straddle one more chunk)
+            let buffers = if saved == 0 { 0 } else { m.layers.saturating_mul(saved.div_ceil(c.max(1)) + 1) };
+            bytes_per_token.saturating_mul(saved).saturating_add(buffers.saturating_mul(PAGE_SIZE))
         }
-        None => 0,
+        _ => 0,
     };
     // dense K + V rows of one layer
     let dense = |n: usize| 2usize.saturating_mul(m.kv_heads).saturating_mul(n).saturating_mul(m.head_dim * m.dt.size());
-    let transient_bytes = match (cfg.max_rows(), cfg.quant) {
+    let per_layer = match (cfg.max_rows(), cfg.quant) {
         (None, None) => 0, // attention reads the stores directly
         (None, Some(_)) => dense(context),
         (Some(mr), quant) => {
@@ -108,6 +127,8 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig) 
             dense(keys).saturating_add(packed).saturating_add(2usize.saturating_mul(block))
         }
     };
+    let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
+    let transient_bytes = per_layer.saturating_mul(layers);
     let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(checkpoint_bytes).saturating_add(transient_bytes);
     KvEstimate { bytes_per_token, rows, bytes, growth_bytes, checkpoint_bytes, transient_bytes, peak_bytes }
 }

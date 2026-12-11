@@ -184,7 +184,7 @@ Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
   step. Save/load in PEFT's layout; PEFT and Unsloth adapters load, unsupported settings are refused.
 - SwiGLU's gradient is now an explicit, overflow-safe derivative: differentiating its defining graph
   gave `0 · inf = NaN` for gates below about -88, which Qwen3-0.6B's last MLP produces.
-- Tests (`tests/lora.rs`): B = 0 identity on six synthetic model kinds (dense f32/bf16, Qwen2 with
+- Tests (`tests/lora/`): B = 0 identity on six synthetic model kinds (dense f32/bf16, Qwen2 with
   biases, MLX 4-bit, GGUF Q8_0 and a Q4_K_M-like mix) on GPU and CPU; -0 kept by one adapted layer;
   adapter gradients equal a hand-written graph bit for bit and finite differences (T3); dA exactly +0
   at B = 0, dB nonzero, frozen quantised weights get no gradient; the loss equals a host oracle

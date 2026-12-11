@@ -198,11 +198,20 @@ What is exact and how it is checked (`tests/linear_attention.rs`):
   length, every visible KV row (Q8 packed words included) and every conv/S state to the start of the
   call; the retry and four decode steps then equal a fresh run's logits, rows and states bit for bit.
   Mutants caught: rollback skipping the linear states; states restored to the start of the failed chunk
-  instead of the call; saved ring rows not written back (dense, and Q8 on its own). On the CPU stream in
-  window mode some failure points poison the cache instead (24 of the sweep's points): the CPU never writes
-  in place, so writing back a saved ring row allocates and the persistent fault fails it; the cache then
-  refuses every forward (checked), as the KV rollback specifies. That is a KV-cache property, not
-  hybrid-specific.
+  instead of the call; saved ring rows not written back (dense, and Q8 on its own). No failure point
+  poisons the cache on either stream (the CPU stream holds its window stores whole since KV round 3).
+  The same sweep across a call that grows the KV stores (a cache 6 rows below its 256-row capacity)
+  passes on both streams (`linear::tests::chunked_forward_on_a_hybrid_is_atomic_across_store_growth`).
+- Measured memory (`tests/linear_memory.rs`, layers (L L L F) x 2 with 1 MiB of S per linear layer, so the
+  6.3 MiB of states dominate). The live bytes a cache holds after a prompt and decode steps equal
+  `kv_estimate`'s stored bytes exactly in full, window and Q8 modes, under both `KvUse` values (each state
+  and KV store a page-rounded buffer; after a decode step S shares its buffer with that step's output
+  row). A chunked call on a cache with states holds the pre-call states until it ends: its peak minus the
+  same tokens fed as separate unchunked calls is exactly the states (6,488,064 bytes) in full and Q8 modes,
+  equal to the separate calls with the states held by hand; in window mode 5.47 MB (the separate calls
+  peak in their first part, before holding adds anything) plus 262 KB of saved ring rows above the
+  hand-held run. All within `KvUse::MultiTurn`'s checkpoint estimate (6.59 MB full and Q8, 6.95 MB
+  window); `PromptThenDecode` counts no checkpoint (its one chunked call starts from no states).
 - Q8 on hybrids (`linear::tests::q8_kv_modes_leave_the_linear_layers_unaffected`, layers L L L F L F): Q8,
   Q8 + window and window give GPU == CPU on each attention layer's attention output (`KvCache::attend`
   over the cache left by a prompt and 6 decode steps), the packed KV stores, the logits and the states.

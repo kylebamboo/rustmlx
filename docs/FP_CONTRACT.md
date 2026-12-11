@@ -495,7 +495,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   same model, 4 prompts each (3 raw ChatML, 1 plain; `generate --raw --add-special`): 43 of 44 greedy
   20-token continuations equal `llama-simple`'s byte for byte; the other (Q2_K, first prompt) diverges at
   its 8th token, and there `llama-simple` on that file's F32 copy gives exactly our continuation.
-- Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
+- Evidence: `rustmlx/tests/gguf_quant/`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot; Q6_K scales -128, 127, 0, -1 and q = 0,
   63); the reference against an independent
@@ -508,13 +508,13 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   as the exact products predict. Q6_K mutants caught: `d·sc` rounded to half and the scale read unsigned
   (kernel); llama.cpp Metal's `d·sc·q - d·sc·32` (kernel and reference; only infinite d tells it apart);
   the `qh` pairs of t and t^1 swapped and the `ql` nibble/offset roles swapped (reference repack, caught by
-  the independent decoder). The other association `d·(sc·(q-32))` passes, as predicted. `tests/gguf.rs`:
+  the independent decoder). The other association `d·(sc·(q-32))` passes, as predicted. `tests/gguf/`:
   a D = 256 model mixing Q6_K, Q4_K and Q8_0 like a Q4_K_M file equals its dequantised dense twin.
 - Evidence for the other types (same tests, every `GgufFormat`): GPU == CPU == the independent decoder (a
   literal transcription of each `dequantize_row_*` loop, f64) for dequantize, the matvec and the tiled
   matmul in f32, f16 and bf16, on random blocks and adversarial ones (every quant, scale and high-bit byte
   0x00 or 0xff, or a mix of 0x00/0xff/0x0f/0xf0, with the special `d`/`dmin`/`m` values above); a
-  hand-worked block per type (Q4_1's with an add that rounds); the x-gradient; `tests/gguf.rs`: a D = 256
+  hand-worked block per type (Q4_1's with an add that rounds); the x-gradient; `tests/gguf/`: a D = 256
   Qwen3 and Llama model using all 12 types equals its dequantised dense twin on both streams; the
   ignored `real_mixed_files` (`RUSTMLX_GGUF_MIX`, quantised=F32 file pairs) for the counts above. Mutants
   caught (20; each by the decoder test, most also by the matmul and gradient tests): Q5_K high-bit word
@@ -912,7 +912,7 @@ on both streams by construction. These definitions pin the graph.
     evaluated separately to bound memory), and equal to the hand-built graph above bit for bit. Swapping
     micro-batches can change bits (f32 addition is commutative but not associative, so the order of three or
     more matters).
-- **Evidence.** `rustmlx/tests/lora.rs`: B = 0 adapters on every module give the base logits bit for
+- **Evidence.** `rustmlx/tests/lora/`: B = 0 adapters on every module give the base logits bit for
   bit on GPU and CPU for dense bf16, MLX 4-bit and GGUF Q8_0/Q4_K/Q6_K models, and an adapted layer
   keeps a -0 base output; a 20-step fine-tune of a quantised model gives identical losses and adapter
   bits on GPU, CPU and a second run; adapter gradients equal a hand-written graph bit for bit and

@@ -17,7 +17,7 @@ mod moe_synth;
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
-use rustmlx::kvcache::{KvCacheConfig, KvDims, KvLayout, KvQuant, set_query_chunk_rows};
+use rustmlx::kvcache::{KvCacheConfig, KvDims, KvLayout, KvQuant, KvUse, set_query_chunk_rows};
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, AttnMask, Device, safetensors};
 use std::path::PathBuf;
@@ -620,7 +620,7 @@ fn configs_estimates_and_bad_inputs() {
         assert!(m.new_cache_with(bad).is_err(), "{bad:?}");
     }
     // Qwen3-VL-4B (36 layers, 8 KV heads, head_dim 128, bf16) and the 30B MoE (48, 4, 128)
-    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16 }, n, n, cfg);
+    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16 }, n, n, cfg, KvUse::PromptThenDecode);
     let full = KvCacheConfig::default();
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
     assert_eq!(e(36, 8, &full, 1).bytes_per_token, 147_456);
@@ -845,7 +845,7 @@ fn window_prefill_blocks_are_bit_identical_to_one_block() {
 fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     let _g = serial();
     let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16 };
-    let e = |cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&m4, 1, n, cfg);
+    let e = |cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&m4, 1, n, cfg, KvUse::PromptThenDecode);
     let (full, tok) = (KvCacheConfig::default(), 147_456usize);
     for (n, rows, from) in [(1, 256, 0), (256, 256, 0), (257, 512, 256), (513, 1024, 512)] {
         let est = e(&full, n);
@@ -857,12 +857,13 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     let win = KvCacheConfig { window: Some(32_768), sinks: 4, ..Default::default() };
     let est = e(&win, 1 << 20);
     assert_eq!((est.rows, est.growth_bytes), (33_284, 4 * 8 * 32_768 * 256));
-    // the gathered key range of one layer (dense K + V) plus a scores and a probabilities block
-    assert_eq!(est.transient_bytes, 2 * 8 * 33_283 * 128 * 2 + 2 * 63 * 32 * 33_283 * 2);
+    // the gathered key range of a layer (dense K + V) plus a scores and a probabilities block,
+    // 404 MB: two layers' overlap before eval's flush
+    assert_eq!(est.transient_bytes, 2 * (2 * 8 * 33_283 * 128 * 2 + 2 * 63 * 32 * 33_283 * 2));
     assert_eq!(est.peak_bytes, est.bytes + est.growth_bytes + est.checkpoint_bytes + est.transient_bytes);
     // q8 full: one layer's rows dequantised for a multi-row call
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
-    assert_eq!(e(&q8, 100_000).transient_bytes, 2 * 8 * 100_000 * 128 * 2);
+    assert_eq!(e(&q8, 100_000).transient_bytes, 2 * (2 * 8 * 100_000 * 128 * 2)); // 410 MB a layer: two alive
 
     // measured: the live KV bytes across a decode step that grows a full cache from 1024 to
     // 2048 rows are the estimate's peak (old + new buffers), not its stored bytes
@@ -878,7 +879,7 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     m.forward(&tokens(1000, 1), &mut cache, true).unwrap().eval().unwrap();
     let activations = step_peak(&mut cache); // no growth: 1000 -> 1001 within 1024 rows
     m.forward(&tokens(23, 2), &mut cache, true).unwrap().eval().unwrap();
-    let (old, est) = (cache.bytes(), m.kv_estimate(1000, 1025, &full));
+    let (old, est) = (cache.bytes(), m.kv_estimate(1000, 1025, &full, KvUse::PromptThenDecode));
     assert_eq!((cache.len(), cache.capacity(), old), (1024, 1024, est.growth_bytes));
     let kv_peak = step_peak(&mut cache) - activations + old;
     assert_eq!(cache.capacity(), 2048);

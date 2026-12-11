@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 mod checkpoint;
 mod estimate;
-pub use estimate::{KvDims, KvEstimate, WORKING_SET_FRACTION, check_memory, estimate};
+pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate};
 
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;

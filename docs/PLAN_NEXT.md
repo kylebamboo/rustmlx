@@ -74,7 +74,7 @@ dtype): an option for later is the f32 weights there too.
   encoding equals HF `tokenizers`; the converter fingerprints through transformers'
   `AutoTokenizer`, which overrides a top-level ByteLevel's `add_prefix_space` from
   `tokenizer_config.json` (default false). The fingerprint now applies that override
-  (docs/QUANTIZE.md, "Pre-tokenizer fingerprint").
+  (docs/QUANTIZE_SAFETENSORS.md, "Pre-tokenizer fingerprint").
 - Fixed: safetensors -> GGUF writes `general.name`/`basename`/`finetune`/`version`/`size_label`
   and the model-card keys as `convert_hf_to_gguf.py` derives them (`hf_to_gguf::metadata`; a model
   card whose relevant keys use YAML outside our subset is refused). Still open: Llama checkpoints

@@ -428,13 +428,13 @@ impl crate::kvcache::KvEstimate {
 
 /// `LlamaModel::kv_estimate`: KV rows for the full-attention layers only (activations in the
 /// embedding's dtype), plus the linear layers' states ([`state_estimate`]).
-pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig) -> crate::kvcache::KvEstimate {
+pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
     let c = &m.config;
     let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
     let dt = activation_dtype(m.embed.linear());
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt };
-    let est = crate::kvcache::estimate(&dims, prompt, context, config);
-    state_estimate(m, dt, prompt, context, config).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
+    let est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
+    state_estimate(m, dt, prompt, context, config, usage).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
 }
 
 /// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
@@ -451,7 +451,7 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
 /// `dt`) and S (Hv·Dv·Dk f32), whatever the context. Checkpoint: the stored states again, held by
 /// a chunked call (one longer than the chunk) until it ends. Transient, an upper bound for one
 /// multi-token call (the prompt, or a chunk): every layer's `[S | y]` buffer and its state copy.
-pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig) -> Option<(usize, usize, usize)> {
+pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> Option<(usize, usize, usize)> {
     let t = config.chunk().map_or(prompt, |c| c.min(prompt)).max(1);
     let (mut stored, mut transient) = (0usize, 0usize);
     for l in &m.layers {
@@ -467,7 +467,9 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize
             transient = transient.saturating_add(bucket(packed) + bucket(s));
         }
     }
-    let chunked = config.chunk().is_some_and(|c| context > c);
+    // only a call on a cache that already has states holds them: a later chunked call
+    // (`MultiTurn`); the first call starts from no states
+    let chunked = usage == crate::kvcache::KvUse::MultiTurn && config.chunk().is_some_and(|c| context > c);
     (stored > 0).then_some((stored, if chunked { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
 

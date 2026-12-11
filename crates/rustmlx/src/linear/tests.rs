@@ -131,7 +131,6 @@ fn chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures() {
     ];
     let good = tokens(15, 8);
     let steps = [3u32, 17, 41, 5];
-    let mut cpu_poisoned = 0;
     for dev in [Device::Gpu, Device::Cpu] {
         let m = model(dev);
         for (name, cfg) in cfgs {
@@ -171,15 +170,7 @@ fn chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures() {
                     assert!(format!("{err}").contains("injected"), "{name}: {err}");
                     failures += 1;
                     let at = format!("{dev:?} {name} prefix {}: allocation {n} of {allocs}", prefix.len());
-                    if cache.poisoned {
-                        // The CPU stream never writes in place, so restoring saved ring rows
-                        // allocates, and the persistent fault fails it: the cache refuses every
-                        // later forward rather than run torn (a KV rollback property, any model).
-                        assert!(dev == Device::Cpu && cfg.window.is_some() && !prefix.is_empty(), "{at}: rollback failed");
-                        assert!(m.forward(&[3], &mut cache, true).is_err(), "{at}: a poisoned cache ran");
-                        cpu_poisoned += 1;
-                        continue;
-                    }
+                    assert!(!cache.poisoned, "{at}: rollback failed");
                     assert_eq!(cache.len(), len, "{at}: length");
                     assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
                     assert!(states(&cache) == st, "{at}: conv/S states changed");
@@ -189,7 +180,6 @@ fn chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures() {
             }
         }
     }
-    eprintln!("CPU window-mode failures that poisoned the cache (a ring-row write-back allocates): {cpu_poisoned}");
 }
 
 /// Q8 (and Q8 + window, window) on a hybrid. GPU == CPU on each full-attention layer's attention
@@ -257,53 +247,54 @@ fn q8_kv_modes_leave_the_linear_layers_unaffected() {
 }
 
 /// The fault sweep across a chunked call whose chunks grow the KV stores (a cache 6 rows below
-/// its 256-row capacity, 15 tokens in chunks of 4): the rollback restores the length, the
-/// visible rows and every conv/S state, and the retry and decode steps equal a fresh run.
+/// its 256-row capacity, 15 tokens in chunks of 4), on both streams: the rollback restores the
+/// length, the visible rows and every conv/S state without poisoning the cache, and the retry
+/// and decode steps equal a fresh run.
 #[test]
-#[ignore = "expected to fail until main's fix for rollback across store growth (a strong pre-chunk handle) is merged"]
 fn chunked_forward_on_a_hybrid_is_atomic_across_store_growth() {
     let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let m = model(Device::Gpu);
     let cfg = KvCacheConfig { prefill_chunk: Some(4), ..Default::default() };
     let (prefix, good) = (tokens(250, 5), tokens(15, 8));
-    let cache_with_prefix = || {
-        let mut cache = m.new_cache_with(cfg).unwrap();
-        m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
-        cache
-    };
-    let run_on = |cache: &mut KvCache| -> Vec<Obs> {
-        let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
-        for t in [3u32, 17] {
-            out.push((m.forward(&[t], cache, true).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache)));
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = model(dev);
+        let cache_with_prefix = || {
+            let mut cache = m.new_cache_with(cfg).unwrap();
+            m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+            cache
+        };
+        let run_on = |cache: &mut KvCache| -> Vec<Obs> {
+            let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
+            for t in [3u32, 17] {
+                out.push((m.forward(&[t], cache, true).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache)));
+            }
+            out
+        };
+        let mut counted = cache_with_prefix();
+        assert_eq!(counted.capacity(), 256);
+        m.forward(&good, &mut counted, false).unwrap().eval().unwrap(); // warm the plan caches
+        let mut counted = cache_with_prefix();
+        let n0 = fault::count();
+        m.forward(&good, &mut counted, false).unwrap().eval().unwrap();
+        let allocs = fault::count() - n0;
+        assert!(counted.capacity() > 256, "the call should grow the stores");
+        let want = run_on(&mut cache_with_prefix());
+        let mut failures = 0;
+        for n in (0..allocs).step_by((allocs / 16).max(1)) {
+            let mut cache = cache_with_prefix();
+            let (len, rows, st) = (cache.len(), visible_rows(&cache), states(&cache));
+            fault::fail_after(n);
+            let r = m.forward(&good, &mut cache, false);
+            fault::clear();
+            let Err(err) = r else { continue };
+            assert!(format!("{err}").contains("injected"), "{err}");
+            failures += 1;
+            let at = format!("{dev:?} growth: allocation {n} of {allocs}");
+            assert!(!cache.poisoned, "{at}: rollback failed");
+            assert_eq!(cache.len(), len, "{at}: length");
+            assert!(states(&cache) == st, "{at}: conv/S states changed");
+            assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
+            assert!(run_on(&mut cache) == want, "{at}: resumed run != fresh run");
         }
-        out
-    };
-    let mut counted = cache_with_prefix();
-    assert_eq!(counted.capacity(), 256);
-    m.forward(&good, &mut counted, false).unwrap().eval().unwrap(); // warm the plan caches
-    let mut counted = cache_with_prefix();
-    let n0 = fault::count();
-    m.forward(&good, &mut counted, false).unwrap().eval().unwrap();
-    let allocs = fault::count() - n0;
-    assert!(counted.capacity() > 256, "the call should grow the stores");
-    let want = run_on(&mut cache_with_prefix());
-    let mut failures = 0;
-    for n in (0..allocs).step_by((allocs / 16).max(1)) {
-        let mut cache = cache_with_prefix();
-        let (len, rows, st) = (cache.len(), visible_rows(&cache), states(&cache));
-        fault::fail_after(n);
-        let r = m.forward(&good, &mut cache, false);
-        fault::clear();
-        let Err(err) = r else { continue };
-        assert!(format!("{err}").contains("injected"), "{err}");
-        failures += 1;
-        let at = format!("growth: allocation {n} of {allocs}");
-        // the recurrent states and the length are restored even where the KV rollback fails
-        assert!(states(&cache) == st, "{at}: conv/S states changed");
-        assert_eq!(cache.len(), len, "{at}: length");
-        assert!(!cache.poisoned, "{at}: rollback failed");
-        assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
-        assert!(run_on(&mut cache) == want, "{at}: resumed run != fresh run");
+        assert!(failures >= 8, "{dev:?}: {failures} failure points");
     }
-    assert!(failures >= 8, "{failures} failure points");
 }

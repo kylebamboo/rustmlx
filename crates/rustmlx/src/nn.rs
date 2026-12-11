@@ -656,10 +656,10 @@ impl LlamaModel {
     }
 
     /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
-    /// tokens and which reaches `context` tokens ([`crate::kvcache::estimate`]; hybrids: the
-    /// attention layers' rows plus the linear layers' constant-size states).
-    pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
-        crate::linear::kv_estimate(self, prompt, context, config)
+    /// tokens and which reaches `context` tokens, used as `usage` says ([`crate::kvcache::estimate`];
+    /// hybrids: the attention layers' rows plus the linear layers' constant-size states).
+    pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
+        crate::linear::kv_estimate(self, prompt, context, config, usage)
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for

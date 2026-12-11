@@ -307,21 +307,16 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    // + the gated-delta-rule arms and its state donation (hybrid linear attention merge)
-    ("crates/rustmlx/src/eval.rs", 2334, 118_793),
-    // + Prim::GatedDeltaRule (hybrid linear attention merge)
+    // + the gated-delta-rule arms and its state-buffer donation (hybrid linear attention)
+    ("crates/rustmlx/src/eval.rs", 2334, 118_777),
+    // + Prim::GatedDeltaRule (hybrid linear attention)
     ("crates/rustmlx/src/array.rs", 1397, 64_027),
-    ("crates/rustmlx/src/hf_to_gguf/metadata.rs", 1088, 46_137),
-    // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention merge)
-    ("crates/rustmlx/src/lora.rs", 1094, 52_442),
-    ("crates/reference/src/gguf_quant.rs", 1069, 47_483),
-    // + Block::attn() accessors replacing the field (hybrid linear attention merge)
-    ("crates/rustmlx/tests/lora.rs", 1331, 71_966),
+    // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
+    ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // + the link to FP_CONTRACT_LINEAR_ATTENTION.md (the section itself lives there)
-    ("docs/FP_CONTRACT.md", 1306, 111_622),
+    ("docs/FP_CONTRACT.md", 1306, 111_610),
     // + a short hybrid-linear-attention section (details in LINEAR_ATTENTION.md)
-    ("docs/ROADMAP.md", 1054, 80_382),
-    ("docs/QUANTIZE.md", 743, 50_896),
+    ("docs/ROADMAP.md", 1053, 80_291),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).
@@ -418,7 +413,7 @@ fn size_scanner_sees_the_workspace() {
     let class = |f: &str| all.iter().find(|(p, _)| rel(p) == f).map(|(_, c)| c.map(|c| c.class));
     assert_eq!(class("crates/rustmlx/src/eval.rs"), Some(Some("source")));
     assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("source")));
-    assert_eq!(class("crates/rustmlx/tests/lora.rs"), Some(Some("test")));
+    assert_eq!(class("crates/rustmlx/tests/lora/main.rs"), Some(Some("test")));
     assert_eq!(class("docs/FP_CONTRACT.md"), Some(Some("doc")));
     assert_eq!(class("README.md"), Some(Some("doc")));
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
