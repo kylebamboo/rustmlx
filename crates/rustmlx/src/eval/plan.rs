@@ -240,8 +240,9 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Pos
         let (specs, transient, mut retry) = plan_once(ctx, order, pos, live, &no_prologue);
         // only heads not excluded yet: `no_prologue` grows on every pass and holds order
         // indices, so this ends after at most order.len() passes (each a pure function of it)
-        retry.retain(|h| !no_prologue.contains(h));
+        retry.sort_unstable();
         retry.dedup();
+        retry.retain(|h| !no_prologue.contains(h));
         if retry.is_empty() {
             return (specs, transient);
         }
@@ -292,25 +293,28 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
             }
         }
         match crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k)) {
-            Ok(g) if ctx.generated_failed(&g.name) => {
-                // failed before (this or an earlier eval): the same decision as when it failed
-                if let Some(h) = matvec_prologue_head(g.head, &r.members) {
-                    retry.push(h);
-                }
-                planned.push(None);
-            }
             Ok(g) => {
-                let layout = match crate::fuse::layout(members[0].size(), &g.classes, &g.externals, &g.ext_class) {
+                // in the order every pass checks them, whatever earlier evals compiled or marked:
+                // the layout, then the kernel's failure mark (the decision of the pass that
+                // first failed it), then the pipeline below
+                let layout = match region_layout(&members, &g) {
                     Ok(l) => l,
                     Err(_) => {
                         planned.push(None);
                         continue;
                     }
                 };
-                if let Some((key, src)) = g.source {
-                    sources.push((g.name.clone(), key, src));
+                if ctx.generated_failed(&g.name) {
+                    if let Some(h) = matvec_prologue_head(g.head, &r.members) {
+                        retry.push(h);
+                    }
+                    planned.push(None);
+                    continue;
                 }
-                planned.push(Some((g.name, r.members.clone(), write, share, g.ext_refs, g.head, layout)));
+                if let Some(src) = g.source {
+                    sources.push((g.name.clone(), g.key.clone(), src));
+                }
+                planned.push(Some((g.name, g.key, r.members.clone(), write, share, g.ext_refs, g.head, layout)));
             }
             Err(_) => {
                 // a member committed concurrently, or a hash collision: run per node, and do
@@ -321,23 +325,28 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
         }
     }
     timeline::mark("codegen");
-    if !sources.is_empty() {
-        // failures are remembered per kernel (no recompiling every eval; never a kernel already
-        // stored, which another plan may hold): those regions run per node, or are re-planned
-        let _ = ctx.compile_generated(&sources);
+    #[cfg(test)]
+    super::region_tests::before_compile();
+    if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
+        // the environment failed (`generated_last_error` has it): nothing is marked, these
+        // regions run per node this time and the next eval compiles again
+        timeline::mark("compile_error");
     }
     // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
     let specs = planned
         .into_iter()
         .map(|p| {
-            let (name, members, write, share, ext_refs, head, layout) = p?;
-            let cannot_run = match ctx.generated_pipeline(&name) {
+            let (name, key, members, write, share, ext_refs, head, layout) = p?;
+            // fetched by the full key: a name another key holds (a collision) is an error,
+            // never that kernel
+            let cannot_run = match ctx.generated_pipeline(&name, &key) {
                 Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, members, pso, write, share, ext_refs, head, layout })),
                 Ok(_) => true,
-                // failed compiles and contract violations are marked (permanent)
+                // kernels that cannot be built are marked (permanent)
                 Err(_) if ctx.generated_failed(&name) => true,
                 Err(_) => {
-                    // a concurrent clear_kernel_cache removed it: run per node this time only
+                    // not compiled (the environment failed, or a concurrent clear_kernel_cache)
+                    // or a name collision: run per node this time only
                     transient = true;
                     false
                 }
@@ -349,6 +358,15 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
         })
         .collect();
     (specs, transient, retry)
+}
+
+/// A region's layout bytes (`fuse::layout`).
+fn region_layout(members: &[Array], g: &crate::fuse::Generated) -> crate::Result<Vec<u8>> {
+    #[cfg(test)]
+    if super::region_tests::LAYOUT_FAILS_WITH_PROLOGUE.with(std::cell::Cell::get) && g.head.is_some_and(|(j, _)| j > 0) {
+        return Err(crate::Error::Internal("test: layout refused".into()));
+    }
+    crate::fuse::layout(members[0].size(), &g.classes, &g.externals, &g.ext_class)
 }
 
 /// Structural plan cache: full key -> region specs. Context-global like the kernel cache,
@@ -363,6 +381,9 @@ const PLAN_CACHE_MAX: usize = 64;
 pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
 /// Bumped by every clear: a plan built before a clear is never stored after it.
 pub(super) static PLAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Times the cache was emptied (a clear, or full): a test may see a miss right after one.
+#[cfg(test)]
+pub(super) static PLAN_EMPTIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -393,6 +414,8 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
     let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
     if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
         map.clear();
+        #[cfg(test)]
+        PLAN_EMPTIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let bucket = map.entry(key_hash(&key)).or_default();
     if !bucket.iter().any(|(k, _)| *k == key) {
@@ -404,6 +427,8 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
 pub(crate) fn clear_plan_cache() {
     let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(test)]
+    PLAN_EMPTIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dropped = guard.take();
     drop(guard);
     drop(dropped);
