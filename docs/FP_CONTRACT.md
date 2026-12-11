@@ -123,17 +123,17 @@ separate primitive (contraction is off):
 
 - C[i, j] = one FMA chain in k order: `acc = +0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }` with
   `ops::fma` semantics, then a single store in the output dtype. K = 0 gives +0.
-- The kernel stages tiles of exactly widened values through threadgroup memory: 64×64 output tiles with
-  16-wide k tiles by default; each thread owns 8×4 outputs; vector loads when aligned. Each thread walks k
-  strictly in order across tiles, and in a partial tile it stops at K rather than running `fma` against
-  padding (0 × inf would give NaN). So tiling never changes bits.
+- Two schedules, same bits: tiled (64×64 output tiles, 16-wide k tiles) and, for M ≤ 4 (decode),
+  matrix-vector (`matvec.metal`, one lane per output column). Both stage exactly widened values through
+  threadgroup memory, walk k in order and stop at K (no `fma` against padding: 0 × inf gives NaN).
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
 - Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
   segmentation of the quantised matmul family (next section).
-- Evidence: `rustmlx/tests/matmul.rs`, run on shapes across tile edges in every dtype, with transposed
-  weights, broadcast and non-collapsible batches, and K = 0, using inputs with heavy cancellation. A
-  mutation check (k walked backwards inside a tile) makes the GPU and CPU streams differ.
+- Evidence: `tests/matmul.rs` and `tests/matvec.rs` (tile edges, M = 1..5, every dtype and weight
+  layout, batches, K = 0, cancellation, NaN/inf/subnormals, fused epilogues; matvec rows == tiled rows).
+  Mutants caught: k reversed in a tile; for matvec also a -0 or 2^-20 start, K split in two partials,
+  the sum rounded to bf16 per tile.
 
 ## RoPE (`reference::rope` ↔ `rope.metal`)
 

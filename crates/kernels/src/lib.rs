@@ -19,6 +19,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("reduce.metal", include_str!("msl/reduce.metal")),
     ("norm.metal", include_str!("msl/norm.metal")),
     ("matmul.metal", include_str!("msl/matmul.metal")),
+    ("matvec.metal", include_str!("msl/matvec.metal")),
     ("rope.metal", include_str!("msl/rope.metal")),
     ("attention.metal", include_str!("msl/attention.metal")),
     ("flash_attention.metal", include_str!("msl/flash_attention.metal")),
@@ -42,7 +43,7 @@ pub fn full_source() -> String {
 /// (`rx_flush`, `RxAdd`, ...). Generated kernels compile against these only, not the whole
 /// library: the same code, about a third of the source (2-3x less front-end compile time
 /// per new fused pattern; docs/ROADMAP.md, "Performance analysis").
-pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "elementwise.metal"];
+pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal", "elementwise.metal"];
 
 /// Source for generated kernels: the prelude and [`GENERATED_DEPS`], templates only
 /// (`RX_GENERATED` skips the library's own instantiations).
@@ -184,6 +185,12 @@ impl MatmulParams {
     pub const SMALL_TILE_N: usize = 64;
     pub const SMALL_THREADS_X: usize = 16;
     pub const SMALL_THREADS_Y: usize = 8;
+    /// The dense matrix-vector schedule (`RxMv` in matvec.metal): each threadgroup of
+    /// MV_THREADS threads (MV_COLS consumers, then the producers) covers MV_COLS output
+    /// columns and every row (M <= MV_MAX_M).
+    pub const MV_COLS: usize = 32;
+    pub const MV_THREADS: usize = 288;
+    pub const MV_MAX_M: usize = 4;
     pub fn to_bytes(&self) -> Vec<u8> {
         Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .i64s(&[self.a_rs, self.a_cs, self.a_bs, self.a_off, self.b_rs, self.b_cs, self.b_bs, self.b_off])

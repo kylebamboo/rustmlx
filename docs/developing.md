@@ -71,5 +71,5 @@ run in throwaway virtual environments and are never dependencies.
 ## Benchmarks
 
 `examples/bench_decode.rs`, `bench_prefill.rs` (`--profile` for GPU time per kernel class),
-`bench_gguf.rs`, `bench_matmul.rs`, `device_info.rs` (GPU limits and the buffer-pool cap), and
+`bench_gguf.rs`, `bench_matmul.rs`, `bench_matvec.rs` (decode-shaped dense matmuls), `device_info.rs` (GPU limits and the buffer-pool cap), and
 `qmm_quality.rs` (accuracy of the quantised matmul definition against f64 on real MLX layers).

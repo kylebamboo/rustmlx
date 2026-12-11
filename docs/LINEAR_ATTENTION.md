@@ -246,7 +246,8 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
 - **Qwen3.5-0.8B:** GPU == CPU bit for bit: the logits of an 18-token chat prompt, 8 greedy decode
   steps and every final conv/S state (`qwen35_real_gpu_eq_cpu`, 146 s, the CPU stream dominating).
   Greedy chat output is coherent ("What is the capital of France? Answer briefly." -> "Paris"; a
-  150-token answer on learning languages). Decode 25.8 tok/s, prefill 3750 tok/s at 512 tokens.
+  150-token answer on learning languages). Decode 89 tok/s (25.8 before the dense matvec schedule),
+  prefill 3750 tok/s at 512 tokens.
 - **Qwen3.5-0.8B in every KV mode** (`qwen35_real_kv_modes_gpu_eq_cpu`, a 51-token chat prompt and
   8 greedy decode steps): full, window 32 + 4 sinks, Q8 and Q8 + window 32 + 4 sinks, each
   unchunked and with `prefill_chunk` 16 (the window evicts; with chunk 16 the 48-row ring wraps and
@@ -264,25 +265,30 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
   own bf16 vs its f32: 2.5e-2 (1.0e-2), KL 3.6e-4, 32/32; HF bf16 decode vs HF bf16 chunked prefill:
   KL 5.2e-4.
 - **Qwen3.5-9B** (bf16, 18 GB, separate head): loads (vision tower and MTP head skipped), coherent
-  greedy output (a structured three-sentence explanation of Rayleigh scattering). Decode 5.3 tok/s
-  (190 ms/token, median of 20 after a 20-token prompt), prefill 496 tok/s at 512 tokens. Peak memory
-  footprint 10.3 GB (decode) / 11.1 GB (prefill 512) as `/usr/bin/time -l` reports it; the weights are
-  memory-mapped. GPU time per decode step: 89% the dense bf16 matmuls (128 fused + the head: the
-  tiled 64x64 kernel runs one row for M = 1, about 100 GB/s), the 24 recurrences 0.36 ms, all other
-  linear-attention ops about 3 ms. Prefill 512: matmuls 88%, recurrences 44 ms (4.4%).
+  greedy output (a structured three-sentence explanation of Rayleigh scattering). Decode 26.6 tok/s
+  (37.6 ms/token, median of 20 after a 20-token prompt; 5.3 tok/s before the dense matvec schedule,
+  same logits hash), prefill 496 tok/s at 512 tokens. Peak memory footprint 10.3 GB (decode, before
+  and after) / 11.1 GB (prefill 512) as `/usr/bin/time -l` reports it; the weights are
+  memory-mapped. GPU time per decode step (per-node profile, 36.3 ms): the dense bf16 matvecs
+  29.7 ms (128 fused + the head 4.5 ms; about 530 GB/s over the 15.9 GB of weights; before: the
+  tiled 64x64 kernel ran one row, 180 ms at about 90 GB/s), elementwise 3.4 ms, RmsNorm 1.3 ms, the
+  24 recurrences 0.37 ms. Prefill 512: matmuls 88%, recurrences 44 ms (4.4%).
 - **llama.cpp** (build 12977, commit 1579b0254) supports the architecture (`qwen35`; its converter
   registers `Qwen3_5ForConditionalGeneration`). Its BF16 GGUF of the 9B (made with its own converter):
-  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`). rustmlx: 0.46x prefill, 0.14x decode; the decode
-  gap is the dense matmul schedule above (llama.cpp uses a matrix-vector kernel), not linear attention.
+  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`); tg64 41.4-42.1 in the matvec session. rustmlx:
+  0.46x prefill, 0.64x decode (0.14x before the matvec schedule). The rest of the decode gap: layers
+  with K = 4096 / 12288 are bound by the single chain per output (llama.cpp splits K across a
+  simdgroup), plus about 5 ms of elementwise and norm steps (docs/ROADMAP.md, "Dense matrix-vector
+  round").
 
 Prefill recurrence cost (0.8B, 512 tokens, 18 layers): 24.4 ms before, 17.9 ms after software
 pipelining the per-token loads (same ops, same bits, logits hash unchanged): about 1 ms per layer, 2 us
 per token step.
 
 ### Open issues (v1)
-- **Dense bf16 decode.** A matrix-vector schedule for dense `Matmul` with few rows (one chain per output,
-  as `qmatvec`), including the fused-epilogue path, would remove the 9B's decode bottleneck. It touches
-  `matmul.metal` and the fusion heads.
+- **Dense bf16 decode.** Done (`matvec.metal`, one chain per output, a fusion head): 9B 5.3 -> 26.6
+  tok/s. Further gains need a faster chain step (T2-safe) or a dense split-K (a contract change;
+  options in docs/ROADMAP.md, "Dense matrix-vector round").
 - **Recurrence speed.** One simdgroup per value column re-reads q and k per column; sharing them through
   threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
   8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is

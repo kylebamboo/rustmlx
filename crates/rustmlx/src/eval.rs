@@ -34,6 +34,7 @@ use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+pub(crate) mod matmul;
 
 type Resolved = HashMap<*const Node, Arc<Storage>>;
 
@@ -421,6 +422,7 @@ fn prim_label(prim: Prim, inputs: &[Array]) -> String {
                 "qmatmul".into()
             }
         }
+        Prim::Matmul => matmul::label(inputs),
         Prim::Attention { .. } => {
             if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
         }
@@ -901,14 +903,13 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
         let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
         match head {
             None => enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP)),
-            Some((_, HeadKind::Matmul)) => {
-                // identical to the plain matmul dispatch
+            Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)) => {
+                // identical to the plain matmul dispatch (the head kind is its schedule)
                 let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
                 enc.set_buffer(0, head_ins[0].buffer(), 0);
                 enc.set_buffer(1, head_ins[1].buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
-                let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
-                enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+                matmul::dispatch(enc, &p);
             }
             Some((_, h)) => {
                 // identical to the plain row-reduction dispatch: one threadgroup per output
@@ -1667,13 +1668,12 @@ fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("matmul_{}", node.dtype().name()))?);
+            enc.set_pipeline(&*ctx.pipeline(&format!("{}_{}", matmul::kernel(&p), node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
-            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+            matmul::dispatch(enc, &p);
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
