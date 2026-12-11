@@ -15,6 +15,8 @@ use rustmlx::{Array, AttnMask, Device};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[path = "../support/decode_plan.rs"]
+mod decode_plan;
 mod recurrence;
 mod layer;
 mod model;

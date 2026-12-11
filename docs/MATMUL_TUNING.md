@@ -341,9 +341,10 @@ Interleaved A/B (6 rounds, medians, `bench_decode` defaults) against the previou
 
 The 9B saves 16 RoPE dispatches (8 full-attention layers of 32) and 10 prologues; the 0.8B 12 and
 6; the 4B 72 RoPE dispatches. In a dependent chain a norm + RoPE step went from 6.6 to 5.1 us; in the
-models the q and k chains overlap other work, so the GPU gain is 0.1-0.2 ms. The plan is rebuilt on
-every decode step (the plan cache key includes the K/V lengths), so planning is wall time: the 4B's
-72 extra joins cost about 65 us per step, which cancels its GPU gain; on the hybrids the planner
+models the q and k chains overlap other work, so the GPU gain is 0.1-0.2 ms. The plan was then rebuilt on
+every decode step (the plan cache key included the K/V lengths), so planning was wall time: the 4B's
+72 extra joins cost about 65 us per step, which cancelled its GPU gain (decode steps now hit the plan
+cache: `eval/plan.rs`); on the hybrids the planner
 now computes head kinds once and checks prologues on indices, so planning got cheaper. Logits
 hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
 

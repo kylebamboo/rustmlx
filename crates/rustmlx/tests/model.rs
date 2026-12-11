@@ -5,6 +5,9 @@
 //! same model with the dequantised weights stored dense; and the model == an independent
 //! hand-written forward built from primitive ops (unfused attention).
 
+#[path = "support/decode_plan.rs"]
+mod decode_plan;
+
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::nn::LlamaModel;
@@ -197,6 +200,23 @@ fn cached_decode_across_capacity_growth() {
         }
     }
     std::fs::remove_dir_all(&d).ok();
+}
+
+/// Decode steps reuse the fusion plan of the step before (only the KV write position, the
+/// K/V views' length and the mask offset change, and planning reads none of them), with the
+/// logits of a decode planned afresh every step. Across the capacity growth (256 -> 512) a
+/// step may plan anew: at 256 keys the K/V view covers the whole buffer (an alias view, a
+/// different role), and the growth changes the cache's structure.
+#[test]
+fn decode_steps_reuse_the_fusion_plan() {
+    for quant in [false, true] {
+        let s = synth(Style::Qwen3, 306 + quant as u64);
+        let d = write(&s, Style::Qwen3, quant, false, &format!("plan{quant}"));
+        let toks: Vec<u32> = (0..262).map(|i| (i * 5 + 1) % V as u32).collect();
+        // steps 0..12 decode keys 251..262: 256 keys at step 5, the growth at step 6
+        decode_plan::check(&d, &toks[..250], &toks[250..], |k| k == 5 || k == 6);
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
 
 /// Stacked projections: for one token their outputs are row-major views (the following

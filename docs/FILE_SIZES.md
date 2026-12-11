@@ -175,7 +175,8 @@ Target layout (root keeps its path):
   (2119–2251). `NodeEncoder` is used by `moe.rs` and `flash.rs` as `crate::eval::NodeEncoder`
   and the counters by `lib.rs`: re-export them `pub(crate)` from `eval.rs`.
 - `eval/plan.rs` (~310): `liveness`, regions, the plan cache, `run_region`, and
-  `plan_cache_tests`.
+  `plan_cache_tests`. Done (with `eval/order.rs`: `topo_order`, the level order and the
+  shared node positions); `run_region` was already in `eval/region.rs`.
 - `eval/params.rs` (~140): the dispatch constants and parameter/kernel-name builders
   (`attn_params`, `matmul_params` are used outside: re-export).
 - `eval/gpu.rs` (~680): `encode_gpu` and `encode_argsort` (phase A, a pure move).

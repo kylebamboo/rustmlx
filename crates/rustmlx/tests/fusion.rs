@@ -306,6 +306,75 @@ fn plan_cache_distinguishes_structure() {
     }
 }
 
+/// The plan-cache key holds exactly what planning reads. A value varying per eval that reaches
+/// a region (here an external's offset, bound in the region's layout) is in the key: a changed
+/// value plans afresh, a repeated one hits. A varying value no region reads (an opaque node's
+/// shape: a K/V view's length, through attention; the mask offset) is not: the plan is reused.
+/// Bits equal the unfused graph every time.
+#[test]
+fn plan_cache_keys_exactly_what_regions_read() {
+    let _s = serial();
+    let g = Device::Gpu;
+    let leaf = |n: usize, shape: &[usize], seed: f32| {
+        let a = Array::from_slice(&(0..n).map(|i| ((i as f32 + seed) * 0.37).sin()).collect::<Vec<_>>(), shape, g).unwrap();
+        a.eval().unwrap();
+        a
+    };
+    let (big, c) = (leaf(64 * 32, &[64, 32], 0.5), leaf(32, &[1, 32], 1.5));
+    let (q, kv, w) = (leaf(32, &[1, 2, 1, 16], 2.5), leaf(1024, &[1, 2, 32, 16], 3.5), leaf(32, &[1, 2, 1, 16], 4.5));
+    // (plan-cache hits, misses) of the fused eval; asserts fused == unfused
+    let run = |build: &dyn Fn() -> Array| {
+        let y = build();
+        let s0 = rustmlx::plan_cache_thread_stats();
+        eval_with(&[&y], EvalOptions { fuse: true }).unwrap();
+        let s1 = rustmlx::plan_cache_thread_stats();
+        let u = build();
+        eval_with(&[&u], EvalOptions { fuse: false }).unwrap();
+        assert_eq!(y.to_bits().unwrap(), u.to_bits().unwrap());
+        if cfg!(debug_assertions) {
+            assert_eq!(s1.2 - s0.2, s1.0 - s0.0, "every hit verified");
+        }
+        (s1.0 - s0.0, s1.1 - s0.1)
+    };
+    let (big, c, q, kv, w) = (&big, &c, &q, &kv, &w);
+    let row = |t: usize| move || (&(&big.slice(0, t, t + 1) + c) * c).exp();
+    assert_eq!(run(&row(3)), (0, 1));
+    assert_eq!(run(&row(7)), (0, 1), "another offset of a region's external: planned afresh");
+    assert_eq!(run(&row(3)), (1, 0), "a repeated offset: the cached plan");
+    // a member's own shape (an alias view's: not implied by its inputs') changes the layout
+    let resh = |s: &'static [usize]| move || (&big.slice(0, 0, 1) + c).reshape(s).exp();
+    assert_eq!(run(&resh(&[2, 16])), (0, 1));
+    assert_eq!(run(&resh(&[4, 8])), (0, 1), "another member shape: planned afresh");
+    // a member held outside the graph is written: another write mask, another plan; the
+    // dispatches equal a fresh plan's (the held member is not computed again)
+    let held = |hold: bool| {
+        let a = &big.slice(0, 1, 2) + c;
+        let y = (&a * c).exp();
+        let a = hold.then_some(a); // (dropped when not held)
+        let s0 = (rustmlx::plan_cache_thread_stats(), rustmlx::alloc::dispatches());
+        eval_with(&[&y], EvalOptions { fuse: true }).unwrap();
+        let s1 = rustmlx::plan_cache_thread_stats();
+        if let Some(a) = a {
+            a.eval().unwrap(); // written by the region: no dispatch
+        }
+        (s1.0 - s0.0.0, s1.1 - s0.0.1, rustmlx::alloc::dispatches() - s0.1)
+    };
+    assert_eq!(held(false).1, 1);
+    assert_eq!(held(true), (0, 1, 1), "a held member: planned afresh, written by the one dispatch");
+    assert_eq!(held(false), (1, 0, 1));
+    assert_eq!(held(true), (1, 0, 1));
+    let attn = |n: usize| {
+        move || {
+            let k = kv.slice(2, 0, n); // [1, 2, n, 16] of a [.., 32, 16] buffer
+            let o = Array::attention(q, &k, &k, 0.25, rustmlx::AttnMask::Causal { offset: n as u32 - 1, window: 0 });
+            (&(&o * w) + w).exp()
+        }
+    };
+    assert_eq!(run(&attn(5)).0, 0);
+    assert_eq!(run(&attn(9)), (1, 0), "a K/V view's length and the mask offset are not planning inputs");
+    assert_eq!(run(&attn(17)), (1, 0));
+}
+
 /// Review fix: the transformer residual `x + x @ W` (square W, x elementwise) must not put
 /// the matmul head and its own operand in one region.
 #[test]

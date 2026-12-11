@@ -1,6 +1,7 @@
 //! The structural plan cache: generation guard and bounds.
 
-use super::*;
+use super::plan::*;
+use std::sync::Arc;
 
 /// Review fix: a plan built before a clear is never stored after it, oversized keys are
 /// not kept, and the total key size stays bounded.
