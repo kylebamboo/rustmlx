@@ -43,7 +43,7 @@ and reference math only through `ops`.
   default-device state.
 - **Gates:**
   - bit-exact tests for every kernel, with a mutation check showing each test catches a non-equivalent
-    change;
+    change (for the quantised matmul family's merge step, a kill matrix: [MUTATION.md](MUTATION.md));
   - leak tests on the eval path;
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
@@ -53,6 +53,7 @@ and reference math only through `ops`.
 
 ```
 make check          # clippy (all rules denied) + policy + full test suite; the pre-commit hook (`make hooks`)
+make mutants        # print the quantised matmul merge-step kill matrix (docs/MUTATION.md)
 make all            # + fpcheck --full, 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)

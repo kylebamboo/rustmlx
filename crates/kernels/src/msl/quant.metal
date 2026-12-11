@@ -122,7 +122,7 @@ template <typename T, uint BITS, uint GROUP, typename C, bool PF>
 template <typename Bits>
 struct RxQmvSmem {
     float part[RX_QMV_SG_MAX][32];
-    float xs[RX_QMV_SG_MAX][RX_QSEG]; // each simdgroup's x segment, widened to f32
+    alignas(16) float xs[RX_QMV_SG_MAX][RX_QSEG]; // each simdgroup's x segment, widened to f32 (float4 reads)
 };
 
 // Affine word source: a sub-block's words share one scale and bias (RX_QMV_SUB divides GROUP).
@@ -149,15 +149,14 @@ struct RxQmvAffine {
     }
 };
 
-// One K segment [k0, k0 + len) of column `col`: the chain from +0 in k order over x (staged
-// in `xs`, widened to f32) and the f32 weights. len is a multiple of RX_QMV_SUB (K is a
-// multiple of every block size).
+// One K segment [k0, k0 + len) of column `col`: the chain from `acc` (+0 by the definition) in
+// k order over x (staged in `xs`, widened to f32) and the f32 weights. len is a multiple of
+// RX_QMV_SUB (K is a multiple of every block size).
 template <typename Src>
-static inline float rx_qmv_seg(threadgroup const float* xs, thread const Src& src, uint col, uint k0, uint len) {
+static inline float rx_qmv_seg(threadgroup const float* xs, thread const Src& src, uint col, uint k0, uint len, float acc) {
     constexpr uint PER = Src::PER, JPL = Src::JPL, U = RX_QMV_UNROLL, SUB = RX_QMV_SUB;
     static_assert(JPL * PER == SUB && PER % 4u == 0u, "a sub-block is whole words of whole float4s");
     typedef typename Src::Meta Meta;
-    float acc = 0.0f;
     uint e0 = 0;
     for (; e0 + U * SUB <= len; e0 += U * SUB) {
         uint w[U][JPL];
@@ -197,6 +196,9 @@ static inline void rx_qmv_row(device const typename T::bits* A, long a_base, lon
     const uint nseg = (K + RX_QSEG - 1u) / RX_QSEG;
     threadgroup float* xs = sm.xs[sg];
     float tot = -0.0f; // the left fold (simdgroup 0)
+#if RX_MUTANT == 6
+    float carry = 0.0f; // mutant: a lane's chain continues from its previous round's segment
+#endif
     for (uint s0 = 0; s0 < nseg; s0 += nsg) {
         const uint s = s0 + sg;
         float p = 0.0f;
@@ -207,13 +209,34 @@ static inline void rx_qmv_row(device const typename T::bits* A, long a_base, lon
                 xs[e] = e < len ? T::load(A[a_base + long(k0 + e) * a_cs]) : 0.0f;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (live) p = rx_qmv_seg(xs, src, col, k0, len);
+#if RX_MUTANT == 6
+            if (live) p = carry = rx_qmv_seg(xs, src, col, k0, len, carry);
+#else
+            if (live) p = rx_qmv_seg(xs, src, col, k0, len, 0.0f);
+#endif
         }
         sm.part[sg][lane] = p;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             const uint ns = min(nsg, nseg - s0);
+#if RX_MUTANT == 0 // the definition (the mutants below are test-only: docs/MUTATION.md)
             for (uint j = 0; j < ns; ++j) tot = tot + sm.part[j][lane];
+#elif RX_MUTANT == 1 // fold reversed (within the round)
+            for (uint j = ns; j > 0u; --j) tot = tot + sm.part[j - 1u][lane];
+#elif RX_MUTANT == 2 // pairwise: tot + (p_2i + p_2i+1)
+            for (uint j = 0; j < ns; j += 2u) tot = tot + (j + 1u < ns ? sm.part[j][lane] + sm.part[j + 1u][lane] : sm.part[j][lane]);
+#elif RX_MUTANT == 3 // segment 1 dropped
+            for (uint j = 0; j < ns; ++j) tot = s0 + j == 1u ? tot : tot + sm.part[j][lane];
+#elif RX_MUTANT == 4 // segments 1 and 2 swapped (when both exist)
+            for (uint j = 0; j < ns; ++j) {
+                const uint s = s0 + j, t = nseg < 3u ? s : s == 1u ? 2u : s == 2u ? 1u : s;
+                tot = tot + sm.part[t - s0][lane];
+            }
+#elif RX_MUTANT == 5 // the running fold rounded to T at every step
+            for (uint j = 0; j < ns; ++j) tot = T::load(T::store(tot + sm.part[j][lane]));
+#elif RX_MUTANT == 6 // (the chain mutant above; the fold as defined)
+            for (uint j = 0; j < ns; ++j) tot = tot + sm.part[j][lane];
+#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

@@ -147,6 +147,14 @@ static inline RxStridedTile<T, C, X> rx_strided_tile(device const typename T::bi
 // K-segment size of the quantised matmul family (reference::linalg::QSEG; pinned).
 #define RX_QSEG 256u
 
+// Fold mutants of the quantised matmul family (here and in quant.metal's rx_qmv_row), for
+// mutation testing only (docs/MUTATION.md): 0, the definition, unless a test-only context
+// (`kernels::Context::new_fold_mutant`) defines another value; the preprocessor removes the
+// other branches.
+#ifndef RX_MUTANT
+#define RX_MUTANT 0
+#endif
+
 // Generic tiled body. LA / LB stage the A tile [k][row] and the B tile [k][col] for k0:
 // fetch(mn0, k0, tid) reads device memory into the loader's registers, commit(tile, tid)
 // writes them to threadgroup memory. With PF the next tile's fetch is issued before the
@@ -169,6 +177,9 @@ inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, ui
     const uint tid = lt.y * C::WX + lt.x;
     float acc[C::RM][C::RN];
     float tot[C::RM][C::RN]; // SEG only (unused, and removed, otherwise)
+#if RX_MUTANT == 2 || RX_MUTANT == 4
+    float pend[C::RM][C::RN]; // mutant: a held-back segment partial
+#endif
     _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
         _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
             acc[i][j] = 0.0f;
@@ -197,10 +208,36 @@ inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, ui
             for (uint kk = 0; kk < kmax; ++kk) rx_mm_fma_step<C>(sm, lt.y, lt.x, kk, acc);
         }
         if (SEG != 0u && ((k0 + C::BK) % max(SEG, 1u) == 0u || k0 + C::BK >= K)) {
+#if RX_MUTANT >= 2 && RX_MUTANT <= 4 // test-only mutants (docs/MUTATION.md); s: the segment just completed
+            const uint s = k0 / max(SEG, 1u);
+            const bool last = k0 + C::BK >= K;
+#endif
             _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
                 _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
+#if RX_MUTANT == 0 // the definition
                     tot[i][j] = tot[i][j] + acc[i][j];
                     acc[i][j] = 0.0f;
+#elif RX_MUTANT == 2 // pairwise: tot + (p_2i + p_2i+1)
+                    if (s % 2u == 0u && !last) pend[i][j] = acc[i][j];
+                    else tot[i][j] = tot[i][j] + (s % 2u == 1u ? pend[i][j] + acc[i][j] : acc[i][j]);
+                    acc[i][j] = 0.0f;
+#elif RX_MUTANT == 3 // segment 1 dropped
+                    tot[i][j] = s == 1u ? tot[i][j] : tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0f;
+#elif RX_MUTANT == 4 // segments 1 and 2 swapped (when both exist)
+                    if (s == 1u && !last) pend[i][j] = acc[i][j];
+                    else if (s == 2u) tot[i][j] = (tot[i][j] + acc[i][j]) + pend[i][j];
+                    else tot[i][j] = tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0f;
+#elif RX_MUTANT == 5 // the running fold rounded to T at every step
+                    tot[i][j] = T::load(T::store(tot[i][j] + acc[i][j]));
+                    acc[i][j] = 0.0f;
+#elif RX_MUTANT == 6 // the chain not restarted at +0
+                    tot[i][j] = tot[i][j] + acc[i][j];
+#else // 1 (reversal) has no streaming form: the definition
+                    tot[i][j] = tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0f;
+#endif
                 }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

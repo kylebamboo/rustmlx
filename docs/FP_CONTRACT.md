@@ -284,10 +284,14 @@ For one output `y[i, n]` with activation row `x` (dtype T, length K) and quantis
    segment is shorter, and K < S is a single segment.
 3. **Segment chains.** `p_s = +0; for k in segment s, in order: p_s = fma(load(x_k), w_k, p_s)`, each
    chain from +0 (`ops::fma`: one rounding per step, DAZ/FTZ).
-4. **Fold.** A sequential left fold in segment order: `acc = p_0; for s in 1..: acc = add(acc, p_s)`
-   (`ops::add`). Equivalently `acc = -0; acc = add(acc, p_s)` for every s: `-0` is the identity of `add`
-   for every value that is not f32-subnormal (including `-0`, `+0`, ±inf and NaN), and a chain result is
-   never subnormal (FTZ). Kernels use that form.
+4. **Fold.** A **sequential left fold in ascending segment order**, never a tree:
+   `acc = p_0; for s in 1..: acc = add(acc, p_s)` (`ops::add`), with **no intermediate rounding** (every
+   `p_s` and `acc` is f32; rule 5 is the only rounding). The matrix-vector kernel's threadgroup partials
+   are combined the same way: one lane per column adds them in segment order, round after round of
+   segments. Equivalent forms (same bits for every input): starting from `acc = -0` (the identity of
+   `add` for every value that is not f32-subnormal, including ±0, ±inf and NaN, and a chain result is
+   never subnormal under FTZ; kernels use it), and either operand order of one `add` (IEEE addition is
+   commutative). Every other order is a different function: the kill matrix is docs/MUTATION.md.
 5. **Store.** `y = R_T(acc)`: the only rounding to T.
 
 So `y = R_T(fold_s chain_s(load(x_k), dequant_f32(w_k)))`, and for K ≤ 256 `y = R_T(chain_k(...))`, the old
@@ -307,7 +311,8 @@ chain with f32 weights.
   - matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): one lane per
     (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
     of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
-    the partials go through threadgroup memory and one lane per column folds them in segment order;
+    the partials go through threadgroup memory and one lane per column folds them in segment order
+    (rounds of up to 8 segments when K > 2048);
   - tiled (`rx_mm_tiles` with segment size S, every quantised prefill path): each thread's chains restart
     at +0 at every segment boundary (every 16th k tile) and are added into a running f32 total there (the
     left fold), so one extra accumulator per output is live.
@@ -323,9 +328,9 @@ chain with f32 weights.
 - Evidence: `rustmlx/tests/quant.rs`, `gguf_quant.rs`, `moe_ops.rs` (GPU == CPU == the unfused graph above
   == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
-  (cached decode == prefill, batched == single). Mutants caught: S changed on one side, the fold order
-  reversed, a segment chain not restarted at +0, the dequantised weight rounded to T again, decode and
-  prefill segmented differently.
+  (cached decode == prefill, batched == single). Mutants caught: the merge-step kill matrix
+  (`tests/qmm_mutants.rs`, docs/MUTATION.md); S changed on one side, the dequantised weight rounded to T
+  again, decode and prefill segmented differently.
 
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)
 
@@ -501,8 +506,8 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   63); the reference against an independent
   decoder of the raw bytes written in the test and against hand-worked blocks; `gguf_matmul` == the unfused
   graph; the x-gradient. Real tensors (ignored tests, `RUSTMLX_GGUF`, `RUSTMLX_GGUF_Q4K`, and optionally
-  `RUSTMLX_GGUF_F32`/`RUSTMLX_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec == dequantised
-  dense matmul bit for bit. Mutants caught: Q8_0 product rounded to f16 (kernel; and reference), q read
+  `RUSTMLX_GGUF_F32`/`RUSTMLX_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec and tiled matmul ==
+  the unfused segmented graph bit for bit. Mutants caught: Q8_0 product rounded to f16 (kernel; and reference), q read
   unsigned; Q4_K `d·sc` rounded to half (kernel), min high bits from the wrong byte, `d·(sc·q - m1/d)`
   (reference); the matvec chain or a tiled K walk reordered. The equivalent form `fma(d1, q, -m1)` passes,
   as the exact products predict. Q6_K mutants caught: `d·sc` rounded to half and the scale read unsigned
@@ -1099,10 +1104,11 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   differentiates as a per-slot scatter of the gradient into its row position, summed over slots with the fixed
   tree. So the router input (and a dense router's weight) gets gradient through w, renormalisation, the
   gather and softmax; nothing flows through `idx`.
-- **Schedules** (bits as above in every case): decode (few rows) reuses `qmatvec`'s producer/consumer
-  structure per (token, slot) row, reading only that row's expert. Prefill buckets the T·k rows by expert with
-  a deterministic counting sort (one threadgroup, no atomics, rows in ascending order within an expert), then
-  runs the tiled (dequantising) matmul per (expert, row tile), reading only selected experts. Quantised
+- **Schedules** (bits as above in every case): decode (up to 32 rows) runs `qmatvec`'s schedule (one lane
+  per (column, K segment), folded in segment order) per (token, slot) row, reading only that row's
+  expert. Prefill buckets the T·k rows by expert with a deterministic counting sort (one threadgroup,
+  no atomics, rows in ascending order within an expert), then runs the tiled (dequantising) matmul per
+  (expert, row tile), reading only selected experts. Quantised
   experts use 32-row tiles when the rows per expert average at most `GATHER_SMALL_ROWS_PER_EXPERT` (the
   common prefill case), else 64-row tiles; dense experts use 64-row tiles. Same bits either way. A dispatch
   binds a fixed set of buffers (x, idx, the packed weight planes, output, parameters, bucket scratch): the
