@@ -431,6 +431,10 @@ prefill (171–458) as `attention_prefill.metal`. Constraints:
 `metal/src/lib.rs` (12), `tokenizer/mod.rs` (13), `QUANTIZE.md` (15), `gguf.rs` (11).
 About 6 h; removes 5 of the 9 ratchet entries.
 
+**Status (2026-12):** all of these are done except `lora.rs` (5), left for after the hybrid
+(linear-attention) branch, which may touch it. The `OVERSIZED` list is now `eval.rs`, `array.rs`,
+`lora.rs`, `FP_CONTRACT.md` and `ROADMAP.md` (`kvcache.rs` left it with the KV agent's split).
+
 **After the in-flight agents merge** (f32-dequant/split-K, hybrid linear attention, KV cache):
 `eval.rs` (1), `array.rs` (3), `FP_CONTRACT.md` (2), `ROADMAP.md` (8), `nn.rs` / `moe.rs`
 (14), then `attention.metal` if needed. About 8 h. Do `eval.rs` with no other branch open on
