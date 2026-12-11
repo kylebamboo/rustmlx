@@ -9,6 +9,7 @@
 use crate::json::{self, Json};
 use crate::linear::Call;
 use crate::safetensors::SafeTensors;
+use crate::steer;
 use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};
 use std::collections::HashMap;
@@ -521,6 +522,7 @@ pub struct LlamaModel {
     /// Attention implementation: `Exact` (default) or the opt-in `Flash` (a different
     /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
     pub attn_impl: crate::AttnImpl,
+    pub steer: Option<steer::ResidualSteer>,
 }
 
 impl LlamaModel {
@@ -626,7 +628,7 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact })
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact, steer: None })
     }
 
     /// An empty cache in the default (full) mode.
@@ -793,6 +795,7 @@ impl LlamaModel {
                     x = add(&x, &y)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
                     x = add(&x, &layer.mlp.forward(&hm)?)?;
+                    x = steer::hook(&self.steer, i, x, offset)?;
                     continue;
                 }
             };
@@ -855,6 +858,7 @@ impl LlamaModel {
                 }
             };
             x = add(&x, &yd)?;
+            x = steer::hook(&self.steer, i, x, offset)?;
         }
         if let Some(cache) = cache {
             cache.commit(new_kv, new_lin, t);
