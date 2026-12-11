@@ -666,8 +666,50 @@ and tile kernels are the first lever (candidates 2 and 3 below).
   existing butterfly) is how llama.cpp and MLX reach bandwidth in decode. Our measurements say
   the producer instruction stream, not the chain, is the current limit, so this matters only
   after candidates 2, 5 and 6; it would be a new, pinned summation order per output.
-- *Online-softmax (flash) attention* as an opt-in T1 path: llama.cpp's fa 1 vs fa 0 decode at
-  depth 8192 is 228 vs 119 tok/s on the same file.
+- *Online-softmax (flash) attention*: llama.cpp's fa 1 vs fa 0 decode at depth 8192 is 228 vs
+  119 tok/s on the same file. **Done as an opt-in mode** (`--attn flash`, `AttnImpl::Flash`; see
+  "Flash attention (opt-in)" below). It is T2 in its own right, not T1.
+
+**Flash attention (opt-in).** A separate, pinned definition (docs/FP_CONTRACT.md, "Flash attention
+(opt-in)"): an online softmax over 32-key blocks inside 128-key segments, segment partials merged
+in key order, so decode can split long contexts over segments without leaving the contract
+(GPU == CPU, deterministic, cached decode == prefill). Default attention is unchanged.
+- Kernel (`bench_flash`, one call, H 32 / Hkv 8 / D 128 bf16, Tq 1, GPU us min): exact vs flash
+  26 / 28 (Tk 64), 46 / 40 (512), 113 / 46 (2048), 390 / 105 (8192). Prefill is slower than exact
+  (Tq = Tk = 512: 790 / 990; 2048: 6100 / 9200): one threadgroup per 8 rows re-reads K/V, where
+  the exact prefill uses the 64x64 tiled matmul.
+- What mattered (all same bits): 128 threads with one key and one dim per thread (256 threads
+  loaded every K row and V element twice); K/V loads batched ahead of the chains; full blocks run
+  every row's chain without predicates (skipped rows restored after), which with the per-FMA
+  threadgroup reads of p removed was the largest step (8k: 250 -> 130 us); the combine loads each
+  batch of 8 partials before its merges (8k: 130 -> 105 us). No gain: 4-element vector K reads,
+  32-element K batches, float4 reads of p (register pressure: slower), 16 or 4 rows per prefill
+  threadgroup.
+- Decode, tok/s, medians of 3 interleaved runs (`bench_decode <model> 64 <depth> --attn ...`,
+  64 steps after a prefill of `depth`; the GPU was busier than for the table above, so absolute
+  numbers are lower than there; compare within a row). llama.cpp: `llama-bench -p 0 -n 64 -r 3
+  -d 0,2048,8192 -fa 0,1`, medians of `samples_ts`, two runs in the same session (first / second).
+
+| tok/s | exact | flash | flash / exact | llama.cpp fa 0 | llama.cpp fa 1 |
+|---|---|---|---|---|---|
+| Qwen3-VL-4B 4-bit, depth 0 | 45.0 | 45.3 | 1.01 | | |
+| Qwen3-VL-4B 4-bit, depth 2048 | 38.6 | 43.5 | 1.13 | | |
+| Qwen3-VL-4B 4-bit, depth 8192 | 24.8 | 38.5 | 1.55 | | |
+| Qwen3 0.6B Q8_0 GGUF, depth 0 | 68.7 | 70.6 | 1.03 | 179 / 200 | 234 / 187 |
+| Qwen3 0.6B Q8_0 GGUF, depth 2048 | 59.1 | 65.8 | 1.11 | 121 / 128 | 178 / 156 |
+| Qwen3 0.6B Q8_0 GGUF, depth 8192 | 40.7 | 56.3 | 1.38 | 70 / 74 | 143 / 134 |
+
+  At 8k flash removes most of the attention cost (GGUF: 24.6 -> 17.8 ms per token); what is left
+  of the gap to llama.cpp is the matvecs (candidates 2, 5, 6).
+- Quality (`flash_quality <model> 100`, 5 chat prompts, 100 greedy tokens each; KL over the
+  exact run's tokens, teacher-forced). Qwen3-VL-4B (bf16 activations): identical greedy prefix
+  113 / 500 tokens (5 to 40 per prompt), teacher-forced top-1 agreement 488 / 500, KL(exact ||
+  flash) mean 2.1e-3 nats, max 0.16. The 0.6B GGUF (f32 activations): 500 / 500 identical, KL
+  mean 1.7e-11. In bf16 the gap is bf16-sized: default attention rounds p to bf16 before P·V
+  (the unfused graph's rounding) and flash keeps p in f32, so neither is the "reference" for the
+  other; which is closer to an f32 forward was not measured.
+- Open: prefill speed (a tiled flash prefill on the matmul core), autodiff (refused in v1),
+  Tq <= 4 decode with very short contexts is at par, not faster (one segment, few threadgroups).
 
 ## Portability: M1 to M5
 Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded

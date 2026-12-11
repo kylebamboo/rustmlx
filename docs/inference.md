@@ -29,11 +29,31 @@ cargo run --release -p rustmlx --example generate -- <model-dir-or.gguf> "<promp
 | `--add-special` | with `--raw`: apply the tokenizer's BOS/EOS rules, as llama.cpp's `llama-simple` does (needed to compare with it on files that set `add_eos_token`) |
 | `--temperature T --top-k K --top-p P --seed N` | seeded sampling; the same seed gives the same text on every run and on `--cpu` |
 | `--adapter DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
+| `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
 | `--cpu` | run on the CPU reference stream |
 
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 `generate_sampled(prompt, max_new, stop, &SamplingParams { temperature, top_k, top_p }, Key::new(seed), on_token)`
 (`rustmlx::random`).
+
+## Flash attention (opt-in)
+
+`--attn flash` (in code: `model.attn_impl = AttnImpl::Flash`, or `Array::try_flash_attention`
+per call) switches attention to an online softmax over fixed blocks of 32 keys and segments of
+128 keys, merged in key order. It reads K and V once per GQA group and splits long contexts
+over segments, so long-context decode is faster (see the speed table).
+
+What it means:
+- It is a **different numerical definition** of attention, pinned in
+  [FP_CONTRACT.md](FP_CONTRACT.md), "Flash attention (opt-in)". Results differ from the
+  default attention by rounding, so logits differ in the last bits and greedy text can
+  diverge after some tokens. In the contract's sense it is a different model.
+- It is still exact in its own right: GPU and `--cpu` give identical bits, every run gives
+  the same bits, and a cached decode step equals the matching prefill row.
+- The default never changes: without the flag, attention is the exact three-stage
+  computation, bit for bit as before.
+- Training and autodiff use the default attention: a gradient through flash attention
+  returns `Error::Unsupported`.
 
 ## Speed (M3 Ultra, Qwen3-VL-4B 4-bit unless noted)
 
@@ -43,8 +63,11 @@ In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
 | GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 96 / 102 tok/s decode, about 2250 / 2050 tok/s prefill at 512 tokens; llama.cpp on the same files: see ROADMAP, "Performance analysis" |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 53 tok/s decode, 665-740 tok/s prefill |
+| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill slower than the default. Details: ROADMAP, "Flash attention (opt-in)" |
 
-`examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine.
+`examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine
+(`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one
+attention call in each mode, and `flash_quality` compares the two modes' outputs on a model).
 
 ## Memory
 
