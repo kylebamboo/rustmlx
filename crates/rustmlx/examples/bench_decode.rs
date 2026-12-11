@@ -4,7 +4,10 @@
 //! step, and a hash of one more step's logits bits (must not change when work is only
 //! rescheduled). `--profile` adds a per-kernel-class GPU breakdown of one step.
 //!
-//! cargo run --release -p rustmlx --example bench_decode -- <model-dir|file.gguf> [steps] [context] [--profile]
+//! `--attn flash` runs the opt-in flash attention (a different numerical definition: its
+//! logits hash differs from the default's).
+//!
+//! cargo run --release -p rustmlx --example bench_decode -- <model-dir|file.gguf> [steps] [context] [--profile] [--attn flash]
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Device, Result, alloc};
@@ -28,19 +31,25 @@ fn median(v: &mut [f64]) -> f64 {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let profile = args.iter().any(|a| a == "--profile");
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let attn = match args.iter().position(|a| a == "--attn") {
+        Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
+        None => rustmlx::AttnImpl::Exact,
+    };
+    let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
+    let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
     let Some(dir) = pos.first() else {
-        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile]");
+        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--attn exact|flash]");
         std::process::exit(2);
     };
     let steps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
     let context: u32 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(20).max(1);
     // a model directory, or a single .gguf file
-    let m = if std::path::Path::new(dir.as_str()).extension().is_some_and(|e| e == "gguf") {
+    let mut m = if std::path::Path::new(dir.as_str()).extension().is_some_and(|e| e == "gguf") {
         rustmlx::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model()?
     } else {
         LlamaModel::load(dir.as_str(), Device::Gpu)?
     };
+    m.attn_impl = attn;
     let mut cache = m.new_cache();
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();

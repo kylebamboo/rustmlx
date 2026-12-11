@@ -215,8 +215,10 @@ Per query row (b, h, i), with kv head `h / (H / Hkv)` (GQA) and visibility exact
    6. `σ_b` = 32-lane xor butterfly sum: lane t holds `p_{32β+t}` (+0 for j ≥ Tk); for off = 16, 8, 4, 2, 1:
       `v[t] = v[t] + v[t ^ off]`; σ_b = v[0] (every lane holds the same value, since + is commutative).
    7. `l = fma(l, α, σ_b)`.
-   8. For each output dimension d: `c = o_d · α`, then one FMA chain over the block's keys j < Tk in ascending
-      order, `c = fma(p_j, v_jd, c)`; `o_d = c`.
+   8. For each output dimension d: `c = o_d · α`, then one FMA chain over the block's **visible** keys in
+      ascending order, `c = fma(p_j, v_jd, c)`; `o_d = c`. (Masked keys have p_j = +0 but are not chained, so a
+      row's result depends only on its visible keys and their positions: a cached decode step equals the
+      matching prefill row bit for bit, and inf/NaN in a masked key's v never reaches the output.)
    9. `m = m'`.
 3. **Segment combine** (M, L, O_d), from (−inf, +0, +0). For each segment σ in ascending order, with partial
    (m, l, o): if `m = −inf` it is skipped; otherwise `M' = max(M, m)`, `a = exp(M − M')`, `c = exp(m − M')`,
@@ -232,7 +234,8 @@ Special cases (all follow from the steps; none is a separate rule except the two
 - Large finite scores never overflow: every exp argument is `≤ 0` (`s_j ≤ m'`, `m ≤ m'`).
 - Tk not a multiple of 32 or 128: the last block and segment are partial (padding as in 2.1 and 2.6; the
   chains of 2.8 stop at Tk).
-- inf or NaN in v affect only the dimensions they touch, through the FMA chains (`fma(+0, inf, c) = NaN`).
+- inf or NaN in a visible key's v affect only the dimensions they touch, through the FMA chains
+  (`fma(+0, inf, c) = NaN` even when that key's p underflowed to +0).
 
 Kernels (each evaluates exactly the ops above, in the same order per row):
 - **Decode** (Tq ≤ 4): one 256-thread threadgroup per (b, kv head, segment, ≤ 8 rows of the GQA group); the

@@ -522,6 +522,9 @@ pub struct LlamaModel {
     pub device: Device,
     /// A LoRA adapter applied by every forward (`None`: the base model).
     pub adapter: Option<crate::lora::LoraAdapter>,
+    /// Attention implementation: `Exact` (default) or the opt-in `Flash` (a different
+    /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
+    pub attn_impl: crate::AttnImpl,
 }
 
 impl LlamaModel {
@@ -593,7 +596,7 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None })
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact })
     }
 
     pub fn new_cache(&self) -> KvCache {
@@ -690,7 +693,7 @@ impl LlamaModel {
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
             let o = match cache.as_deref() {
-                None => Array::try_attention(&q, &k, &v, scale, mask)?,
+                None => self.attn_impl.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
                     let need = offset + t;
                     let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
@@ -712,7 +715,7 @@ impl LlamaModel {
                         Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
                         None => (append(None, &k)?, append(None, &v)?),
                     };
-                    let o = Array::try_attention(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
+                    let o = self.attn_impl.attend(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
                     new_kv.push(Some((kb, vb)));
                     o
                 }

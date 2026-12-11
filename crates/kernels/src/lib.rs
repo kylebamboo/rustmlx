@@ -21,6 +21,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("matmul.metal", include_str!("msl/matmul.metal")),
     ("rope.metal", include_str!("msl/rope.metal")),
     ("attention.metal", include_str!("msl/attention.metal")),
+    ("flash_attention.metal", include_str!("msl/flash_attention.metal")),
     ("quant.metal", include_str!("msl/quant.metal")),
     ("gguf.metal", include_str!("msl/gguf.metal")),
     ("elementwise.metal", include_str!("msl/elementwise.metal")),

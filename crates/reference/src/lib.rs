@@ -11,6 +11,7 @@
 pub mod attention;
 pub mod dtype;
 pub mod elementwise;
+pub mod flash_attention;
 pub mod fp;
 pub mod gguf;
 pub mod gguf_quant;

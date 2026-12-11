@@ -815,7 +815,7 @@ const QMM_SMALL_MAX_M: usize = 192;
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
 /// scalar array would be).
-fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference::attention::Mask) -> Result<AttnParams> {
+pub(crate) fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask: reference::attention::Mask) -> Result<AttnParams> {
     let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("attention dim beyond 2^32-1".into()));
     let (qs, ks) = (q.shape(), k.shape());
     let (masked, offset, window) = match mask {
@@ -1514,6 +1514,10 @@ fn encode_gpu(
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::FlashAttention { scale_bits, mask } => {
+            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+            dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
@@ -1928,6 +1932,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
+        Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

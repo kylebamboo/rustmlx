@@ -17,6 +17,7 @@ pub mod alloc;
 mod array;
 mod eval;
 mod filemap;
+mod flash;
 mod fuse;
 pub mod gguf;
 mod gguf_quant;
@@ -34,6 +35,7 @@ pub mod safetensors;
 pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
+pub use flash::AttnImpl;
 pub use gguf_quant::{GgufFormat, GgufWeight};
 pub use eval::{plan_cache_stats, EvalOptions, eval, eval_with, graph_stats};
 pub use kernels::metal::{Error, Result};
