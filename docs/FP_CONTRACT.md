@@ -238,13 +238,13 @@ Special cases (all follow from the steps; none is a separate rule except the two
   (`fma(+0, inf, c) = NaN` even when that key's p underflowed to +0).
 
 Kernels (each evaluates exactly the ops above, in the same order per row):
-- **Decode** (Tq ≤ 4): one 256-thread threadgroup per (b, kv head, segment, ≤ 8 rows of the GQA group); the
-  group's query heads share each K/V read. Scores of the segment's 128 keys are computed in parallel into
-  threadgroup memory; one simdgroup per row runs steps 2.1–2.7 (lane = key); then each thread owns output
-  dimensions and runs the chains of 2.8 for all rows. Partials (m, l, o) are written as exact f32; a combine
-  kernel (one thread per row and dimension) runs step 3 and 4. With a single segment the decode kernel
-  applies steps 3–4 itself.
-- **Prefill** (Tq > 4): one threadgroup per (b, kv head, ≤ 16 rows), the same segment body, then step 3 in
+- **Decode** (Tq ≤ 4): one 128-thread threadgroup per (b, kv head, segment, R ≤ 8 rows of the GQA group);
+  the group's query heads share each K/V read. Thread t computes key t's scores for all R rows (one dot chain
+  each) into threadgroup memory; one simdgroup per row runs steps 2.1–2.7 (lane = key); thread t then runs
+  the chains of 2.8 for dims t (and t + 128) of all rows. Partials (m, l, o) are written as exact f32; a
+  combine kernel (one thread per row and dimension) runs steps 3 and 4. With a single segment the decode
+  kernel applies steps 3–4 itself.
+- **Prefill** (Tq > 4): one threadgroup per (b, kv head, 8 rows), the same segment body, then step 3 in
   registers after each segment. A threadgroup stops at the first segment past its rows' last position (and
   starts at the first segment that a sliding window lets any of its rows see): those segments have m = −inf
   for every row, so step 3 would skip them.
@@ -252,8 +252,10 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 - Evidence: `rustmlx/tests/flash_attention.rs`. GPU == CPU on random and adversarial inputs (−inf masks, NaN
   and inf in q/k/v, scores up to 1e30, Tk = 1 and Tk off the 32/128 grid, GQA/MQA, sliding windows, cache
   offsets, f32/f16/bf16, both schedules); both equal an independent hand-written oracle of the steps above;
-  mutants of the oracle (block order reversed, rescale after the block sum, block size 16 or 64, segment
-  size 256, the final division dropped) are each detected. Flash vs default attention is checked for closeness
+  a decode row equals the matching prefill row, and a model's cached decode equals its prefill; mutants of
+  the oracle (block order reversed, `l·α + σ` rounded twice instead of one fma, the rescale applied after
+  the block's chain instead of before it, block size 16 or 64, segment size 256, the final division dropped)
+  are each detected. Flash vs default attention is checked for closeness
   only.
 
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)

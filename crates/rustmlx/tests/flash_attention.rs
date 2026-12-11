@@ -212,6 +212,9 @@ const CASES: &[Case] = &[
     c(1, 6, 3, 19, 19, 96, causal(0, 0)),     // G * Tq not a multiple of the row chunk
     c(1, 2, 1, 10, 3, 32, causal(0, 2)),      // rows with no visible key: NaN
     c(1, 2, 2, 1, 0, 32, NONE),               // Tk = 0: NaN
+    c(1, 4, 4, 1, 200, 64, causal(199, 0)),   // MHA decode: one row per threadgroup
+    c(1, 4, 2, 1, 300, 256, causal(299, 0)),  // decode, D = 256 (two dims per thread)
+    c(1, 16, 4, 4, 300, 64, causal(296, 0)),  // decode, 16 rows per GQA group: two row chunks
     c(1, 2, 2, 6, 0, 32, NONE),
 ];
 

@@ -49,9 +49,14 @@ impl std::str::FromStr for AttnImpl {
 /// Query rows per head up to which the decode schedule (one threadgroup per segment, then a
 /// combine) runs; above, the prefill schedule (one threadgroup per row chunk). Same bits.
 const DECODE_MAX_TQ: usize = 4;
-/// Rows per threadgroup (`flash_decode`, `flash_prefill`).
-const DECODE_ROWS: usize = 8;
-const PREFILL_ROWS: usize = 16;
+/// Rows per prefill threadgroup (`flash_prefill_r8_*`).
+const PREFILL_ROWS: usize = 8;
+
+/// Kernel name for `rows` rows per threadgroup (an instantiated R) and head dim `d`
+/// (DC = ceil(D / 128) dims per thread).
+fn variant(kind: &str, rows: usize, d: usize, dt: &str) -> String {
+    format!("flash_{kind}_r{rows}_d{}_{dt}", d.div_ceil(128).max(1))
+}
 
 impl Array {
     /// Opt-in flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"). Shapes,
@@ -125,20 +130,22 @@ pub(crate) fn encode_gpu(
         enc.set_buffer(3, out.buffer(), 0);
         enc.set_bytes(4, &p.to_bytes());
     };
-    let tg = MTLSize::x(kernels::THREADGROUP);
+    let tg = MTLSize::x(128); // RX_FL_NT
+    // decode: the smallest instantiated R covering the GQA group's rows (up to 8)
+    let dr = [1usize, 2, 4, 8].into_iter().find(|&r| r >= group_rows).unwrap_or(8);
     if tq > DECODE_MAX_TQ {
-        enc.set_pipeline(&*ctx.pipeline(&format!("flash_prefill_{name}"))?);
+        enc.set_pipeline(&*ctx.pipeline(&variant("prefill", PREFILL_ROWS, d, name))?);
         bind(enc);
         enc.set_bytes(5, &flash_params(nseg32, 1));
         enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(PREFILL_ROWS), kv_groups, 1), tg);
         return Ok(1);
     }
     if nseg == 1 {
-        enc.set_pipeline(&*ctx.pipeline(&format!("flash_decode_{name}"))?);
+        enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);
         bind(enc);
         enc.set_bytes(5, &flash_params(1, 1));
         enc.set_buffer(6, out.buffer(), 0); // unused in mode 1
-        enc.dispatch_threadgroups(MTLSize::new(1, group_rows.div_ceil(DECODE_ROWS), kv_groups), tg);
+        enc.dispatch_threadgroups(MTLSize::new(1, group_rows.div_ceil(dr), kv_groups), tg);
         return Ok(1);
     }
     // segment partials (m, l, o[D]) as f32, then the ordered combine (nseg == 0: NaN rows)
@@ -148,11 +155,11 @@ pub(crate) fn encode_gpu(
     let fp = flash_params(nseg32, 0);
     let mut dispatches = 0;
     if nseg > 0 {
-        enc.set_pipeline(&*ctx.pipeline(&format!("flash_decode_{name}"))?);
+        enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);
         bind(enc);
         enc.set_bytes(5, &fp);
         enc.set_buffer(6, part.buffer(), 0);
-        enc.dispatch_threadgroups(MTLSize::new(nseg, group_rows.div_ceil(DECODE_ROWS), kv_groups), tg);
+        enc.dispatch_threadgroups(MTLSize::new(nseg, group_rows.div_ceil(dr), kv_groups), tg);
         dispatches += 1;
     }
     let comb = ctx.pipeline(&format!("flash_combine_{name}"))?;
