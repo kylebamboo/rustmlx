@@ -266,7 +266,8 @@ Done:
   (chunked != one call), tree slot = compact index instead of position, a dropped `i0` in split
   dispatches, the zero fix and the NaN fix of the multi-row schedule.
 
-Measurements (M3 Ultra, synthetic prompt, 16 decode steps; other agents shared the GPU, so +-15%):
+Measurements (M3 Ultra, synthetic prompt, 16 decode steps; taken before merging main's concurrent
+encoding and flash work; other agents shared the GPU, so +-15%):
 
 `bench_long <model> <context> 16 [mode]`: prefill of a synthetic prompt (chunks of 2048; window modes
 512), then decode. "Attention" is the profiled GPU time per decode token in attention (all layers).
@@ -283,7 +284,7 @@ KV is the storage reserved; peak live includes the weights (4.4 GB for the 4B mo
 | 4B, 32k | window 8k + 4 sinks | 590 tok/s | 29.1 tok/s | 15.7 ms | 1.28 GB | 6.5 GB |
 | 4B, 128k | window 32k + 4 sinks | 249 tok/s (527 s) | 13.2 tok/s | 57.0 ms | 4.91 GB | 11.8 GB |
 | 4B, 128k | q8 | 40 tok/s (3237 s) | 3.1 tok/s | 304 ms | 12.8 GB | 17.6 GB |
-FULL128K
+| 4B, 128k | full | 41 tok/s (3191 s) | 4.0 tok/s | 227 ms | 24.2 GB | 29.2 GB |
 | 30B-A3B MoE, 32k | full | 241 tok/s (136 s) | 10.4 tok/s | 72.9 ms | 6.44 GB | 25.3 GB |
 | 30B-A3B MoE, 32k | q8 | 249 tok/s | 8.1 tok/s | 99.4 ms | 3.42 GB | 22.2 GB |
 

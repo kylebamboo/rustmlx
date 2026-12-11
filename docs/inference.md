@@ -148,7 +148,7 @@ for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
 |---|---|---|---|
 | 8k | 29.7 tok/s decode, 2.4 GB KV | 25.0 tok/s, 1.3 GB | 29.3 tok/s, 2.4 GB |
 | 32k | 13.3 tok/s, 9.7 GB | 10.5 tok/s, 5.1 GB | 13.1 tok/s, 4.9 GB |
-| 128k | FULL128K_SHORT | 3.1 tok/s, 12.8 GB | 13.2 tok/s, 4.9 GB |
+| 128k | 4.0 tok/s, 24.2 GB | 3.1 tok/s, 12.8 GB | 13.2 tok/s, 4.9 GB |
 
 - **q8** halves KV memory but decodes 15-25% slower: decode attention here is bound by its
   sequential P·V chains, not by memory bandwidth, and dequantising lengthens each step. Quality
