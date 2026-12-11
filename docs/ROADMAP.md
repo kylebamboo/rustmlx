@@ -333,14 +333,14 @@ identifier: bf16 0.94, q8 < 0.001). Groups of 32 instead of 64 do not change thi
 on 2048 tokens), so it is not one outlier dimension per group. Q4 is unusable as is.
 
 Open issues:
-- Decode attention speed (above). Q8 does not pay for itself in speed on this chip.
-- Window-mode multi-row memory (the two dot/probability matrices) grows with W x chunk; a smaller chunk
-  bounds it.
-- Full-mode prefill attention at very long contexts is quadratic (the existing prefill schedule).
-- **Paged attention for multi-sequence serving (plan E): out of scope here.** It needs the `KvPool`
-  design review (shared mutable pool, block tables, copy-on-write prefixes) first.
+- Decode attention speed (above). Q8 does not pay for itself in speed here.
+- Window-mode multi-row memory grows with W x chunk; a smaller chunk bounds it.
+- Compaction (defrag): not needed; capacity shrink planned in [COMPACTION.md](COMPACTION.md).
+- Full-mode prefill attention at very long contexts is quadratic (existing prefill schedule).
+- **Paged attention for multi-sequence serving (plan E): out of scope.** It needs the `KvPool`
+  design review (shared pool, block tables, copy-on-write prefixes) first.
 - **The `qwen4exp` architecture: out of scope.** A local GGUF of it is a hybrid SSM + sparse-attention
-  MoE, which needs its own architecture work (state-space layers have no KV cache in this sense).
+  MoE: its own architecture work (SSM layers have no KV cache).
 
 ## Mixture of experts (v1: frozen experts; done)
 
@@ -680,9 +680,8 @@ Remaining, in order:
   overlap): done, see "Performance analysis".
 - Pre-resolve Objective-C method implementations (IMPs) for hot FFI calls, once the
   `objc_msgSend` overhead has been measured.
-- Kernel tuning (threadgroup sizes, occupancy). Matmul baseline (Phase 2.3, T2 tiled kernel, M3 Ultra):
-  1.8–2.7 TFLOP/s for 1024–4096³ f32/bf16 (`examples/bench_matmul.rs`). Measure MLX on the same machine
-  before claiming any ratio.
+- Kernel tuning: matmul now 7.4–9.3 TFLOP/s (8x4 tile core; was 1.8–2.7). Headroom inside T2
+  (tile grid, fusion, split-K): [MATMUL_TUNING.md](MATMUL_TUNING.md). Measure MLX before claiming a ratio.
 - **Zero-copy CPU views (opt-in; copy-in/copy-out stays the default).** Copies make
   "CPU view while a command buffer is in flight" bugs impossible, so start this only when
   one of these is true:
