@@ -152,7 +152,7 @@ pub const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
 /// factor are pinned op for op in docs/FP_CONTRACT_ROPE.md.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Scaling {
-    /// Plain RoPE (`default`, `mrope`).
+    /// Plain RoPE (`rope_type` `default`, which includes multimodal `mrope_section`s).
     #[default]
     None,
     /// `inv_j = e_j / factor`.

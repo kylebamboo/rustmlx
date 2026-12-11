@@ -259,6 +259,37 @@ fn config_resolution() {
     ] {
         assert!(s(bad).is_err(), "{bad}");
     }
+    let err = |t: &str| match s(t) {
+        Err(e) => e.to_string(),
+        Ok(sc) => panic!("{t} parsed as {sc:?}"),
+    };
+    // context lengths are >= 1 (a positive fraction is not a length)
+    assert!(err(r#"{"max_position_embeddings":0.5,"rope_scaling":{"rope_type":"dynamic","factor":2}}"#).contains("max_position_embeddings 0.5 must be >= 1"));
+    let y = |l0: &str| format!(r#"{{"max_position_embeddings":8192,"rope_scaling":{{"rope_type":"yarn","factor":2,"original_max_position_embeddings":{l0}}}}}"#);
+    assert!(err(&y("0.25")).contains("original_max_position_embeddings 0.25 must be >= 1"));
+    assert!(s(&y("1")).is_ok());
+    // llama3 needs L0 (no silent fallback to max_position_embeddings; HF warns that it is invalid);
+    // yarn keeps HF's fallback
+    let l3 = r#"{"max_position_embeddings":131072,"rope_scaling":{"rope_type":"llama3","factor":8,"low_freq_factor":1,"high_freq_factor":4}}"#;
+    assert!(err(l3).contains("llama3 needs original_max_position_embeddings"));
+    let yf = r#"{"max_position_embeddings":4096,"rope_scaling":{"rope_type":"yarn","factor":2}}"#;
+    assert!(matches!(s(yf).unwrap(), Scaling::Yarn { original_max_position_embeddings: 4096.0, .. }));
+    // a negative beta is refused (no correction dim: HF raises on the ln); 0 is HF's `or` default
+    let yb = |k: &str, v: &str| format!(r#"{{"rope_scaling":{{"rope_type":"yarn","factor":2,"original_max_position_embeddings":4096,"{k}":{v}}}}}"#);
+    assert!(err(&yb("beta_fast", "-1")).contains("beta_fast -1 must be > 0"));
+    assert!(err(&yb("beta_slow", "-0.5")).contains("beta_slow -0.5 must be > 0"));
+    assert!(matches!(s(&yb("beta_slow", "0")).unwrap(), Scaling::Yarn { beta_slow: 1.0, .. }));
+    // tables: a bad frequency, scale or attention factor is named as such, not as a range error
+    let msg = |r: rustmlx::Result<(Array, Array)>| r.err().map(|e| e.to_string()).unwrap_or_default();
+    let g = Device::Gpu;
+    let m = msg(rope::scaled_tables(0, 4, 8, 1e4, &Scaling::Linear { factor: 0.0 }, 0, g));
+    assert!(m.contains("inverse frequency 0 is inf") && !m.contains("range"), "{m}");
+    let bad_amp = Scaling::Yarn { factor: 2.0, original_max_position_embeddings: 64.0, beta_fast: 32.0, beta_slow: 1.0, truncate: true, attention_factor: -1.0 };
+    let m = msg(rope::scaled_tables(0, 4, 8, 1e4, &bad_amp, 0, g));
+    assert!(m.contains("attention factor -1 must be finite and > 0"), "{m}");
+    let m = msg(rustmlx::rope_tables(0, 4, 8, 1e4, f64::NAN, g));
+    assert!(m.contains("position scale NaN"), "{m}");
+    assert!(msg(rustmlx::rope_tables(1_700_000, 4, 8, 1e4, 1.0, g)).contains("out of range"));
     // dynamic needs more than 2 rotary dims
     assert!(rope::check_dims(&Scaling::Dynamic { factor: 2.0, max_position_embeddings: 8.0 }, 2).is_err());
 }

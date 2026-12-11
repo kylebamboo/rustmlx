@@ -76,13 +76,23 @@ pub fn scaling_from_config(t: &Json) -> Result<Scaling> {
             None => Err(cfg_err(format!("rope {kind} needs {k}"))),
         }
     };
-    let max_pos = || positive("max_position_embeddings", num(t, "max_position_embeddings")?);
-    let orig = || -> Result<f64> {
+    // a context length: at least 1
+    let length = |k: &str, x: Option<f64>| -> Result<f64> {
+        match positive(k, x)? {
+            x if x >= 1.0 => Ok(x),
+            x => Err(cfg_err(format!("rope {kind} {k} {x} must be >= 1"))),
+        }
+    };
+    let max_pos = || length("max_position_embeddings", num(t, "max_position_embeddings")?);
+    // L0: the rope parameters', else the config's; `fallback` (yarn only) then allows
+    // max_position_embeddings, as HF does without a warning for yarn
+    let orig = |fallback: bool| -> Result<f64> {
         let k = "original_max_position_embeddings";
         match (num(o, k)?, num(t, k)?) {
             (Some(a), Some(b)) if a != b => Err(cfg_err(format!("{k} {a} in the rope parameters and {b} in the config disagree"))),
-            (Some(a), _) | (None, Some(a)) => positive(k, Some(a)),
-            (None, None) => max_pos(),
+            (Some(a), _) | (None, Some(a)) => length(k, Some(a)),
+            (None, None) if fallback => max_pos(),
+            (None, None) => Err(cfg_err(format!("rope {kind} needs {k}"))),
         }
     };
     let factor = || positive("factor", num(o, "factor")?);
@@ -95,16 +105,24 @@ pub fn scaling_from_config(t: &Json) -> Result<Scaling> {
             if hi <= lo {
                 return Err(cfg_err(format!("rope llama3 needs high_freq_factor {hi} > low_freq_factor {lo}")));
             }
-            Ok(Scaling::Llama3 { factor: factor()?, low_freq_factor: lo, high_freq_factor: hi, original_max_position_embeddings: orig()? })
+            Ok(Scaling::Llama3 { factor: factor()?, low_freq_factor: lo, high_freq_factor: hi, original_max_position_embeddings: orig(false)? })
         }
         "yarn" => {
-            let l0 = orig()?;
+            let l0 = orig(true)?;
             let factor = match num(o, "factor")? {
                 Some(f) => positive("factor", Some(f))?,
                 None => max_pos()? / l0,
             };
             // HF: `beta_fast or 32`, `beta_slow or 1`, `mscale and mscale_all_dim` (0 counts as absent)
             let nz = |k: &str| -> Result<Option<f64>> { Ok(num(o, k)?.filter(|&x| x != 0.0)) };
+            // a negative beta has no correction dim (ln of a negative; HF raises ValueError)
+            let beta = |k: &str, default: f64| -> Result<f64> {
+                match nz(k)? {
+                    None => Ok(default),
+                    Some(b) if b > 0.0 => Ok(b),
+                    Some(b) => Err(cfg_err(format!("rope yarn {k} {b} must be > 0"))),
+                }
+            };
             let truncate = match o.get("truncate").filter(|v| !v.is_null()) {
                 None => true,
                 Some(v) => v.as_bool().ok_or_else(|| cfg_err(format!("rope yarn truncate {} is not a bool", v.to_json())))?,
@@ -122,8 +140,8 @@ pub fn scaling_from_config(t: &Json) -> Result<Scaling> {
             Ok(Scaling::Yarn {
                 factor,
                 original_max_position_embeddings: l0,
-                beta_fast: nz("beta_fast")?.unwrap_or(32.0),
-                beta_slow: nz("beta_slow")?.unwrap_or(1.0),
+                beta_fast: beta("beta_fast", 32.0)?,
+                beta_slow: beta("beta_slow", 1.0)?,
                 truncate,
                 attention_factor,
             })
@@ -173,9 +191,15 @@ pub fn check_dims(scaling: &Scaling, dims: usize) -> Result<()> {
 pub(crate) fn upload(offset: u32, t: usize, inv: &[f64], scale: f64, amp: f64, device: Device) -> Result<(Array, Array)> {
     let max_inv = inv.iter().fold(0.0f64, |m, &x| if x > m { x } else { m });
     let last = if t == 0 { 0.0 } else { (offset as f64 + (t - 1) as f64) * scale };
-    let finite = inv.iter().all(|&x| x.is_finite() && x > 0.0) && scale.is_finite() && scale > 0.0 && amp.is_finite() && amp > 0.0;
+    let ok = |x: f64| x.is_finite() && x > 0.0;
+    if let Some((j, x)) = inv.iter().enumerate().find(|&(_, &x)| !ok(x)) {
+        return Err(Error::InvalidArgument(format!("rope inverse frequency {j} is {x}: must be finite and > 0")));
+    }
+    if !ok(scale) || !ok(amp) {
+        return Err(Error::InvalidArgument(format!("rope position scale {scale} and attention factor {amp} must be finite and > 0")));
+    }
     let angle = last * max_inv;
-    if !finite || angle > reference::rope::SIN_COS_MAX_ARG {
+    if angle > reference::rope::SIN_COS_MAX_ARG {
         return Err(Error::InvalidArgument(format!(
             "rope tables for positions {offset}..{offset}+{t} (scale {scale}): |angle| up to {angle} out of range (max {})",
             reference::rope::SIN_COS_MAX_ARG
