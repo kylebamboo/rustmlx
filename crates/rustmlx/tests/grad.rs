@@ -102,6 +102,16 @@ fn fused_ops_differentiate_through_their_definitions() {
         sum_all(&(&o * &o))
     }, &[rand(&mut r, &[1, 4, tq, d], -1.0, 1.0), rand(&mut r, &[1, 2, tk, d], -1.0, 1.0), rand(&mut r, &[1, 2, tk, d], -1.0, 1.0)], 1e-2, 3e-2);
     check("swiglu", |p| sum_all(&Array::try_swiglu(&p[0], &p[1])?), &[rand(&mut r, &[2, 6], -3.0, 3.0), rand(&mut r, &[2, 6], -2.0, 2.0)], 1e-2, 2e-2);
+    // gates where exp(-x) overflows (x < about -88) or flushes: the gradient stays finite
+    // (differentiating the defining graph gave 0 * inf = NaN here)
+    for dev in [Device::Gpu, Device::Cpu] {
+        let x = Array::from_slice(&[-1000.0, -100.0, -88.0, -87.0, 0.0, 87.0, 100.0, 1000.0], &[8], dev).unwrap();
+        let u = Array::from_slice(&[1.5; 8], &[8], dev).unwrap();
+        let g = grad(|p| sum_all(&Array::try_swiglu(&p[0], &p[1])?), &[x, u]).unwrap();
+        let (gx, gu) = (g[0].to_vec().unwrap(), g[1].to_vec().unwrap());
+        assert!(gx.iter().chain(&gu).all(|v| v.is_finite()), "{dev:?}: {gx:?} {gu:?}");
+        assert_eq!((gx[0], gx[7], gu[0], gu[7]), (0.0, 1.5, 0.0, 1000.0), "{dev:?}: saturated limits");
+    }
     check("rope", |p| {
         let (cos, sin) = rustmlx::rope_tables(0, 3, 4, 10_000.0, 1.0, p[0].device())?;
         sum_all(&(&p[0].try_rope(&cos, &sin, false)? * &p[1]))

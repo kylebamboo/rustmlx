@@ -362,7 +362,12 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
   in reverse topological order of the forward graph (a deterministic DFS from the outputs), then in input
   order. The same program gives the same gradient bits on every run and on either stream.
 - **Rules:**
-  - fused ops are differentiated through their defining graphs (attention, SwiGLU);
+  - fused attention is differentiated through its defining graph;
+  - SwiGLU has an explicit derivative in f32, rounded once to each input's dtype: with `x = f32(gate)`,
+    `e = exp(x · -1)`, `d = 1 + e`, `s = 1 / d`: `d_up = g · (x / d)` and
+    `d_gate = ((g · f32(up)) · s) · (1 + x · (1 − s))`. It is finite for every finite x. Differentiating
+    the defining graph instead gives `0 · inf = NaN` once `exp(-x)` overflows (x below about -88),
+    which happens in Qwen3-0.6B's last MLP; the old rule is caught by `tests/grad.rs`;
   - `maximum`/`minimum` send the gradient to the selected operand, with ties going to the first;
   - `max` reductions send it to every position equal to the max (flushed compare);
   - `abs` at 0 and `relu` at 0 use the `x < 0` and `x > 0` branches;
