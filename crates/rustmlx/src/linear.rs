@@ -212,16 +212,10 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
     if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
         return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
     }
-    let rp = t.get("rope_parameters").filter(|r| !r.is_null());
-    // a null key is absent; absent everywhere: Qwen3.5's default (HF configuration_qwen3_5.py)
-    fn key(o: &Json) -> Option<&Json> {
-        o.get("partial_rotary_factor").filter(|v| !v.is_null())
-    }
-    let prf = key(t).or_else(|| rp.and_then(key)).map(|v| v.as_f64().ok_or_else(|| crate::nn::cfg_err("partial_rotary_factor is not a number"))).transpose()?.unwrap_or(0.25);
-    let rotary_dim = (head_dim as f64 * prf) as usize; // HF: int(head_dim * factor)
-    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
-        return Err(Error::Unsupported(format!("partial_rotary_factor {prf} gives {rotary_dim} rotary dims of {head_dim}")));
-    }
+    // the shared parser (null = absent) and validator; absent: Qwen3.5's 0.25 (HF
+    // configuration_qwen3_5.py)
+    let prf = crate::rope::partial_rotary_factor(t)?.unwrap_or(0.25);
+    let rotary_dim = crate::rope::rotary_dim(head_dim, Some(prf))?;
     let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
     Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
 }

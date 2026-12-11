@@ -204,6 +204,11 @@ What is exact and how it is checked (`tests/linear_attention/`):
   poisons the cache on either stream (the CPU stream holds its window stores whole since KV round 3).
   The same sweep across a call that grows the KV stores (a cache 6 rows below its 256-row capacity)
   passes on both streams (`linear::tests::chunked_forward_on_a_hybrid_is_atomic_across_store_growth`).
+  A multi-token call that runs as one chunk is evaluated inside `forward` (with its new states) and is
+  atomic the same way: checkpoint, then roll back on an error
+  (`linear::tests::unchunked_hybrid_prefill_is_atomic_under_allocation_failures`: full, window + sinks,
+  Q8; empty, short, ring-wrapping and store-growing prefixes; GPU and CPU). Mutants caught: no rollback;
+  no pre-call store handles (a growing call then poisons the cache).
 - Measured memory (`tests/linear_memory.rs`, layers (L L L F) x 2 with 1 MiB of S per linear layer, so the
   6.3 MiB of states dominate). The live bytes a cache holds after a prompt and decode steps equal
   `kv_estimate`'s stored bytes exactly in full, window and Q8 modes, under both `KvUse` values (each state

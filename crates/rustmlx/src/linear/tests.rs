@@ -340,3 +340,71 @@ fn retry_after_a_failed_decode_eval_equals_a_clean_run() {
     }
     assert!(failures >= 8, "{failures} failure points");
 }
+
+/// Review finding: a hybrid's unchunked multi-token call evaluates inside `forward` (with its new
+/// linear states); an evaluation error used to return Err with the cache already extended and
+/// the logits dropped, so neither "evaluate again" nor a retry of `forward` was possible. It is
+/// now atomic like a chunked call: every allocation from the n-th on fails, persistently, for n
+/// swept across the whole call (from an empty cache and after a prefix; full, window + sinks with
+/// a chunk larger than the call, and Q8; GPU and CPU); after each Err the length, the visible KV
+/// rows and every conv/S state are unchanged, the cache is not poisoned, and the retry and the
+/// next decode steps equal a fresh run bit for bit. (The no-rollback mutant fails this test.)
+#[test]
+fn unchunked_hybrid_prefill_is_atomic_under_allocation_failures() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let cfgs = [
+        ("full", KvCacheConfig::default()),
+        ("window 8 + 2 sinks, chunk 32", KvCacheConfig { window: Some(8), sinks: 2, prefill_chunk: Some(32), ..Default::default() }),
+        ("q8", KvCacheConfig { quant: Q8, ..Default::default() }),
+    ];
+    let good = tokens(15, 8);
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = model(dev);
+        for (name, cfg) in cfgs {
+            assert!(cfg.chunk().is_none_or(|c| c >= good.len()), "{name}: the call must run unchunked");
+            // after 40 tokens the window call wraps its ring (S + W + chunk = 42 rows; a call of at
+            // most `chunk` tokens never overwrites a visible row); after 250 the full and Q8 calls
+            // grow their stores past 256 rows (the rollback needs the pre-call stores)
+            for prefix in [tokens(0, 7), tokens(9, 7), tokens(40, 7), tokens(250, 7)] {
+                let cache_with_prefix = || {
+                    let mut cache = m.new_cache_with(cfg).unwrap();
+                    if !prefix.is_empty() {
+                        m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+                    }
+                    cache
+                };
+                let run_on = |cache: &mut KvCache| -> Vec<Obs> {
+                    let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
+                    for t in [3u32, 17] {
+                        out.push((m.forward(&[t], cache, true).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache)));
+                    }
+                    out
+                };
+                m.forward(&good, &mut cache_with_prefix(), false).unwrap().eval().unwrap(); // warm the plan caches
+                let mut counted = cache_with_prefix();
+                let n0 = fault::count();
+                m.forward(&good, &mut counted, false).unwrap().eval().unwrap();
+                let allocs = fault::count() - n0;
+                let want = run_on(&mut cache_with_prefix());
+                let mut failures = 0;
+                for n in (0..allocs).step_by((allocs / 16).max(1)) {
+                    let mut cache = cache_with_prefix();
+                    let (len, rows, st) = (cache.len(), visible_rows(&cache), states(&cache));
+                    fault::fail_after(n);
+                    let r = m.forward(&good, &mut cache, false);
+                    fault::clear();
+                    let Err(err) = r else { continue };
+                    assert!(format!("{err}").contains("injected"), "{name}: {err}");
+                    failures += 1;
+                    let at = format!("{dev:?} {name} prefix {}: allocation {n} of {allocs}", prefix.len());
+                    assert!(!cache.poisoned, "{at}: rollback failed");
+                    assert_eq!(cache.len(), len, "{at}: length");
+                    assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
+                    assert!(states(&cache) == st, "{at}: conv/S states changed");
+                    assert!(run_on(&mut cache) == want, "{at}: retry != fresh run");
+                }
+                assert!(failures >= 8, "{dev:?} {name}: {failures} failure points");
+            }
+        }
+    }
+}
