@@ -183,7 +183,7 @@ fn agrees_with_hugging_face() {
         let t = case.get("text_config").unwrap();
         let sc = rope::scaling_from_config(t).unwrap();
         let hd = t.get("head_dim").unwrap().as_u64().unwrap() as usize;
-        let dims = rope::rotary_dim(hd, rope::partial_rotary_factor(t).unwrap()).unwrap();
+        let dims = rope::rotary_dim(hd, rope::partial_rotary_factor(t).unwrap().unwrap_or(1.0)).unwrap(); // (HF's fixtures: absent = 1)
         let seq_len = case.get("seq_len").and_then(Json::as_u64).unwrap_or(0);
         let ours = reference::rope::inv_freq(dims, rope_base(t), &sc, seq_len);
         let (h64, h32) = (nums(case.get("inv_freq_f64").unwrap()), nums(case.get("inv_freq_f32").unwrap()));
@@ -296,12 +296,11 @@ fn config_resolution() {
 
 #[test]
 fn rotary_dims_are_validated() {
-    assert_eq!(rope::rotary_dim(256, Some(0.25)).unwrap(), 64);
-    assert_eq!(rope::rotary_dim(128, None).unwrap(), 128);
-    assert_eq!(rope::rotary_dim(128, Some(1.0)).unwrap(), 128);
-    assert_eq!(rope::rotary_dim(128, Some(0.015625)).unwrap(), 2);
+    assert_eq!(rope::rotary_dim(256, 0.25).unwrap(), 64);
+    assert_eq!(rope::rotary_dim(128, 1.0).unwrap(), 128);
+    assert_eq!(rope::rotary_dim(128, 0.015625).unwrap(), 2);
     for (hd, f) in [(128, 0.3), (100, 0.33), (128, 0.0), (128, 1.5), (128, 0.0078125), (128, f64::NAN), (128, -0.5), (6, 0.5)] {
-        assert!(rope::rotary_dim(hd, Some(f)).is_err(), "head_dim {hd} factor {f}");
+        assert!(rope::rotary_dim(hd, f).is_err(), "head_dim {hd} factor {f}");
     }
     let p = |t: &str| rope::partial_rotary_factor(&cfg(t));
     assert_eq!(p(r#"{"partial_rotary_factor":0.5}"#).unwrap(), Some(0.5));
@@ -311,7 +310,7 @@ fn rotary_dims_are_validated() {
     // the dense loader: partial RoPE is validated, then refused
     let dense = |extra: &str| {
         rustmlx::nn::Config::from_json(&cfg(&format!(
-            r#"{{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":32,"intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_theta":1e4{extra}}}"#
+            r#"{{"model_type":"qwen3","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":32,"intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_theta":1e4{extra}}}"#
         )))
     };
     assert!(dense("").is_ok());

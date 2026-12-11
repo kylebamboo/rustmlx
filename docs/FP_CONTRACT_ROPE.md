@@ -82,10 +82,13 @@ the ln of a negative). Every value must be finite, factors > 0, L0 and M ≥ 1.
 
 ## Rotary dims
 
-`rd = head_dim · partial_rotary_factor` (f64 product; factor 1 when absent or null). It must be an exact
-integer (no truncation: HF's `int()` would silently drop a fraction), even, and `2 ≤ rd ≤ head_dim`; anything
-else is a load error. `rustmlx::rope::rotary_dim` is the one validator; the dense loader calls it (a dense model
-must then have `rd == head_dim`, as the GGUF loader requires), and the hybrid (Qwen3.5) loader should too.
+`rd = head_dim · partial_rotary_factor` (f64 product). The factor is the config's value if it sets one (null
+counts as absent), else the default of its `model_type` in `rope::DEFAULT_PARTIAL_FACTORS` (data only: 1 for
+every dense architecture we load, 0.25 for Qwen3.5), else a load error naming the type; a policy test requires
+an entry for every model type a loader names. `rd` must be an exact integer (no truncation: HF's `int()` would
+silently drop a fraction), even, and `2 ≤ rd ≤ head_dim`; anything else is a load error.
+`rustmlx::rope::rotary_dim` is the one validator; the dense loader calls it (a dense model must then have
+`rd == head_dim`, as the GGUF loader requires), and so does the hybrid (Qwen3.5) loader.
 
 ## Tables
 

@@ -160,3 +160,33 @@ pub(crate) fn malformed_hybrid_configs_are_errors_not_panics() {
     zero.hybrid.as_mut().unwrap().linear.conv_kernel = 0;
     assert!(matches!(LlamaModel::from_weights(zero, &w, Device::Cpu), Err(rustmlx::Error::Format(_))));
 }
+
+/// The partial RoPE factor resolves as: the config's value if present (null = absent), else
+/// `rope::DEFAULT_PARTIAL_FACTORS` for its `model_type`, else a config error naming the type.
+#[test]
+pub(crate) fn partial_factor_resolution_uses_the_table() {
+    use rustmlx::rope::{default_partial_factor, resolve_partial_factor};
+    let j = |s: &str| rustmlx::json::parse_bytes(s.as_bytes()).unwrap();
+    assert_eq!(default_partial_factor("qwen3_5_text"), Some(0.25));
+    assert_eq!(default_partial_factor("qwen3"), Some(1.0));
+    assert_eq!(default_partial_factor("gemma"), None);
+    // missing -> the table
+    assert_eq!(resolve_partial_factor(&j(r#"{"model_type":"qwen3_5_text"}"#)).unwrap(), 0.25);
+    assert_eq!(resolve_partial_factor(&j(r#"{"model_type":"llama","partial_rotary_factor":null}"#)).unwrap(), 1.0);
+    // unknown type, missing key -> an error naming it
+    for c in [r#"{"model_type":"gemma"}"#, "{}"] {
+        let e = resolve_partial_factor(&j(c)).unwrap_err();
+        assert!(matches!(&e, rustmlx::Error::Format(m) if m.contains("model_type")), "{c}: {e}");
+    }
+    assert!(format!("{}", resolve_partial_factor(&j(r#"{"model_type":"gemma"}"#)).unwrap_err()).contains("gemma"));
+    // an explicit value wins, also over the table and for an unknown type
+    assert_eq!(resolve_partial_factor(&j(r#"{"model_type":"qwen3_5_text","rope_parameters":{"partial_rotary_factor":0.5}}"#)).unwrap(), 0.5);
+    assert_eq!(resolve_partial_factor(&j(r#"{"model_type":"gemma","partial_rotary_factor":1.0}"#)).unwrap(), 1.0);
+    // through the dense loader: an unknown type without the key is refused at load
+    let dense = |mt: &str| {
+        let s = format!(r#"{{"model_type":"{mt}","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":32,"intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_theta":1e4}}"#);
+        rustmlx::nn::Config::from_json(&j(&s))
+    };
+    assert!(dense("qwen3").is_ok() && dense("llama").is_ok());
+    assert!(matches!(dense("gemma"), Err(rustmlx::Error::Format(_))));
+}

@@ -212,10 +212,8 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
     if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
         return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
     }
-    // the shared parser (null = absent) and validator; absent: Qwen3.5's 0.25 (HF
-    // configuration_qwen3_5.py)
-    let prf = crate::rope::partial_rotary_factor(t)?.unwrap_or(0.25);
-    let rotary_dim = crate::rope::rotary_dim(head_dim, Some(prf))?;
+    // the config's value (null = absent), else the table's for qwen3_5 (0.25); shared validator
+    let rotary_dim = crate::rope::rotary_dim(head_dim, crate::rope::resolve_partial_factor(t)?)?;
     let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
     Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
 }
