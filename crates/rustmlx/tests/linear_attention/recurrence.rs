@@ -177,6 +177,23 @@ pub(crate) fn gdr_gpu_eq_cpu_eq_oracle_random() {
     }
 }
 
+/// The host refuses T = 0: the kernel loads token 0 before its loop unconditionally
+/// (linear_attention.metal), which would read past empty inputs.
+#[test]
+pub(crate) fn gdr_refuses_zero_tokens() {
+    let ok = GdrDims { b: 1, t: 1, hk: 1, hv: 1, dk: 4, dv: 2 };
+    let x = inputs(ok, 5);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let st = arr(&x.s, &[1, 1, 2, 4], dev);
+        let call = |t: usize, q: &[f32], k: &[f32], v: &[f32], al: &[f32], be: &[f32]| {
+            Array::try_gated_delta_rule(&arr(q, &[1, t, 1, 4], dev), &arr(k, &[1, t, 1, 4], dev), &arr(v, &[1, t, 1, 2], dev), &arr(al, &[1, t, 1], dev), &arr(be, &[1, t, 1], dev), &st)
+        };
+        assert!(call(1, &x.q, &x.k, &x.v, &x.al, &x.be).is_ok());
+        let err = call(0, &[], &[], &[], &[], &[]).expect_err("T = 0 must be refused");
+        assert!(matches!(&err, rustmlx::Error::InvalidArgument(m) if m.contains("T >= 1")), "{err:?}");
+    }
+}
+
 #[test]
 pub(crate) fn gdr_long_sequence() {
     let d = GdrDims { b: 1, t: 300, hk: 1, hv: 2, dk: 64, dv: 8 };

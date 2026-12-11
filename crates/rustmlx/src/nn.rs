@@ -701,18 +701,12 @@ impl LlamaModel {
             }
             return out;
         }
-        let ck = if t > 1 && self.config.hybrid.is_some() { Some(cache.checkpoint_chunk(t)?) } else { None };
-        let run = |cache: &mut KvCache| -> Result<Array> {
+        // (a chunk of the loop above passes `rope_len`: its call already holds a checkpoint)
+        let atomic = t > 1 && self.config.hybrid.is_some() && rope_len.is_none();
+        crate::linear::atomic_call(cache, atomic.then_some(t), |cache| {
             let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
-            let y = self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })?;
-            ck.is_some().then(|| crate::linear::eval_with_states(&y, cache)).transpose()?;
-            Ok(y)
-        };
-        let out = run(cache);
-        if let (Err(_), Some(ck)) = (&out, ck) {
-            cache.rollback(ck);
-        }
-        out
+            self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
+        })
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,

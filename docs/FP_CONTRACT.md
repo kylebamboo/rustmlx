@@ -100,10 +100,9 @@ and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`)
 - **mean** = tree-sum / n. The division is one rounding; n is converted to f32 with RNE on the host.
 - **max / argmax are selections.** Values are flushed *by bit manipulation* before any compare, so the
   result never depends on whether the hardware flushes compare operands. NaN propagates (max returns the
-  canonical NaN; argmax returns the first NaN's index). Ties, including +0 vs -0, go to +0 (max) or to
-  the lowest index (argmax). Both combines are commutative and associative, so any grouping picks the
-  same element (argmax rows > 2048: blocks + a merge). Empty rows: max -inf, mean NaN, argmax an
-  error. Indices: `u32`.
+  canonical NaN; argmax the first NaN's index). Ties, incl. +0 vs -0, go to +0 (max) or the lowest
+  index (argmax). Both combines are commutative and associative: any grouping picks the same element
+  (argmax rows > 2048: blocks + a merge). Empty rows: max -inf, mean NaN, argmax an error. `u32` indices.
 
 ## Softmax and norms (`reference::norm` ↔ `norm.metal`)
 
@@ -132,9 +131,10 @@ separate primitive (contraction is off):
 - Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
   segmentation of the quantised matmul family (next section).
 - Evidence: `tests/matmul.rs` and `tests/matvec.rs` (tile edges, M = 1..5, every dtype and weight
-  layout, batches, K = 0, cancellation, NaN/inf/subnormals, fused epilogues; matvec rows == tiled rows).
-  Mutants caught: k reversed in a tile; for matvec also a -0 or 2^-20 start, K split in two partials,
-  the sum rounded to bf16 per tile.
+  layout, batches, K = 0, cancellation, NaN/inf/subnormals, order-sensitive inputs, fused epilogues;
+  matvec rows == tiled rows). Mutants caught: k reversed in a tile; for matvec also k reversed in a
+  16-byte block, neighbouring columns swapped, a -0 or 2^-20 start, K split in two partials, each
+  tile's partial added to the sum, the sum rounded to T per tile.
 
 ## RoPE (`reference::rope` ↔ `rope.metal`)
 

@@ -403,7 +403,7 @@ fn flash_attention_refuses_autodiff_and_bad_shapes() {
 fn tiny_model(dev: Device, attn: rustmlx::AttnImpl) -> rustmlx::nn::LlamaModel {
     let (d, h, hkv, hd, f, vocab, layers) = (64usize, 4usize, 2usize, 32usize, 96usize, 80usize, 2usize);
     let cfg = format!(
-        r#"{{"hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},
+        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},
         "intermediate_size":{f},"vocab_size":{vocab},"rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":true}}"#
     );
     let config = rustmlx::nn::Config::from_json(&rustmlx::json::parse(&cfg).unwrap()).unwrap();

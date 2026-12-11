@@ -28,6 +28,7 @@ pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 use std::sync::Arc;
 
 mod checkpoint;
+pub use checkpoint::checkpoints_taken;
 mod estimate;
 pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate};
 

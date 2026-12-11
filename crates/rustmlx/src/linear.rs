@@ -16,6 +16,7 @@ use crate::layout::{Win, span};
 use crate::json::Json;
 use crate::nn::{Linear, Projections, Quantization, Weights};
 use crate::{BinaryOp, CompareOp, Device, Dtype, Error, Result};
+use kernels::GdrParams;
 use kernels::metal::MTLSize;
 use reference::linear_attention::{GdrDims, LANES, MAX_DK};
 use std::sync::Arc;
@@ -97,8 +98,9 @@ pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncod
         enc.set_buffer(j, s.buffer(), a.offset() * 4);
     }
     enc.set_buffer(6, out.buffer(), 0);
-    let params: Vec<u8> = [d.b, d.t, d.hk, d.hv, d.dk, d.dv].iter().map(|&x| u32_of(x, "dimension")).collect::<Result<Vec<u32>>>()?.iter().flat_map(|x| x.to_ne_bytes()).collect();
-    enc.set_bytes(7, &params);
+    let u = |x| u32_of(x, "dimension");
+    let params = GdrParams { b: u(d.b)?, t: u(d.t)?, hk: u(d.hk)?, hv: u(d.hv)?, dk: u(d.dk)?, dv: u(d.dv)? };
+    enc.set_bytes(7, &params.to_bytes());
     enc.dispatch_threadgroups(MTLSize::new(d.dv.div_ceil(GDR_COLS), d.hv, d.b), MTLSize::x(GDR_COLS * LANES));
     Ok(1)
 }
@@ -212,10 +214,8 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
     if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
         return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
     }
-    // the shared parser (null = absent) and validator; absent: Qwen3.5's 0.25 (HF
-    // configuration_qwen3_5.py)
-    let prf = crate::rope::partial_rotary_factor(t)?.unwrap_or(0.25);
-    let rotary_dim = crate::rope::rotary_dim(head_dim, Some(prf))?;
+    // the config's value (null = absent), else the table's for qwen3_5 (0.25); shared validator
+    let rotary_dim = crate::rope::rotary_dim(head_dim, crate::rope::resolve_partial_factor(t)?)?;
     let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
     Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
 }
@@ -458,6 +458,20 @@ pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKi
     }
 }
 
+/// A hybrid's multi-token call of `t` tokens that runs as one chunk at the top level
+/// (`atomic = Some(t)`) builds and evaluates its logits with the new linear states inside
+/// `forward`, so it is atomic: a one-chunk checkpoint, rolled back on any error. Otherwise `run`
+/// just builds the lazy logits (decode steps; a chunked call's chunks, under its checkpoint).
+pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<usize>, run: impl FnOnce(&mut crate::kvcache::KvCache) -> Result<Array>) -> Result<Array> {
+    let Some(t) = atomic else { return run(cache) };
+    let ck = cache.checkpoint_chunk(t)?;
+    let out = run(cache).and_then(|y| eval_with_states(&y, cache).map(|()| y));
+    if out.is_err() {
+        cache.rollback(ck);
+    }
+    out
+}
+
 /// Evaluate `y` with every array `cache` holds (a multi-token call's new linear states are not
 /// inputs of its logits; left pending they would pin each layer's conv input and `[S | y]`).
 pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Result<()> {
@@ -473,8 +487,17 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
     let dt = activation_dtype(m.embed.linear());
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device };
-    let est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
-    state_estimate(m, dt, prompt, context, config, usage).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
+    let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
+    let Some((b, ck, tr)) = state_estimate(m, dt, prompt, context, config, usage) else { return est };
+    // a later unchunked multi-token call is atomic on a hybrid too: on the CPU stream in window
+    // mode its checkpoint holds the whole KV stores (at most what they store), not only a
+    // chunked call's
+    if usage == crate::kvcache::KvUse::MultiTurn && config.window.is_some() && m.device == crate::Device::Cpu {
+        let extra = est.bytes.saturating_sub(est.checkpoint_bytes);
+        est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(extra);
+        est.peak_bytes = est.peak_bytes.saturating_add(extra);
+    }
+    est.with_linear_states(b, ck, tr)
 }
 
 /// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
@@ -510,10 +533,10 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize
             transient = transient.saturating_add(bucket(packed).saturating_add(bucket(s)));
         }
     }
-    // only a call on a cache that already has states holds them: a later chunked call
-    // (`MultiTurn`); the first call starts from no states
-    let chunked = usage == crate::kvcache::KvUse::MultiTurn && config.chunk().is_some_and(|c| context > c);
-    (stored > 0).then_some((stored, if chunked { stored } else { 0 }, if t > 1 { transient } else { 0 }))
+    // every later multi-token call (`MultiTurn`), chunked or not, holds the pre-call states for
+    // its rollback; the first call starts from none, and decode steps take no checkpoint
+    let later = usage == crate::kvcache::KvUse::MultiTurn;
+    (stored > 0).then_some((stored, if later { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
 
 #[cfg(test)]

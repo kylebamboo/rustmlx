@@ -27,7 +27,7 @@ template <typename T>
                            constant uint& group  [[buffer(6)]],
                            constant uint& bits   [[buffer(7)]],
                            uint i [[thread_position_in_grid]]) {
-    if (i >= n_rows * K) return;
+    if (i >= n_rows * K) return; // no uint overflow: the host refuses n_rows * K >= 2^32 (eval.rs, Prim::Dequantize)
     y[i] = T::store(rx_dequant<T>(wq, s, b, i / K, i % K, K, group, bits));
 }
 

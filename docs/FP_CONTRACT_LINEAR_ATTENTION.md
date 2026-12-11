@@ -58,7 +58,8 @@ Shared definitions (f32, each op rounded once):
 
 **Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
 hd features are the query and the last hd the gate. q and k get the zero-centred RMSNorm over hd, then RoPE
-over the first `rd = int(hd · partial_rotary_factor)` features only (tables of "RoPE" with dims = rd, split-half
+over the first `rd = hd · partial_rotary_factor` features only (exact, validated as in FP_CONTRACT_ROPE.md; the
+factor defaults to 0.25 for Qwen3.5) (tables of "RoPE" with dims = rd, split-half
 pairs `(i, i + rd/2)`; features ≥ rd pass through). The model's mRoPE sections reduce to this for text
 (all three position streams are equal). Attention is the default exact attention (scale `hd^-0.5`), then
 `o = R(o · R(sigmoid(f32(gate))))` and `o_proj`.
