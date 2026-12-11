@@ -16,6 +16,7 @@ pub mod gguf;
 pub mod index;
 pub mod linalg;
 pub mod math;
+pub mod moe;
 pub mod norm;
 pub mod ops;
 pub mod quant;

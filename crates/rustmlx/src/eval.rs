@@ -1431,6 +1431,9 @@ fn encode_gpu(
             enc.set_value(4, u(rows)?);
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
+            dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
@@ -1844,6 +1847,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let rows = n.checked_div(m).unwrap_or(0);
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
