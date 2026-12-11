@@ -1272,7 +1272,10 @@ fn real_model_batch_vs_single() {
             (full, mask)
         })
         .collect();
-    let epochs: usize = std::env::var("RUSTMLX_LORA_EPOCHS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+    let epochs: usize = match std::env::var("RUSTMLX_LORA_EPOCHS") {
+        Ok(v) => v.parse::<usize>().expect("RUSTMLX_LORA_EPOCHS must be a positive integer").max(1),
+        Err(_) => 6,
+    };
     let all = lora::Batch::new(data.clone(), 0).unwrap();
     // (sequences per micro-batch, micro-batches per update)
     for (bsz, accum) in [(1usize, 1usize), (4, 1), (2, 2)] {
@@ -1295,7 +1298,7 @@ fn real_model_batch_vs_single() {
         }
         let total = t0.elapsed().as_secs_f64();
         let after = lora::batch_loss(&m, &all).unwrap().to_vec().unwrap()[0];
-        let mut sorted = times[1..].to_vec();
+        let mut sorted = if times.len() > 1 { times[1..].to_vec() } else { times.clone() };
         sorted.sort_by(f64::total_cmp);
         println!(
             "batch {bsz} x accum {accum}: {} steps, {toks} tokens in {total:.2} s = {:.0} tokens/s; median step {:.0} ms; peak live buffers {:.0} MiB; loss over all pairs {before:.4} -> {after:.4}",
@@ -1306,4 +1309,22 @@ fn real_model_batch_vs_single() {
         );
         assert!(after < before);
     }
+}
+
+/// Review fix: an accumulation window must use one set of adapter weights; changing them
+/// between micro-batches (or before apply) is an error, not a silently mixed gradient.
+#[test]
+fn accumulation_rejects_changed_weights() {
+    let mask = lora::completion_mask(3, TOKENS.len());
+    let mut m = build(Kind::DenseF32, Device::Cpu);
+    m.adapter = Some(LoraAdapter::new(&m, LoraConfig::default()).unwrap());
+    let mut tr = LoraTrainer::new(&m, 1e-2, 0.0).unwrap();
+    let b = lora::Batch::single(&TOKENS, &mask).unwrap();
+    tr.accumulate(&m, &b).unwrap();
+    randomise_b(&mut m, 5, 0.05); // new adapter weights mid-window
+    assert!(matches!(tr.accumulate(&m, &b), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.apply(&mut m), Err(Error::InvalidArgument(_))));
+    tr.discard();
+    tr.accumulate(&m, &b).unwrap();
+    tr.apply(&mut m).unwrap();
 }

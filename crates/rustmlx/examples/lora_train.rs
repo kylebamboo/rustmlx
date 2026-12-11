@@ -136,10 +136,13 @@ fn main() -> Result<()> {
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
     // never attended by real tokens and never targets)
-    let pad = ["<|endoftext|>", "<|end_of_text|>"].iter().find_map(|t| tok.token_to_id(t)).unwrap_or(0);
+    // (only if it is a row of the model's embedding: some tokenizers list added tokens beyond it)
+    let pad = ["<|endoftext|>", "<|end_of_text|>"].iter().find_map(|t| tok.token_to_id(t)).filter(|&id| (id as usize) < model.config.vocab_size).unwrap_or(0);
     rustmlx::alloc::reset_peak();
     let t1 = Instant::now();
-    let (mut next, mut total_tokens) = (0usize, 0usize);
+    // throughput counts computed positions (forward rows: B x W per micro-batch, pads included);
+    // "targets" are the trained tokens
+    let (mut next, mut total_rows) = (0usize, 0usize);
     for s in 0..steps {
         let mut mbs = vec![];
         for _ in 0..accum {
@@ -147,24 +150,24 @@ fn main() -> Result<()> {
             next += batch;
             mbs.push(Batch::new(seqs, pad)?);
         }
-        let tokens: usize = mbs.iter().map(Batch::tokens).sum();
+        let rows: usize = mbs.iter().map(|b| b.len() * b.width()).sum();
         let ts = Instant::now();
         let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
         let dt = ts.elapsed().as_secs_f64();
-        total_tokens += tokens;
+        total_rows += rows;
         eprintln!(
-            "step {s:4}  tokens {tokens:5}  targets {:5}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} tok/s",
+            "step {s:4}  rows {rows:5}  targets {:5}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
             st.targets,
             st.loss,
             st.grad_norm,
             dt * 1e3,
-            tokens as f64 / dt
+            rows as f64 / dt
         );
     }
     let total = t1.elapsed().as_secs_f64();
     eprintln!(
-        "{steps} steps ({batch} x {accum} sequences each) in {total:.2} s, {:.0} tokens/s; peak live buffers {:.0} MiB",
-        total_tokens as f64 / total,
+        "{steps} steps ({batch} x {accum} sequences each) in {total:.2} s, {:.0} computed rows/s (forward positions incl. pads); peak live buffers {:.0} MiB",
+        total_rows as f64 / total,
         rustmlx::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
     if let Some(a) = &model.adapter {

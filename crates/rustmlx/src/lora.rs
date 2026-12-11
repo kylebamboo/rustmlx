@@ -852,6 +852,7 @@ pub fn batch_loss(model: &LlamaModel, batch: &Batch) -> Result<Array> {
 
 /// What one training step measured (both evaluated with the update).
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct StepStats {
     /// The loss before the update (the mean over all targets of the step).
     pub loss: f32,
@@ -871,6 +872,13 @@ struct Accum {
     nll_sum: Array,
     targets: usize,
     micro_batches: usize,
+    /// Identities of the adapter parameters the gradients were taken at: every micro-batch
+    /// of one accumulation must use the same weights (checked in `accumulate` and `apply`).
+    params: Vec<usize>,
+}
+
+fn param_ids(params: &[Array]) -> Vec<usize> {
+    params.iter().map(|p| p.ptr_id() as usize).collect()
 }
 
 /// AdamW over the adapter parameters only, with one sequence ([`LoraTrainer::step`]), one
@@ -951,8 +959,11 @@ impl LoraTrainer {
         let params = adapter_params(model)?;
         let (s, g) = value_and_grad(|_| batch_nll_sum(model, batch), &params)?;
         let next = match &self.accum {
-            None => Accum { grads: g, nll_sum: s, targets: batch.targets(), micro_batches: 1 },
+            None => Accum { grads: g, nll_sum: s, targets: batch.targets(), micro_batches: 1, params: param_ids(&params) },
             Some(a) => {
+                if a.params != param_ids(&params) {
+                    return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
+                }
                 let targets = a.targets + batch.targets();
                 if targets >= 1 << 24 {
                     return Err(Error::Unsupported("more than 2^24 accumulated target tokens".into()));
@@ -961,7 +972,7 @@ impl LoraTrainer {
                     return Err(Error::InvalidArgument("the adapter changed during accumulation".into()));
                 }
                 let grads = a.grads.iter().zip(&g).map(|(x, y)| x.try_binary(y, BinaryOp::Add)).collect::<Result<Vec<_>>>()?;
-                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets, micro_batches: a.micro_batches + 1 }
+                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets, micro_batches: a.micro_batches + 1, params: a.params.clone() }
             }
         };
         let mut all: Vec<&Array> = next.grads.iter().collect();
@@ -987,6 +998,9 @@ impl LoraTrainer {
     /// and the accumulation stays pending (retry, or [`LoraTrainer::discard`]).
     pub fn apply(&mut self, model: &mut LlamaModel) -> Result<StepStats> {
         let params = adapter_params(model)?;
+        if self.accum.as_ref().is_some_and(|a| a.params != param_ids(&params)) {
+            return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
+        }
         let (grads, l, targets) = self.accumulated()?;
         let stats = self.update(model, &params, &l, &grads, targets)?;
         self.accum = None;
