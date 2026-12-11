@@ -255,3 +255,55 @@ fn q8_kv_modes_leave_the_linear_layers_unaffected() {
         assert!(g.3 == c.3 && g.4 == c.4, "{name}: linear states GPU != CPU");
     }
 }
+
+/// The fault sweep across a chunked call whose chunks grow the KV stores (a cache 6 rows below
+/// its 256-row capacity, 15 tokens in chunks of 4): the rollback restores the length, the
+/// visible rows and every conv/S state, and the retry and decode steps equal a fresh run.
+#[test]
+#[ignore = "expected to fail until main's fix for rollback across store growth (a strong pre-chunk handle) is merged"]
+fn chunked_forward_on_a_hybrid_is_atomic_across_store_growth() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = model(Device::Gpu);
+    let cfg = KvCacheConfig { prefill_chunk: Some(4), ..Default::default() };
+    let (prefix, good) = (tokens(250, 5), tokens(15, 8));
+    let cache_with_prefix = || {
+        let mut cache = m.new_cache_with(cfg).unwrap();
+        m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+        cache
+    };
+    let run_on = |cache: &mut KvCache| -> Vec<Obs> {
+        let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
+        for t in [3u32, 17] {
+            out.push((m.forward(&[t], cache, true).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache)));
+        }
+        out
+    };
+    let mut counted = cache_with_prefix();
+    assert_eq!(counted.capacity(), 256);
+    m.forward(&good, &mut counted, false).unwrap().eval().unwrap(); // warm the plan caches
+    let mut counted = cache_with_prefix();
+    let n0 = fault::count();
+    m.forward(&good, &mut counted, false).unwrap().eval().unwrap();
+    let allocs = fault::count() - n0;
+    assert!(counted.capacity() > 256, "the call should grow the stores");
+    let want = run_on(&mut cache_with_prefix());
+    let mut failures = 0;
+    for n in (0..allocs).step_by((allocs / 16).max(1)) {
+        let mut cache = cache_with_prefix();
+        let (len, rows, st) = (cache.len(), visible_rows(&cache), states(&cache));
+        fault::fail_after(n);
+        let r = m.forward(&good, &mut cache, false);
+        fault::clear();
+        let Err(err) = r else { continue };
+        assert!(format!("{err}").contains("injected"), "{err}");
+        failures += 1;
+        let at = format!("growth: allocation {n} of {allocs}");
+        // the recurrent states and the length are restored even where the KV rollback fails
+        assert!(states(&cache) == st, "{at}: conv/S states changed");
+        assert_eq!(cache.len(), len, "{at}: length");
+        assert!(!cache.poisoned, "{at}: rollback failed");
+        assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
+        assert!(run_on(&mut cache) == want, "{at}: resumed run != fresh run");
+    }
+    assert!(failures >= 8, "{failures} failure points");
+}
