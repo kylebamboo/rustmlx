@@ -1,0 +1,236 @@
+use super::*;
+
+// ---- independent decoder (raw GGUF bytes -> exact f64 -> one rounding) --------------------
+
+/// IEEE half -> f64, by hand.
+fn half(h: u16) -> f64 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f64;
+    match e {
+        0 => s * m * 2f64.powi(-24),
+        31 if m == 0.0 => s * f64::INFINITY,
+        31 => f64::NAN,
+        _ => s * (1.0 + m / 1024.0) * 2f64.powi(e - 15),
+    }
+}
+
+/// llama.cpp `kvalues_iq4nl`, copied here from ggml-common.h.
+pub(crate) const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// 6-bit (scale, min) of sub-block j from Q4_K/Q5_K's 12 scale bytes, written out from the
+/// bit layout (arithmetic, not llama.cpp's masks).
+fn sm4(s: &[u8], j: usize) -> (f64, f64) {
+    let (sc, m) = if j < 4 { (s[j] % 64, s[j + 4] % 64) } else { (s[j + 4] % 16 + (s[j - 4] / 64) * 16, s[j + 4] / 16 + (s[j] / 64) * 16) };
+    (sc as f64, m as f64)
+}
+
+/// Every weight of `raw` (n rows of k) as dtype bits. All products are exact in f64 and every
+/// sum or difference needs < 53 bits, so `as f32` is the only rounding before the dtype store.
+/// Q6_K and the later formats follow llama.cpp's `dequantize_row_*` loops literally.
+pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u32> {
+    let mut out = vec![];
+    match fmt {
+        GgufFormat::Q8_0 => {
+            for b in raw.chunks(34) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                for &q in &b[2..34] {
+                    out.push(d * (q as i8) as f64);
+                }
+            }
+        }
+        GgufFormat::Q4K => {
+            for b in raw.chunks(144) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let dmin = half(u16::from_le_bytes([b[2], b[3]]));
+                let s = &b[4..16];
+                let qs = &b[16..144];
+                for e in 0..256 {
+                    let (c, l, high) = (e / 64, e % 32, (e % 64) >= 32);
+                    let byte = qs[32 * c + l];
+                    let q = if high { byte / 16 } else { byte % 16 } as f64;
+                    let (sc, m) = sm4(s, e / 32);
+                    out.push(d * sc * q - dmin * m);
+                }
+            }
+        }
+        GgufFormat::Q6K => {
+            for b in raw.chunks(210) {
+                let d = half(u16::from_le_bytes([b[208], b[209]]));
+                let mut y = [0f64; 256];
+                for n in 0..2 {
+                    let (ql, qh, sc) = (&b[64 * n..], &b[128 + 32 * n..], &b[192 + 8 * n..]);
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = ((ql[l] & 0xf) | ((qh[l] & 3) << 4)) as i32 - 32;
+                        let q2 = ((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                        let s = |i: usize| sc[i] as i8 as f64;
+                        y[128 * n + l] = d * s(is) * q1 as f64;
+                        y[128 * n + l + 32] = d * s(is + 2) * q2 as f64;
+                        y[128 * n + l + 64] = d * s(is + 4) * q3 as f64;
+                        y[128 * n + l + 96] = d * s(is + 6) * q4 as f64;
+                    }
+                }
+                out.extend(y);
+            }
+        }
+        // The rest follow llama.cpp's `dequantize_row_*` loops literally (312cf03), in f64.
+        GgufFormat::Q5K => {
+            for b in raw.chunks(176) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let min = half(u16::from_le_bytes([b[2], b[3]]));
+                let scales = &b[4..16];
+                let qh = &b[16..48];
+                let mut ql = &b[48..176];
+                let mut is = 0;
+                let (mut u1, mut u2) = (1u8, 2u8);
+                for _j in (0..256).step_by(64) {
+                    let (sc, m) = sm4(scales, is);
+                    let (d1, m1) = (d * sc, min * m);
+                    let (sc, m) = sm4(scales, is + 1);
+                    let (d2, m2) = (d * sc, min * m);
+                    for l in 0..32 {
+                        out.push(d1 * ((ql[l] & 0xF) as f64 + if qh[l] & u1 != 0 { 16.0 } else { 0.0 }) - m1);
+                    }
+                    for l in 0..32 {
+                        out.push(d2 * ((ql[l] >> 4) as f64 + if qh[l] & u2 != 0 { 16.0 } else { 0.0 }) - m2);
+                    }
+                    ql = &ql[32..];
+                    is += 2;
+                    u1 = u1.wrapping_shl(2);
+                    u2 = u2.wrapping_shl(2);
+                }
+            }
+        }
+        GgufFormat::Q3K => {
+            for b in raw.chunks(110) {
+                let (hm, mut q) = (&b[0..32], &b[32..96]);
+                let d_all = half(u16::from_le_bytes([b[108], b[109]]));
+                let (kmask1, kmask2) = (0x03030303u32, 0x0f0f0f0fu32);
+                let w = |i: usize| u32::from_le_bytes(b[96 + 4 * i..100 + 4 * i].try_into().unwrap());
+                let mut aux = [w(0), w(1), w(2), 0];
+                let tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | ((tmp & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                let scales: Vec<i8> = aux.iter().flat_map(|a| a.to_le_bytes()).map(|x| x as i8).collect();
+                let mut m = 1u8;
+                let mut is = 0;
+                for _n in 0..2 {
+                    let mut shift = 0;
+                    for _j in 0..4 {
+                        let dl = d_all * (scales[is] as i32 - 32) as f64;
+                        is += 1;
+                        for l in 0..16 {
+                            out.push(dl * (((q[l] >> shift) & 3) as i32 - if hm[l] & m != 0 { 0 } else { 4 }) as f64);
+                        }
+                        let dl = d_all * (scales[is] as i32 - 32) as f64;
+                        is += 1;
+                        for l in 0..16 {
+                            out.push(dl * (((q[l + 16] >> shift) & 3) as i32 - if hm[l + 16] & m != 0 { 0 } else { 4 }) as f64);
+                        }
+                        shift += 2;
+                        m = m.wrapping_shl(1);
+                    }
+                    q = &q[32..];
+                }
+            }
+        }
+        GgufFormat::Q2K => {
+            for b in raw.chunks(84) {
+                let (sc, mut q) = (&b[0..16], &b[16..80]);
+                let d = half(u16::from_le_bytes([b[80], b[81]]));
+                let min = half(u16::from_le_bytes([b[82], b[83]]));
+                let mut is = 0;
+                for _n in 0..2 {
+                    let mut shift = 0;
+                    for _j in 0..4 {
+                        for half16 in 0..2 {
+                            let s = sc[is];
+                            is += 1;
+                            let (dl, ml) = (d * (s & 0xF) as f64, min * (s >> 4) as f64);
+                            for l in 0..16 {
+                                out.push(dl * ((q[l + 16 * half16] >> shift) & 3) as f64 - ml);
+                            }
+                        }
+                        shift += 2;
+                    }
+                    q = &q[32..];
+                }
+            }
+        }
+        GgufFormat::Q4_0 | GgufFormat::Q4_1 | GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4NL => {
+            for b in raw.chunks(fmt.block_bytes()) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let mut y = [0f64; 32];
+                match fmt {
+                    GgufFormat::Q4_0 | GgufFormat::IQ4NL => {
+                        let qs = &b[2..18];
+                        for j in 0..16 {
+                            if fmt == GgufFormat::IQ4NL {
+                                y[j] = d * KV[(qs[j] & 0xf) as usize] as f64;
+                                y[j + 16] = d * KV[(qs[j] >> 4) as usize] as f64;
+                            } else {
+                                let (x0, x1) = ((qs[j] & 0x0F) as i32 - 8, (qs[j] >> 4) as i32 - 8);
+                                y[j] = x0 as f64 * d;
+                                y[j + 16] = x1 as f64 * d;
+                            }
+                        }
+                    }
+                    GgufFormat::Q4_1 => {
+                        let m = half(u16::from_le_bytes([b[2], b[3]]));
+                        let qs = &b[4..20];
+                        for j in 0..16 {
+                            y[j] = (qs[j] & 0x0F) as f64 * d + m;
+                            y[j + 16] = (qs[j] >> 4) as f64 * d + m;
+                        }
+                    }
+                    _ => {
+                        let one = fmt == GgufFormat::Q5_1;
+                        let m = if one { half(u16::from_le_bytes([b[2], b[3]])) } else { 0.0 };
+                        let o = if one { 4 } else { 2 };
+                        let qh = u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+                        let qs = &b[o + 4..o + 20];
+                        for j in 0..16 {
+                            let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+                            let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+                            let (x0, x1) = (((qs[j] & 0x0F) | xh_0) as i32, ((qs[j] >> 4) | xh_1) as i32);
+                            if one {
+                                y[j] = x0 as f64 * d + m;
+                                y[j + 16] = x1 as f64 * d + m;
+                            } else {
+                                y[j] = (x0 - 16) as f64 * d;
+                                y[j + 16] = (x1 - 16) as f64 * d;
+                            }
+                        }
+                    }
+                }
+                out.extend(y);
+            }
+        }
+        GgufFormat::IQ4XS => {
+            for b in raw.chunks(136) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let scales_h = u16::from_le_bytes([b[2], b[3]]) as i32;
+                let scales_l = &b[4..8];
+                let mut qs = &b[8..136];
+                for ib in 0..8 {
+                    let ls = ((scales_l[ib / 2] as i32 >> (4 * (ib % 2))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
+                    let dl = d * (ls - 32) as f64;
+                    let mut y = [0f64; 32];
+                    for j in 0..16 {
+                        y[j] = dl * KV[(qs[j] & 0xf) as usize] as f64;
+                        y[j + 16] = dl * KV[(qs[j] >> 4) as usize] as f64;
+                    }
+                    out.extend(y);
+                    qs = &qs[16..];
+                }
+            }
+        }
+    }
+    assert!(out.len().is_multiple_of(k));
+    out.into_iter().map(|v| dt.store(v as f32)).collect()
+}

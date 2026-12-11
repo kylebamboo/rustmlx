@@ -324,6 +324,9 @@ Effort: 30 min.
 
 ### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): now
 
+Done (`gguf_quant`): `tests/gguf_quant/main.rs` 28 lines / 1.1 KB, `decoder.rs` 236 / 11.0 KB,
+`blocks.rs` 128 / 5.9 KB (with `w32`, `check_def`), `synthetic.rs` 279 / 15.0 KB, `real.rs` 214 / 9.8 KB.
+
 - `tests/gguf_quant/main.rs` + `decoder.rs` (the independent decoder, 22–256),
   `blocks.rs` (generators, 257–366), `synthetic.rs` (367–642), `real.rs` (643–852 with
   `mini_gguf`).

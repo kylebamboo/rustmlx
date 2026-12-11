@@ -495,7 +495,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   same model, 4 prompts each (3 raw ChatML, 1 plain; `generate --raw --add-special`): 43 of 44 greedy
   20-token continuations equal `llama-simple`'s byte for byte; the other (Q2_K, first prompt) diverges at
   its 8th token, and there `llama-simple` on that file's F32 copy gives exactly our continuation.
-- Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
+- Evidence: `rustmlx/tests/gguf_quant/`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot; Q6_K scales -128, 127, 0, -1 and q = 0,
   63); the reference against an independent
