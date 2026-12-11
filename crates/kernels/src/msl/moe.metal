@@ -232,7 +232,8 @@ template <typename T, typename C>
 
 #define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                              \
     RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)             \
-    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)
+    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)         \
+    RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall)
 #define RX_INST_GATHER(TN, T)                                    \
     RX_INSTANTIATE("gather_matmul_" #TN, gather_matmul, T, RxMmBig) \
     RX_INST_GATHER_Q(TN, T, 4, 32)                               \

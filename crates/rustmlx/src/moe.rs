@@ -29,6 +29,10 @@ pub const MAX_EXPERTS: usize = 4096;
 /// are bucketed by expert and tiled. Both give the same bits.
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
+/// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
+/// (`RxMmSmall`) instead of 64-row ones. Bit-identical either way.
+pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 48;
+
 /// Producer simdgroups of the qmatvec schedule (`RX_QMV_NP` in quant.metal).
 const QMV_PRODUCERS: usize = 4;
 
@@ -205,7 +209,9 @@ pub(crate) fn encode_gpu(
             }
             // bucket the rows by expert (deterministic counting sort), then one tile per
             // (expert, up to TILE_M rows) and TILE_N columns
-            let bm = MatmulParams::TILE_M;
+            // few rows per expert (prefill of a many-expert layer: T * k / E): 32-row tiles
+            let small = matches!(prim, Prim::GatherQMatmul { .. }) && rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
+            let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
             let max_items = rows.div_ceil(bm) + e + 1;
             if max_items > 65535 {
                 return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
@@ -221,7 +227,8 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
             match prim {
                 Prim::GatherQMatmul { group, bits } => {
-                    enc.set_pipeline(&*ctx.pipeline(&format!("gather_qmatmul{bits}_{group}_{}", dt.name()))?);
+                    let kind = if small { "gather_qmatmul_small" } else { "gather_qmatmul" };
+                    enc.set_pipeline(&*ctx.pipeline(&format!("{kind}{bits}_{group}_{}", dt.name()))?);
                     for j in 2..5 {
                         enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                     }

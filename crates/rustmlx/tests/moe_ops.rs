@@ -129,8 +129,9 @@ fn per_row(x: &Array, idx: &[u32], e: usize, f: impl Fn(&Array, usize) -> Array)
 #[test]
 fn gathered_quantized_matmul_equals_per_row_quantized_matmul() {
     let mut r = Rng::new(903);
-    // (E, N, K, group, bits, T, slots): decode (rows <= 32: matrix-vector) and prefill (tiled)
-    let cases = [(4, 40, 128, 64, 4, 1, 2), (8, 96, 64, 32, 8, 3, 4), (6, 72, 256, 128, 4, 37, 3), (16, 64, 128, 64, 4, 70, 8), (3, 33, 64, 64, 8, 9, 2)];
+    // (E, N, K, group, bits, T, slots): decode (rows <= 32: matrix-vector), prefill with 32-row
+    // tiles (<= 48 rows per expert) and with 64-row tiles (the last case)
+    let cases = [(4, 40, 128, 64, 4, 1, 2), (8, 96, 64, 32, 8, 3, 4), (6, 72, 256, 128, 4, 37, 3), (16, 64, 128, 64, 4, 70, 8), (3, 33, 64, 64, 8, 9, 2), (2, 96, 128, 64, 4, 60, 2)];
     for (e, n, k, group, bits, t, s) in cases {
         let p = packed(&mut r, e, n, k);
         let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
