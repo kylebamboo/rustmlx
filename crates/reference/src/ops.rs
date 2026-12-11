@@ -9,7 +9,7 @@
 //! Every reference op must be built only from these functions (plus exact operations:
 //! comparisons, `rint`, bit manipulation, int<->float of exactly representable values).
 
-use crate::fp::flush;
+use crate::fp::{CANONICAL_NAN_F32, flush};
 
 const MIN: f64 = f32::MIN_POSITIVE as f64;
 
@@ -48,12 +48,33 @@ pub fn div(a: f32, b: f32) -> f32 {
     }
 }
 
+/// True when sqrt(x) is NaN (x already flushed): x is NaN or negative nonzero. Decided on the
+/// input bits, so the NaN case never depends on what the host `fsqrt` does with a NaN.
 #[inline]
-pub fn sqrt(a: f32) -> f32 {
-    flush(a).sqrt() // sqrt of a normal is never tiny
+fn sqrt_is_nan(x: f32) -> bool {
+    let b = x.to_bits();
+    b > 0x7f80_0000 && b != 0x8000_0000
 }
 
-/// 1/sqrt(a), correctly rounded. Apple's `rsqrt` in precise mode was verified to equal this
+/// sqrt(a), correctly rounded; the canonical NaN for NaN or negative nonzero a.
+///
+/// The NaN case is chosen from the input and the host sqrt only ever sees a non-NaN-producing
+/// operand. `canon(flush(a).sqrt())` was not enough: after inlining, LLVM rewrites
+/// `isnan(sqrt(x))` to `x < 0 || isnan(x)` and SelectionDAG then folds
+/// `select(x < 0, NaN, fsqrt x)` to `fsqrt x` (treating all NaNs as equal), while AArch64
+/// `fsqrt` keeps the input payload. Whether that fired depended on inlining and codegen-unit
+/// split, so a debug (incremental) build gave `sqrt(0x7fc01234) = 0x7fc01234` and release gave
+/// the canonical NaN. The final choice is an integer select, which that fold cannot match.
+#[inline]
+pub fn sqrt(a: f32) -> f32 {
+    let x = flush(a);
+    let nan = sqrt_is_nan(x);
+    let r = (if nan { 1.0 } else { x }).sqrt().to_bits(); // sqrt of a normal is never tiny
+    f32::from_bits(if nan { CANONICAL_NAN_F32 } else { r })
+}
+
+/// 1/sqrt(a), correctly rounded; the canonical NaN for NaN or negative nonzero a (decided on
+/// the input bits, as in [`sqrt`]). Apple's `rsqrt` in precise mode was verified to equal this
 /// for all 2^32 inputs on M3 (kernels::probe::exhaustive). The f64 route is exact enough
 /// here because that sweep proves agreement on every input.
 #[inline]
@@ -62,7 +83,9 @@ pub fn rsqrt(a: f32) -> f32 {
     if x == 0.0 {
         return f32::INFINITY.copysign(x);
     }
-    flush((1.0 / (x as f64).sqrt()) as f32)
+    let nan = sqrt_is_nan(x);
+    let r = flush((1.0 / ((if nan { 1.0 } else { x }) as f64).sqrt()) as f32).to_bits();
+    f32::from_bits(if nan { CANONICAL_NAN_F32 } else { r })
 }
 
 /// fma(a, b, c) = a*b + c with a single rounding.
