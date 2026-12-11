@@ -1,7 +1,7 @@
 //! The GGUF encoder against llama.cpp's own reference quantisers, called through
 //! `scripts/ggml_quant_harness.c` linked to the installed ggml-base library (ignored; set
 //! `RUSTMLX_GGML_QUANT_HARNESS` to the built harness binary). Measured, not contractual: see
-//! docs/QUANTIZE.md.
+//! docs/QUANTIZE_MEASUREMENTS.md.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use reference::gguf::GgufFormat;

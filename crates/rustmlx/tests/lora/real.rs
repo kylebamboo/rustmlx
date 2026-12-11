@@ -79,7 +79,7 @@ fn real_model_lora_training() {
 
 /// Real model, batch 4 vs batch 1 (and 2 x 2 accumulated) over the same sequences (`RUSTMLX_GGUF`): tokens/s, step time,
 /// peak memory and the loss over all pairs after the same number of training tokens.
-/// `RUSTMLX_GGUF=<file> cargo test --release -p rustmlx --test lora real_batch -- --ignored --nocapture`
+/// `RUSTMLX_GGUF=<file> cargo test --release -p rustmlx --test lora real_model_batch -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn real_model_batch_vs_single() {

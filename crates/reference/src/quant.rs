@@ -11,8 +11,10 @@
 //! *format* compatibility, not MLX bit compatibility.
 
 use crate::dtype::Dtype;
+use crate::elementwise::min_combine;
 use crate::fp::flush;
 use crate::ops::{div, fma, sub};
+use crate::reduce::max_combine;
 
 pub fn check(k: usize, group: usize, bits: u32) -> Result<(), String> {
     if !matches!(bits, 4 | 8) {
@@ -93,7 +95,9 @@ pub fn quantize(w: &[f32], n: usize, k: usize, group: usize, bits: u32, dt: Dtyp
     for row in 0..n {
         for g0 in (0..k).step_by(group) {
             let vals: Vec<f32> = w[row * k + g0..row * k + g0 + group].iter().map(|&v| flush(v)).collect();
-            let (lo, hi) = vals.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+            // Explicit selections, not `f32::min`/`max`: std leaves the ±0 tie unspecified, and
+            // the bias bits would follow it. Here -0 < +0, as AArch64 `fminnm`/`fmaxnm` give.
+            let (lo, hi) = vals.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (min_combine(a, v), max_combine(b, v)));
             let range = sub(hi, lo);
             let scale = if range > 0.0 { div(range, levels) } else { 1.0 };
             let (s_bits, b_bits) = (dt.store(scale), dt.store(lo));

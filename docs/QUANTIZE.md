@@ -370,3 +370,7 @@ Moved to [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md): what `rustmlx::hf_t
 Moved to [QUANTIZE_MEASUREMENTS.md](QUANTIZE_MEASUREMENTS.md): the encoder against the library,
 whole models against `llama-quantize`, loading our files, the tests and mutation checks (the mutants), imatrix, Q5 and
 the 70B rule, and the commands to reproduce them (Reproducing).
+
+## Reproducing
+
+The commands are in [QUANTIZE_MEASUREMENTS.md](QUANTIZE_MEASUREMENTS.md#reproducing).

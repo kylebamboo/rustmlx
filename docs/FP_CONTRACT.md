@@ -326,7 +326,7 @@ chain with f32 weights.
   (`examples/qmm_quality`; docs/ROADMAP.md, "Performance analysis", split-K round): the f32 accumulator's
   mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
   1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
-- Evidence: `rustmlx/tests/quant.rs`, `gguf_quant.rs`, `moe_ops.rs` (GPU == CPU == the unfused graph above
+- Evidence: `rustmlx/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
   == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
   (cached decode == prefill, batched == single). Mutants caught: the merge-step kill matrix
