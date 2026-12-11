@@ -51,6 +51,15 @@ the bits moves, with the reference updated in lock-step and FP_CONTRACT written 
 
 Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kernels).
 
+## Known small issues (from the quantiser work)
+
+- `tokenizer.json` with `add_prefix_space: true` differs from Hugging Face on a leading newline (seen
+  on a GPT-2-style fixture; not in the supported Qwen/Llama-3 families, but a tokenizer bug to fix).
+- safetensors -> GGUF: `general.basename`/`finetune`/`size_label` derivation from model cards and
+  dashed names is not ported; Llama checkpoints must declare `PreTrainedTokenizerFast`.
+- Quantiser: no imatrix collector yet (the file writer exists), no per-expert imatrix entries, no
+  Q5_K -> Q5_1 fallback; the encoder is 4-20x slower than llama-quantize.
+
 ## Precision policy
 
 Training and inference arithmetic stays f32 (widen exactly, compute in f32, round once); quantised or

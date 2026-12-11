@@ -1,21 +1,30 @@
 # GGUF quantiser: research notes and measurements
 
-rustmlx can write GGUF Q8_0, Q4_K and Q6_K files from dense F32/F16/BF16 weights:
+rustmlx can write GGUF Q8_0, Q5_0, Q4_K, Q5_K and Q6_K files, and the Q4_K_M mix, from dense
+F32/F16/BF16 weights in a GGUF file or a Hugging Face safetensors directory, with or without an
+importance matrix (usage: [quantize-guide.md](quantize-guide.md)):
 
 ```
-cargo run --release -p rustmlx --example quantize -- --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure --input <model.gguf> --output <out.gguf> [--threads N]
+cargo run --release -p rustmlx --example quantize -- --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure|f16|bf16|f32 \
+  --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2] [--threads N]
 ```
 
 - `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md, "GGUF quantisation (encoder)".
 - `rustmlx::gguf_quantize`: the tensor-type rules and the file driver.
 - `rustmlx::gguf_write`: the GGUF writer.
+- `rustmlx::imatrix`: imatrix files (GGUF and legacy `.dat`), read as `llama-quantize` reads them.
+- `rustmlx::hf_to_gguf`: safetensors directory to GGUF, as `convert_hf_to_gguf.py` writes it.
 
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.
 
 **Result.** On Qwen3-Embedding-0.6B, our Q8_0, Q6_K and Q4_K_M files are **byte-identical to
-`llama-quantize`'s**, whole file included (metadata, tensor directory and data). The input was the
-model's F16 copy, and Homebrew llama.cpp built it.
+`llama-quantize`'s**, whole file included (metadata, tensor directory and data), **with and without
+an imatrix** (GGUF or legacy `.dat`). The input was the model's F16 copy, and Homebrew llama.cpp
+built it. A Hugging Face directory of the same weights converts to a GGUF byte-identical to
+`convert_hf_to_gguf.py`'s (F16, BF16 and F32), and directory to Q4_K_M with an imatrix is
+byte-identical to `convert_hf_to_gguf.py` followed by `llama-quantize --imatrix`. Synthetic 80-layer
+models reproduce llama.cpp's 70B rule (attn_v to Q5_K) and its Q4_K → Q5_0 fallback byte for byte.
 
 ## Sources
 
@@ -57,9 +66,8 @@ The dispatch is `ggml_quantize_chunk` in `ggml.c` (8322).
 - `quantize_q4_K` and `quantize_q6_K` call `quantize_row_q4_K_ref` and `quantize_row_q6_K_ref` when
   `quant_weights == NULL`. They call the weighted `_impl` versions only with an imatrix.
 
-So **without an imatrix, the `_ref` functions are the whole story**. The weighted `_impl` paths
-(`make_qkx3_quants` with 36 steps from rmin −0.9, `make_qp_quants` for the 6-bit scales, and
-`make_qx_quants` with the imatrix as weights) are out of scope.
+So **without an imatrix, the `_ref` functions are the whole story**. With one, Q4_K, Q5_K, Q6_K
+and Q5_0 take the weighted `_impl` paths (section "imatrix" below); Q8_0 still ignores it.
 
 ## The algorithms
 
@@ -210,15 +218,20 @@ These are from `llama_tensor_get_type_impl` (`llama-quant.cpp` 517) and its call
 - **`ffn_down`** (700): Q6_K when `use_more_bits(i_ffn_down, n_layer)`, with
   `n_layer = {arch}.block_count`.
 - **Everything else** that is quantised becomes Q4_K.
-- **Counter order.** llama-quantize visits tensors in `weights_map` order, sorted by layer number
-  and then name (`llama-model-loader.h` `weight_name_comparer`). The counters follow that order.
-  **We keep the input's tensor order in the output.** llama-quantize writes the sorted order, so the
-  two files are byte-identical only when the input is already sorted. llama.cpp's own F16 export
-  is sorted.
-- **Row-length fallbacks** (`tensor_type_fallback`, 487, applied even with `--pure`):
-  - Q6_K becomes Q8_0.
-  - A type with no 32-block fallback, or a row not divisible by 32, becomes F16.
-  - Q4_K becomes **Q5_0, which we do not implement, so that case is an error**.
+- **70B** (662-667): for `LLM_TYPE_70B`, an attn_v that would be Q4_K (or Q3_K) becomes **Q5_K**;
+  use_more_bits layers stay Q6_K. `LLM_TYPE_70B` is set by the model loader
+  (`src/models/llama.cpp` 28: llama with 80 layers and `n_head != n_head_kv`, else 65B;
+  `src/models/qwen2.cpp` 14: qwen2 with 80 layers; qwen3 has no 70B type).
+- **Order.** llama-quantize visits tensors in `weights_map` order, sorted by layer number (`blk.N.`,
+  -1 otherwise) and then name (`llama-model-loader.h` 52 `weight_name_comparer`), and **writes them
+  in that order**. The counters follow it, and so does our output (`gguf_quantize::llama_order`),
+  whatever the input's order. (Before the safetensors path we kept the input order; inputs from
+  `convert_hf_to_gguf.py`, sorted by Hugging Face name so `layers.10` comes before `layers.2`,
+  showed the difference.)
+- **Row-length fallbacks** (`tensor_type_fallback`, 487, `fallback_type_for` 461; applied even with
+  `--pure`):
+  - Q6_K becomes Q8_0, Q4_K becomes **Q5_0**, Q5_K becomes Q5_1 (not implemented: refused).
+  - A type with no 32-block fallback (Q8_0), or a row not divisible by 32, becomes F16.
 - **Metadata** (3316–3318): every key is copied with its type tag.
   - `general.quantization_version = 2` (u32) and `general.file_type` (u32) are set:
     7 Q8_0, 15 Q4_K_M, 18 Q6_K. `q4_k` is an alias of `q4_k_m` (as in llama-quantize); our `q4_k_pure` (every tensor Q4_K) writes 15, as `--pure ... Q4_K_M` does.
@@ -226,21 +239,195 @@ These are from `llama_tensor_get_type_impl` (`llama-quant.cpp` 517) and its call
 - **Required keys.** We refuse an input that lacks `general.architecture`, `{arch}.block_count`,
   `.context_length`, `.embedding_length`, `.attention.head_count` or `tokenizer.ggml.model`.
 
+- **imatrix**: see "imatrix" below. Its metadata keys follow `general.file_type`.
+
 **Refused or out of scope:**
 
-- **The imatrix**, i.e. the weighted `_impl` paths. The API takes optional per-value weights
-  (`quantize(fmt, row, weights: Option<&[f32]>)`) so it can be added later:
-  - Q8_0 ignores the weights, as llama.cpp does.
-  - Q4_K and Q6_K return an error for `Some`.
 - **Type mixes other than Q4_K_M**, and Q4_K_M rules for other architectures (falcon, MoE
-  `n_expert == 8`, the 70B attn_v → Q5_K bump, glm5/raon1/muse_spark floors). These are refused
-  for q4_k_m. The pure types work for any architecture.
+  `n_expert == 8`, glm5/raon1/muse_spark floors). These are refused for q4_k_m. The pure types work
+  for any architecture.
+- **Per-expert (3-D) imatrix entries**, and `--include-weights` / `--exclude-weights`.
 - **Other llama-quantize options:** `--tensor-type`, `--output-tensor-type`,
   `--token-embedding-type`, `--prune-layers`, `--keep-split`, `--target-bpw`, and requantising
   already-quantised inputs (`--allow-requantize`). A quantised input tensor is an error.
-- **Q5_0, Q5_K and the other k-quants**, so the Q4_K → Q5_0 fallback is refused.
-- **Safetensors directory input**, which needs Hugging Face → GGUF tensor naming plus the `llama`
-  Q/K permutation (`LlamaModel.permute`). Convert to an F16 GGUF first.
+- **Q5_1, Q3_K, Q2_K, Q4_0/1 and IQ encoders** (they can be read, not written), so the Q5_K → Q5_1
+  fallback is refused.
+
+## Q5_0 and Q5_K
+
+Needed for the Q4_K → Q5_0 fallback and the 70B attn_v rule. `ggml-quants.c` (1579b02):
+`quantize_row_q5_0_ref` 184, `quantize_row_q5_K_ref` 1654, `quantize_row_q5_K_impl` 1768,
+`quantize_q5_K` 1861, `quantize_row_q5_0_impl` 2198, `quantize_q5_0` 2237.
+
+- **Q5_0** (ref): the signed value of largest magnitude (first on ties, `amax < |x|`),
+  `d = max / -16`, `id = 1/d`, `q = MIN(31, (int8_t)(x·id + 16.5f))`, low nibbles in `qs`, fifth bits
+  in a little-endian u32 `qh`. The machine code multiplies by -1/16 (exact), computes `x·id` and
+  `+ 16.5` as separate vector ops (no fma: `x0` is its own statement), truncates with `fcvtzs`, keeps
+  the low byte and takes a signed byte minimum with 31. A zero block stores `d = -0` and every quant
+  16 (not zero bytes).
+- **Weighted Q5_0** (`_impl`): `sigma2 = Σx²/n_per_row` over **the whole row** (a scalar `fmadd`
+  loop: fused, unlike Q4_K's vectorised `fmul` + `fadd`), weights `qw·sqrt(sigma2 + x²)` (the `+` fused,
+  `fmla.4s`), then `make_qx_quants(32, 16, ..., weights)` (the same specialised clone as Q6_K: 5
+  fused sites) whose scale is the block's `d`; the quants are not recomputed against `f16(d)`.
+- **Q5_K** (ref): Q4_K's algorithm with `make_qkx2_quants(32, 31, ..., rmin -0.5, rdelta 0.1,
+  nstep 15)`. `make_qkx2_quants` is one function for both callers; rdelta is constant-propagated
+  (both pass 0.1), rmin, nmax and nstep arrive in registers, so the fused sites are Q4_K's. The final
+  quants clamp to 31 and the fifth bits go to `qh[32]` (`1 << 2c` and `2 << 2c` for the pair c of
+  64-value chunks).
+- **Weighted Q5_K** (`_impl`): Q4_K's weighted path with nmax 31 in `make_qkx3_quants`, plus
+  `ls = MIN(63, Ls[j])`, `lm = MIN(63, Lm[j])` before packing (absent from Q4_K's `_impl`).
+
+## imatrix
+
+### Files (`tools/imatrix/imatrix.cpp`, `common/imatrix-loader.cpp`)
+
+`llama-imatrix -m model.gguf -f calib.txt -o imatrix.gguf` runs the model over chunks of `-c` tokens
+and, for every matrix multiplication whose weight is named `blk.*` (plus `output.weight` /
+`token_embd.weight` with `--process-output`; batches under 16 tokens are skipped, collect 560-580),
+accumulates per input column c the **sum of squared activations** `Σ x_c²` (in f32, `acc[j] +=
+x[j]*x[j]`, 713) and the activation sum `Σ x_c`, and counts the token rows (`counts += nrows`, 743).
+MoE (`MUL_MAT_ID`) entries keep one count and one column block per expert.
+
+- **GGUF format** (default; `save_imatrix` 866): keys `general.type = "imatrix"`, `imatrix.datasets`
+  (string array), `imatrix.chunk_count`, `imatrix.chunk_size` (u32), `imatrix.stats_schema`; per
+  entry (sorted names) tensors `<name>.in_sum2` (F32 `[cols, n_mat]`, Σx²), `<name>.counts`
+  (F32 `[1, n_mat]`), `<name>.in_sum` (Σx) and `<name>.stats`. The raw sums are stored, not means.
+- **Legacy `.dat`** (`--output-format dat`, `save_imatrix_legacy` 761): i32 entry count; per entry
+  i32 name length, name, i32 `ncall = ceil(max count / chunk_size)`, i32 value count, f32 values
+  `(Σx²/count)·ncall`; then optionally i32 chunk count and an i32-length-prefixed dataset name.
+- **Loader** (`common_imatrix_load`): GGUF if `gguf_init_from_file` succeeds, else legacy. GGUF
+  needs `in_sum2` and `counts` (F32) for every name; counts are rounded with `lround`.
+
+### What `llama-quantize --imatrix` passes (`tools/quantize/quantize.cpp` 198-305, 744-785)
+
+`quant_weights` for column c of matrix j is `in_sum2[j][c] / (float)count_j` (1 when the count is
+not positive) for GGUF, `values[c] / (float)ncall` (the stored values when ncall is 0) for legacy.
+Entries without counts or sums are dropped. The tensor of the same name (`remap_imatrix` only
+renames with `--prune-layers`) gets these per-column weights for **every row**
+(`llama_tensor_quantize_impl` 841); a missing entry quantises without weights; a size other than
+`ne0·ne2·ne3` is an error except for `token_embd` (`llama-quant.cpp` 3662-3682). Non-finite values
+are refused (3270). The output gets four keys after `general.file_type`, through kv overrides
+(3325-3343): `quantize.imatrix.file` (the file name), `quantize.imatrix.dataset` (the first dataset's
+file name, if any), `quantize.imatrix.entries_count` and `quantize.imatrix.chunks_count` (u32, the
+latter only if positive). ggml's `gguf_set_val_*` removes a key and appends it, so
+`general.quantization_version` and `general.file_type` also move to the end of the input's keys
+(our driver used to set them in place, which only agreed when they were already last).
+
+### The weighted encoders (`ggml-quants.c` 1579b02)
+
+- **Q4_K** (`quantize_row_q4_K_impl` 1563, inlined into `quantize_q4_K` 1636):
+  `sigma2 = 2·Σx²/256` over the super-block (vectorised `fmul.4s`, then index-ordered `fadd`s;
+  `·2` as `x + x` and `/256` as `·2⁻⁸`, both exact), weights `w = qw·sqrt(sigma2 + x²)` (the `+` fused:
+  `fmla.4s`), `sw_j = Σ w` per sub-block (ordered). Each sub-block: `make_qkx3_quants(32, 15, x, w,
+  rmin -0.9, rdelta 0.05, nstep 36)` (1002), with make_qkx2's fused sites, `max <= min` for the flat
+  case, and the search's `v > 0 ? nearest_int(MIN(v, nmax)) : 0`. The 8 scales and 8 mins get their
+  6-bit codes from `make_qp_quants(8, 63, v, L, sw)` (1086): the initial `nearest_int(63/max · v)`
+  stored as `uint8_t`, a 9-candidate search over `(0.1·is + 63)/max`, the least-squares sums, then up
+  to 5 rounds of coordinate refinement; its return value is the super-block `d` (or `dmin`). The final
+  quants are the plain path's.
+- **Q6_K** (`quantize_row_q6_K_impl` 1980): `make_qx_quants(16, 32, x, L, 1, qw)` with the raw
+  imatrix values as weights (no `sqrt(sigma2 + x²)`: that line is commented out in the source);
+  otherwise Q6_K's plain path. The same machine code serves both: a clone of `make_qx_quants`
+  specialised for rmse_type 1, choosing `w = qw ? qw[i] : x·x` per element.
+- **Q8_0** (`quantize_q8_0` 2305): ignores the weights.
+
+**Fused sites** (`otool -tV` on Homebrew `libggml-base.1.2.0.dylib`):
+
+| Function | fma | Fused sites | Not fused |
+|---|---|---|---|
+| `make_qkx3_quants` | 12 | make_qkx2's twelve: `sum_x`, `diff = scale·L + min`, `best += w·diff²`, `rmin + rdelta·is`, `sum_l`, `sum_l2 += (w·l)·l`, `sum_xl += (w·l)·x`, `D`, `this_scale`, `this_min`, and the candidate error's `diff` and `+=` | `sum_w`; `sum_x` starts from `w0·x0` |
+| `make_qp_quants` | 11 | `e = x − scale·L` as `fma(−scale, L, x)` (initial and per candidate, `−scale` computed as `−1/iscale`), `err += (w·e)·e` (both), `0.1·is + nmax`, `sumlx += (x·w)·l`, `suml2 += (w·l)·l`, `slx = sumlx − (x·w)·L`, `sl2 = suml2 − (w·L)·L`, `slx += (w·x)·n`, `sl2 += (w·n)·n` | the acceptance test `slx²·suml2 > sumlx²·sl2` (four `fmul`s), `x·sl2/slx` |
+| `quantize_q4_K` (impl inlined) | 1 | `sigma2 + x²` (`fmla.4s`) | `sum_x2`, `sumw`, `qw·sqrt(...)` |
+| `make_qx_quants` (rmse 1 clone) | 5 | as without imatrix | |
+| `quantize_q5_K` (impl inlined) | 1 | `sigma2 + x²` | as Q4_K |
+| `quantize_q5_0` (impl inlined) | 2 | `sum_x2 += x²` (scalar `fmadd`), `sigma2 + x²` | |
+| `quantize_row_q5_0_ref`, `quantize_row_q5_K_ref` | 0 | (q5_K_ref calls `make_qkx2_quants`) | `x·id + 16.5` |
+
+The pinned definitions are FP_CONTRACT "GGUF quantisation (encoder)", weighted Q4_K / Q6_K / Q5_0 /
+Q5_K and "Weights from an imatrix".
+
+### Collecting an imatrix with rustmlx
+
+Not implemented. `rustmlx::imatrix::Imatrix::to_gguf_bytes` writes the GGUF format (llama-quantize
+reads it: the 80-layer tests below feed the same rustmlx-written imatrix to both quantisers), so a
+collector would only need the per-linear-input Σx² and row counts. It would follow
+`llama-imatrix`'s statistic definition (Σx² per input column of each `blk.*` matmul input, f32
+accumulation, rows counted per call, batches under 16 tokens skipped), but not its bits: the
+activations come from rustmlx's forward pass, not llama.cpp's (whose k-quant matmuls quantise
+activations to 8 bits), so the values would differ slightly.
+
+## Safetensors input (`convert_hf_to_gguf.py`)
+
+`rustmlx::hf_to_gguf` converts `LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
+directories (dense, F16/BF16/F32 safetensors, byte-level BPE `tokenizer.json`) to F32/F16/BF16 GGUF.
+llama.cpp 1579b02 splits the converter into `convert_hf_to_gguf.py` plus `conversion/` (`base.py`,
+`llama.py`, `qwen.py`) and `gguf-py/gguf/` (`gguf_writer.py`, `vocab.py`, `metadata.py`,
+`utility.py`, `quants.py`, `tensor_mapping.py`). What it does for these architectures, and what we
+reproduce:
+
+- **hparams** come from `AutoConfig.from_pretrained(dir).to_dict()` (`base.py` 1857), so
+  transformers 4.57's defaults matter: LlamaConfig fills `head_dim` (hidden/heads) and
+  `num_key_value_heads` (heads); Qwen2/Qwen3Config default `num_key_value_heads` to 32 and Qwen3's
+  `head_dim` to 128. We fill llama's as transformers does and **refuse** a qwen config without
+  `num_key_value_heads`, or a Qwen3 config without `head_dim`, rather than guess. Other defaults
+  used: `max_position_embeddings` 2048 (llama) / 32768, `rms_norm_eps` 1e-6, `rope_theta` 10000.
+- **Metadata order** (`ModelBase.prepare_metadata` `base.py` 1754, `TextModel.set_gguf_parameters`
+  2012, `LlamaModel.set_gguf_parameters` `llama.py` 165): `general.architecture`, `general.type =
+  "model"`, `general.sampling.*` from `generation_config.json` (top_k and penalty_last_n i32, the
+  rest f32), `general.name`, [`general.basename`, `general.finetune`, ...], `general.size_label`,
+  `{arch}.block_count`, `.context_length`, `.embedding_length`, `.feed_forward_length`,
+  `.attention.head_count`, `.attention.head_count_kv`, `.rope.freq_base` (f32),
+  `.attention.layer_norm_rms_epsilon` (f32), `.attention.key_length` / `value_length` (if `head_dim`),
+  `general.file_type` (0 F32, 1 F16, 32 BF16), llama only `llama.vocab_size` and
+  `llama.rope.dimension_count`, `general.quantization_version`, (llama, if tokenizer_config has
+  `add_prefix_space`) `tokenizer.ggml.add_space_prefix`, then the tokenizer.
+- **Names and tensors** (`tensor_mapping.py`): `model.embed_tokens` → `token_embd`, `lm_head` →
+  `output`, `model.norm` → `output_norm`, `model.layers.N.{input_layernorm, self_attn.{q,k,v,o}_proj,
+  self_attn.{q,k}_norm, post_attention_layernorm, mlp.{gate,up,down}_proj}` → `blk.N.{attn_norm,
+  attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm, ffn_norm, ffn_gate, ffn_up,
+  ffn_down}`. `rotary_emb.inv_freq` is dropped. `output.weight` exists exactly when `lm_head.weight`
+  does (`tie_word_embeddings` is not consulted).
+- **Order**: shards in sorted file-name order (the index's file set, `base.py` 268), each shard's
+  tensors sorted by name (`utility.py` 331), so `layers.10` precedes `layers.2`.
+- **Types** (`base.py` 1660-1701): 1-D tensors, `*_norm.weight` and names not ending in `.weight`
+  (biases) are F32; matrices take `--outtype`. BF16 sources go through f32 (exact); F16 output is
+  numpy `astype(float16)` (round to nearest even, overflow to inf); BF16 output is
+  `(n + 0x7fff + ((n >> 16) & 1)) >> 16` (round to nearest even). We refuse non-finite weights.
+- **llama Q/K permutation** (`LlamaModel.permute`, `llama.py` 176; applied in `modify_tensors` 267):
+  `w.reshape(n_head, 2, rows/n_head/2, ...).swapaxes(1, 2)` for q (and its bias) with the head count
+  and for k with the KV head count. Qwen2/Qwen3 are not permuted.
+- **Tokenizer** (`_set_vocab_gpt2` `base.py` 2586, `get_vocab_base` 2169, `SpecialVocab`
+  `vocab.py` 50-414): `tokenizer.ggml.model = "gpt2"`; `.pre` from the fingerprint (below);
+  `.tokens` for ids 0..vocab_size (`[PAD{i}]`, type 5, for missing ids); `.token_type` (i32: 1 normal,
+  3 control for added tokens that are special or look special (`<|...|>`, ...), 4 user-defined for
+  the other added tokens, with `▁` replaced by a space); `.merges` (strings, or pairs joined by a
+  space with spaces inside a part written as U+0120); special ids (u32) from tokenizer_config's
+  `{bos,eos,unk,sep,pad,mask}_token` resolved through `added_tokens`, then config.json's
+  `*_token_id` (lists ignored), in that insertion order; `add_bos/eos/sep_token` from the
+  post-processor (ByteLevel sets bos/eos false; TemplateProcessing sets bos true when its first
+  token is the bos, and sep from the pair template) then tokenizer_config; `tokenizer.chat_template`
+  (`chat_template.jinja` > `chat_template.json` > tokenizer_config); `.normalizer.nfc`;
+  `.clean_spaces`. Llama checkpoints must declare `tokenizer_class: PreTrainedTokenizerFast` (as
+  Llama 3 repos do): otherwise `AutoTokenizer` picks `LlamaTokenizerFast`, which adds a default
+  `<unk>` token to the vocabulary.
+- **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
+  `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
+  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2. We compute it with rustmlx's tokenizer.json
+  implementation and a zero-dependency SHA-256; it matches Hugging Face `tokenizers` on the Qwen3
+  tokenizer and the Llama 3 and Qwen test fixtures. `--pre llama-bpe|qwen2` (ours only) names the
+  pre-tokenizer for a tokenizer whose fingerprint is not in the table (the converter refuses those).
+- **`general.name` and friends** (`metadata.py` 240-604): we write `id_to_title(directory name)` (or
+  `--name`) and `size_label` from the parameter count (`utility.py` 21). The converter also derives
+  `general.basename`/`finetune`/`version`/`size_label` from a dashed directory name, `_name_or_path`
+  and a README model card; we do not port those heuristics, so those keys differ for such
+  directories (everything else still matches).
+- **Refused**: other architectures, MoE, RoPE scaling (including llama3's generated `rope_freqs`
+  tensor), sentencepiece (`tokenizer.model`) or byte-fallback tokenizers, rerankers and
+  sentence-transformers directories, multimodal or quantised checkpoints, unknown tensors.
+
+`quantize --input <dir> --type q4_k_m` converts losslessly to a temporary GGUF next to the output
+(F16 if every matrix is F16, BF16 if every one is BF16, else F32) and quantises that; the result
+equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints.
 
 ## Measurements
 
@@ -256,6 +443,10 @@ and spiky, at scales from 3e-5 to 37.
 | Q8_0 | 23,040 | 100% |
 | Q4_K | 2,880 | 100% |
 | Q6_K | 2,880 | 100% |
+| Q5_0 | 23,040 | 100% |
+| Q5_K | 2,880 | 100% |
+| each of the above with 7 imatrix-like weight sets (rows of 1024) | 7 × the above | 100% |
+| weighted Q4_K / Q5_K on the make_qp stress corpus | 20,000 each | 100% |
 
 Those bytes are pinned as hashes in the always-on test `encoder_bytes_are_pinned`.
 
@@ -319,6 +510,19 @@ matmul quantises activations to 8 bits, ours does not.
   - Relative RMS error on Gaussian-with-outliers rows is below 0.12 (Q4_K) and 0.05 (Q6_K).
 - **Determinism:** two runs, and per-row versus whole-tensor calls, give the same bytes. The file
   driver gives the same file for 1 and 3 threads.
+- **Weighted and Q5** (unit tests): Q8_0 ignores weights; Q6_K with weights `x²` equals the plain
+  Q6_K; zero blocks with any weights; Q4_K constant 1 with uniform weights; subnormal weights read as
+  zero; nearest-grid and weighted RMS bounds for weighted Q4_K/Q5_K/Q6_K; Q5_0 hand-worked blocks
+  (integers −16..15 with d = 1, sign of ties, the zero block's `d = −0` and quants 16); Q5_K
+  constant 1 (all fifth bits set).
+- **imatrix files** (`rustmlx::imatrix` unit tests): legacy and GGUF round trips, the weights
+  (count 0 → 1, ncall 0 → raw values), refusals (no metadata, a sum without counts, truncation).
+  Driver tests: weights per tensor on every row, a missing entry plain, `token_embd` size mismatch
+  tolerated, other mismatches and non-finite values refused, the `quantize.imatrix.*` keys.
+- **Safetensors** (`rustmlx/tests/hf_to_gguf.rs`): synthetic llama/qwen2/qwen3 directories (two
+  shards with an index) convert losslessly with logits bit-identical to the directory on CPU and GPU,
+  the converter's key order, types, `[PAD]` tokens, token types, special ids, the permutation row by
+  row, the GGUF tokenizer encoding as tokenizer.json does, the fingerprints, and refusals.
 - **Driver** (`rustmlx/tests/gguf_quantize.rs`): on a synthetic 8-layer qwen3 it checks the types
   by rule, bytes equal to the encoder's, metadata keys, order and tags, loading, and GPU == CPU
   logits. Relative logit error against the dense model is 0.005 (Q8_0), 0.019 (Q6_K), 0.055
@@ -351,6 +555,105 @@ the 2880-super-block corpus.
 | `nearest_int` ties away from zero | `constants`, pinned | 201 (Q4_K) |
 | Q4_K / Q6_K candidate grid unfused | **survives**: an equivalent form | 0 (also 0 on the real Q4_K_M model) |
 
+**Weighted (imatrix) and Q5 mutants** (`mutate_w.py`, `mutate_q5.py`, scratch). "vs llama.cpp" is the
+number of differing blocks over the 7 weight sets of the harness corpus (and the 20,000-block
+make_qp stress corpus):
+
+| Mutant | Caught by | vs llama.cpp |
+|---|---|---|
+| make_qkx3 36 → 35 steps | pinned | 1136 |
+| make_qkx3 rmin −1 | pinned | 7929 |
+| make_qkx3 rdelta 0.1 | pinned | 11471 |
+| make_qkx3 `sum_x` unfused | pinned | 435 |
+| `sigma2` without the 2 | pinned | 15654 |
+| weight `sigma2 + x²` unfused | pinned | 246 |
+| weight without the sqrt | pinned | 17883 |
+| weight ignores the imatrix | pinned | 15768 |
+| make_qp uniform weights | pinned | 6461 |
+| make_qp refinement off | pinned | 2995 |
+| make_qp 4 refinement rounds | pinned | 2 |
+| make_qp search −3..=3 | pinned | 739 |
+| make_qp `>=` in the refinement test | pinned | 198 |
+| make_qp `sumlx` unfused | pinned | 18 |
+| make_qp `slx` unfused | pinned | 23 |
+| make_qp nmax 62 | `weighted_known_blocks`, pinned | 20022 |
+| weighted Q6_K ignores the imatrix | `weights_identities`, pinned | 19934 |
+| weighted Q6_K weights `qw·x²` | `weights_identities`, pinned | 19913 |
+| Q5_0 last of equal magnitudes | `q5_known_blocks`, pinned | not counted |
+| Q5_0 `+ 16.0` | pinned | not counted |
+| Q5_0 `d = max/16` | `q5_known_blocks`, `zero_rows`, pinned | not counted |
+| weighted Q5_0 `sum_x2` unfused | pinned | not counted |
+| weighted Q5_0 `sigma2` per block | pinned | not counted |
+| weighted Q5_0 weight unfused | pinned | not counted |
+| weighted Q5_0 nmax 15 | pinned | not counted |
+| Q5_K rmin −1 / nstep 14 | pinned | not counted |
+| Q5_K `qh` bits swapped | `q5_known_blocks`, grid test, pinned | not counted |
+| weighted Q5_K nmax 15 | grid test, pinned | not counted |
+| make_qkx3 search `nearest_int(v)` clamped | **survives**: equivalent (same integer on the search's range) | 0 |
+| make_qp no early stop | **survives**: equivalent (a round without change repeats) | 0 |
+| make_qp `>=` in the candidate search | **survives**: equal errors mean equal L, so the same codes | 0 |
+| make_qp `e` unfused; `x·(sl2/slx)` | **survive**: unobservable on 40,160 blocks incl. the stress corpus; the disassembly is the evidence | 0 |
+| weights not flushed | **survives**: equivalent (every `ops` primitive applies DAZ) | 0 |
+| Q5_0 `round(x·id + 16)` for `trunc(x·id + 16.5)` | **survives**: equal except on rounding of the 16.5 add | 0 |
+| weighted Q5_K without `MIN(63, ·)` | **survives**: make_qp's codes never exceed 63 | 0 |
+
+### With an imatrix
+
+The imatrix came from `llama-imatrix -m f16.gguf -f calib.txt -c 256 --no-ppl` on 1,662 tokens of
+mixed prose, code and multilingual text (6 chunks, 196 entries), saved as GGUF and as `.dat`.
+
+| Run | Whole file identical to `llama-quantize --imatrix` |
+|---|---|
+| Q8_0, GGUF imatrix | yes (639,150,848 bytes) |
+| Q6_K, GGUF imatrix | yes (494,877,120 bytes) |
+| Q4_K_M, GGUF imatrix | yes (396,474,816 bytes) |
+| pure Q4_K (`--pure`), GGUF imatrix | yes |
+| Q4_K_M, legacy `.dat` imatrix | yes |
+
+196 of the 197 quantised tensors used imatrix weights; `token_embd.weight` (no entry) did not, as
+in llama.cpp. Ignored test: `rustmlx/tests/gguf_quantize.rs::agrees_with_llama_quantize_imatrix`.
+
+### Q5_0, Q5_K, the 70B rule and the fallback
+
+`plan_70b_rule_and_fallbacks` (always on) checks the types; the ignored
+`rule_70b_and_q5_0_fallback_agree_with_llama_quantize` builds synthetic models with tiny dims
+(embedding 256, feed-forward 288 so that `ffn_down` rows fall back) and compares whole files with
+`llama-quantize`, plain, `--pure` and with a rustmlx-written imatrix:
+
+| Model | Q4_K_M attn_v | Whole files identical |
+|---|---|---|
+| llama, 80 layers, GQA (70B) | Q5_K (40), Q6_K (40) | 3 / 3 |
+| qwen2, 80 layers (70B) | Q5_K (40), Q6_K (40) | 3 / 3 |
+| llama, 80 layers, no GQA (65B) | Q4_K, Q6_K | 3 / 3 |
+| qwen3, 80 layers | Q4_K, Q6_K | 3 / 3 |
+| llama, 8 layers | Q4_K, Q6_K | 3 / 3 |
+
+Every model has 40 or 80 Q5_0 `ffn_down` tensors (Q4_K fallback) and, under Q4_K_M, 40 Q8_0 ones
+(Q6_K fallback).
+
+### Safetensors input
+
+| Directory | Compared with | Result |
+|---|---|---|
+| Qwen3-Embedding-0.6B weights as an f16 HF directory (Qwen3 tokenizer) | `convert_hf_to_gguf.py --outtype f16` | whole file identical (1,197,624,960 bytes) |
+| the same weights as bf16 | `--outtype f16`, `bf16`, `f32` | whole files identical |
+| synthetic llama (F16, untied, permuted Q/K, sampling config, chat template), qwen2 (BF16, tied, biases), qwen3 (F32 tied; BF16 untied) | `--outtype f16/bf16/f32` (fingerprint patched: synthetic tokenizers) | 12 / 12 whole files identical |
+| the f16 directory, `--type q4_k_m --imatrix` | `convert_hf_to_gguf.py` + `llama-quantize --imatrix` | whole file identical |
+
+The real-weight directories were built from the F16 GGUF (no bf16 HF checkpoint of a supported
+architecture was on disk; the MLX one is 4-bit), so the f16 one is exactly those weights.
+
+- **Logits.** The converted GGUF loads in rustmlx with logits bit-identical to loading the directory
+  directly (F16 from the f16 directory, BF16 from the bf16 one; GPU, all 151,669 logits of a 6-token
+  prompt), and the synthetic llama/qwen2/qwen3 conversions too, on CPU and GPU.
+- **llama.cpp.** 20 greedy tokens from `llama-simple` on our converted F16 file, from rustmlx on the
+  same file and from rustmlx on the directory agree for 3 / 3 prompts ("The capital of France is",
+  "def fibonacci(n):", "Once upon a time, in a small village,").
+- **Fingerprints.** `pre_tokenizer_hash` equals Hugging Face's on the Qwen3 tokenizer (`e636dc30...`,
+  qwen2) and the Llama 3 and Qwen fixtures. On the GPT-2 fixture (`add_prefix_space: true`) it
+  differs: rustmlx's tokenizer.json implementation inserts the prefix space before a leading
+  newline differently from Hugging Face's. That family is not converted.
+
 ## Reproducing
 
 ```sh
@@ -362,4 +665,14 @@ llama-quantize --allow-requantize model-Q8_0.gguf /tmp/f16.gguf F16
 for t in Q8_0 Q6_K Q4_K_M; do llama-quantize /tmp/f16.gguf /tmp/llama_$t.gguf $t; done
 RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_QUANT_LLAMA_Q8_0=/tmp/llama_Q8_0.gguf RUSTMLX_QUANT_LLAMA_Q6_K=/tmp/llama_Q6_K.gguf \
   RUSTMLX_QUANT_LLAMA_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustmlx --test gguf_quantize -- --ignored --nocapture
+# with an imatrix
+llama-imatrix -m /tmp/f16.gguf -f calib.txt -o /tmp/imatrix.gguf -c 256 --no-ppl
+for t in Q8_0 Q6_K Q4_K_M; do llama-quantize --imatrix /tmp/imatrix.gguf /tmp/f16.gguf /tmp/im_$t.gguf $t; done
+RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_IMATRIX=/tmp/imatrix.gguf RUSTMLX_QUANT_LLAMA_IM_Q4_K_M=/tmp/im_Q4_K_M.gguf \
+  cargo test --release -p rustmlx --test gguf_quantize agrees_with_llama_quantize_imatrix -- --ignored --nocapture
+# 70B rule and Q5_0 fallback (synthetic 80-layer models)
+RUSTMLX_LLAMA_QUANTIZE=$(which llama-quantize) cargo test --release -p rustmlx --test gguf_quantize rule_70b -- --ignored --nocapture
+# safetensors: convert_hf_to_gguf.py in a throwaway venv (transformers 4.57.6, torch, llama.cpp's gguf-py)
+python convert_hf_to_gguf.py <dir> --outtype f16 --outfile /tmp/theirs.gguf
+RUSTMLX_HF_DIR=<dir> RUSTMLX_HF_GGUF_F16=/tmp/theirs.gguf cargo test --release -p rustmlx --test hf_to_gguf -- --ignored --nocapture
 ```

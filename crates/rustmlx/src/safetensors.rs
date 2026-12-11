@@ -143,6 +143,13 @@ impl SafeTensors {
         self.image.array(dt, &t.shape, t.begin, t.end, self.device)
     }
 
+    /// A copy of the tensor's bytes exactly as stored (little-endian, row-major), for any
+    /// dtype.
+    pub fn raw_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        let t = self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
+        self.image.bytes(t.begin, t.end)
+    }
+
     /// Whether [`SafeTensors::get`] shares the file's storage for `name` (no per-tensor
     /// copy). Zero-copy overall if also [`SafeTensors::is_mapped`].
     pub fn is_shared(&self, name: &str) -> bool {
