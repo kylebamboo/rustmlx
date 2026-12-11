@@ -92,17 +92,18 @@ and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`)
 
 ## Reductions
 
-- The tree shape is part of the op's specification (see `reference/src/reduce.rs`). Fixed 256-thread threadgroups,
+- The tree shape is part of the op's spec (`reference/src/reduce.rs`). Fixed 256-thread threadgroups,
   32-lane xor butterflies, no atomics, no dependence on device-reported sizes.
 - The pipeline cache rejects any device whose `threadExecutionWidth` is not 32.
-- One tree serves every op (`reference::reduce::tree`, `rx_tg_*`): sum, mean, max and argmax, plus the
-  sums inside softmax and the norms.
-- **mean** = tree-sum / n. The division is a single rounding, and n is converted to f32 with RNE on the host.
-- **max / argmax are selections.** Values are flushed *by bit manipulation* before any comparison, so the
+- One tree (`reference::reduce::tree`, `rx_tg_*`) serves sum, mean, max, argmax and the sums inside
+  softmax and the norms.
+- **mean** = tree-sum / n. The division is one rounding; n is converted to f32 with RNE on the host.
+- **max / argmax are selections.** Values are flushed *by bit manipulation* before any compare, so the
   result never depends on whether the hardware flushes compare operands. NaN propagates (max returns the
   canonical NaN; argmax returns the first NaN's index). Ties, including +0 vs -0, go to +0 (max) or to
-  the lowest index (argmax). Both combines are commutative and associative. Empty rows: max = -inf, mean =
-  NaN, and argmax is rejected. argmax returns `u32` indices.
+  the lowest index (argmax). Both combines are commutative and associative, so any grouping picks the
+  same element (argmax rows > 2048: blocks + a merge). Empty rows: max -inf, mean NaN, argmax an
+  error. Indices: `u32`.
 
 ## Softmax and norms (`reference::norm` ↔ `norm.metal`)
 

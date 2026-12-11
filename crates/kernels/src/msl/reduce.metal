@@ -161,6 +161,17 @@ template <typename T>
     rx_max_rows_body<T>(x, n, x_off, row, t, lane, sg, partial, epi);
 }
 
+// Threadgroup argmax over each thread's (v, i): the fixed tree (butterfly, partials, butterfly).
+// Every thread must call it; all threads receive the selected (v, i).
+static inline void rx_tg_argmax(thread float& v, thread uint& i, threadgroup float* pv, threadgroup uint* pi, uint lane, uint sg) {
+    rx_butterfly_argmax(v, i);
+    if (lane == 0) { pv[sg] = v; pi[sg] = i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = lane < (RX_TG / RX_SIMD) ? pv[lane] : -INFINITY;
+    i = lane < (RX_TG / RX_SIMD) ? pi[lane] : 0xffffffffu;
+    rx_butterfly_argmax(v, i);
+}
+
 template <typename T>
 [[kernel]] void argmax_rows(device const typename T::bits* x [[buffer(0)]],
                             device uint*                   y [[buffer(1)]],
@@ -176,13 +187,55 @@ template <typename T>
     float v = -INFINITY;
     uint idx = 0xffffffffu;
     for (uint i = t; i < n; i += RX_TG) rx_argmax_combine(v, idx, rx_flush(T::load(xr[i])), i);
-    rx_butterfly_argmax(v, idx);
-    if (lane == 0) { pv[sg] = v; pi[sg] = idx; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float w = lane < (RX_TG / RX_SIMD) ? pv[lane] : -INFINITY;
-    uint wi = lane < (RX_TG / RX_SIMD) ? pi[lane] : 0xffffffffu;
-    rx_butterfly_argmax(w, wi);
-    if (t == 0) y[row] = wi;
+    rx_tg_argmax(v, idx, pv, pi, lane, sg);
+    if (t == 0) y[row] = idx;
+}
+
+// Multi-threadgroup argmax for long rows (decode's pick over the vocabulary). The combine is
+// a selection under a strict total order on (flushed value, index), so it is commutative and
+// associative and any grouping selects the same element as the one-threadgroup tree.
+// Stage 1: threadgroup g = row * nb + b selects over elements [b * block, min(n, (b + 1) * block))
+// of its row and writes its (value bits, index) to cand[g]. Stage 2 (argmax_merge): one
+// threadgroup per row selects over its nb candidates with the same combine.
+template <typename T>
+[[kernel]] void argmax_blocks(device const typename T::bits* x [[buffer(0)]],
+                              device uint2*               cand [[buffer(1)]],
+                              constant uint&                 n [[buffer(2)]],
+                              constant uint&             x_off [[buffer(3)]],
+                              constant uint&             block [[buffer(4)]],
+                              constant uint&                nb [[buffer(5)]],
+                              uint g    [[threadgroup_position_in_grid]],
+                              uint t    [[thread_position_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float pv[RX_TG / RX_SIMD];
+    threadgroup uint pi[RX_TG / RX_SIMD];
+    uint row = g / nb;
+    device const typename T::bits* xr = x + x_off + ulong(row) * ulong(n);
+    uint lo = (g - row * nb) * block;
+    uint hi = lo + min(block, n - lo); // lo < n: no overflow
+    float v = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint i = lo + t; i < hi; i += RX_TG) rx_argmax_combine(v, idx, rx_flush(T::load(xr[i])), i);
+    rx_tg_argmax(v, idx, pv, pi, lane, sg);
+    if (t == 0) cand[g] = uint2(as_type<uint>(v), idx);
+}
+
+[[kernel]] void argmax_merge(device const uint2* cand [[buffer(0)]],
+                             device uint*        y    [[buffer(1)]],
+                             constant uint&      nb   [[buffer(2)]],
+                             uint row  [[threadgroup_position_in_grid]],
+                             uint t    [[thread_position_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float pv[RX_TG / RX_SIMD];
+    threadgroup uint pi[RX_TG / RX_SIMD];
+    device const uint2* cr = cand + ulong(row) * ulong(nb);
+    float v = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint j = t; j < nb; j += RX_TG) rx_argmax_combine(v, idx, as_type<float>(cr[j].x), cr[j].y);
+    rx_tg_argmax(v, idx, pv, pi, lane, sg);
+    if (t == 0) y[row] = idx;
 }
 
 // mean = tree sum / nf (nf = n as f32, converted on the host with RNE); one rounding each.
@@ -210,6 +263,7 @@ template <typename T>
 #define RX_INST_REDUCE(TN, T)                                   \
     RX_INSTANTIATE("max_rows_" #TN, max_rows, T)                \
     RX_INSTANTIATE("argmax_rows_" #TN, argmax_rows, T)          \
+    RX_INSTANTIATE("argmax_blocks_" #TN, argmax_blocks, T)      \
     RX_INSTANTIATE("mean_rows_" #TN, mean_rows, T)
 
 RX_INST_REDUCE(f32, RxF32)

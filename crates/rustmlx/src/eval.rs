@@ -34,6 +34,8 @@ use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+mod argmax;
+mod argsort;
 pub(crate) mod matmul;
 pub(crate) mod profile;
 mod region;
@@ -1198,7 +1200,10 @@ fn encode_gpu(
                 Prim::Reduce(ReduceOp::Sum) => "sum_rows",
                 Prim::Reduce(ReduceOp::Mean) => "mean_rows",
                 Prim::Reduce(ReduceOp::Max) => "max_rows",
-                Prim::Reduce(ReduceOp::Argmax) => "argmax_rows",
+                Prim::Reduce(ReduceOp::Argmax) => match argmax::encode(ctx, enc, a, &ins[0], out, (rows, row), scratch)? {
+                    Some(d) => return Ok(d),
+                    None => "argmax_rows",
+                },
                 Prim::Softmax => "softmax_rows",
                 Prim::RmsNorm { .. } => "rms_norm_rows",
                 _ => "layer_norm_rows",
@@ -1555,7 +1560,7 @@ fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n.div_ceil(4)), MTLSize::x(THREADGROUP));
         }
         Prim::Argsort => {
-            dispatches = encode_argsort(ctx, enc, &inputs[0], &ins[0], out, scratch)?;
+            dispatches = argsort::encode(ctx, enc, &inputs[0], &ins[0], out, scratch)?;
         }
         Prim::InvertPermutation => {
             let a = &inputs[0];
@@ -1634,76 +1639,6 @@ fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usiz
         }
     }
     Ok(y)
-}
-
-/// Keys per threadgroup pass of the bitonic sort (`RX_SORT_BLOCK` in sort.metal).
-const SORT_BLOCK: usize = 2048;
-/// Threads per threadgroup pass (`RX_SORT_TPG`).
-const SORT_TPG: usize = 256;
-
-/// Argsort of the last axis of row-major `a` into `out` (docs/FP_CONTRACT.md "Sampling"):
-/// unique 64-bit keys per row, a bitonic network (global steps for distances >= SORT_BLOCK,
-/// threadgroup passes below), then the low words. Returns the number of dispatches.
-fn encode_argsort(ctx: &kernels::Context, enc: &NodeEncoder, a: &Array, x: &Arc<Storage>, out: &Storage, scratch: &mut Vec<Arc<Storage>>) -> Result<usize> {
-    let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("argsort size beyond 2^32-1".into()));
-    let n = a.size();
-    let row = a.shape()[a.ndim() - 1];
-    let rows = n / row; // n > 0, so row > 0
-    let npow2 = row.next_power_of_two();
-    let total = rows.checked_mul(npow2).ok_or_else(|| Error::Unsupported("argsort size overflows".into()))?;
-    let keys = Arc::new(Storage::alloc(total * 8)?);
-    let mut dispatches = 0;
-    enc.set_pipeline(&*ctx.pipeline(&format!("sort_keys_{}", a.dtype().name()))?);
-    enc.set_buffer(0, x.buffer(), 0);
-    enc.set_buffer(1, keys.buffer(), 0);
-    enc.set_value(2, u(row)?);
-    enc.set_value(3, u(a.offset())?);
-    enc.set_value(4, u(npow2)?);
-    enc.set_value(5, u(total)?);
-    enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
-    dispatches += 1;
-    if npow2 >= 2 {
-        let bs = npow2.min(SORT_BLOCK);
-        let local = |k_start: usize, k_end: usize| -> Result<()> {
-            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_local")?);
-            enc.set_buffer(0, keys.buffer(), 0);
-            enc.set_value(1, u(k_start)?);
-            enc.set_value(2, u(k_end)?);
-            enc.set_value(3, u(npow2)?);
-            enc.dispatch_threadgroups(MTLSize::x(total / bs), MTLSize::x(SORT_TPG));
-            Ok(())
-        };
-        local(2, bs)?;
-        dispatches += 1;
-        let mut k = bs * 2;
-        while k <= npow2 {
-            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_step")?);
-            enc.set_buffer(0, keys.buffer(), 0);
-            let mut j = k / 2;
-            while j >= bs {
-                enc.set_value(1, u(j)?);
-                enc.set_value(2, u(k)?);
-                enc.set_value(3, u(npow2)?);
-                enc.set_value(4, u(total)?);
-                enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
-                dispatches += 1;
-                j /= 2;
-            }
-            local(k, k)?;
-            dispatches += 1;
-            k *= 2;
-        }
-    }
-    enc.set_pipeline(&*ctx.pipeline("sort_emit")?);
-    enc.set_buffer(0, keys.buffer(), 0);
-    enc.set_buffer(1, out.buffer(), 0);
-    enc.set_value(2, u(row)?);
-    enc.set_value(3, u(npow2)?);
-    enc.set_value(4, u(n)?);
-    enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
-    dispatches += 1;
-    scratch.push(keys);
-    Ok(dispatches)
 }
 
 /// The window of `st` that view `a` addresses, as stored bits.
