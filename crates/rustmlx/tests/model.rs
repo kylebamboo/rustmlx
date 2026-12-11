@@ -96,6 +96,11 @@ struct Opts {
     prefix: Option<&'static str>,
     /// (module, group, bits) quantised differently from the default (32, 4)
     special: Option<(&'static str, usize, u32)>,
+    /// an f32 checkpoint instead of bf16: f32 scales and biases, so `dequantize` (rounded to f32,
+    /// the identity) gives exactly the f32 weights of the quantised chains, and a dense twin with
+    /// every K <= 256 (one segment) computes the same bits (docs/FP_CONTRACT.md "Quantised matmul
+    /// family"); in bf16 the dequantised weights are rounded and no dense twin exists
+    f32: bool,
 }
 
 fn write_with(s: &Synth, o: &Opts, name: &str) -> PathBuf {
@@ -103,7 +108,7 @@ fn write_with(s: &Synth, o: &Opts, name: &str) -> PathBuf {
     std::fs::write(d.join("config.json"), &o.cfg).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];
     for (n, v, shape) in &s.t {
-        let a = Array::from_slice(v, shape, Device::Gpu).unwrap().astype(Dtype::BF16);
+        let a = Array::from_slice(v, shape, Device::Gpu).unwrap().astype(if o.f32 { Dtype::F32 } else { Dtype::BF16 });
         let n = match o.prefix {
             Some(p) => n.strip_prefix("model.").map_or(n.clone(), |r| format!("{p}{r}")),
             None => n.clone(),
@@ -219,8 +224,9 @@ fn projection_stacking() {
 fn quantised_model_equals_its_dequantised_dense_twin() {
     for style in [Style::Qwen3, Style::Qwen2] {
         let s = synth(style, 310);
-        let q = write(&s, style, true, false, &format!("q{}", style == Style::Qwen3));
-        let dd = write(&s, style, true, true, &format!("d{}", style == Style::Qwen3));
+        let twin = |dense_dequant: bool, name: &str| write_with(&s, &Opts { quant: true, dense_dequant, cfg: config(style, !dense_dequant), f32: true, ..Opts::default() }, name);
+        let q = twin(false, &format!("q{}", style == Style::Qwen3));
+        let dd = twin(true, &format!("d{}", style == Style::Qwen3));
         assert_eq!(logits(&q, Device::Gpu, &TOKENS), logits(&dd, Device::Gpu, &TOKENS));
         std::fs::remove_dir_all(&q).ok();
         std::fs::remove_dir_all(&dd).ok();
@@ -304,8 +310,8 @@ fn mixed_precision_quantisation_uses_per_module_overrides() {
         r#""mode":"affine","model.layers.0.mlp.down_proj":{"group_size":64,"bits":8},"model.layers.1.mlp.up_proj":false}"#,
     );
     // up_proj of layer 1 marked unquantised in the config: store it dense
-    let q = write_with(&s, &Opts { quant: true, cfg: with_override.clone(), special, ..Opts::default() }, "mixq");
-    let dd = write_with(&s, &Opts { quant: true, dense_dequant: true, cfg: config(Style::Qwen3, false), special, ..Opts::default() }, "mixd");
+    let q = write_with(&s, &Opts { quant: true, cfg: with_override.clone(), special, f32: true, ..Opts::default() }, "mixq");
+    let dd = write_with(&s, &Opts { quant: true, dense_dequant: true, cfg: config(Style::Qwen3, false), special, f32: true, ..Opts::default() }, "mixd");
     // replace layer 1 up_proj in the quantised checkpoint by its dense dequantised twin
     let st_q = safetensors::SafeTensors::open(q.join("model.safetensors"), Device::Gpu).unwrap();
     let st_d = safetensors::SafeTensors::open(dd.join("model.safetensors"), Device::Gpu).unwrap();

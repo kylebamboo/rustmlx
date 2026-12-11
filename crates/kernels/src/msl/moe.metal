@@ -4,8 +4,9 @@
 // - moe_topk: per row, the k entries first in the selection order (larger first, flushed,
 //   -0 == +0, ties to the lower index, NaN last), written in ascending index order.
 // - gather_qmatvec / gather_qmatmul / gather_matmul: y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T
-//   for packed experts W [E, N, K] (MLX-quantised or dense). Every output is the same single
-//   FMA chain over K from +0 as quantized_matmul / matmul; only the schedule differs. An index
+//   for packed experts W [E, N, K] (MLX-quantised or dense). Every output is defined as
+//   quantized_matmul's (segmented chains over f32 weights) / matmul's (one chain); only the
+//   schedule differs. An index
 //   >= E gives a row of the canonical NaN. Buffers bound are fixed (never one per expert).
 
 // Must match `kernels::GatherParams::to_bytes`.
@@ -61,7 +62,7 @@ RX_INSTANTIATE("moe_topk_bf16", moe_topk, RxBF16)
 
 // ---- decode: one (token, slot) row per threadgroup row ------------------------------------
 
-// Grid (ceil(N / 32), T * kk); 32 * (1 + RX_QMV_NP) threads. The qmatvec schedule on the
+// Grid (ceil(N / 32), T * kk); 32 * nsg threads. The qmatvec schedule on the
 // row's expert only.
 template <typename T, uint BITS, uint GROUP>
 [[kernel]] void gather_qmatvec(device const typename T::bits* A   [[buffer(0)]],
@@ -72,7 +73,8 @@ template <typename T, uint BITS, uint GROUP>
                                constant RxGatherParams&       P   [[buffer(5)]],
                                device const uint*             idx [[buffer(6)]],
                                uint3 tg [[threadgroup_position_in_grid]],
-                               uint3 lt [[thread_position_in_threadgroup]]) {
+                               uint3 lt [[thread_position_in_threadgroup]],
+                               uint3 tpg [[threads_per_threadgroup]]) {
     threadgroup RxQmvSmem<typename T::bits> sm;
     const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 32u;
     const uint e = idx[P.idx_off + r];
@@ -82,7 +84,7 @@ template <typename T, uint BITS, uint GROUP>
     }
     const ulong wpr = P.k * BITS / 32u, gpr = P.k / GROUP, rows = ulong(e) * P.n;
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
-    rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.x_cs, WQ + rows * wpr, S + rows * gpr, Bz + rows * gpr, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, sm);
+    rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.x_cs, WQ + rows * wpr, S + rows * gpr, Bz + rows * gpr, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
 }
 
 // ---- prefill: rows bucketed by expert, then tiles per (expert, row block) ------------------
@@ -207,7 +209,7 @@ template <typename T, uint BITS, uint GROUP, typename C>
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
     RxQuantTile<T, C, BITS, GROUP> lb{WQ + nr * wpr, S + nr * gpr, Bz + nr * gpr, P.n, P.k};
     RxGatherEpi<T> epi{Y, rows, P.n};
-    rx_mm_tiles<T, C, false>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
+    rx_mm_tiles<T, C, false, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
 // Dense experts: W any strided view (output-column stride w_ns, contraction stride w_ks, so

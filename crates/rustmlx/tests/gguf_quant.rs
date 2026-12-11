@@ -2,9 +2,12 @@
 //! GGUF block quantisation (every `GgufFormat`). The pinned dequantisation (docs/FP_CONTRACT.md,
 //! "GGUF quantisation") on both streams equals an independent decoder of the raw bytes
 //! written here (f64 arithmetic, no `reference` code), on random and adversarial blocks;
-//! `gguf_matmul` (decode matvec and tiled prefill) equals the unfused dense graph; the
-//! x-gradient matches the dense twin. Real tensors: ignored tests, see `real_*` below.
+//! `gguf_matmul` (decode matvec and tiled prefill) equals the contract's unfused graph (f32
+//! weights, 256-element K segments folded in order) and a host oracle over the decoder's f32
+//! weights; the x-gradient matches the dense twin. Real tensors: ignored tests, see `real_*`.
 
+#[path = "support/qmm.rs"]
+mod qmm;
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::grad::grad;
@@ -360,8 +363,24 @@ fn f16_fields(fmt: GgufFormat) -> &'static [usize] {
 }
 
 fn formats() -> Vec<(GgufFormat, &'static [usize])> {
-    // K: one block, a partial last 64-chunk (32-blocks: 96, 224), several 64-chunks
-    GgufFormat::ALL.into_iter().map(|f| (f, if f.block_elems() == 32 { &[32, 96, 224, 1024][..] } else { &[256, 768][..] })).collect()
+    // K: one block, below one 256-segment (32-blocks: 96, 224), several segments (1024, 768), and
+    // a short last segment (800 = 3 x 256 + 32)
+    GgufFormat::ALL.into_iter().map(|f| (f, if f.block_elems() == 32 { &[32, 96, 224, 800, 1024][..] } else { &[256, 768][..] })).collect()
+}
+
+/// The decoder's f32 weights of `raw` as an [n, k] array on `d` (the values in the chains).
+fn w32(fmt: GgufFormat, raw: &[u8], n: usize, k: usize, d: Device) -> Array {
+    let v: Vec<f32> = decode(fmt, raw, k, Dtype::F32).into_iter().map(f32::from_bits).collect();
+    Array::from_slice(&v, &[n, k], d).unwrap()
+}
+
+/// fused == the unfused graph == the host oracle (both over the decoder's f32 weights).
+fn check_def(fused: &[u32], x: &Array, fmt: GgufFormat, raw: &[u8], n: usize, dt: Dtype, tag: &str) {
+    let k = *x.shape().last().unwrap();
+    let unfused = on_both(|d| qmm::unfused(&x.on(d), &w32(fmt, raw, n, k, d), dt));
+    assert_eq!(fused, unfused, "fused vs unfused {tag}");
+    let wv: Vec<f32> = decode(fmt, raw, k, Dtype::F32).into_iter().map(f32::from_bits).collect();
+    assert_eq!(fused, qmm::oracle(&x.astype(Dtype::F32).to_vec().unwrap(), &wv, k, dt), "fused vs oracle {tag}");
 }
 
 // ---- tests ---------------------------------------------------------------------------------
@@ -541,7 +560,7 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
             // n not a multiple of 32; m <= 4 is the matvec, m > 4 the tiled core (32x64 tiles up
             // to m = 192, 64x64 above: at the largest k only, to bound the test time)
             let big = if k == ks[ks.len() - 1] { &[(200usize, 70usize)][..] } else { &[] };
-            for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (5, 40), (33, 65)].iter().chain(big) {
+            for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (4, 40), (5, 40), (33, 65)].iter().chain(big) {
                 for adv in [false, true] {
                     let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
                     let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
@@ -550,8 +569,10 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
                         let tag = format!("{fmt:?} m={m} k={k} n={n} adv={adv} {dt:?}");
                         let xa = |d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt);
                         let fused = on_both(|d| xa(d).gguf_matmul(&w.on(d)));
-                        let unfused = on_both(|d| xa(d).matmul(&w.on(d).dequantize(dt).t()));
-                        assert_eq!(fused, unfused, "{tag}");
+                        check_def(&fused, &xa(Device::Gpu), fmt, &raw, n, dt, &tag);
+                        // the last row alone (matvec) == that row of the call
+                        let row = on_both(|d| xa(d).slice(0, m - 1, m).gguf_matmul(&w.on(d)));
+                        assert_eq!(row[..], fused[(m - 1) * n..], "last row alone {tag}");
                     }
                 }
             }
@@ -562,22 +583,20 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
 #[test]
 fn gguf_matmul_batched_and_strided_inputs() {
     let mut r = Rng::new(9003);
-    for (fmt, k) in GgufFormat::ALL.map(|f| (f, if f.block_elems() == 32 { 96usize } else { 256 })) {
+    for (fmt, k) in GgufFormat::ALL.map(|f| (f, if f.block_elems() == 32 { 288usize } else { 512 })) {
         let n = 37;
         let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), false);
         let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
         for shape in [vec![1usize, 2, k], vec![2, 3, k], vec![2, 1, 2, k]] {
             let x: Vec<f32> = (0..shape.iter().product()).map(|_| r.uniform(-1.0, 1.0)).collect();
             let fused = on_both(|d| Array::from_slice(&x, &shape, d).unwrap().gguf_matmul(&w.on(d)));
-            let unfused = on_both(|d| Array::from_slice(&x, &shape, d).unwrap().matmul(&w.on(d).dequantize(Dtype::F32).t()));
-            assert_eq!(fused, unfused, "{fmt:?} {shape:?}");
+            check_def(&fused, &Array::from_slice(&x, &shape, Device::Gpu).unwrap(), fmt, &raw, n, Dtype::F32, &format!("{fmt:?} {shape:?}"));
         }
         // x as a transposed view (column stride != 1), decode and prefill row counts
         for m in [2usize, 9] {
             let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
             let fused = on_both(|d| Array::from_slice(&x, &[k, m], d).unwrap().t().gguf_matmul(&w.on(d)));
-            let unfused = on_both(|d| Array::from_slice(&x, &[k, m], d).unwrap().t().matmul(&w.on(d).dequantize(Dtype::F32).t()));
-            assert_eq!(fused, unfused, "{fmt:?} transposed m={m}");
+            check_def(&fused, &Array::from_slice(&x, &[k, m], Device::Gpu).unwrap().t(), fmt, &raw, n, Dtype::F32, &format!("{fmt:?} transposed m={m}"));
         }
     }
 }
@@ -778,17 +797,18 @@ fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(Gg
             if !full {
                 continue;
             }
-            // decode matvec and a tiled prefill == the dequantised dense matmul, bit for bit
+            // decode matvec and a tiled prefill == the contract's unfused graph, bit for bit
             for m in [1usize, 4, 8] {
                 let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
                 for dt in [Dtype::F32, Dtype::BF16] {
                     let fused = on_both(|d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).gguf_matmul(&w.on(d)));
-                    let dense = Array::from_slice(&x, &[m, k], Device::Gpu).unwrap().astype(dt).matmul(&w.dequantize(dt).t()).to_bits().unwrap();
-                    assert_eq!(fused, dense, "{name} m={m} {dt:?}");
+                    let xa = Array::from_slice(&x, &[m, k], Device::Gpu).unwrap().astype(dt);
+                    let unfused = qmm::unfused(&xa, &w.dequantize(Dtype::F32), dt).to_bits().unwrap();
+                    assert_eq!(fused, unfused, "{name} m={m} {dt:?}");
                 }
             }
         }
-        eprintln!("{path}: {fmt:?}: {} tensors, {weights} weights: finite, == independent decoder, layers 0/{last}/output also CPU stream and matvec/matmul == dense", names.len());
+        eprintln!("{path}: {fmt:?}: {} tensors, {weights} weights: finite, == independent decoder, layers 0/{last}/output also CPU stream and matvec/matmul == unfused", names.len());
         if reference.is_some() {
             eprintln!("{path}: {fmt:?}: llama.cpp dequantize_row_* (F32 copy) differs in {llama_diff} of {weights} weights");
         }

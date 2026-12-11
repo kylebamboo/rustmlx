@@ -972,8 +972,16 @@ pub(crate) static ATTN_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::a
 /// Scratch bytes per prefill-attention chunk ([B, H, chunk, Tk] scores): sets the chunk.
 const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
 
-/// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
-const QMV_PRODUCERS: usize = 4;
+/// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX
+/// in quant.metal).
+const QMV_SG_MAX: usize = 8;
+
+/// Threads per quantised matrix-vector threadgroup for contraction length `k`: one simdgroup
+/// per 256-element K segment, up to QMV_SG_MAX (more segments run in rounds). A schedule
+/// choice only: the fold order is fixed by the definition, never by this.
+pub(crate) fn qmv_threads(k: usize) -> usize {
+    32 * k.div_ceil(reference::linalg::QSEG).clamp(1, QMV_SG_MAX)
+}
 
 /// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
 /// kernels are bit-identical; this only picks the faster schedule.
@@ -1555,8 +1563,8 @@ fn encode_gpu(
         Prim::QMatmul { group, bits } => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // few rows: the producer/consumer matrix-vector kernel (fixed ~8-17 KiB of
-            // threadgroup tiles of 64-element chunks, so K is unbounded); else the tiled kernel
+            // few rows: the matrix-vector kernel (K segments in parallel, a fixed 1 KiB of
+            // threadgroup partials, so K is unbounded); else the tiled kernel. Same definition.
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
             let kernel = match () {
@@ -1574,9 +1582,9 @@ fn encode_gpu(
             enc.set_value(6, group);
             enc.set_value(7, bits);
             if matvec {
-                // 1 consumer + 4 producer simdgroups per 32 output columns; group and bits
-                // are template parameters (buffers 6/7 unused)
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+                // 32 output columns x one simdgroup per K segment; group and bits are
+                // template parameters (buffers 6/7 unused)
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
             } else if small {
                 let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
                 enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
@@ -1619,7 +1627,7 @@ fn encode_gpu(
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
             if matvec {
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
             } else if small {
                 let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
                 enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
@@ -1701,8 +1709,9 @@ fn encode_gpu(
     Ok(dispatches)
 }
 
-/// CPU stream of `x [batch.., M, K] @ W.T` for a dequantised W [nrows, K] (values already
-/// rounded to `odt`): one `dot_chain` per output, stored once.
+/// CPU stream of the quantised matmul family, `x [batch.., M, K] @ W.T` for W [nrows, K] given
+/// as its f32 dequantised values (not rounded to `odt`): one `seg_dot` per output (pinned K
+/// segments folded in order), stored once.
 fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usize, k: usize, odt: Dtype) -> Result<Vec<u32>> {
     let p = qmatmul_params(x, w_rows)?;
     let xb = bits_of(xs, x)?;
@@ -1715,7 +1724,7 @@ fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usiz
         for i in 0..p.m as usize {
             for j in 0..nrows {
                 let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
-                y.push(odt.store(reference::linalg::dot_chain(k, xa, |kk| w[j * k + kk])));
+                y.push(odt.store(reference::linalg::seg_dot(k, xa, |kk| w[j * k + kk])));
             }
         }
     }
@@ -2042,7 +2051,8 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let (wq, sc, bi) = (raw(qi)?, raw(qi + 1)?, raw(qi + 2)?);
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi + 1].shape()[1] * group as usize);
             let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_at(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
+            // dequantize rounds to the dtype; quantized_matmul keeps the f32 values in its chains
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
             if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
         }
         Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) => {
@@ -2055,7 +2065,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             };
             let planes = reference::gguf::Planes { qs: raw(qi)?, meta: raw(qi + 1)? };
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi].shape()[1] * fmt.per_word());
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_at(fmt, odt, &planes, k, e / k, e % k)).collect();
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_f32(fmt, &planes, k, e / k, e % k)).collect();
             if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
         }
         Prim::Matmul => {

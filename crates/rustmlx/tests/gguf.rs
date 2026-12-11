@@ -266,7 +266,11 @@ struct Dims {
     f: usize,
 }
 const SMALL: Dims = Dims { d: D, h: H, hkv: HKV, hd: HD, f: F };
-const WIDE: Dims = Dims { d: 256, h: 4, hkv: 2, hd: 64, f: 512 };
+// f = 256: every contraction is at most one 256-element segment, so a quantised layer is one
+// chain over the f32 weights and the dequantised dense twin computes the same bits
+// (docs/FP_CONTRACT.md "Quantised matmul family"). Longer K is covered by the op tests and by
+// `quantised_model_decode_equals_prefill_across_segments`.
+const WIDE: Dims = Dims { d: 256, h: 4, hkv: 2, hd: 64, f: 256 };
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Arch {
@@ -693,30 +697,41 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
 /// Builds models whose 2-D weights are stored quantised as `fmt(name)` says, and checks them
 /// against the same weights dequantised to dense f32 arrays: identical logits on both
 /// streams. Llama also exercises the un-permutation of quantised Q/K rows.
-fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) {
+type QBlocks = Vec<Option<(rustmlx::GgufFormat, Vec<u8>)>>;
+type Tensors = Vec<(String, Vec<u32>, Vec<usize>)>;
+type FmtOf<'a> = &'a dyn Fn(&str) -> rustmlx::GgufFormat;
+
+/// The synthetic tensors of `arch`/`dims`, every 2-D weight stored as `fmt(name)` with random
+/// blocks: (tensors, the blocks, the GGUF file).
+fn write_quantised(arch: Arch, dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) -> (Tensors, QBlocks, PathBuf) {
     use rustmlx::GgufFormat;
-    for arch in [Arch::Qwen3, Arch::Llama] {
-        let t = synth_dims(arch, 11, Dtype::F32, dims);
-        let mut r = Rng::new(99);
-        // HF-order raw blocks for every 2-D weight
-        let blocks: Vec<Option<(GgufFormat, Vec<u8>)>> = t
-            .iter()
-            .map(|(n, _, s)| {
-                (s.len() == 2).then(|| {
-                    let f = fmt(n);
-                    let raw = match f {
-                        GgufFormat::Q8_0 => q8_0_blocks(&mut r, s[0], s[1]),
-                        GgufFormat::Q4K => q4_k_blocks(&mut r, s[0], s[1]),
-                        GgufFormat::Q6K => q6_k_blocks(&mut r, s[0], s[1]),
-                        other => other_blocks(other, &mut r, s[0], s[1]),
-                    };
-                    (f, raw)
-                })
+    let t = synth_dims(arch, 11, Dtype::F32, dims);
+    let mut r = Rng::new(99);
+    // HF-order raw blocks for every 2-D weight
+    let blocks: Vec<Option<(GgufFormat, Vec<u8>)>> = t
+        .iter()
+        .map(|(n, _, s)| {
+            (s.len() == 2).then(|| {
+                let f = fmt(n);
+                let raw = match f {
+                    GgufFormat::Q8_0 => q8_0_blocks(&mut r, s[0], s[1]),
+                    GgufFormat::Q4K => q4_k_blocks(&mut r, s[0], s[1]),
+                    GgufFormat::Q6K => q6_k_blocks(&mut r, s[0], s[1]),
+                    other => other_blocks(other, &mut r, s[0], s[1]),
+                };
+                (f, raw)
             })
-            .collect();
-        let ggml = |f: GgufFormat| GgmlType::from_id(f.ggml_type()).unwrap();
-        let by_name: std::collections::HashMap<&str, &(GgufFormat, Vec<u8>)> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
-        let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("{tag}-{arch:?}"), dims, &|n, _| by_name.get(n).map(|(f, b)| (ggml(*f), b.clone())));
+        })
+        .collect();
+    let ggml = |f: GgufFormat| GgmlType::from_id(f.ggml_type()).unwrap();
+    let by_name: std::collections::HashMap<&str, &(GgufFormat, Vec<u8>)> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
+    let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("{tag}-{arch:?}"), dims, &|n, _| by_name.get(n).map(|(f, b)| (ggml(*f), b.clone())));
+    (t, blocks, qpath)
+}
+
+fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) {
+    for arch in [Arch::Qwen3, Arch::Llama] {
+        let (t, blocks, qpath) = write_quantised(arch, dims, tag, fmt);
         let g = Gguf::open(&qpath, Device::Cpu).unwrap();
         let config = g.model_config().unwrap().config;
         let mut per_dev = vec![];
@@ -738,6 +753,46 @@ fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::Gg
             per_dev.push(got);
         }
         assert_eq!(per_dev[0], per_dev[1], "{tag} {arch:?}: GPU != CPU");
+    }
+}
+
+/// Quantised models whose contractions span several 256-element segments (f = 768: three;
+/// Q8_0 with f = 800: a short last segment of 32): GPU == CPU, and a prefill followed by
+/// cached single-token decode steps (matrix-vector kernels), a 5-token chunk (tiled, M = 5) and
+/// a 4-token chunk (matrix-vector, M = 4) gives the one-prefill logits bit for bit.
+#[test]
+fn quantised_model_decode_equals_prefill_across_segments() {
+    use rustmlx::GgufFormat;
+    let q4km = |n: &str| {
+        if ["embed_tokens", "v_proj", "down_proj", "lm_head"].iter().any(|p| n.contains(p)) {
+            GgufFormat::Q6K
+        } else if n.contains("o_proj") {
+            GgufFormat::Q8_0
+        } else {
+            GgufFormat::Q4K
+        }
+    };
+    let toks: Vec<u32> = (0..30).map(|i| (i * 13 + 5) % 80).collect();
+    let cases: [(Dims, &str, FmtOf); 2] =
+        [(Dims { f: 768, ..WIDE }, "seg-q4km", &q4km), (Dims { f: 800, ..WIDE }, "seg-q8", &|_| GgufFormat::Q8_0)];
+    for (dims, tag, fmt) in cases {
+        let (_, _, qpath) = write_quantised(Arch::Qwen3, dims, tag, fmt);
+        let mut full = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let m = Gguf::open(&qpath, dev).unwrap().load_model().unwrap();
+            let g = m.forward(&toks, &mut m.new_cache(), false).unwrap().to_bits().unwrap();
+            let mut cache = m.new_cache();
+            let mut rows = m.forward(&toks[..12], &mut cache, false).unwrap().to_bits().unwrap();
+            for &t in &toks[12..21] {
+                rows.extend(m.forward(&[t], &mut cache, false).unwrap().to_bits().unwrap());
+            }
+            rows.extend(m.forward(&toks[21..26], &mut cache, false).unwrap().to_bits().unwrap());
+            rows.extend(m.forward(&toks[26..], &mut cache, false).unwrap().to_bits().unwrap());
+            assert_eq!(rows, g, "{tag} {dev:?}: cached decode != prefill");
+            assert!(g.iter().all(|&b| f32::from_bits(b).is_finite()), "{tag}: finite logits");
+            full.push(g);
+        }
+        assert_eq!(full[0], full[1], "{tag}: GPU != CPU");
     }
 }
 

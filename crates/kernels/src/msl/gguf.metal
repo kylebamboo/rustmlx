@@ -8,7 +8,9 @@
 //   Q4_K, Q5_K: d1 = d * sc; m1 = dmin * m; w = R(d1 * q - m1)
 //   Q6_K: w = R((d * sc) * (q - 32))
 //   IQ4_NL: w = R(d * kv[q]);  IQ4_XS: dl = d * (ls - 32); w = R(dl * kv[q])
-// gguf_qmatmul(x, W) := matmul(x, dequantize(W, T).T). Planes: QS = u32 quant words
+// gguf_dequantize rounds each value to T (R above). gguf_qmatmul / gguf_qmatvec use the f32
+// value before R in 256-element K-segment chains folded in order, one rounding to T
+// (docs/FP_CONTRACT.md "Quantised matmul family"). Planes: QS = u32 quant words
 // [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders); META = an F16 d
 // plane [N, K/32] (Q8_0, Q4_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
 // as `reference::gguf::repack` documents.
@@ -308,7 +310,7 @@ template <typename T, typename F>
 // the block size, so k tiles are always full). Thread t takes column t % BN (a simdgroup
 // covers 32 consecutive columns: conflict-free tile stores) and words [sub * WTH, + WTH)
 // of its segment, sub = t / BN; it loads the segment's parameters once (F::seg) and
-// dequantises each word exactly as the dequantise kernel: R(F::deq(w, e, word parameters)).
+// dequantises each word to the f32 value F::deq(w, e, word parameters) (not rounded to T).
 template <typename T, typename C, typename F>
 struct RxGgufTile {
     enum : uint {
@@ -337,16 +339,15 @@ struct RxGgufTile {
         _Pragma("unroll") for (uint jj = 0; jj < WTH; ++jj) {
             if (WPT % (TPC * WTH) != 0 && w0 + jj >= WPT) break;
             _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
-                S[(w0 + jj) * PER + e][o] = T::load(T::store(F::deq(w[jj], e, F::word(m, w0 + jj))));
+                S[(w0 + jj) * PER + e][o] = F::deq(w[jj], e, F::word(m, w0 + jj));
             }
         }
     }
 };
 
-// Y [batch, M, N] = X [batch, M, K] @ dequantize(W [N, K]).T  (prefill): the dense tiled
-// core (`rx_mm_tiles`) with the B tile dequantised on the fly, as the affine `qmatmul`:
-// each output is one FMA chain in k order from +0, stopping at K, so it equals
-// matmul(x, dequantize(w).T) bit for bit. Grid (ceil(N / C::BN), ceil(M / C::BM), batch),
+// Y [batch, M, N] = gguf_matmul(X [batch, M, K], W [N, K]) (prefill): the tiled core
+// (`rx_mm_tiles`) with the B tile dequantised on the fly to f32 and the chains segmented
+// (SEG = RX_QSEG), as the affine `qmatmul`. Grid (ceil(N / C::BN), ceil(M / C::BM), batch),
 // C::WX x C::WY threads.
 template <typename T, typename F, typename C, bool PF>
 [[kernel]] void gguf_qmatmul(device const typename T::bits* A  [[buffer(0)]],
@@ -362,15 +363,15 @@ template <typename T, typename F, typename C, bool PF>
     RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k};
     RxStoreEpi<T> st{Y};
     RxLinearEpi<T, RxStoreEpi<T>> epi{st, ulong(bz) * P.m * P.n, P.n};
-    rx_mm_tiles<T, C, PF>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
+    rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
 }
 
-// GGUF word source for the matrix-vector schedule (`rx_qmv_row`, quant.metal): a lane's
-// RX_QMV_SEG = 16 elements are one segment, so it loads their parameters once (F::seg).
+// GGUF word source for the matrix-vector schedule (`rx_qmv_row`, quant.metal): a sub-block's
+// RX_QMV_SUB = 16 elements share their parameters, so it loads them once (F::seg).
 template <typename T, typename F>
 struct RxQmvGguf {
-    enum : uint { PER = F::PER, JPL = RX_QMV_SEG / F::PER };
-    static_assert(RX_QMV_SEG == 16u, "a lane's elements are one 16-element segment");
+    enum : uint { PER = F::PER, JPL = RX_QMV_SUB / F::PER };
+    static_assert(RX_QMV_SUB == 16u, "a sub-block is one 16-element parameter group");
     typedef typename F::Meta Meta;
     device const uint* QS;
     device const uint* MT;
@@ -384,10 +385,9 @@ struct RxQmvGguf {
 };
 
 // Matrix-vector form for few rows (decode): the `qmatvec` schedule (quant.metal,
-// `rx_qmv_row`: 1 consumer simdgroup running the serial chains over an f32 tile row per
-// output column, RX_QMV_NP producer simdgroups dequantising 64-element chunks two chunks
-// ahead). Bit-identical to gguf_qmatmul: same chains, same w = R(...), no split-K.
-// Grid: (ceil(N / 32), rows); 32 * (1 + RX_QMV_NP) threads.
+// `rx_qmv_row`: one lane per (output column, 256-element K segment), partials folded in
+// segment order). The same definition as gguf_qmatmul.
+// Grid: (ceil(N / 32), rows); 32 * nsg threads.
 template <typename T, typename F>
 [[kernel]] void gguf_qmatvec(device const typename T::bits* A  [[buffer(0)]],
                              device const uint*             QS [[buffer(1)]],
@@ -395,12 +395,13 @@ template <typename T, typename F>
                              device typename T::bits*       Y  [[buffer(3)]],
                              constant RxMatmulParams&       P  [[buffer(4)]],
                              uint3 tg  [[threadgroup_position_in_grid]],
-                             uint3 lt  [[thread_position_in_threadgroup]]) {
+                             uint3 lt  [[thread_position_in_threadgroup]],
+                             uint3 tpg [[threads_per_threadgroup]]) {
     threadgroup RxQmvSmem<typename T::bits> sm;
     const uint r = tg.y, bz = r / P.m, i = r % P.m;
     const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
     const RxQmvGguf<T, F> src{QS, MT, P.k};
-    rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, sm);
+    rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
 #define RX_INST_GGUF(FN, F, TN, T)                                                              \

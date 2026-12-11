@@ -33,8 +33,6 @@ pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 /// (`RxMmSmall`) instead of 64-row ones. Bit-identical either way.
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 48;
 
-/// Producer simdgroups of the qmatvec schedule (`RX_QMV_NP` in quant.metal).
-const QMV_PRODUCERS: usize = 4;
 
 /// Buffer slots a gathered-matmul dispatch binds (x, idx, weight planes, output, params,
 /// bucket scratch): a constant, whatever the number of experts.
@@ -204,7 +202,7 @@ pub(crate) fn encode_gpu(
                 enc.set_buffer(4, out.buffer(), 0);
                 enc.set_bytes(5, &p.to_bytes());
                 enc.set_buffer(6, ins[1].buffer(), 0);
-                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(crate::eval::qmv_threads(k)));
                 return Ok(1);
             }
             // bucket the rows by expert (deterministic counting sort), then one tile per
@@ -327,7 +325,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                     let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
                     par_map(used.len(), |u| {
                         let e = used[u];
-                        (0..n * k).map(|i| reference::quant::dequant_at(&spec, &wq, &sc, &bi, e * n + i / k, i % k)).collect()
+                        (0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e * n + i / k, i % k)).collect()
                     })?
                 }
                 _ => {
@@ -346,12 +344,18 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 }
             };
             let nan = odt.canonical_nan().unwrap_or(0);
+            let quantised = matches!(prim, Prim::GatherQMatmul { .. });
             let rows: Vec<Vec<u32>> = par_map(t * s, |r| {
                 let e = ex[r] as usize;
                 match used.binary_search(&e) {
                     Ok(u) => {
                         let (xr, w) = (xrow(r), &slabs[u]);
-                        (0..n).map(|j| odt.store(reference::linalg::dot_chain(k, |c| xr[c], |c| w[j * k + c]))).collect()
+                        // quantised experts: the segmented definition over f32 weights; dense: one chain
+                        if quantised {
+                            (0..n).map(|j| odt.store(reference::linalg::seg_dot(k, |c| xr[c], |c| w[j * k + c]))).collect()
+                        } else {
+                            (0..n).map(|j| odt.store(reference::linalg::dot_chain(k, |c| xr[c], |c| w[j * k + c]))).collect()
+                        }
                     }
                     Err(_) => vec![nan; n],
                 }
