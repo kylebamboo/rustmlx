@@ -209,7 +209,7 @@ fn pool() -> MutexGuard<'static, Pool> {
 }
 
 pub(crate) fn bucket(bytes: usize) -> usize {
-    bytes.max(1).div_ceil(PAGE_SIZE) * PAGE_SIZE
+    bytes.max(1).div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)
 }
 
 /// GPU-visible storage for one array. Pooled buffers go back to the pool on drop;
@@ -353,11 +353,6 @@ pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {
 /// `write_slice` evaluations so far that reused their destination's buffer in place.
 pub fn in_place_writes() -> usize {
     crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
-}
-
-/// Gated-delta-rule evaluations so far that updated their state input's buffer in place.
-pub fn in_place_states() -> usize {
-    crate::eval::IN_PLACE_STATES.load(Ordering::Relaxed)
 }
 
 /// Storages currently owned by arrays (not counting free-list entries).

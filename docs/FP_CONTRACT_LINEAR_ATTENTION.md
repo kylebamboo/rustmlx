@@ -78,11 +78,11 @@ second kernel.
 **Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
 4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
 for all T steps, loads its N values of q̂ and k̂ per step (issued one token ahead: the same loads, earlier),
-and runs steps 1-5 with the shared butterfly (`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **In place:** when the state
-input is an evaluated row-major array at offset 0 whose buffer nothing else holds or binds and is large enough,
-the scheduler hands that buffer to the node as its output (each lane reads its state elements before writing
-them, and nothing else reads them), as `write_slice` does for the KV cache; the CPU stream always writes a new
-buffer. The donated buffer is declared as the node's write.
+and runs steps 1-5 with the shared butterfly (`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **Never in place:** every
+call writes a new buffer, on both streams. A failed evaluation leaves its nodes pending and evaluating again
+recomputes them, so a node must not overwrite its inputs (an in-place state update would apply its tokens twice
+on a re-run). Measured on Qwen3.5-0.8B: decode 38.6 ms/token with and without the in-place update (the kernel
+reads S and writes S either way; the pool recycles the previous step's buffer).
 
 **In the KV cache.** Each linear layer's state (conv window, S) is part of the cache and is committed with
 the KV rows. A chunked call is atomic for it as for the rows (FP_CONTRACT.md "KV cache modes"): the
@@ -101,7 +101,7 @@ norms are differentiable graphs. LoRA targets on linear-attention layers are ref
 - **Evidence:** `rustmlx/tests/linear_attention.rs`: the recurrence GPU == CPU == an independent hand-written
   oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
   v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a
-  multiple of 32, Hv = 2·Hk), chunked calls == one call; the in-place path equals the copying one; a layer
+  multiple of 32, Hv = 2·Hk), chunked calls == one call; a re-run after a failed evaluation equals a clean run; a layer
   (conv, norms, gates) GPU == CPU == a per-token host oracle; a synthetic hybrid model GPU == CPU logits and
   cached decode == prefill; oracle mutants (S^T k chain reversed, butterfly order reversed, decay after the
   update, conv taps reversed, no L2 norm, no output gate, no attention gate) are each detected.

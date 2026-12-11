@@ -115,7 +115,7 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     let checkpoint_bytes = match (cfg.window, usage) {
         // a later chunked call (more than `chunk` tokens) onto a cache holding the prompt
         (Some(_), KvUse::MultiTurn) if m.device == Device::Cpu => match context.checked_sub(c + 1) {
-            Some(start) if start >= prompt.max(1) => 2 * m.layers * crate::alloc::bucket(store(cfg.rows_at(start))),
+            Some(start) if start >= prompt.max(1) => (2 * m.layers).saturating_mul(crate::alloc::bucket(store(cfg.rows_at(start)))),
             _ => 0,
         },
         (Some(w), KvUse::MultiTurn) => {

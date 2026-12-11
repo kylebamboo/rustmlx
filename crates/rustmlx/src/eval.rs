@@ -435,9 +435,6 @@ fn prim_label(prim: Prim, inputs: &[Array]) -> String {
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Gated-delta-rule evaluations that updated their state input's buffer in place.
-pub(crate) static IN_PLACE_STATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Command buffers committed by eval so far (process-wide; tests and diagnostics).
 pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -600,19 +597,12 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                 // write_slice may take over dest's buffer if nothing else can observe it:
                 // holders = the op's input list + `inputs` here; storage holders = dest's
                 // Ready state + `ins` here (any view, other array or pending GPU use adds more)
-                // the gated delta rule may take over its state input's buffer the same way
-                // when that buffer is large enough for [state | y]
-                let donor = match prim {
-                    Prim::WriteSlice { .. } => Some(0),
-                    Prim::GatedDeltaRule => Some(5),
-                    _ => None,
-                };
-                let donor = donor.filter(|&i| inputs[i].donatable(2, 2) && !batch.binds(&ins[i]) && ins[i].buffer().len() >= out_bytes);
-                let donate = donor.is_some();
-                let out = if let Some(i) = donor {
-                    let counter = if i == 0 { &IN_PLACE_WRITES } else { &IN_PLACE_STATES };
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    ins[i].clone()
+                // (a donation must be idempotent: a failed eval's nodes stay pending and may run
+                // again. write_slice is; an in-place GatedDeltaRule would apply its tokens twice)
+                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]);
+                let out = if donate {
+                    IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ins[0].clone()
                 } else {
                     Arc::new(Storage::alloc(out_bytes)?)
                 };

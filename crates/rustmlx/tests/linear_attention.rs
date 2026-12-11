@@ -274,15 +274,14 @@ fn gdr_chunked_calls_equal_one_call() {
     }
 }
 
+/// GPU decode steps (each writing a new state buffer: the recurrence never updates its input in
+/// place, so a re-run after a failed eval is harmless) equal one CPU call.
 #[test]
-fn gdr_in_place_decode_equals_copying() {
+fn gdr_gpu_decode_steps_equal_one_cpu_call() {
     let d = GdrDims { b: 1, t: 16, hk: 1, hv: 2, dk: 64, dv: 8 };
     let x = inputs(d, 6);
-    let before = rustmlx::alloc::in_place_states();
     let gpu = run_split(&x, &(1..16).collect::<Vec<_>>(), Device::Gpu);
-    let donated = rustmlx::alloc::in_place_states() - before;
-    assert!(donated >= 10, "decode steps should update the state in place (got {donated} of 15)");
-    assert!(gpu == run(&x, Device::Cpu), "in-place decode != one CPU call");
+    assert!(gpu == run(&x, Device::Cpu), "decode steps != one CPU call");
 }
 
 #[test]
@@ -827,11 +826,10 @@ fn kv_estimate_counts_linear_states() {
     let mut cache = m.new_cache();
     m.forward(&tokens(20, 1), &mut cache, true).unwrap().eval().unwrap();
     let est = m.kv_estimate(20, 20, &Default::default(), rustmlx::kvcache::KvUse::PromptThenDecode);
-    // each state buffer is page-rounded in the estimate (as allocated); `bytes()` is exact
+    // every buffer page-rounded, as allocated, in both `bytes()` and the estimate
     let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
-    let exact = 6 * ((KC - 1) * C * 2 + HV * DV * DK * 4);
     let states = 6 * (page((KC - 1) * C * 2) + page(HV * DV * DK * 4 + HV * DV * 4));
-    assert_eq!(cache.bytes() + states - exact, est.bytes, "stored bytes != estimate");
+    assert_eq!(cache.bytes(), est.bytes, "stored bytes != estimate");
     let dims = rustmlx::kvcache::KvDims { layers: 2, heads: H, kv_heads: HKV, head_dim: HD, dt: Dtype::BF16, device: rustmlx::Device::Gpu };
     let attn_only = rustmlx::kvcache::estimate(&dims, 20, 20, &Default::default(), rustmlx::kvcache::KvUse::PromptThenDecode);
     assert_eq!(est.bytes, attn_only.bytes + states);
@@ -941,4 +939,97 @@ fn qwen35_real_gpu_eq_cpu() {
 fn argmax(bits: &[u32]) -> u32 {
     let v: Vec<f32> = bits.iter().map(|&b| Dtype::BF16.load(b)).collect(); // the checkpoint is bf16
     (0..v.len()).max_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a))).unwrap() as u32
+}
+
+/// Review finding: a missing `partial_rotary_factor` meant full RoPE (Qwen3.5's default is 0.25),
+/// and a null top-level key hid the one in `rope_parameters`. The published 0.8B and 9B configs
+/// set it only in `text_config.rope_parameters` (0.25).
+#[test]
+fn partial_rotary_factor_defaults_to_a_quarter_and_null_is_absent() {
+    let cfg = |top: &str, rp: &str| {
+        let s = format!(
+            r#"{{"text_config":{{"model_type":"qwen3_5_text","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":16,
+            "intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6{top},"rope_parameters":{{"rope_type":"default","rope_theta":1e4{rp}}},
+            "layer_types":["full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":4,"linear_num_key_heads":1,"linear_num_value_heads":1,"linear_value_head_dim":4}}}}"#
+        );
+        rustmlx::nn::Config::from_json(&rustmlx::json::parse_bytes(s.as_bytes()).unwrap()).unwrap().hybrid.unwrap().rotary_dim
+    };
+    assert_eq!(cfg("", ""), 4, "absent: Qwen3.5's 0.25");
+    assert_eq!(cfg("", r#","partial_rotary_factor":0.5"#), 8);
+    assert_eq!(cfg(r#","partial_rotary_factor":null"#, r#","partial_rotary_factor":0.5"#), 8, "a null top-level key is absent");
+    assert_eq!(cfg(r#","partial_rotary_factor":0.75"#, r#","partial_rotary_factor":0.5"#), 12, "the top-level key wins");
+    assert_eq!(cfg(r#","partial_rotary_factor":null"#, ""), 4);
+}
+
+/// Review finding: the gated RMSNorm's ones vector took the conv weight's dtype, so a checkpoint
+/// with an f32 conv weight and bf16 activations failed at forward. The conv widens its weights
+/// to f32 anyway, so the same values stored in f32 give the same bits.
+#[test]
+fn mixed_dtype_conv_weight_gives_the_same_bits() {
+    let dir = synth_model(&HYBRID, 11, "mixed-src");
+    let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
+    let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mixed", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::copy(dir.join("config.json"), out.join("config.json")).unwrap();
+    let arrays: Vec<(String, Array)> = w
+        .names()
+        .map(|n| {
+            let a = w.get(n).unwrap();
+            (n.to_string(), if n.ends_with("conv1d.weight") { a.astype(Dtype::F32) } else { a })
+        })
+        .collect();
+    let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    rustmlx::safetensors::save(out.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
+    let toks = tokens(11, 4);
+    let logits = |d: &PathBuf| all_logits(&LlamaModel::load(d, Device::Gpu).unwrap(), &toks);
+    assert!(logits(&dir) == logits(&out), "f32 conv weights with bf16 activations");
+}
+
+/// Review finding: `from_weights` indexed `layer_types[i]` (a panic on a short list) and a zero
+/// conv kernel underflowed `kernel - 1` (a debug panic). Both are format errors now.
+#[test]
+fn malformed_hybrid_configs_are_errors_not_panics() {
+    let dir = synth_model(&HYBRID, 12, "malformed");
+    let w = Weights::open_dir(&dir, Device::Cpu).unwrap();
+    let base = rustmlx::nn::Config::from_json(&rustmlx::json::parse_bytes(&std::fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
+    let mut short = base.clone();
+    short.hybrid.as_mut().unwrap().layer_types.truncate(3);
+    assert!(matches!(LlamaModel::from_weights(short, &w, Device::Cpu), Err(rustmlx::Error::Format(_))));
+    let mut zero = base.clone();
+    zero.hybrid.as_mut().unwrap().linear.conv_kernel = 0;
+    assert!(matches!(LlamaModel::from_weights(zero, &w, Device::Cpu), Err(rustmlx::Error::Format(_))));
+}
+
+/// Review findings: the estimates overflowed at huge contexts (`bucket` of a saturated store
+/// wrapped to 0 in release and panicked in debug; the CPU window checkpoint and the linear
+/// states too). They saturate now. And a `MultiTurn` cache without a chunk sized the largest
+/// multi-token call as the prompt, though a later call can be up to `context - prompt` long.
+#[test]
+fn hybrid_estimates_saturate_and_count_a_later_long_call() {
+    use rustmlx::kvcache::{KvQuant, KvUse};
+    use rustmlx::nn::KvCacheConfig;
+    let dir = synth_model(&HYBRID, 13, "huge");
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = LlamaModel::load(&dir, dev).unwrap();
+        let huge = 1usize << 60;
+        for cfg in [
+            KvCacheConfig::default(),
+            KvCacheConfig { prefill_chunk: Some(512), ..Default::default() },
+            KvCacheConfig { window: Some(1 << 20), sinks: 4, ..Default::default() },
+            KvCacheConfig { window: Some(huge / 2), sinks: 4, prefill_chunk: Some(512), ..Default::default() },
+            KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() },
+        ] {
+            for usage in [KvUse::PromptThenDecode, KvUse::MultiTurn] {
+                for prompt in [1, huge / 2, huge] {
+                    let e = m.kv_estimate(prompt, huge, &cfg, usage);
+                    assert!(e.peak_bytes >= e.bytes && e.bytes > 0, "{cfg:?} {usage:?} {prompt}: {e:?}");
+                }
+            }
+        }
+        let ptd = m.kv_estimate(10, 1000, &KvCacheConfig::default(), KvUse::PromptThenDecode);
+        let mt = m.kv_estimate(10, 1000, &KvCacheConfig::default(), KvUse::MultiTurn);
+        // per linear layer, a 990-token call's y rows (Hv * Dv f32 each) instead of 10 tokens'
+        let rows = |t: usize| t * HV * DV * 4;
+        assert!(mt.transient_bytes >= ptd.transient_bytes + 6 * (rows(990) - rows(10)) - 6 * (16 << 10), "MultiTurn sizes the later call: {} vs {}", mt.transient_bytes, ptd.transient_bytes);
+    }
 }

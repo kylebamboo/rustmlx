@@ -174,6 +174,8 @@ CPU stream (which never writes in place) it keeps the whole stores it started fr
 that runs as one chunk (every decode step, and every call in full mode without `--prefill-chunk`) is not
 atomic: `forward` extends the cache while building the lazy graph and the caller's evaluation computes the
 new rows. If that evaluation fails, evaluate again (the pending rows are recomputed) or discard the cache.
+This holds for hybrid models too: the linear layers never update their state in place, so a re-run sees the
+old state.
 
 **KV bytes per token** (K + V, all layers; one stored row per token and KV head):
 

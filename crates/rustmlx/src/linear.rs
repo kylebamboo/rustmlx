@@ -34,9 +34,9 @@ impl Array {
     /// [B, T, Hk, Dk] (L2-normalised, q scaled), `v` [B, T, Hv, Dv], `alpha` (= exp(g)) and
     /// `beta` [B, T, Hv], `state` [B, Hv, Dv, Dk] (value column j of head h is row (h, j)).
     /// Value head h reads key head `h / (Hv / Hk)`. Returns (new state [B, Hv, Dv, Dk],
-    /// y [B, T, Hv, Dv]), both views of one f32 buffer `[state | y]`. When `state` is an
-    /// evaluated array nothing else holds, the GPU stream updates its buffer in place. No
-    /// gradient (`Error::Unsupported`).
+    /// y [B, T, Hv, Dv]), both views of one new f32 buffer `[state | y]` (never `state`'s own:
+    /// a re-run after a failed evaluation must see the old state). No gradient
+    /// (`Error::Unsupported`).
     pub fn try_gated_delta_rule(q: &Array, k: &Array, v: &Array, alpha: &Array, beta: &Array, state: &Array) -> Result<(Array, Array)> {
         let all = [q, k, v, alpha, beta, state];
         if all.iter().any(|a| a.dtype() != Dtype::F32 || a.device() != q.device()) {
@@ -88,8 +88,7 @@ fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("gated_delta_rule {what} beyond 2^32-1")))
 }
 
-/// GPU stream of `Prim::GatedDeltaRule`: one dispatch. `out` may be the state input's buffer
-/// (donated by the scheduler).
+/// GPU stream of `Prim::GatedDeltaRule`: one dispatch into a new output buffer.
 pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
     let d = dims_of(inputs);
     let ne = d.dk.div_ceil(LANES);
@@ -214,7 +213,11 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
         return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
     }
     let rp = t.get("rope_parameters").filter(|r| !r.is_null());
-    let prf = t.get("partial_rotary_factor").or_else(|| rp.and_then(|r| r.get("partial_rotary_factor"))).and_then(Json::as_f64).unwrap_or(1.0);
+    // a null key is absent; absent everywhere: Qwen3.5's default (HF configuration_qwen3_5.py)
+    fn key(o: &Json) -> Option<&Json> {
+        o.get("partial_rotary_factor").filter(|v| !v.is_null())
+    }
+    let prf = key(t).or_else(|| rp.and_then(key)).map(|v| v.as_f64().ok_or_else(|| crate::nn::cfg_err("partial_rotary_factor is not a number"))).transpose()?.unwrap_or(0.25);
     let rotary_dim = (head_dim as f64 * prf) as usize; // HF: int(head_dim * factor)
     if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
         return Err(Error::Unsupported(format!("partial_rotary_factor {prf} gives {rotary_dim} rotary dims of {head_dim}")));
@@ -332,6 +335,9 @@ impl GatedDeltaNet {
         }
         let cw = w.get(&format!("{prefix}.conv1d.weight"))?;
         let k = cfg.conv_kernel;
+        if k == 0 {
+            return Err(Error::Format(format!("{prefix}: conv kernel size 0")));
+        }
         if cw.size() != c * k || cw.shape().first() != Some(&c) || !(cw.shape() == [c, 1, k] || cw.shape() == [c, k, 1] || cw.shape() == [c, k]) {
             return Err(Error::Format(format!("{prefix}.conv1d.weight is {:?}, expected [{c}, 1, {k}]", cw.shape())));
         }
@@ -343,7 +349,12 @@ impl GatedDeltaNet {
             Ok(a)
         };
         let norm_w = vec_of("norm.weight", dv)?;
-        let dt = cw.dtype(); // the activation dtype (the conv runs on the projections' output)
+        // the usual activation dtype; `forward` builds the ones in another if the activations differ
+        let dt = match &parts[0] {
+            Linear::Dense { w, .. } => w.dtype(),
+            Linear::Quantized { scales, .. } => scales.dtype(),
+            Linear::Gguf { .. } => Dtype::F32,
+        };
         let dt_bias = vec_of("dt_bias", hv)?.try_astype(Dtype::F32)?;
         let neg_a = vec_of("A_log", hv)?.try_astype(Dtype::F32)?.try_exp()?.try_neg()?;
         let ones = Array::scalar(1.0, norm_w.device())?.try_astype(dt)?.try_broadcast_to(&[dv])?.try_contiguous()?;
@@ -357,7 +368,7 @@ impl GatedDeltaNet {
         let cfg = &self.cfg;
         let zeros = |shape: &[usize], dt: Dtype| Array::scalar(0.0, device)?.try_astype(dt)?.try_broadcast_to(shape)?.try_contiguous();
         Ok(LinearState {
-            conv: zeros(&[b, cfg.conv_kernel - 1, cfg.conv_dim()], dtype)?,
+            conv: zeros(&[b, cfg.conv_kernel.saturating_sub(1), cfg.conv_dim()], dtype)?,
             s: zeros(&[b, cfg.num_v_heads, cfg.v_head_dim, cfg.k_head_dim], Dtype::F32)?,
         })
     }
@@ -398,7 +409,8 @@ impl GatedDeltaNet {
         // a multi-token call's buffer also holds T rows of y: keep only a copy of the state
         let s1 = if t > 1 { s1.try_copy()? } else { s1 };
         let o = y.try_astype(dt)?;
-        let n = o.try_rms_norm(&self.ones, self.eps)?;
+        let ones = if self.ones.dtype() == dt { self.ones.clone() } else { Array::scalar(1.0, o.device())?.try_astype(dt)?.try_broadcast_to(&[dv])? };
+        let n = o.try_rms_norm(&ones, self.eps)?;
         // w · n in the promoted dtype (HF/PyTorch): rounded to dt for a dt weight, kept in f32
         // for an f32 weight (the published checkpoints store this weight in f32)
         let m = if self.norm_w.dtype() == Dtype::F32 {
@@ -424,6 +436,22 @@ impl crate::kvcache::KvEstimate {
         self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(checkpoint).saturating_add(transient);
         self
     }
+}
+
+/// Layer `i`'s mixer kind under `config` (a format error past the end of `layer_types`).
+pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKind> {
+    match &config.hybrid {
+        Some(h) => h.layer_types.get(i).copied().ok_or_else(|| Error::Format(format!("{} layer_types for {} layers", h.layer_types.len(), config.num_layers))),
+        None => Ok(LayerKind::Full),
+    }
+}
+
+/// Evaluate `y` with every array `cache` holds (a multi-token call's new linear states are not
+/// inputs of its logits; left pending they would pin each layer's conv input and `[S | y]`).
+pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Result<()> {
+    let mut roots = cache.arrays();
+    roots.push(y);
+    crate::eval(&roots)
 }
 
 /// `LlamaModel::kv_estimate`: KV rows for the full-attention layers only (activations in the
@@ -452,19 +480,22 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
 /// a chunked call (one longer than the chunk) until it ends. Transient, an upper bound for one
 /// multi-token call (the prompt, or a chunk): every layer's `[S | y]` buffer and its state copy.
 pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> Option<(usize, usize, usize)> {
-    let t = config.chunk().map_or(prompt, |c| c.min(prompt)).max(1);
+    // the longest multi-token call: the prompt, or (MultiTurn) a later call of up to
+    // context - prompt tokens; a chunk bounds either
+    let call = if usage == crate::kvcache::KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
+    let t = config.chunk().map_or(call, |c| c.min(call)).max(1);
     let (mut stored, mut transient) = (0usize, 0usize);
     for l in &m.layers {
         if let crate::nn::Mixer::Linear(la) = &l.mixer {
             let c = &la.cfg;
             // each state is its own buffer, rounded up to a page as allocated
             let s = c.num_v_heads * c.v_head_dim * c.k_head_dim * 4;
-            let conv = (c.conv_kernel - 1) * c.conv_dim() * dt.size();
+            let conv = c.conv_kernel.saturating_sub(1).saturating_mul(c.conv_dim()).saturating_mul(dt.size());
             let bucket = crate::alloc::bucket;
             // after a decode step S shares its buffer with that step's output row
-            stored = stored.saturating_add(bucket(conv) + bucket(s + c.num_v_heads * c.v_head_dim * 4));
+            stored = stored.saturating_add(bucket(conv).saturating_add(bucket(s + c.num_v_heads * c.v_head_dim * 4)));
             let packed = s.saturating_add(t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
-            transient = transient.saturating_add(bucket(packed) + bucket(s));
+            transient = transient.saturating_add(bucket(packed).saturating_add(bucket(s)));
         }
     }
     // only a call on a cache that already has states holds them: a later chunked call

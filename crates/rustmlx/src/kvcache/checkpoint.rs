@@ -33,8 +33,9 @@ pub(crate) struct Checkpoint {
     /// stream never writes in place (holding them costs no in-place write) and its
     /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
     whole: Vec<Option<(Array, Array)>>,
-    /// The linear-attention layers' states at the checkpoint (evaluated). Strong handles: the
-    /// call's first chunk cannot update them in place (later chunks can), so they stay intact.
+    /// The linear-attention layers' states at the checkpoint: evaluated (`checkpoint` evaluates
+    /// `arrays()`, the states included) and never written in place (the recurrence always
+    /// writes a new buffer), so these handles stay intact through the call.
     linear: super::NewLinear,
 }
 

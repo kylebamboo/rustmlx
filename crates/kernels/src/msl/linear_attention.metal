@@ -7,8 +7,7 @@
 // butterfly, the delta, the update, the lane chain of s·q and the butterfly; lane 0 writes y.
 // Inputs (f32, row-major, offsets applied at binding): q, k [B, T, Hk, Dk]; v [B, T, Hv, Dv];
 // alpha, beta [B, T, Hv]; state [B, Hv, Dv, Dk]. Output: [state (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)].
-// The output may be the state input's own buffer (in-place update): each lane reads its
-// elements before writing them, and no other thread touches them.
+// The output is always a new buffer: a re-run after a failed evaluation reads the old state.
 
 #define RX_GDR_COLS 4u
 

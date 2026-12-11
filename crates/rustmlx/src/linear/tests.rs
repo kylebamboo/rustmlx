@@ -298,3 +298,45 @@ fn chunked_forward_on_a_hybrid_is_atomic_across_store_growth() {
         assert!(failures >= 8, "{dev:?}: {failures} failure points");
     }
 }
+
+/// A failed evaluation leaves its nodes pending, and evaluating again recomputes them. The
+/// recurrence never updates its state input in place, so a re-run after a failure (anywhere in
+/// a decode step, including after the recurrence's command buffer ran) gives the bits of a clean
+/// run: the same logits, the same states, the same next step. (An in-place update would apply
+/// the token twice: the donation mutant fails this test.)
+#[test]
+fn retry_after_a_failed_decode_eval_equals_a_clean_run() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = model(Device::Gpu);
+    let prefix = tokens(9, 7);
+    let fresh = || {
+        let mut cache = m.new_cache();
+        m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+        for t in [5u32, 6] {
+            m.forward(&[t], &mut cache, true).unwrap().eval().unwrap(); // decode-shaped states
+        }
+        cache
+    };
+    let mut clean = fresh();
+    let y = m.forward(&[3], &mut clean, true).unwrap();
+    let n0 = fault::count();
+    y.eval().unwrap();
+    let allocs = fault::count() - n0;
+    let want = (y.to_bits().unwrap(), states(&clean), m.forward(&[17], &mut clean, true).unwrap().to_bits().unwrap());
+    let mut failures = 0;
+    for n in 0..allocs {
+        let mut cache = fresh();
+        let y = m.forward(&[3], &mut cache, true).unwrap();
+        fault::fail_after(n);
+        let r = y.eval();
+        fault::clear();
+        if r.is_ok() {
+            continue;
+        }
+        failures += 1;
+        y.eval().unwrap(); // evaluate again
+        let got = (y.to_bits().unwrap(), states(&cache), m.forward(&[17], &mut cache, true).unwrap().to_bits().unwrap());
+        assert!(got == want, "retry after a failure at allocation {n} of {allocs} != a clean run");
+    }
+    assert!(failures >= 8, "{failures} failure points");
+}
