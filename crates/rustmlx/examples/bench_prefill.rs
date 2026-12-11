@@ -2,7 +2,7 @@
 //! (`alloc::gpu_seconds`), a hash of the last row's logits bits (must not change when a kernel
 //! is only rescheduled), and optionally a per-kernel-class GPU profile.
 //!
-//! cargo run --release -p rustmlx --example bench_prefill -- <model-dir> [lengths,comma,separated] [reps] [--profile]
+//! cargo run --release -p rustmlx --example bench_prefill -- <model-dir|file.gguf> [lengths,comma,separated] [reps] [--profile]
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Device, Result, alloc};
@@ -21,7 +21,7 @@ fn fnv(bits: &[u32]) -> u64 {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(dir) = args.first() else {
-        eprintln!("usage: bench_prefill <model-dir> [lengths] [reps] [--profile]");
+        eprintln!("usage: bench_prefill <model-dir|file.gguf> [lengths] [reps] [--profile]");
         std::process::exit(2);
     };
     let profile = args.iter().any(|a| a == "--profile");
@@ -34,7 +34,12 @@ fn main() -> Result<()> {
     let pos: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).collect();
     let lengths: Vec<u32> = pos.first().map_or_else(|| vec![512, 2048, 8192], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
     let reps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
-    let m = LlamaModel::load(dir, Device::Gpu)?;
+    // a model directory, or a single .gguf file
+    let m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
+        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model()?
+    } else {
+        LlamaModel::load(dir, Device::Gpu)?
+    };
     // warm-up: compile pipelines
     let mut cache = m.new_cache();
     m.forward(&[1, 2, 3, 4, 5, 6, 7, 8], &mut cache, true)?.to_bits()?;

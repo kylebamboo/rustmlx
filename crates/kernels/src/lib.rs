@@ -31,8 +31,27 @@ pub const SOURCES: &[(&str, &str)] = &[
 ];
 
 pub fn full_source() -> String {
+    source_of(|_| true)
+}
+
+/// The library sources generated (fused) kernels build on: dtype helpers, transcendentals,
+/// the reduction tree and row bodies, the tiled matmul core, and the elementwise op structs
+/// (`rx_flush`, `RxAdd`, ...). Generated kernels compile against these only, not the whole
+/// library: the same code, about a third of the source (2-3x less front-end compile time
+/// per new fused pattern; docs/ROADMAP.md, "Performance analysis").
+pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "elementwise.metal"];
+
+/// Source for generated kernels: the prelude and [`GENERATED_DEPS`], templates only
+/// (`RX_GENERATED` skips the library's own instantiations).
+pub fn generated_source() -> String {
+    let mut s = String::from("#define RX_GENERATED 1\n");
+    s.push_str(&source_of(|name| GENERATED_DEPS.contains(&name)));
+    s
+}
+
+fn source_of(keep: impl Fn(&str) -> bool) -> String {
     let mut s = String::from(PRELUDE);
-    for (name, src) in SOURCES {
+    for (name, src) in SOURCES.iter().filter(|(name, _)| keep(name)) {
         s.push_str(&format!("\n// ===== {name} =====\n"));
         s.push_str(src);
     }
@@ -311,8 +330,7 @@ impl Context {
     }
 
     /// Compile generated kernels `(name, key, source)` not cached yet, all in one library
-    /// (the full kernel source, so generated code can use every helper, plus each generated
-    /// source); bit-exact options.
+    /// ([`generated_source`] plus each generated source); bit-exact options.
     pub fn compile_generated(&self, kernels: &[(String, Vec<u8>, String)]) -> Result<()> {
         let missing: Vec<&(String, Vec<u8>, String)> = {
             let map = self.generated.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,9 +358,9 @@ impl Context {
         if missing.is_empty() {
             return Ok(());
         }
-        // templates and helpers only: the library's own instantiations are not recompiled
-        let mut src = String::from("#define RX_GENERATED 1\n");
-        src.push_str(&full_source());
+        // the helpers and templates generated kernels use, without the library's own
+        // instantiations
+        let mut src = generated_source();
         for (_, _, k) in &missing {
             src.push('\n');
             src.push_str(k);

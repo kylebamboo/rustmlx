@@ -2,16 +2,22 @@
 //!
 //! Phase-1 rules:
 //! - Topologically order all pending nodes reachable from the roots.
-//! - GPU nodes are encoded into one command buffer / encoder, one dispatch per node, flushed
-//!   early when it exceeds BATCH_MAX_BYTES / BATCH_MAX_DISPATCHES (bounded memory).
+//! - GPU nodes are encoded one dispatch per node into command buffers of at most
+//!   SUBMIT_DISPATCHES dispatches, each committed without waiting as soon as it is full, so
+//!   the GPU starts while the host still encodes (Metal runs a queue's command buffers in
+//!   commit order and tracks the resources between them). The host waits only at a flush:
+//!   at the end, before a CPU node, or when the work since the last flush exceeds
+//!   BATCH_MAX_BYTES / BATCH_MAX_DISPATCHES (bounded memory).
 //! - Before a CPU node runs, the pending GPU batch is committed and awaited (the CPU
 //!   reads the same unified-memory buffers).
-//! - A node becomes `Ready` only after the batch that computed it completed successfully,
-//!   so a failed eval leaves the graph pending (and re-evaluable).
+//! - A node becomes `Ready` only after the command buffer that computed it (and every one
+//!   before it) completed successfully, so a failed eval leaves the graph pending (and
+//!   re-evaluable).
 //! - Inputs (and therefore their buffers) stay alive until that point; only then can
 //!   their storage return to the pool.
 //! - Error paths drop the open batch; `metal::ComputeEncoder`'s Drop ends the encoder and the
-//!   uncommitted command buffer is discarded.
+//!   uncommitted command buffer is discarded. Committed ones are waited for before their
+//!   inputs are released.
 //! - One autorelease pool per eval.
 
 use crate::alloc::Storage;
@@ -109,6 +115,11 @@ fn topo_order(roots: &[&Array]) -> Vec<Array> {
 const BATCH_MAX_BYTES: usize = 256 << 20;
 const BATCH_MAX_DISPATCHES: usize = 4096;
 
+/// Dispatches after which the open command buffer is committed without waiting (host/GPU
+/// overlap). Only the schedule changes: dispatches run in the same order with the same
+/// inputs. See docs/ROADMAP.md, "Performance analysis", for the measurement.
+const SUBMIT_DISPATCHES: usize = 64;
+
 /// An open command buffer and its encoder. RAII sequencing is explicit, not left to field
 /// declaration order: Drop ends the encoder, then releases the command buffer
 /// (an uncommitted command buffer is simply discarded).
@@ -122,18 +133,45 @@ impl OpenBatch {
         self.enc.as_ref().ok_or_else(|| Error::Internal("open batch without encoder".into()))
     }
 
-    /// End encoding, commit, wait; surfaces GPU errors.
-    fn finish(mut self) -> Result<()> {
+    /// End encoding and commit without waiting.
+    fn submit(mut self) -> Option<CommandBuffer> {
         if let Some(enc) = self.enc.take() {
             enc.end_encoding();
         }
+        let cb = self.cb.take()?;
+        cb.commit();
+        COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(cb)
+    }
+}
+
+/// A committed command buffer and everything its work touches. Its nodes become Ready only
+/// after it (and every earlier one) completed; dropping it waits for completion first, so
+/// its inputs never return to the pool while the GPU may still read them.
+struct InFlight {
+    cb: Option<CommandBuffer>,
+    nodes: Vec<Array>,
+    keep_alive: Vec<Arc<Storage>>,
+}
+
+impl InFlight {
+    /// Wait for completion; surfaces GPU errors and counts GPU time.
+    fn wait(&mut self) -> Result<()> {
         match self.cb.take() {
             Some(cb) => {
-                cb.commit_and_wait()?;
+                let r = cb.wait();
                 GPU_NANOS.fetch_add((cb.gpu_time() * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                r
             }
             None => Ok(()),
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cb.take() {
+            cb.wait_until_completed();
         }
     }
 }
@@ -212,22 +250,49 @@ pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::a
 /// Command buffers committed by eval so far (process-wide; tests and diagnostics).
 pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The open GPU batch. Owns everything the encoded work touches until it completes.
+/// The GPU work since the last flush: the open command buffer and the committed ones not yet
+/// waited for. Owns everything the encoded work touches until it completes.
 struct GpuBatch {
     open: Option<OpenBatch>,
-    /// Nodes computed in this batch, committed to Ready after completion.
+    /// Nodes computed in the open command buffer, committed to Ready after completion.
     nodes: Vec<Array>,
-    /// Input storages bound by encoded dispatches. Held until completion so the pool can
-    /// never recycle a buffer the GPU may still read, even if another thread commits the
-    /// same node first and drops its inputs.
+    /// Input storages bound by the open command buffer's dispatches. Held until completion
+    /// so the pool can never recycle a buffer the GPU may still read, even if another thread
+    /// commits the same node first and drops its inputs.
     keep_alive: Vec<Arc<Storage>>,
+    /// Dispatches in the open command buffer.
+    open_dispatches: usize,
+    /// Committed command buffers, in commit order.
+    inflight: Vec<InFlight>,
+    /// Bytes and dispatches since the last flush (open and in flight).
     bytes: usize,
     dispatches: usize,
 }
 
 impl GpuBatch {
     fn new() -> Self {
-        GpuBatch { open: None, nodes: vec![], keep_alive: vec![], bytes: 0, dispatches: 0 }
+        GpuBatch { open: None, nodes: vec![], keep_alive: vec![], open_dispatches: 0, inflight: vec![], bytes: 0, dispatches: 0 }
+    }
+
+    /// Whether pending GPU work (open or in flight) binds `st`.
+    fn binds(&self, st: &Arc<Storage>) -> bool {
+        self.keep_alive.iter().chain(self.inflight.iter().flat_map(|f| f.keep_alive.iter())).any(|k| Arc::ptr_eq(k, st))
+    }
+
+    /// Commit the open command buffer without waiting, once it holds SUBMIT_DISPATCHES.
+    fn maybe_submit(&mut self) {
+        if self.open_dispatches >= SUBMIT_DISPATCHES {
+            self.submit();
+        }
+    }
+
+    /// Commit the open command buffer (if any) without waiting.
+    fn submit(&mut self) {
+        if let Some(cb) = self.open.take().and_then(OpenBatch::submit) {
+            let (nodes, keep_alive) = (std::mem::take(&mut self.nodes), std::mem::take(&mut self.keep_alive));
+            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive });
+        }
+        self.open_dispatches = 0;
     }
 }
 
@@ -310,6 +375,7 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
+                batch.maybe_submit();
             }
             let _ = (prim, inputs);
             continue; // computed by its region
@@ -343,7 +409,7 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 // write_slice may take over dest's buffer if nothing else can observe it:
                 // holders = the op's input list + `inputs` here; storage holders = dest's
                 // Ready state + `ins` here (any view, other array or pending GPU use adds more)
-                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.keep_alive.iter().any(|k| Arc::ptr_eq(k, &ins[0]));
+                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]);
                 let out = if donate {
                     IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ins[0].clone()
@@ -359,6 +425,7 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 if let Some(open) = &batch.open {
                     let k = encode_gpu((ctx, open.encoder()?), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
                     batch.dispatches += k;
+                    batch.open_dispatches += k;
                     DISPATCHES.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
                 }
                 // memory this node added to the batch: its output unless donated (no new
@@ -374,6 +441,7 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
                 }
+                batch.maybe_submit();
             }
             Device::Cpu => {
                 flush(&mut batch, &mut resolved)?;
@@ -657,6 +725,7 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
         }
     }
     batch.dispatches += 1;
+    batch.open_dispatches += 1;
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // each written member's buffer; shared alias views take their source's (members are in
     // evaluation order, so a source is resolved before its views)
@@ -693,17 +762,27 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
     Ok(())
 }
 
+/// Commit the open command buffer, wait for every one in flight (in commit order), and make
+/// their nodes Ready. After a GPU error, the failed buffer's nodes and every later one's stay
+/// pending (later work may have read its results); all are still waited for before their
+/// inputs are released.
 fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
-    if let Some(open) = batch.open.take() {
-        open.finish()?;
-        COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    batch.submit();
+    batch.bytes = 0;
+    batch.dispatches = 0;
+    for mut f in std::mem::take(&mut batch.inflight) {
+        f.wait()?; // on error, the remaining entries drop here: each waits first
+        for n in std::mem::take(&mut f.nodes) {
+            commit(&n, resolved)?;
+        }
+        // GPU work done: f's inputs may return to the pool
     }
+    // views recorded while no command buffer was open (their sources' buffers were waited
+    // for above): no dispatch of their own
     for n in std::mem::take(&mut batch.nodes) {
         commit(&n, resolved)?;
     }
-    batch.keep_alive.clear(); // GPU work done: inputs may return to the pool
-    batch.bytes = 0;
-    batch.dispatches = 0;
+    batch.keep_alive.clear();
     Ok(())
 }
 
@@ -1900,6 +1979,28 @@ mod tests {
         eval(&outs.iter().collect::<Vec<_>>()).unwrap();
         assert!(IN_PLACE_WRITES.load(Ordering::Relaxed) - inplace >= 8);
         assert_eq!(COMMAND_BUFFERS.load(Ordering::Relaxed) - before, 1, "donated writes forced a flush");
+    }
+
+    /// Host/GPU overlap: a long graph is committed in chunks of SUBMIT_DISPATCHES without
+    /// waiting, and waited for once. Each step reads the previous one's output (1 Mi
+    /// elements, so the GPU is still busy when the host finishes encoding): results read
+    /// before their command buffer completed, or inputs released early, would show here.
+    #[test]
+    fn long_graphs_are_committed_in_chunks() {
+        use crate::{Array, Device};
+        use std::sync::atomic::Ordering;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = 1 << 20;
+        let one = Array::from_slice(&vec![1.0; n], &[n], Device::Gpu).unwrap();
+        let steps = 3 * SUBMIT_DISPATCHES + 5;
+        let mut x = Array::from_slice(&vec![0.0; n], &[n], Device::Gpu).unwrap();
+        for _ in 0..steps {
+            x = &x + &one;
+        }
+        let before = COMMAND_BUFFERS.load(Ordering::Relaxed);
+        eval_with(&[&x], EvalOptions { fuse: false }).unwrap(); // one dispatch per step
+        assert_eq!(COMMAND_BUFFERS.load(Ordering::Relaxed) - before, steps.div_ceil(SUBMIT_DISPATCHES));
+        assert!(x.to_vec().unwrap().iter().all(|&v| v == steps as f32));
     }
 
     #[test]
