@@ -129,7 +129,8 @@ separate primitive (contraction is off):
   padding (0 × inf would give NaN). So tiling never changes bits.
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
-- Split-K and `simdgroup_matrix` are not part of T2.
+- Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
+  segmentation of the quantised matmul family (next section).
 - Evidence: `rustmlx/tests/matmul.rs`, run on shapes across tile edges in every dtype, with transposed
   weights, broadcast and non-collapsible batches, and K = 0, using inputs with heavy cancellation. A
   mutation check (k walked backwards inside a tile) makes the GPU and CPU streams differ.
@@ -258,6 +259,72 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   are each detected. Flash vs default attention is checked for closeness
   only.
 
+## Quantised matmul family: f32 weights in the chain, pinned K segments
+
+**A documented definition change (v2).** It applies to every matmul over quantised weights:
+`quantized_matmul` (MLX affine; `qmatvec`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
+`gguf_qmatmul`) and `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`), in every
+schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
+bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
+embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
+`matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
+`dequantize` / `gguf_dequantize` ops (stored tensors, still rounded to their dtype) keep their
+definitions.
+
+For one output `y[i, n]` with activation row `x` (dtype T, length K) and quantised weight row `n`:
+
+1. **Weights stay f32.** `w_k = dequant_f32(W)[n, k]`: the format's dequantisation formula evaluated in f32
+   with `reference::ops`, **without** the final rounding R to the activation dtype. Affine:
+   `w = fma(load(scale), q, load(bias))` (scale and bias widened exactly from their stored dtype). GGUF:
+   the formula listed under "Dequantisation" before its R (`reference::gguf::dequant_f32`). For f32
+   activations R was already the identity, so rule 1 alone changes no f32 bit.
+2. **Segments.** `S = 256` (`reference::linalg::QSEG`; one K-quant super-block, a multiple of every
+   affine group (32/64/128) and every GGUF block (32/256), so a scale group never straddles a segment).
+   Segment `s` (0 ≤ s < ceil(K/S)) holds k in `[s·S, min(K, (s+1)·S))`; when S does not divide K the last
+   segment is shorter, and K < S is a single segment.
+3. **Segment chains.** `p_s = +0; for k in segment s, in order: p_s = fma(load(x_k), w_k, p_s)`, each
+   chain from +0 (`ops::fma`: one rounding per step, DAZ/FTZ).
+4. **Fold.** A sequential left fold in segment order: `acc = p_0; for s in 1..: acc = add(acc, p_s)`
+   (`ops::add`). Equivalently `acc = -0; acc = add(acc, p_s)` for every s: `-0` is the identity of `add`
+   for every value that is not f32-subnormal (including `-0`, `+0`, ±inf and NaN), and a chain result is
+   never subnormal (FTZ). Kernels use that form.
+5. **Store.** `y = R_T(acc)`: the only rounding to T.
+
+So `y = R_T(fold_s chain_s(load(x_k), dequant_f32(w_k)))`, and for K ≤ 256 `y = R_T(chain_k(...))`, the old
+chain with f32 weights.
+
+- **One definition for every row count.** The bits of an output depend only on its own x row and weight
+  row: never on M, the batch, the number of rows in the call, the kernel chosen (matrix-vector for rows ≤ 4,
+  tiled above; the gathered decode schedule up to 32 rows) or its tile shape. Hence cached decode ==
+  prefill, a batched (or padded) row == the same row alone, and training (prefill-shaped) computes the
+  same function as inference.
+- **The unfused graph.** `y = astype(fold_s(matmul(f32(x)[.., seg s], dequant_f32(W)[:, seg s].T)), T)` with
+  the f32 `add`s in segment order: every op is an existing T2 op (a dense f32 matmul over a K-slice is
+  exactly `p_s`), so the fused kernels are checked against this graph bit for bit.
+- **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
+  atomics, and dense matmul stays one chain per output.
+- **Kernels** (each a schedule of the definition above):
+  - matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): one lane per
+    (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
+    of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
+    the partials go through threadgroup memory and one lane per column folds them in segment order;
+  - tiled (`rx_mm_tiles` with segment size S, every quantised prefill path): each thread's chains restart
+    at +0 at every segment boundary (every 16th k tile) and are added into a running f32 total there (the
+    left fold), so one extra accumulator per output is live.
+- **Autodiff is unchanged:** `quantized_matmul`, `gguf_matmul` and `gather_qmatmul` still differentiate
+  w.r.t. x only, `dx = g @ W` with W the *stored* dequantised weights (`dequantize` in x's dtype, a
+  tensor), as a dense matmul over N. For f32 activations this is the transpose of the forward's weights
+  exactly; for bf16/f16 it uses the weights rounded to T (as before), not the f32 values of rule 1.
+- **Accuracy.** Rule 1 removes one rounding per weight; rule 2 shortens the error-accumulating chain from
+  K to S terms plus a fold of ceil(K/S) terms. Measured against f64 (docs/ROADMAP.md, "Performance
+  analysis"): see the quality comparison there.
+- Evidence: `rustmlx/tests/quant.rs`, `gguf_quant.rs`, `moe_ops.rs` (GPU == CPU == the unfused graph above
+  == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
+  K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
+  (cached decode == prefill, batched == single). Mutants caught: S changed on one side, the fold order
+  reversed, a segment chain not restarted at +0, the dequantised weight rounded to T again, decode and
+  prefill segmented differently.
+
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)
 
 - **Format (MLX-compatible):** W [N, K] is quantised along K in groups of 32/64/128 at 4 or 8 bits, packed
@@ -265,9 +332,10 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   `scales` and `biases` are [N, K/group] in the model dtype.
 - **Dequantisation:** `w[n,k] = R(fma(scale, q, bias))`, a single FMA rounded to the dtype as a stored
   dequantised weight would be. `q` converts to f32 exactly.
-- `quantized_matmul(x, w)` is *defined* as `matmul(x, dequantize(w).T)`. The fused kernel is the tiled matmul
-  with B tiles dequantised on the fly, so it equals the unfused graph bit for bit. This gives MLX *format*
-  compatibility, not MLX bit compatibility.
+- `quantized_matmul(x, w)` is defined by "Quantised matmul family" above: f32 weights
+  `fma(scale, q, bias)` in 256-element segment chains folded in order, one rounding to x's dtype. (Before
+  v2 it was `matmul(x, dequantize(w).T)`, one chain over the rounded weights.) This gives MLX *format*
+  compatibility, not MLX bit compatibility. `dequantize` itself still rounds: `R(fma(scale, q, bias))`.
 - `rustmlx::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
   (2^bits - 1) (1 for a constant group), both rounded to the dtype; then `q = clamp(rint((w - bias) / scale))`
   using the rounded parameters. Non-finite weights, and groups whose range or rounded parameters are not
@@ -371,9 +439,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     - IQ4_NL: table values ≤ 7 bits: ≤ 18, exact. IQ4_XS: 11 + 5 + 7 = 23 bits ≤ 24: **exact in f32**, R the
       only rounding; the other association is equivalent.
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
-- **Matmul.** `gguf_matmul(x, W)` is *defined* as `matmul(x, dequantize(W, x.dtype).T)`: each output is one
-  FMA chain in k order from +0 over `load(R(w))`, then one store. The decode kernel (rows ≤ 4) and the tiled
-  prefill kernel are two schedules of the same chains; neither splits K.
+- **Matmul.** `gguf_matmul(x, W)` is defined by "Quantised matmul family" above: the f32 values of the
+  formulas here (no R) in 256-element segment chains folded in order, then one store in x's dtype. The
+  decode kernel (rows ≤ 4) and the tiled prefill kernel are two schedules of the same definition. (Before
+  v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
   `d` F16 [N, K/32]. Q4_K: `qs` U32 [N, K/8] (element k in nibble k mod 8 of word k/8, the MLX order) and
@@ -779,9 +848,10 @@ on both streams by construction. These definitions pin the graph.
   (rows < L_b − 1 equal at the input to a layer ⇒ equal at its output):
   - embedding gather, RMSNorm (incl. q/k norms), SwiGLU, residual adds and casts act per row or per element;
     RoPE reads the table row of the position, which is the same position in both runs;
-  - every linear layer (dense, MLX, GGUF) and every adapter matmul computes an output as one K-order FMA chain
-    over its own input row and the weights: the number of rows, and the kernel chosen for it (matrix-vector or
-    tiled), never change it (Matmul, Quantised matmul, GGUF sections);
+  - every linear layer (dense, MLX, GGUF) and every adapter matmul computes an output from its own input row and
+    the weights only (one K-order FMA chain for dense layers and adapters; the pinned segmented definition for
+    quantised layers): the number of rows, and the kernel chosen for it (matrix-vector or tiled), never change
+    it (Matmul, Quantised matmul family sections);
   - attention, per (b, head, query i): keys j ≤ i are the single run's keys (same bits). Every other key, real
     or pad, is masked: `s_j = R(s + −inf) = −inf` (finite s). Right padding appends masked keys **after** the
     single run's keys (j ≥ L_b − 1). The max tree assigns element j to thread `j mod 256` with identity −inf,
@@ -994,9 +1064,10 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 5. **Experts** are packed: one tensor per projection, gate and up [E, I, D], down [E, D, I], dense in dt or
    MLX-quantised along the last axis (`wq` [E, N, K·bits/32], `scales`/`biases` [E, N, K/group]; the
    "Quantised matmul" format per expert). `gather_matmul(x, idx, W)` with x [T, k, K] (slot j's input row):
-   `y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T`, each output **one FMA chain over K in k order from +0** over the
-   dequantised weights `R(fma(scale, q, bias))`, stored once in dt. That is `quantized_matmul(x[t, j], W_e)`
-   (or `matmul(x[t, j], W_e^T)` for dense) row by row. An index ≥ E gives a row of the canonical NaN.
+   `y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T`, row by row exactly `quantized_matmul(x[t, j], W_e)` for
+   quantised experts (the "Quantised matmul family" definition: f32 weights `fma(scale, q, bias)`, 256-element
+   segment chains folded in order, stored once in dt) and `matmul(x[t, j], W_e^T)` for dense experts (one FMA
+   chain over K in k order from +0, stored once). An index ≥ E gives a row of the canonical NaN.
    The layer computes `g = gather_matmul(hb, idx, gate)`, `u = gather_matmul(hb, idx, up)` with `hb` = h
    broadcast over the k axis (a view), `a = swiglu(g, u)` (the dense MLP's definition), and
    `y = gather_matmul(a, idx, down)`, [T, k, D].
@@ -1015,12 +1086,12 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 8. The decoder block is the dense one with the MLP replaced: `x = x + moe(post_attention_norm(x))`.
 
 - **Dense equivalence.** With E = 1, k = 1, no shared expert: `p = exp(0)/exp(0) = 1` for finite logits, the
-  weight is 1 (renormalised or not), the gathered matmuls are the dense chains, and `fma(1, y, +0) = y` for
+  weight is 1 (renormalised or not), the gathered matmuls equal the dense (or quantised) MLP's matmuls, and `fma(1, y, +0) = y` for
   every y except y = -0 (gives +0; y is a stored chain result, so never subnormal). So the layer equals the
   dense MLP bit for bit except that a -0 output becomes +0, which changes the residual sum only when the
   residual is also -0.
 - **Autodiff.** Expert weights are frozen: `gather_matmul` differentiates w.r.t. x only (like
-  `quantized_matmul`), `dx[t, j, :] = g[t, j, :] @ W_e` with W the dense (or dequantised) experts, each output
+  `quantized_matmul`), `dx[t, j, :] = g[t, j, :] @ W_e` with W the dense (or `dequantize`d, rounded to dt) experts, each output
   one FMA chain over N in order from +0; the broadcast of h over the k axis sums the slot gradients with the
   fixed tree (`sum_to_shape`). The combine's gradient is the matmul VJP (to w and to y). `gather_last`
   differentiates as a per-slot scatter of the gradient into its row position, summed over slots with the fixed
