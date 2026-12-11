@@ -36,6 +36,7 @@ fn check(params: &[Array], grads: &[Array]) -> Result<()> {
 /// m = b1 m + (1 - b1) g;  v = b2 v + (1 - b2) g^2;
 /// p = p - lr * ((m / c1) / (sqrt(v / c2) + eps) + wd * p), with c1 = 1 - b1^t, c2 = 1 - b2^t
 /// computed on the host by repeated f64 multiplication (no libm) and rounded to f32.
+#[derive(Clone)]
 pub struct AdamW {
     pub lr: f32,
     pub b1: f32,

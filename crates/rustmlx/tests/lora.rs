@@ -691,6 +691,12 @@ fn malformed_adapters_are_rejected() {
         ("layers_pattern", r#""h""#),
         ("rank_pattern", r#"{"q_proj|k_proj": 4}"#),
         ("some_new_feature", "true"),
+        // review fix: inits that need a modified base model (PiSSA/OLoRA/CorDA/LoftQ)
+        ("init_lora_weights", r#""pissa""#),
+        ("init_lora_weights", r#""pissa_niter_4""#),
+        ("init_lora_weights", r#""olora""#),
+        ("init_lora_weights", r#""corda""#),
+        ("init_lora_weights", r#""loftq""#),
     ];
     for (k, v) in unsupported {
         let e = try_load(&format!("u-{k}"), &field(k, v), &tensors);
@@ -852,4 +858,32 @@ fn real_model_lora_training() {
     m2.adapter = Some(LoraAdapter::load(&dir, &m2).unwrap());
     let (t, _) = &data[0];
     assert_eq!(logits(&m2, t), logits(&m, t), "reloaded adapter changes the logits");
+}
+
+/// Review fixes: PEFT's `layers_to_transform` semantics (also with "all-linear"; an empty
+/// list selects no block), duplicate pattern keys, out-of-vocabulary targets.
+#[test]
+fn config_semantics_match_peft() {
+    let dev = Device::Cpu;
+    let m = build(Kind::DenseF32, dev);
+    let count = |cfg: LoraConfig| LoraAdapter::new(&m, cfg).map(|a| a.params().len());
+    // all-linear over both blocks: 7 modules x 2 (A, B) x L blocks
+    let all = LoraConfig { target_modules: Targets::AllLinear, ..LoraConfig::default() };
+    assert_eq!(count(all.clone()).unwrap(), 7 * 2 * L);
+    // ... restricted to block 0 by layers_to_transform, exactly as PEFT expands it
+    assert_eq!(count(LoraConfig { layers_to_transform: Some(vec![0]), ..all.clone() }).unwrap(), 7 * 2);
+    // an empty list selects no block (PEFT: `layer in []`), so nothing is adapted: an error
+    assert!(count(LoraConfig { layers_to_transform: Some(vec![]), ..all.clone() }).is_err());
+    assert!(count(LoraConfig { layers_to_transform: Some(vec![]), ..LoraConfig::default() }).is_err());
+    // out-of-range indices are ignored, as PEFT does
+    assert_eq!(count(LoraConfig { layers_to_transform: Some(vec![1, 9]), ..all }).unwrap(), 7 * 2);
+    // a repeated pattern key could be saved but never loaded (JSON objects have unique keys)
+    let dup = LoraConfig { rank_pattern: vec![("q_proj".into(), 4), ("q_proj".into(), 2)], ..LoraConfig::default() };
+    assert!(matches!(LoraAdapter::new(&m, dup), Err(Error::InvalidArgument(_))));
+    // a target token outside the vocabulary is an error, not a NaN loss
+    let mut toks = TOKENS.to_vec();
+    *toks.last_mut().unwrap() = V as u32;
+    let mut mask = vec![false; toks.len()];
+    *mask.last_mut().unwrap() = true;
+    assert!(matches!(lora::loss(&m, &toks, &mask), Err(Error::InvalidArgument(_))));
 }

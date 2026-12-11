@@ -41,6 +41,12 @@ fn main() -> Result<()> {
                 usage()
             })
         };
+        let int = |s: String| -> u64 {
+            s.parse().unwrap_or_else(|_| {
+                eprintln!("expected a non-negative integer, got {s:?}");
+                usage()
+            })
+        };
         let num = |s: String| -> f64 {
             s.parse().unwrap_or_else(|_| {
                 eprintln!("expected a number, got {s:?}");
@@ -51,11 +57,11 @@ fn main() -> Result<()> {
             "--cpu" => cpu = true,
             "--mlp" => mlp = true,
             "--rslora" => cfg.use_rslora = true,
-            "--steps" => steps = num(val("a count")) as usize,
+            "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => lr = num(val("a number")) as f32,
-            "--rank" => cfg.r = num(val("a rank")) as usize,
+            "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
             "--alpha" => cfg.alpha = num(val("a number")),
-            "--seed" => cfg.seed = num(val("an integer")) as u64,
+            "--seed" => cfg.seed = int(val("an integer")),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
             s if s.starts_with("--") => usage(),
@@ -67,6 +73,8 @@ fn main() -> Result<()> {
     if mlp {
         cfg = cfg.with_mlp();
     }
+    // PEFT tools resolve the base model from the adapter config: record what was trained on
+    cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = std::path::Path::new(&model_path);
     let t0 = Instant::now();

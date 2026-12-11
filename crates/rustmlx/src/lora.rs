@@ -186,9 +186,16 @@ impl LoraConfig {
     /// Is `module` of block `layer` adapted? (PEFT's `check_target_module_exists`.)
     pub fn targets(&self, layer: usize, module: Module) -> bool {
         match &self.target_modules {
-            Targets::AllLinear => true,
+            // PEFT expands "all-linear" to suffix names, so the layer filter applies
+            Targets::AllLinear => self.layer_selected(layer),
             Targets::Modules(list) => list.iter().any(|t| self.target_hits(t, layer, module)),
         }
+    }
+
+    /// PEFT's `layers_to_transform` filter on suffix matches: `None` selects every block; a
+    /// list (even an empty one) selects exactly its indices (out-of-range ones are ignored).
+    fn layer_selected(&self, layer: usize) -> bool {
+        self.layers_to_transform.as_ref().is_none_or(|ls| ls.contains(&layer))
     }
 
     /// One `target_modules` entry against one projection, as PEFT: an exact path matches
@@ -200,10 +207,7 @@ impl LoraConfig {
             return true;
         }
         let suffix = path.strip_suffix(target).is_some_and(|p| p.ends_with('.'));
-        match &self.layers_to_transform {
-            Some(ls) if !ls.is_empty() => suffix && ls.contains(&layer),
-            _ => suffix,
-        }
+        suffix && self.layer_selected(layer)
     }
 
     /// (r, alpha) of the module at `path`: the value of the first `rank_pattern` /
@@ -235,6 +239,13 @@ impl LoraConfig {
         for (k, _) in &self.alpha_pattern {
             check_pattern_key(k)?;
         }
+        // a JSON object cannot repeat a key: a config with one could be saved but never loaded
+        for (name, keys) in [("rank_pattern", self.rank_pattern.iter().map(|p| p.0.as_str()).collect::<Vec<_>>()), ("alpha_pattern", self.alpha_pattern.iter().map(|p| p.0.as_str()).collect())] {
+            if let Some((i, k)) = keys.iter().enumerate().find(|(i, k)| keys[..*i].contains(k)) {
+                let _ = i;
+                return Err(Error::InvalidArgument(format!("{name} repeats the key {k:?}")));
+            }
+        }
         if let Targets::Modules(list) = &self.target_modules {
             if list.is_empty() {
                 return Err(Error::InvalidArgument("target_modules is empty".into()));
@@ -248,9 +259,6 @@ impl LoraConfig {
                     return Err(Error::InvalidArgument(format!("target module {t:?} matches no projection (q/k/v/o/gate/up/down_proj) of a {num_layers}-layer model")));
                 }
             }
-        }
-        if let Some(bad) = self.layers_to_transform.iter().flatten().find(|&&l| l >= num_layers) {
-            return Err(Error::InvalidArgument(format!("layers_to_transform names layer {bad} of a {num_layers}-layer model")));
         }
         if !(0..num_layers).any(|i| Module::ALL.iter().any(|&m| self.targets(i, m))) {
             return Err(Error::InvalidArgument("the configuration adapts no layer".into()));
@@ -344,6 +352,13 @@ impl LoraConfig {
             if !KNOWN.contains(&k.as_str()) && !default_like {
                 return Err(Error::Unsupported(format!("{CONFIG_FILE}: {k} = {} is not supported", v.to_json())));
             }
+        }
+        // initialisations that assume a modified base model (PiSSA/OLoRA/CorDA replace W by a
+        // residual, LoftQ re-quantises it): such adapters are wrong on the original weights
+        match get("init_lora_weights") {
+            None | Some(Json::Bool(_)) => {}
+            Some(Json::String(s)) if ["gaussian", "eva", "orthogonal"].contains(&s.as_str()) => {}
+            Some(v) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: init_lora_weights {} (adapters that need a modified base model, e.g. PiSSA, OLoRA, CorDA or LoftQ, are not supported)", v.to_json()))),
         }
         if get("exclude_modules").is_some_and(|v| !matches!(v, Json::Array(a) if a.is_empty())) {
             return Err(Error::Unsupported(format!("{CONFIG_FILE}: exclude_modules is not supported")));
@@ -669,6 +684,11 @@ pub fn loss(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<Array> 
     let to_u32 = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("sequence beyond 2^32 tokens".into()));
     let rows: Vec<u32> = targets.iter().map(|&i| to_u32(i - 1)).collect::<Result<_>>()?;
     let ids: Vec<u32> = targets.iter().map(|&i| tokens[i]).collect();
+    // every other token is checked by the embedding; targets are only ever gathered
+    let v = model.config.vocab_size;
+    if let Some(&bad) = ids.iter().find(|&&id| id as usize >= v) {
+        return Err(Error::InvalidArgument(format!("target token id {bad} >= vocabulary size {v}")));
+    }
     let x = model.hidden_states(&tokens[..t - 1])?;
     let x = x.try_take_rows(&Array::from_indices(&rows, &[n], dev)?)?;
     let logits = model.logits_from_hidden(&x)?.try_astype(Dtype::F32)?;
@@ -705,11 +725,17 @@ impl LoraTrainer {
         let params = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?.params();
         let (l, grads) = value_and_grad(|_| loss(model, tokens, mask), &params)?;
         let norm = crate::optim::grad_norm(&grads)?;
+        // the optimizer state advances only together with the adapter: on any failure below,
+        // it is restored, so a retried or skipped step leaves no trace
+        let saved = self.opt.clone();
         let new = self.opt.step(&params, &grads)?;
         let mut all: Vec<&Array> = new.iter().collect();
         all.extend([&l, &norm]);
         all.extend(self.opt.state());
-        crate::eval(&all)?;
+        if let Err(e) = crate::eval(&all) {
+            self.opt = saved;
+            return Err(e);
+        }
         let scalar = |a: &Array| -> Result<f32> { a.to_vec()?.first().copied().ok_or_else(|| Error::Internal("empty scalar".into())) };
         let stats = StepStats { loss: scalar(&l)?, grad_norm: scalar(&norm)? };
         if let Some(ad) = model.adapter.as_mut() {
