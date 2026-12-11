@@ -1,0 +1,257 @@
+//! Unit tests of a hybrid model in the KV cache, needing crate internals: the allocation-fault
+//! hook (`alloc::fault`) for the atomicity of chunked calls (KV rows and recurrent states
+//! together), the cache's poisoned flag, and `KvCache::attend` for the full-attention layers'
+//! outputs under Q8.
+
+use crate::alloc::fault;
+use crate::nn::{Config, KvCache, KvCacheConfig, LlamaModel, Weights};
+use crate::{Array, Device, Dtype};
+
+const V: usize = 50;
+/// Qwen3.5's 3:1 pattern, then one more linear layer after the first full-attention layer.
+const KINDS: [bool; 6] = [true, true, true, false, true, false];
+const D: usize = 32;
+const H: usize = 4;
+const HKV: usize = 2;
+const HD: usize = 64;
+const F: usize = 64;
+const HK: usize = 2;
+const HV: usize = 4;
+const DK: usize = 40;
+const DV: usize = 8;
+const KC: usize = 4;
+const Q8: Option<crate::kvcache::KvQuant> = Some(crate::kvcache::KvQuant::Q8);
+
+/// A small Qwen3.5-style hybrid (gated attention, zero-centred norms, tied embeddings), bf16,
+/// built in memory on `dev`.
+fn model(dev: Device) -> LlamaModel {
+    let mut r = reference::rng::Rng::new(11);
+    let mut w = std::collections::HashMap::new();
+    let mut add = |name: String, shape: &[usize], scale: f32, dt: Dtype| {
+        let v: Vec<f32> = (0..shape.iter().product()).map(|_| r.uniform(-scale, scale)).collect();
+        w.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(dt));
+    };
+    let bf = Dtype::BF16;
+    let c = 2 * HK * DK + HV * DV;
+    let s = 1.0 / (D as f32).sqrt();
+    add("model.embed_tokens.weight".into(), &[V, D], 1.0, bf);
+    for (i, &lin) in KINDS.iter().enumerate() {
+        let p = format!("model.layers.{i}");
+        if lin {
+            let l = format!("{p}.linear_attn");
+            for (n, o) in [("in_proj_qkv", c), ("in_proj_z", HV * DV), ("in_proj_b", HV), ("in_proj_a", HV)] {
+                add(format!("{l}.{n}.weight"), &[o, D], 2.0 * s, bf);
+            }
+            add(format!("{l}.conv1d.weight"), &[c, 1, KC], 0.8, bf);
+            add(format!("{l}.dt_bias"), &[HV], 1.0, bf);
+            add(format!("{l}.A_log"), &[HV], 2.0, Dtype::F32);
+            add(format!("{l}.norm.weight"), &[DV], 1.5, Dtype::F32);
+            add(format!("{l}.out_proj.weight"), &[D, HV * DV], 0.3, bf);
+        } else {
+            for (n, o, k) in [("q_proj", 2 * H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+                add(format!("{p}.self_attn.{n}.weight"), &[o, k], 1.0 / (k as f32).sqrt(), bf);
+            }
+            for n in ["q_norm", "k_norm"] {
+                add(format!("{p}.self_attn.{n}.weight"), &[HD], 0.3, bf);
+            }
+        }
+        for (n, o, k) in [("gate_proj", F, D), ("up_proj", F, D), ("down_proj", D, F)] {
+            add(format!("{p}.mlp.{n}.weight"), &[o, k], 1.0 / (k as f32).sqrt(), bf);
+        }
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            add(format!("{p}.{n}.weight"), &[D], 0.3, bf);
+        }
+    }
+    add("model.norm.weight".into(), &[D], 0.3, bf);
+    let kinds: Vec<&str> = KINDS.iter().map(|&l| if l { "\"linear_attention\"" } else { "\"full_attention\"" }).collect();
+    let json = format!(
+        r#"{{"model_type":"qwen3_5_text","hidden_size":{D},"num_hidden_layers":{},"num_attention_heads":{H},"num_key_value_heads":{HKV},
+        "head_dim":{HD},"intermediate_size":{F},"vocab_size":{V},"rms_norm_eps":1e-6,"tie_word_embeddings":true,"attn_output_gate":true,
+        "layer_types":[{}],"linear_conv_kernel_dim":{KC},"linear_key_head_dim":{DK},"linear_num_key_heads":{HK},
+        "linear_num_value_heads":{HV},"linear_value_head_dim":{DV},
+        "rope_parameters":{{"rope_type":"default","rope_theta":1e7,"partial_rotary_factor":0.25}}}}"#,
+        KINDS.len(),
+        kinds.join(",")
+    );
+    let config = Config::from_json(&crate::json::parse_bytes(json.as_bytes()).unwrap()).unwrap();
+    LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
+}
+
+fn tokens(n: usize, seed: u32) -> Vec<u32> {
+    (0..n as u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed) >> 7) % V as u32).collect()
+}
+
+/// Bits of every linear layer's conv window and S (empty before the first token).
+fn states(cache: &KvCache) -> Vec<Vec<u32>> {
+    (0..KINDS.len()).filter_map(|i| cache.linear_state(i)).flat_map(|s| [s.conv.to_bits().unwrap(), s.s.to_bits().unwrap()]).collect()
+}
+
+/// Bits of every row a query at `cache.len()` can still read: per attention layer, K and V
+/// (packed Q8 words when quantised) of each KV head at the visible positions.
+fn visible_rows(cache: &KvCache) -> Vec<u32> {
+    let lay = cache.config().layout();
+    let vis = lay.visible(cache.len());
+    let mut out = vec![];
+    for layer in 0..KINDS.len() {
+        let Some((k, v)) = cache.stores(layer) else { continue };
+        for st in [k, v] {
+            let (hkv, rows, e) = (st.shape()[1], st.shape()[2], st.shape()[3]);
+            let bits = st.to_bits().unwrap();
+            for h in 0..hkv {
+                for l in 0..vis.n.saturating_sub(1) {
+                    let at = (h * rows + lay.row(vis.pos(l))) * e;
+                    out.extend_from_slice(&bits[at..at + e]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One step's observables: logits bits, visible KV rows, every conv/S state.
+type Obs = (Vec<u32>, Vec<u32>, Vec<Vec<u32>>);
+
+/// No torn state. Every allocation from the n-th on fails, persistently, for n swept across a
+/// whole chunked call on a hybrid: window + sinks (the chunks evict visible ring rows), Q8,
+/// Q8 + window, and full; from an empty cache and after a prefix; on both streams. Each failure
+/// rolls back the KV cache (length, every visible row, Q8 packed words included) and every
+/// conv/S state to the start of the call, without poisoning the cache; then the retry and the
+/// next decode steps equal a fresh run's bit for bit (logits, KV rows and states after each).
+/// Mutants caught: a rollback that skips the linear states; one that restores them to the start
+/// of the failed chunk instead of the call; one that skips the saved ring rows (dense or Q8).
+#[test]
+fn chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let win = |w, s, c| KvCacheConfig { window: Some(w), sinks: s, prefill_chunk: Some(c), ..Default::default() };
+    let cfgs = [
+        ("window 8 + 2 sinks", win(8, 2, 4)),
+        ("q8 full chunked", KvCacheConfig { prefill_chunk: Some(4), quant: Q8, ..Default::default() }),
+        ("q8 window 6 + 3 sinks", KvCacheConfig { quant: Q8, ..win(6, 3, 3) }),
+        ("full chunked", KvCacheConfig { prefill_chunk: Some(4), ..Default::default() }),
+    ];
+    let good = tokens(15, 8);
+    let steps = [3u32, 17, 41, 5];
+    let mut cpu_poisoned = 0;
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = model(dev);
+        for (name, cfg) in cfgs {
+            for prefix in [tokens(0, 7), tokens(9, 7)] {
+                let cache_with_prefix = || {
+                    let mut cache = m.new_cache_with(cfg).unwrap();
+                    if !prefix.is_empty() {
+                        m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+                    }
+                    cache
+                };
+                // the call, then decode steps: logits, KV rows and states after each
+                let run_on = |cache: &mut KvCache| -> Vec<Obs> {
+                    let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
+                    for &t in &steps {
+                        out.push((m.forward(&[t], cache, true).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache)));
+                    }
+                    out
+                };
+                m.forward(&good, &mut cache_with_prefix(), false).unwrap().eval().unwrap(); // warm the plan caches
+                let mut counted = cache_with_prefix();
+                let n0 = fault::count();
+                m.forward(&good, &mut counted, false).unwrap().eval().unwrap();
+                let allocs = fault::count() - n0;
+                let want = run_on(&mut cache_with_prefix());
+                let mut failures = 0;
+                for n in (0..allocs).step_by((allocs / 16).max(1)) {
+                    let mut cache = cache_with_prefix();
+                    let (len, rows, st) = (cache.len(), visible_rows(&cache), states(&cache));
+                    fault::fail_after(n);
+                    let r = m.forward(&good, &mut cache, false);
+                    fault::clear();
+                    let Err(err) = r else {
+                        assert!(n + 64 > allocs, "{name}: allocation {n} of {allocs} did not fail");
+                        continue;
+                    };
+                    assert!(format!("{err}").contains("injected"), "{name}: {err}");
+                    failures += 1;
+                    let at = format!("{dev:?} {name} prefix {}: allocation {n} of {allocs}", prefix.len());
+                    if cache.poisoned {
+                        // The CPU stream never writes in place, so restoring saved ring rows
+                        // allocates, and the persistent fault fails it: the cache refuses every
+                        // later forward rather than run torn (a KV rollback property, any model).
+                        assert!(dev == Device::Cpu && cfg.window.is_some() && !prefix.is_empty(), "{at}: rollback failed");
+                        assert!(m.forward(&[3], &mut cache, true).is_err(), "{at}: a poisoned cache ran");
+                        cpu_poisoned += 1;
+                        continue;
+                    }
+                    assert_eq!(cache.len(), len, "{at}: length");
+                    assert!(visible_rows(&cache) == rows, "{at}: visible KV rows changed");
+                    assert!(states(&cache) == st, "{at}: conv/S states changed");
+                    assert!(run_on(&mut cache) == want, "{at}: resumed run != fresh run (logits, KV rows or states)");
+                }
+                assert!(failures >= 8, "{dev:?} {name}: {failures} failure points");
+            }
+        }
+    }
+    eprintln!("CPU window-mode failures that poisoned the cache (a ring-row write-back allocates): {cpu_poisoned}");
+}
+
+/// Q8 (and Q8 + window, window) on a hybrid. GPU == CPU on each full-attention layer's attention
+/// output (`KvCache::attend` of a fixed query over the cache a prompt and decode steps left), the
+/// KV stores (packed rows), the logits and the states. The linear layers before the first
+/// attention layer see the same residual stream in every mode, so their conv/S states after the
+/// prompt and after each decode step equal the default cache's bit for bit. The linear layer
+/// after it reads the attention output, which a quantised cache changes: its state differs (a
+/// different model in the contract's sense, not a state bug).
+#[test]
+fn q8_kv_modes_leave_the_linear_layers_unaffected() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (prompt, decode) = (tokens(13, 3), [7u32, 22, 9, 30, 2, 11]);
+    let first_attn = KINDS.iter().position(|&l| !l).unwrap_or(0);
+    let early = |c: &KvCache| -> Vec<Vec<u32>> { (0..first_attn).filter_map(|i| c.linear_state(i)).flat_map(|s| [s.conv.to_bits().unwrap(), s.s.to_bits().unwrap()]).collect() };
+    let late = |c: &KvCache| -> Vec<u32> { c.linear_state(first_attn + 1).map(|s| s.s.to_bits().unwrap()).unwrap_or_default() };
+    let modes = [
+        ("q8", KvCacheConfig { quant: Q8, ..Default::default() }),
+        ("q8 window 6 + 2 sinks", KvCacheConfig { quant: Q8, window: Some(6), sinks: 2, prefill_chunk: Some(4) }),
+        ("window 6 + 2 sinks", KvCacheConfig { window: Some(6), sinks: 2, prefill_chunk: Some(4), ..Default::default() }),
+    ];
+    let mut r = reference::rng::Rng::new(4);
+    let mut rnd = |n: usize| -> Vec<u16> { (0..n).map(|_| (Dtype::BF16.store(r.uniform(-1.0, 1.0)) & 0xffff) as u16).collect() };
+    let (q, k, v) = (rnd(H * HD), rnd(HKV * HD), rnd(HKV * HD));
+    type Run = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>);
+    let mut per_dev: Vec<Vec<Run>> = vec![];
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = model(dev);
+        let bf = |b: &[u16], heads: usize| Array::from_bits16(b, &[1, heads, 1, HD], Dtype::BF16, dev).unwrap();
+        let run = |cfg: KvCacheConfig| -> Run {
+            let mut c = m.new_cache_with(cfg).unwrap();
+            let mut logits = m.forward(&prompt, &mut c, false).unwrap().to_bits().unwrap();
+            let (mut e, mut l) = (vec![early(&c)], vec![late(&c)]);
+            for &t in &decode {
+                logits.extend(m.forward(&[t], &mut c, true).unwrap().to_bits().unwrap());
+                e.push(early(&c));
+                l.push(late(&c));
+            }
+            let stores: Vec<u32> = (0..KINDS.len()).filter_map(|i| c.stores(i)).flat_map(|(k, v)| [k.to_bits().unwrap(), v.to_bits().unwrap()]).flatten().collect();
+            let attn: Vec<u32> = (0..KINDS.len())
+                .filter(|&i| !KINDS[i])
+                .flat_map(|i| c.attend(i, &bf(&q, H), &bf(&k, HKV), &bf(&v, HKV), 1.0 / (HD as f32).sqrt(), crate::AttnImpl::Exact).unwrap().0.to_bits().unwrap())
+                .collect();
+            (logits, stores, attn, e, l)
+        };
+        let base = run(KvCacheConfig::default());
+        let mut runs = vec![];
+        for (name, cfg) in modes {
+            let got = run(cfg);
+            assert!(got.3 == base.3, "{dev:?} {name}: the linear layers before the first attention layer changed with the KV mode");
+            if cfg.quant.is_some() {
+                assert!(got.4 != base.4, "{dev:?} {name}: the later linear layer should see the quantised attention output");
+            }
+            runs.push(got);
+        }
+        per_dev.push(runs);
+    }
+    for (i, (name, _)) in modes.iter().enumerate() {
+        let (g, c) = (&per_dev[0][i], &per_dev[1][i]);
+        assert!(g.2 == c.2, "{name}: attention outputs GPU != CPU");
+        assert!(g.1 == c.1, "{name}: KV stores (packed rows) GPU != CPU");
+        assert!(g.0 == c.0, "{name}: logits GPU != CPU");
+        assert!(g.3 == c.3 && g.4 == c.4, "{name}: linear states GPU != CPU");
+    }
+}

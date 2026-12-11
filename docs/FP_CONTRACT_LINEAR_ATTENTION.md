@@ -80,7 +80,11 @@ buffer. The donated buffer is declared as the node's write.
 the KV rows. A chunked call is atomic for it as for the rows (FP_CONTRACT.md "KV cache modes"): the
 checkpoint holds the pre-call state arrays and a rollback restores them, so a retry equals a fresh run. The
 cache modes (window, sinks, quantised rows) change the full-attention layers only; the recurrence has no
-mode, so for linear layers every mode computes the definition above.
+mode, so for linear layers every mode computes the definition above. But a linear layer after a
+full-attention layer reads the residual stream that attention wrote, and a quantised or windowed cache
+changes that attention output: its states then differ from the default cache's. That is the mode being a
+different model (as for any layer after attention), not a state difference; linear layers before the first
+attention layer have bit-identical states in every mode.
 
 **Not in v1.** Autodiff through `Prim::GatedDeltaRule` is refused (`Error::Unsupported`); the conv, gates and
 norms are differentiable graphs. LoRA targets on linear-attention layers are refused. MoE hybrids

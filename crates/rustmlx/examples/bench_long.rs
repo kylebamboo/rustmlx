@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     }
     let m = LlamaModel::load(dir, Device::Gpu)?;
     let weights = alloc::live_bytes();
-    let est = m.kv_estimate(ctx + steps, &kv);
+    let est = m.kv_estimate(ctx, ctx + steps, &kv);
     rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
     let mut cache = m.new_cache_with(kv)?;
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();

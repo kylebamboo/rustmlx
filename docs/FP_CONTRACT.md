@@ -1237,8 +1237,8 @@ rows depend only on the cache contents and the query position:
 - full and quantised-full modes: exact up to the zero-sign corner above (a one-shot row takes trailing masked
   steps that a chunk's last rows do not).
 - a chunked call is atomic: if any chunk fails, the cache returns to its state before the call (its length and
-  every row still visible from it; in window mode the call saves, before its first chunk, copies of the ring
-  rows its later chunks overwrite while still visible: at most `W - 1` rows per layer, none for an empty cache).
+  every row still visible from it; in window mode each chunk first copies the visible ring rows it will
+  overwrite: at most `W - 1` per layer per call). A one-chunk call is not: the caller evals its rows.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
 shared caches across sequences (PLAN_NEXT E).
@@ -1249,9 +1249,9 @@ poison); KV attention GPU == CPU == a hand-written reference over the visible se
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
 window ≥ length == full cache; quantised attention == attention over the dequantised copy; the multi-row schedule == the per-row kernels
 (with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
-prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call leaves
-the cache's length and visible rows unchanged and a retry equals a fresh run; ring layouts one row too small for a
-multi-row call refused; the measured growth peak == the estimate; bounded live buffers over 10k+ decode steps; the
+prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call (a
+persistent OOM too) keeps the length and visible rows; a retry equals a fresh run; ring layouts one row too small for a
+multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; the
 mutation checks listed there.
 
 ## Linear attention (gated delta rule)

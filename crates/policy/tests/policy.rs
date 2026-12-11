@@ -322,9 +322,6 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // + a short hybrid-linear-attention section (details in LINEAR_ATTENTION.md)
     ("docs/ROADMAP.md", 1054, 80_382),
     ("docs/QUANTIZE.md", 743, 50_896),
-    // grew in the long-context KV merge (976 lines / 49.9 KB): split per docs/FILE_SIZES.md
-    // + the linear layers' recurrent states and their checkpoint (hybrid linear attention merge)
-    ("crates/rustmlx/src/kvcache.rs", 993, 51_099),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).

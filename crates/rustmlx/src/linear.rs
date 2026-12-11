@@ -414,15 +414,27 @@ impl GatedDeltaNet {
 }
 
 impl crate::kvcache::KvEstimate {
-    /// Adds the linear-attention layers' recurrent states (`bytes` per sequence, constant in the
-    /// context) to the stored and peak bytes, plus `transient` bytes (one multi-token call's
-    /// state copy) to the peak.
-    pub fn with_linear_states(mut self, bytes: usize, transient: usize) -> crate::kvcache::KvEstimate {
+    /// Adds the linear-attention layers' recurrent states: `bytes` stored (constant in the
+    /// context), `checkpoint` (the pre-call states a chunked call holds for its rollback) and
+    /// `transient` (one multi-token call's state buffers), each to its field and to the peak.
+    pub fn with_linear_states(mut self, bytes: usize, checkpoint: usize, transient: usize) -> crate::kvcache::KvEstimate {
         self.bytes = self.bytes.saturating_add(bytes);
+        self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(checkpoint);
         self.transient_bytes = self.transient_bytes.saturating_add(transient);
-        self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(transient);
+        self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(checkpoint).saturating_add(transient);
         self
     }
+}
+
+/// `LlamaModel::kv_estimate`: KV rows for the full-attention layers only (activations in the
+/// embedding's dtype), plus the linear layers' states ([`state_estimate`]).
+pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig) -> crate::kvcache::KvEstimate {
+    let c = &m.config;
+    let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
+    let dt = activation_dtype(m.embed.linear());
+    let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt };
+    let est = crate::kvcache::estimate(&dims, prompt, context, config);
+    state_estimate(m, dt, prompt, context, config).map_or(est, |(b, ck, tr)| est.with_linear_states(b, ck, tr))
 }
 
 /// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
@@ -434,13 +446,13 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
     }
 }
 
-/// The linear layers' recurrent states for `kv_estimate`: (stored bytes, transient bytes), or
-/// `None` without linear layers. Stored: per layer the conv window (K-1 rows of C channels in
-/// `dt`) and S (Hv·Dv·Dk f32), whatever the context. Transient, an upper bound for one
-/// multi-token call (a chunk, or the whole context): every layer's `[S | y]` buffer and its
-/// state copy, alive together.
-pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, context: usize, config: &crate::kvcache::KvCacheConfig) -> Option<(usize, usize)> {
-    let t = config.chunk().map_or(context, |c| c.min(context)).max(1);
+/// The linear layers' recurrent states for `kv_estimate`: (stored, checkpoint, transient) bytes,
+/// or `None` without linear layers. Stored: per layer the conv window (K-1 rows of C channels in
+/// `dt`) and S (Hv·Dv·Dk f32), whatever the context. Checkpoint: the stored states again, held by
+/// a chunked call (one longer than the chunk) until it ends. Transient, an upper bound for one
+/// multi-token call (the prompt, or a chunk): every layer's `[S | y]` buffer and its state copy.
+pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig) -> Option<(usize, usize, usize)> {
+    let t = config.chunk().map_or(prompt, |c| c.min(prompt)).max(1);
     let (mut stored, mut transient) = (0usize, 0usize);
     for l in &m.layers {
         if let crate::nn::Mixer::Linear(la) = &l.mixer {
@@ -450,5 +462,9 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, context: usiz
             transient = transient.saturating_add(2 * s + t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
         }
     }
-    (stored > 0).then_some((stored, if t > 1 { transient } else { 0 }))
+    let chunked = config.chunk().is_some_and(|c| context > c);
+    (stored > 0).then_some((stored, if chunked { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
+
+#[cfg(test)]
+mod tests;

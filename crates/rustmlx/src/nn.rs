@@ -655,15 +655,11 @@ impl LlamaModel {
         Ok(KvCache::new(self.layers.len(), config))
     }
 
-    /// KV memory of this model for `context` tokens in mode `config` (activations in `dt`,
-    /// the dtype of the model's norms).
-    pub fn kv_estimate(&self, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
-        let c = &self.config;
-        // hybrids: KV rows for the attention layers only, plus the constant-size linear states
-        let attn_layers = self.layers.iter().filter(|l| l.attn().is_some()).count();
-        let dt = crate::linear::activation_dtype(self.embed.linear());
-        let est = crate::kvcache::estimate(attn_layers, c.num_kv_heads, c.head_dim, dt, context, config);
-        crate::linear::state_estimate(self, dt, context, config).map_or(est, |(bytes, transient)| est.with_linear_states(bytes, transient))
+    /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
+    /// tokens and which reaches `context` tokens ([`crate::kvcache::estimate`]; hybrids: the
+    /// attention layers' rows plus the linear layers' constant-size states).
+    pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
+        crate::linear::kv_estimate(self, prompt, context, config)
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
@@ -674,18 +670,25 @@ impl LlamaModel {
     /// When the cache's mode bounds the tokens per call ([`KvCacheConfig::chunk`]), longer
     /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
     /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
-    /// prefill). The call is atomic: if any chunk fails, the cache is rolled back to its state
-    /// before the call (`KvCache::checkpoint`: its length plus, in window mode with cached
-    /// context, copies of at most `W - 1` ring rows per layer that the chunks overwrite).
+    /// prefill). Such a chunked call is atomic: if any chunk fails, the cache is rolled back
+    /// to its state before the call (its length and every row still visible; in window mode
+    /// with cached context, each chunk first saves the visible ring rows it overwrites, at
+    /// most `W - 1` per layer over the call, see `KvEstimate::checkpoint_bytes`).
+    ///
+    /// A call that runs as one chunk (decode steps, and every call when the mode has no
+    /// chunk) is not atomic: it extends `cache` as it builds the lazy graph and the caller's
+    /// evaluation computes the new rows. If that evaluation fails, the cache holds the call's
+    /// pending rows: evaluate them again (retry) or discard the cache.
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
         let t = tokens.len();
         if let Some(c) = cache.config().chunk()
             && t > c
         {
-            let ck = cache.checkpoint(t)?;
-            let chunks = |cache: &mut KvCache| -> Result<Array> {
+            let mut ck = cache.checkpoint()?;
+            let mut chunks = |cache: &mut KvCache| -> Result<Array> {
                 let mut rows = vec![];
                 for (n, part) in tokens.chunks(c).enumerate() {
+                    cache.begin_chunk(&mut ck, part.len())?;
                     let last = (n + 1) * c >= t;
                     if last || !last_only {
                         let y = self.forward(part, cache, last_only)?;

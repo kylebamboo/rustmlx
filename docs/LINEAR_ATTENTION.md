@@ -183,11 +183,33 @@ What is exact and how it is checked (`tests/linear_attention.rs`):
   Decode updates the state buffer in place (`alloc::in_place_states`), bit-identical to the copying path.
 - In the KV cache (`kvcache.rs`: `linear_state(i)`, committed with the KV rows): a chunked call that fails
   restores the conv and S states with the length and rows, and a retry equals a fresh run bit for bit
-  (`failed_chunked_forward_restores_linear_states`, full and window modes, both streams; a rollback that
-  skips the states fails it). The checkpoint holds the pre-call state arrays, so the call's first chunk
+  (`failed_chunked_forward_restores_linear_states`, full and window modes, both streams), also under an
+  injected allocation failure at every point of the call, swept, with and without a prefix: states and
+  length restored, not poisoned, retry bit-identical
+  (`linear::tests::chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures`). A rollback that
+  skips the states fails both. The checkpoint holds the pre-call state arrays, so the call's first chunk
   cannot update them in place (later chunks do). Window, sinks and q8 modes apply to the attention layers
   only: GPU == CPU and one call == decode in each (`kv_modes_on_hybrid_models`). `kv_estimate` counts KV
-  rows for the attention layers only plus the constant-size states (`kv_estimate_counts_linear_states`).
+  rows for the attention layers only plus the constant-size states (stored, held by a chunked call's
+  checkpoint, and one multi-token call's buffers) (`kv_estimate_counts_linear_states`).
+- No torn state, KV and recurrent state together (`linear::tests::chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures`):
+  an allocation failure swept across a chunked call in window + sinks (chunks evict visible ring rows),
+  Q8, Q8 + window and full modes, empty and prefixed caches, GPU and CPU. Each rollback restores the
+  length, every visible KV row (Q8 packed words included) and every conv/S state to the start of the
+  call; the retry and four decode steps then equal a fresh run's logits, rows and states bit for bit.
+  Mutants caught: rollback skipping the linear states; states restored to the start of the failed chunk
+  instead of the call; saved ring rows not written back (dense, and Q8 on its own). On the CPU stream in
+  window mode some failure points poison the cache instead (24 of the sweep's points): the CPU never writes
+  in place, so writing back a saved ring row allocates and the persistent fault fails it; the cache then
+  refuses every forward (checked), as the KV rollback specifies. That is a KV-cache property, not
+  hybrid-specific.
+- Q8 on hybrids (`linear::tests::q8_kv_modes_leave_the_linear_layers_unaffected`, layers L L L F L F): Q8,
+  Q8 + window and window give GPU == CPU on each attention layer's attention output (`KvCache::attend`
+  over the cache left by a prompt and 6 decode steps), the packed KV stores, the logits and the states.
+  The linear layers before the first attention layer have bit-identical conv/S states in the default and
+  every other mode, after the prompt and after each decode step. The linear layer after the attention
+  layer differs under Q8, as it must: it reads the quantised attention's output (a mode-level model
+  difference, not a state bug).
 - Named model tests: `pure_linear_model_gpu_eq_cpu` (4 linear layers), `hybrid_3_to_1_model_gpu_eq_cpu`
   (L L L F L L L F), `hybrid_model_equals_hand_forward_and_attention_mutants`,
   `long_decode_500_states_gpu_eq_cpu` (500 decode steps, logits equal every step, every conv and S
