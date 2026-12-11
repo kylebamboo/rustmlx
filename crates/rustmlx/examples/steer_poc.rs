@@ -9,6 +9,7 @@ use rustmlx::nn::LlamaModel;
 use rustmlx::steer::{PositionTarget, ProcrustesConfig, ProcrustesFit, ProcrustesMap, ResidualSteer, ScaleMode, SteerOp};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Array, AttnImpl, Device, Error, Result};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -94,20 +95,23 @@ fn parse_args() -> std::result::Result<Args, String> {
         None | Some("true" | "1") => Ok(true), Some("false" | "0") => Ok(false),
         Some(x) => Err(format!("{n}: bad bool {x:?}")),
     };
+    let bare = |n: &str, v: &Option<String>| if v.is_some() { Err(format!("{n} does not take a value")) } else { Ok(()) };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "-h" || a == "--help" { usage(); std::process::exit(0); }
         let (n, inl) = match a.split_once('=') { Some((k, v)) => (k.to_string(), Some(v.to_string())), None => (a, None) };
         let mut val = || inl.clone().or_else(|| it.next()).ok_or_else(|| format!("{n} needs a value"));
         match n.as_str() {
-            "--allow-overlap" => allow_overlap = pb(&n, inl.as_deref())?,
+            "--allow-overlap" => { bare(&n, &inl)?; allow_overlap = true; }
             "--add-special" => add_sp = pb(&n, inl.as_deref())?,
             "--donor-add-special" => d_sp = Some(pb(&n, inl.as_deref())?),
             "--recip-add-special" => r_sp = Some(pb(&n, inl.as_deref())?),
-            "--verify-cpu" => verify_cpu = pb(&n, inl.as_deref())?,
-            "--centered" => cfg.centered = true, "--uncentered" => cfg.centered = false,
-            "--proper" => cfg.proper_rotation = true, "--no-proper" => cfg.proper_rotation = false,
-            "--cpu" => dev = Device::Cpu,
+            "--verify-cpu" => { bare(&n, &inl)?; verify_cpu = true; }
+            "--centered" => { bare(&n, &inl)?; cfg.centered = true; }
+            "--uncentered" => { bare(&n, &inl)?; cfg.centered = false; }
+            "--proper" => { bare(&n, &inl)?; cfg.proper_rotation = true; }
+            "--no-proper" => { bare(&n, &inl)?; cfg.proper_rotation = false; }
+            "--cpu" => { bare(&n, &inl)?; dev = Device::Cpu; }
             "--mode" => mode = Some(match val()?.as_str() {
                 "identity" => Mode::Identity, "cross-layer" => Mode::CrossLayer, "cross-model" => Mode::CrossModel,
                 v => return Err(format!("--mode: bad {v:?}")),
@@ -137,6 +141,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         }
     }
     let mode = mode.ok_or("--mode is required")?;
+    if load_map.is_some() && save_map.is_some() { return Err("--load-map and --save-map are mutually exclusive".into()); }
     let (donor, recip, dl, rl) = match mode {
         Mode::Identity => {
             if load_map.is_some() || save_map.is_some() { return Err("--load-map/--save-map unused in identity".into()); }
@@ -169,7 +174,7 @@ fn load_model(path: &Path, dev: Device, attn: AttnImpl) -> Result<(Tokenizer, Ll
     Ok((tok, m))
 }
 
-fn parse_data(calib_txt: &str, eval_txt: &str, check_overlap: bool) -> Result<(Vec<CalibPair>, Vec<EvalRow>)> {
+fn parse_data(calib_txt: &str, eval_txt: &str, need_cal: bool, check_overlap: bool) -> Result<(Vec<CalibPair>, Vec<EvalRow>)> {
     fn lines(s: &str) -> impl Iterator<Item = (usize, &str)> {
         s.lines().enumerate().filter_map(|(i, r)| {
             let l = r.strip_suffix('\r').unwrap_or(r);
@@ -196,7 +201,9 @@ fn parse_data(calib_txt: &str, eval_txt: &str, check_overlap: bool) -> Result<(V
         if row.donor.is_empty() || row.recip.is_empty() { return Err(inv(format!("eval line {ln}: empty prompt"))); }
         eval.push(row);
     }
-    if calib.is_empty() || eval.is_empty() { return Err(inv("calib and eval prompt lists must be non-empty")); }
+    if eval.is_empty() || (need_cal && calib.is_empty()) {
+        return Err(inv(if eval.is_empty() { "eval prompt list must be non-empty" } else { "calib prompt list must be non-empty" }));
+    }
     if check_overlap {
         let set: HashSet<&str> = calib.iter().flat_map(|(d, r)| [d.as_str(), r.as_str()]).collect();
         for (i, r) in eval.iter().enumerate() {
@@ -269,7 +276,7 @@ fn cap_var(xs: &[Vec<f32>], basis: &[f32], dim: usize, r: usize, mu: Option<&[f3
 }
 
 fn held_err_norm(yh: &[Vec<f32>], yt: &[Vec<f32>], mu_y: Option<&[f32]>) -> (f64, f64) {
-    let (mut e2, mut d2, mut nr) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut e2, mut d2, mut nr, mut nr_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for (a, b) in yh.iter().zip(yt) {
         let (mut na, mut nb) = (0.0f64, 0.0f64);
         for (j, (&x, &y)) in a.iter().zip(b).enumerate() {
@@ -277,9 +284,9 @@ fn held_err_norm(yh: &[Vec<f32>], yt: &[Vec<f32>], mu_y: Option<&[f32]>) -> (f64
             let yc = yf - mu_y.map_or(0.0, |m| f64::from(m[j]));
             e2 += (xf - yf) * (xf - yf); d2 += yc * yc; na += xf * xf; nb += yf * yf;
         }
-        if nb > 0.0 { nr += na.sqrt() / nb.sqrt(); }
+        if nb > 0.0 { nr += na.sqrt() / nb.sqrt(); nr_n += 1; }
     }
-    (if d2 > 0.0 { e2.sqrt() / d2.sqrt() } else { 0.0 }, nr / yh.len().max(1) as f64)
+    (if d2 > 0.0 { e2.sqrt() / d2.sqrt() } else { 0.0 }, if nr_n > 0 { nr / nr_n as f64 } else { 0.0 })
 }
 
 fn collect_donor(m: &LlamaModel, tok: &Tokenizer, calib: &[CalibPair], eval: &[EvalRow], args: &Args, need_cal: bool) -> Result<DonorData> {
@@ -355,7 +362,7 @@ fn sweep_row(m: &mut LlamaModel, c: &SweepCtx<'_>, alpha: f32, label: &str, targ
     let n = c.ev.toks.len();
     let (mut flip, mut dn, mut pd, mut ranks, mut rn, mut pr) = (0usize, 0usize, 0.0, Vec::new(), 0usize, 0.0);
     let (mut klu, mut kld, mut tku, mut tkd, mut ent) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    let kl = |p: &[f64], q: &[f64]| p.iter().zip(q).map(|(&a, &b)| a.exp() * (a - b)).sum::<f64>();
+    let kl = |p: &[f64], q: &[f64]| p.iter().zip(q).map(|(&a, &b)| if a.is_finite() { a.exp() * (a - b) } else { 0.0 }).sum::<f64>();
     let ov = |a: &[u32], b: &[u32]| if a.is_empty() { 0.0 } else { a.iter().filter(|x| b.contains(x)).count() as f64 / a.len() as f64 };
     for i in 0..n {
         let tidx = shift.map_or(i, |k| shift_index(i, k, n));
@@ -373,7 +380,7 @@ fn sweep_row(m: &mut LlamaModel, c: &SweepCtx<'_>, alpha: f32, label: &str, targ
         if let Some(er) = c.ev.er[i] { rn += 1; pr += lp[er as usize].exp(); }
         klu += kl(&c.ev.u_lp[i], &lp); tku += ov(&c.ev.u_tk[i], &tk);
         if c.mode != Mode::CrossModel { kld += kl(&c.d_lp[i], &lp); tkd += ov(&c.d_tk[i], &tk); }
-        ent += -lp.iter().map(|&a| a.exp() * a).sum::<f64>();
+        ent += -lp.iter().map(|&a| if a.is_finite() { a.exp() * a } else { 0.0 }).sum::<f64>();
     }
     m.steer = None;
     let nf = n as f64;
@@ -388,17 +395,26 @@ fn sweep_row(m: &mut LlamaModel, c: &SweepCtx<'_>, alpha: f32, label: &str, targ
     Ok(())
 }
 
-fn bench_latency(m: &mut LlamaModel, toks: &[u32], layer: usize, target: &Array, alpha: f32, iters: usize) -> Result<()> {
+fn bench_latency(m: &mut LlamaModel, toks: &[u32], layer: usize, map: Option<&ProcrustesMap>, x_donor: &Array, alpha: f32, iters: usize) -> Result<()> {
     if iters == 0 { return Ok(()); }
-    let sc = ResidualSteer { layer, position: PositionTarget::Absolute(toks.len() - 1), op: SteerOp::BlendTarget { target: target.clone(), alpha } };
-    let run = |m: &mut LlamaModel, s: Option<ResidualSteer>| -> Result<()> { m.steer = s; let y = m.forward(toks, &mut m.new_cache(), true)?; rustmlx::eval(&[&y]) };
-    run(m, None)?; run(m, Some(sc.clone()))?;
-    let time = |m: &mut LlamaModel, s: Option<ResidualSteer>| -> Result<(f64, f64)> {
+    let run_base = |m: &mut LlamaModel| -> Result<()> {
+        m.steer = None;
+        let y = m.forward(toks, &mut m.new_cache(), true)?;
+        rustmlx::eval(&[&y])
+    };
+    let run_steer = |m: &mut LlamaModel| -> Result<()> {
+        let target = match map { Some(mp) => mp.apply(x_donor)?, None => x_donor.clone() };
+        m.steer = Some(ResidualSteer::new(layer, PositionTarget::Absolute(toks.len() - 1), SteerOp::BlendTarget { target, alpha })?);
+        let y = m.forward(toks, &mut m.new_cache(), true)?;
+        rustmlx::eval(&[&y])
+    };
+    run_base(m)?; run_steer(m)?;
+    let time = |m: &mut LlamaModel, f: &dyn Fn(&mut LlamaModel) -> Result<()>| -> Result<(f64, f64)> {
         let (g0, t0) = (rustmlx::alloc::gpu_seconds(), Instant::now());
-        for _ in 0..iters { run(m, s.clone())?; }
+        for _ in 0..iters { f(m)?; }
         Ok((t0.elapsed().as_secs_f64() * 1e3 / iters as f64, (rustmlx::alloc::gpu_seconds() - g0) * 1e3 / iters as f64))
     };
-    let ((wb, gb), (ws, gs)) = (time(m, None)?, time(m, Some(sc))?);
+    let ((wb, gb), (ws, gs)) = (time(m, &run_base)?, time(m, &run_steer)?);
     m.steer = None;
     let pct = |d: f64, b: f64| if b > 0.0 { 100.0 * d / b } else { 0.0 };
     println!("\n=== Latency ({iters} iters, T={}, L{layer}, alpha={alpha}) ===", toks.len());
@@ -456,14 +472,19 @@ fn print_diag(args: &Args, d: &DonorData, d_out: usize, map: Option<&ProcrustesM
     let mis = if args.shift == 0 { "disabled".into() } else { format!("cyclic shift k={}", args.shift) };
     let mu_y = map.and_then(|m| m.mu_y()).map(Array::to_vec).transpose()?;
     let (herr, nrat) = held_err_norm(yh, &r.y_held, mu_y.as_deref());
+    let n_cal = if args.load_map.is_some() { "loaded".into() } else { d.n_cal.to_string() };
     println!("\n=== Diagnostics ===");
     println!("  mode: {} | donor={}@L{} -> recip={}@L{}", args.mode.as_str(), args.donor.display(), args.dl, args.recip.display(), args.rl);
-    println!("  fit: N_calib={} | {}->{} | repr={repr} | rank={rank} | sweeps={sw} | converged={cv} | scale={scale:.4} | centered={centered}", d.n_cal, d.d_in, d_out);
+    println!("  fit: N_calib={n_cal} | {}->{} | repr={repr} | rank={rank} | sweeps={sw} | converged={cv} | scale={scale:.4} | centered={centered}", d.d_in, d_out);
     println!("  mismatch control: {mis}");
     match (map, audit) {
         (None, _) => println!("  orthogonality residual: ||I^T I - I||_F = 0.000e+0"),
         (Some(m), Some(a)) if m.is_factored() => println!("  orthogonality residual: ||U^T U - I||_F = {:.3e} | ||V^T V - I||_F = {:.3e}", a.ortho_err_u, a.ortho_err_v),
-        (Some(_), Some(a)) => println!("  orthogonality residual: ||R^T R - I||_F = {:.3e} | ||R R^T - I||_F = {:.3e}", a.ortho_err_u, a.ortho_err_v),
+        (Some(m), Some(a)) => match m.d_out().cmp(&m.d_in()) {
+            Ordering::Equal => println!("  orthogonality residual: ||R^T R - I||_F = {:.3e} | ||R R^T - I||_F = {:.3e}", a.ortho_err_u, a.ortho_err_v),
+            Ordering::Greater => println!("  orthogonality residual: ||R^T R - I||_F = {:.3e}", a.ortho_err_u),
+            Ordering::Less => println!("  orthogonality residual: ||R R^T - I||_F = {:.3e}", a.ortho_err_u),
+        },
         (Some(_), None) => println!("  orthogonality residual: validated on load (no FitAudit)"),
     }
     println!("  generalization (rel Procrustes err): train={tr} | held-out (n={})={herr:.4}", r.y_held.len());
@@ -491,7 +512,7 @@ fn main() -> Result<()> {
     };
     let need_cal = args.mode != Mode::Identity && args.load_map.is_none();
     let check_ov = !args.allow_overlap && (need_cal || args.calib.is_some());
-    let (calib, eval) = parse_data(&read(&args.calib, DEFAULT_CALIB)?, &read(&args.eval, DEFAULT_EVAL)?, check_ov)?;
+    let (calib, eval) = parse_data(&read(&args.calib, DEFAULT_CALIB)?, &read(&args.eval, DEFAULT_EVAL)?, need_cal, check_ov)?;
     if args.shift != 0 {
         let sh = args.shift.rem_euclid(eval.len() as isize) as usize;
         if eval.len() == 1 || sh == 0 { eprintln!("warning: --mismatch-shift {} wraps to 0 on {} row(s)", args.shift, eval.len()); }
@@ -506,6 +527,7 @@ fn main() -> Result<()> {
         }
         Mode::Identity | Mode::CrossLayer => {
             let (t, m) = load_model(&args.recip, args.dev, args.attn)?;
+            if args.rl >= m.config.num_layers { return Err(inv(format!("recip layer {} >= {}", args.rl, m.config.num_layers))); }
             let d = collect_donor(&m, &t, &calib, &eval, &args, need_cal)?;
             (d, t, m)
         }
@@ -527,9 +549,7 @@ fn main() -> Result<()> {
             };
             let xa = Array::from_slice(&donor.x_cal, &[donor.n_cal, donor.d_in], args.dev)?;
             let ya = Array::from_slice(&y_cal, &[calib.len(), d_out], args.dev)?;
-            let mut fcfg = args.cfg.clone();
-            fcfg.max_sweeps = fcfg.max_sweeps.max(2 * donor.n_cal.min(donor.d_in).min(d_out));
-            let (m, f) = ProcrustesMap::fit_arrays(&xa, &ya, &fcfg)?;
+            let (m, f) = ProcrustesMap::fit_arrays(&xa, &ya, &args.cfg)?;
             if let Some(p) = &args.save_map { m.save(p)?; eprintln!("saved ProcrustesMap to {}", p.display()); }
             (Some(m), Some(f))
         },
@@ -559,7 +579,7 @@ fn main() -> Result<()> {
     }
 
     let probe = args.alphas.iter().copied().find(|&a| a != 0.0).unwrap_or(0.5);
-    bench_latency(&mut model, &recip_eval.toks[0], args.rl, &matched[0], probe, args.bench)?;
+    bench_latency(&mut model, &recip_eval.toks[0], args.rl, map.as_ref(), &x_arrs[0], probe, args.bench)?;
     if args.verify_cpu { verify_cpu(model, &recip_eval.toks[0], &donor.x_ev[0], &matched[0], fit.as_ref(), &args)?; }
     Ok(())
 }

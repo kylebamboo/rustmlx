@@ -36,24 +36,24 @@ pub struct ProcrustesConfig {
     pub scale: ScaleMode,
     /// Optional explicit rank cap; forces the factored subspace path when `Some`.
     pub rank: Option<usize>,
-    /// Hard sweep cap for one-sided Jacobi (`>= 1`; default `60`, see [`default_max_sweeps`]).
-    pub max_sweeps: usize,
+    /// Hard sweep cap for one-sided Jacobi (`Some(>= 1)`, or `None` for [`default_max_sweeps`]).
+    pub max_sweeps: Option<usize>,
     /// Per-pair Demmel–Veselić convergence tolerance (`> 0.0`, default `1e-14`).
     pub tol: f64,
-    /// Relative singular-value null threshold `sigma <= sigma_max * rank_tol` (`> 0.0`, default `1e-12`).
+    /// Relative singular-value null threshold `sigma <= sigma_max * rank_tol` (`0.0 < rank_tol < 1.0`, default `1e-12`).
     pub rank_tol: f64,
 }
 
 impl Default for ProcrustesConfig {
     fn default() -> Self {
-        Self { centered: true, proper_rotation: false, scale: ScaleMode::None, rank: None, max_sweeps: 60, tol: 1e-14, rank_tol: 1e-12 }
+        Self { centered: true, proper_rotation: false, scale: ScaleMode::None, rank: None, max_sweeps: None, tol: 1e-14, rank_tol: 1e-12 }
     }
 }
 
 /// Contract default Jacobi sweep cap for `cols` columns: `max(60, 2 * cols)`.
 #[inline]
 pub fn default_max_sweeps(cols: usize) -> usize {
-    60.max(2 * cols)
+    (cols.saturating_mul(2)).max(60)
 }
 
 /// Fitted orthogonal map representation.
@@ -77,6 +77,7 @@ pub struct ProcrustesFit {
     pub d_in: usize,
     pub d_out: usize,
     pub rank: usize,
+    pub config: ProcrustesConfig,
     pub repr: ProcrustesRepr,
     pub mu_x: Option<Vec<f64>>,
     pub mu_y: Option<Vec<f64>>,
@@ -150,46 +151,60 @@ pub fn fit(x: &[f64], y: &[f64], n: usize, d_in: usize, d_out: usize, cfg: &Proc
     validate_fit_inputs(x, y, n, d_in, d_out, cfg)?;
     let (mu_x, xc) = if cfg.centered { let (m, c) = center_rows(x, n, d_in); (Some(m), c) } else { (None, x.to_vec()) };
     let (mu_y, yc) = if cfg.centered { let (m, c) = center_rows(y, n, d_out); (Some(m), c) } else { (None, y.to_vec()) };
-    let (norm_x_sq, norm_y_sq) = (sum_sq(&xc), sum_sq(&yc));
-    if !norm_x_sq.is_finite() || !norm_y_sq.is_finite() {
-        return Err("non-finite Frobenius norm in centered inputs".to_string());
-    }
-    if cfg.scale != ScaleMode::None && norm_x_sq == 0.0 {
-        return Err("cannot compute scale: zero input norm".to_string());
+    if mu_x.as_ref().is_some_and(|m| m.iter().any(|v| !v.is_finite()))
+        || mu_y.as_ref().is_some_and(|m| m.iter().any(|v| !v.is_finite()))
+        || xc.iter().any(|v| !v.is_finite())
+        || yc.iter().any(|v| !v.is_finite())
+    {
+        return Err("non-finite value after centering".to_string());
     }
 
-    let (repr, rank, singular_values, sweeps, converged, flipped_last, ortho_err_u, ortho_err_v) =
-        if use_factored_path(n, d_in, d_out, cfg.rank) {
-            fit_factored(&xc, &yc, n, d_in, d_out, cfg)?
-        } else {
-            fit_dense(&xc, &yc, n, d_in, d_out, cfg)
-        };
+    let (sx, sy) = (max_abs(&xc), max_abs(&yc));
+    if cfg.scale != ScaleMode::None && sx == 0.0 { return Err("cannot compute scale: zero input norm".to_string()); }
+    let (xc_s, yc_s) = (scale_by_inv(&xc, sx), scale_by_inv(&yc, sy));
+    let (norm_x_sq_s, norm_y_sq_s) = (sum_sq(&xc_s), sum_sq(&yc_s));
+
+    let path = if use_factored_path(n, d_in, d_out, cfg.rank) {
+        fit_factored(&xc_s, &yc_s, n, d_in, d_out, cfg)?
+    } else {
+        fit_dense(&xc_s, &yc_s, n, d_in, d_out, cfg)?
+    };
+
+    let sv_scale = sx * sy;
+    if !sv_scale.is_finite() { return Err("singular value scale overflow".to_string()); }
+    let mut singular_values = Vec::with_capacity(path.sigmas_s.len());
+    for &sv in &path.sigmas_s {
+        let scaled = sv * sv_scale;
+        if !scaled.is_finite() { return Err("singular value overflow".to_string()); }
+        singular_values.push(scaled);
+    }
 
     let scale = match cfg.scale {
         ScaleMode::None => 1.0,
-        ScaleMode::NormRatio => sqrt_f64(norm_y_sq) / sqrt_f64(norm_x_sq),
+        ScaleMode::NormRatio => {
+            if sx == 0.0 || sy == 0.0 { return Err("cannot compute NormRatio scale: zero centered norm".to_string()); }
+            (sy * sqrt_f64(norm_y_sq_s)) / (sx * sqrt_f64(norm_x_sq_s))
+        }
         ScaleMode::LeastSquares => {
-            let k = singular_values.len();
-            let mut tr = 0.0;
-            for (idx, &sv) in singular_values.iter().enumerate() {
-                if flipped_last && idx + 1 == k { tr -= sv; } else { tr += sv; }
+            let (k, active) = (path.sigmas_s.len(), path.non_null.min(path.sigmas_s.len()));
+            let mut tr_s = 0.0;
+            for (idx, &sv) in path.sigmas_s.iter().take(active).enumerate() {
+                if path.flipped_last && idx + 1 == k { tr_s -= sv; } else { tr_s += sv; }
             }
-            tr / norm_x_sq
+            (sy / sx) * (tr_s / norm_x_sq_s)
         }
     };
+    if !(scale.is_finite() && scale > 0.0) { return Err(format!("computed scale must be finite and > 0, got {scale}")); }
 
     let mut res = ProcrustesFit {
-        d_in, d_out, rank, repr, mu_x, mu_y, scale, singular_values, sweeps, converged,
-        fit_rel_err: 0.0, ortho_err_u, ortho_err_v,
+        d_in, d_out, rank: path.rank, config: cfg.clone(), repr: path.repr,
+        mu_x, mu_y, scale, singular_values, sweeps: path.sweeps, converged: path.converged,
+        fit_rel_err: 0.0, ortho_err_u: path.ortho_err_u, ortho_err_v: path.ortho_err_v,
     };
     let y_hat = res.apply(x, n)?;
-    let mut err_sq = 0.0;
-    for (a, b) in y_hat.iter().zip(y.iter()) {
-        let d = a - b;
-        err_sq += d * d;
-    }
-    let denom = sqrt_f64(norm_y_sq);
-    res.fit_rel_err = if denom == 0.0 { 0.0 } else { sqrt_f64(err_sq) / denom };
+    let (err_norm, denom) = (frobenius_norm_diff(&y_hat, y), sy * sqrt_f64(norm_y_sq_s));
+    res.fit_rel_err = if err_norm.is_nan() { f64::NAN } else if err_norm == 0.0 { 0.0 } else if denom == 0.0 { f64::INFINITY } else { err_norm / denom };
+    verify_fit_finite(&res)?;
     Ok(res)
 }
 
@@ -208,7 +223,7 @@ pub fn random_orthogonal(rows: usize, cols: usize, seed: u64) -> Result<Vec<f64>
     let mut g = vec![0.0; total];
     let (inv_2_52, two_pi) = (1.0 / ((1u64 << 52) as f64), 2.0 * PI);
     for pair in 0..total.div_ceil(2) {
-        let w = philox4x32([pair as u32, (pair >> 32) as u32, 0, DOMAIN_BITS], key);
+        let w = philox4x32([pair as u32, ((pair as u64) >> 32) as u32, 0, DOMAIN_BITS], key);
         let u1 = (((((w[0] as u64) << 32) | (w[1] as u64)) >> 12) as f64 + 0.5) * inv_2_52;
         let u2 = (((((w[2] as u64) << 32) | (w[3] as u64)) >> 12) as f64 + 0.5) * inv_2_52;
         let neg2ln = -2.0 * ln_f64(u1);
@@ -227,21 +242,33 @@ pub fn random_orthogonal(rows: usize, cols: usize, seed: u64) -> Result<Vec<f64>
     Ok(if need_t { transpose(&q, m, n) } else { q })
 }
 
-type PathFit = (ProcrustesRepr, usize, Vec<f64>, usize, bool, bool, f64, f64);
+const MGS_INDEP_TOL: f64 = 1e-12;
 
-fn fit_dense(xc: &[f64], yc: &[f64], n: usize, d_in: usize, d_out: usize, cfg: &ProcrustesConfig) -> PathFit {
+struct PathFit {
+    repr: ProcrustesRepr,
+    rank: usize,
+    sigmas_s: Vec<f64>,
+    non_null: usize,
+    sweeps: usize,
+    converged: bool,
+    flipped_last: bool,
+    ortho_err_u: f64,
+    ortho_err_v: f64,
+}
+
+fn fit_dense(xc: &[f64], yc: &[f64], n: usize, d_in: usize, d_out: usize, cfg: &ProcrustesConfig) -> Result<PathFit, String> {
     let m_mat = matmul(&transpose(yc, n, d_out), xc, d_out, n, d_in);
-    let svd = jacobi_svd(&m_mat, d_out, d_in, cfg, true, None);
+    let svd = jacobi_svd(&m_mat, d_out, d_in, cfg, true, None)?;
     let k = d_in.min(d_out);
     let (mut u, v) = (svd.u, svd.v);
     let mut r = matmul_bt(&u, &v, d_out, k, d_in);
-    let mut flipped = false;
+    let mut flipped_last = false;
     if cfg.proper_rotation && d_in == d_out && det_sign(&r, d_in) < 0.0 {
         for i in 0..d_out { u[i * k + (k - 1)] = -u[i * k + (k - 1)]; }
         r = matmul_bt(&u, &v, d_out, k, d_in);
-        flipped = true;
+        flipped_last = true;
     }
-    let (ou, ov) = if d_out == d_in {
+    let (ortho_err_u, ortho_err_v) = if d_out == d_in {
         (ortho_err_cols(&r, d_out, d_in), ortho_err_rows(&r, d_out, d_in))
     } else if d_out > d_in {
         let e = ortho_err_cols(&r, d_out, d_in);
@@ -250,7 +277,10 @@ fn fit_dense(xc: &[f64], yc: &[f64], n: usize, d_in: usize, d_out: usize, cfg: &
         let e = ortho_err_rows(&r, d_out, d_in);
         (e, e)
     };
-    (ProcrustesRepr::Dense(r), k, svd.sigmas, svd.sweeps, svd.converged, flipped, ou, ov)
+    Ok(PathFit {
+        repr: ProcrustesRepr::Dense(r), rank: k, sigmas_s: svd.sigmas, non_null: svd.non_null,
+        sweeps: svd.sweeps, converged: svd.converged, flipped_last, ortho_err_u, ortho_err_v,
+    })
 }
 
 fn fit_factored(xc: &[f64], yc: &[f64], n: usize, d_in: usize, d_out: usize, cfg: &ProcrustesConfig) -> Result<PathFit, String> {
@@ -258,15 +288,18 @@ fn fit_factored(xc: &[f64], yc: &[f64], n: usize, d_in: usize, d_out: usize, cfg
     let (qx, rx) = thin_qr(&transpose(xc, n, d_in), d_in, n);
     let (qy, ry) = thin_qr(&transpose(yc, n, d_out), d_out, n);
     let m_core = matmul_bt(&ry, &rx, r_y, n, r_x);
-    let svd = jacobi_svd(&m_core, r_y, r_x, cfg, false, cfg.rank);
+    let svd = jacobi_svd(&m_core, r_y, r_x, cfg, false, cfg.rank)?;
     let r_eff = svd.rank;
     if r_eff == 0 {
         return Err("factored Procrustes fit has zero effective rank".to_string());
     }
     let u = matmul(&qy, &svd.u, d_out, r_y, r_eff);
     let v = matmul(&qx, &svd.v, d_in, r_x, r_eff);
-    let (ou, ov) = (ortho_err_cols(&u, d_out, r_eff), ortho_err_cols(&v, d_in, r_eff));
-    Ok((ProcrustesRepr::Factored { u, v }, r_eff, svd.sigmas, svd.sweeps, svd.converged, false, ou, ov))
+    let (ortho_err_u, ortho_err_v) = (ortho_err_cols(&u, d_out, r_eff), ortho_err_cols(&v, d_in, r_eff));
+    Ok(PathFit {
+        repr: ProcrustesRepr::Factored { u, v }, rank: r_eff, sigmas_s: svd.sigmas, non_null: svd.non_null,
+        sweeps: svd.sweeps, converged: svd.converged, flipped_last: false, ortho_err_u, ortho_err_v,
+    })
 }
 
 fn center_rows(a: &[f64], n: usize, d: usize) -> (Vec<f64>, Vec<f64>) {
@@ -293,8 +326,10 @@ fn validate_fit_inputs(x: &[f64], y: &[f64], n: usize, d_in: usize, d_out: usize
     if x.len() != xe { return Err(format!("x length {} != n*d_in ({xe})", x.len())); }
     if y.len() != ye { return Err(format!("y length {} != n*d_out ({ye})", y.len())); }
     if !(cfg.tol.is_finite() && cfg.tol > 0.0) { return Err(format!("invalid tol: {}", cfg.tol)); }
-    if !(cfg.rank_tol.is_finite() && cfg.rank_tol > 0.0) { return Err(format!("invalid rank_tol: {}", cfg.rank_tol)); }
-    if cfg.max_sweeps == 0 { return Err("max_sweeps must be >= 1".to_string()); }
+    if !(cfg.rank_tol.is_finite() && cfg.rank_tol > 0.0 && cfg.rank_tol < 1.0) {
+        return Err(format!("invalid rank_tol: {}", cfg.rank_tol));
+    }
+    if cfg.max_sweeps == Some(0) { return Err("max_sweeps must be >= 1".to_string()); }
     if let Some(r) = cfg.rank && (r == 0 || r > d_in.min(d_out)) {
         return Err(format!("rank {r} out of range 1..={}", d_in.min(d_out)));
     }
@@ -306,26 +341,27 @@ fn validate_fit_inputs(x: &[f64], y: &[f64], n: usize, d_in: usize, d_out: usize
     Ok(())
 }
 
-struct SvdResult { u: Vec<f64>, v: Vec<f64>, sigmas: Vec<f64>, rank: usize, sweeps: usize, converged: bool }
+struct SvdResult { u: Vec<f64>, v: Vec<f64>, sigmas: Vec<f64>, rank: usize, non_null: usize, sweeps: usize, converged: bool }
 
 /// Pin 3: one-sided column Jacobi requires `m >= n`; transpose and swap `(U, V)` when `m < n`.
-fn jacobi_svd(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> SvdResult {
+fn jacobi_svd(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> Result<SvdResult, String> {
     if m < n {
-        let res = jacobi_svd_tall(&transpose(mat, m, n), n, m, cfg, complete_nulls, max_rank);
-        SvdResult { u: res.v, v: res.u, ..res }
+        let res = jacobi_svd_tall(&transpose(mat, m, n), n, m, cfg, complete_nulls, max_rank)?;
+        Ok(SvdResult { u: res.v, v: res.u, ..res })
     } else {
         jacobi_svd_tall(mat, m, n, cfg, complete_nulls, max_rank)
     }
 }
 
 /// Pins 1, 2, 4: cyclic Demmel–Veselić one-sided Jacobi SVD on `mat [m, n]` with `m >= n`.
-fn jacobi_svd_tall(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> SvdResult {
+fn jacobi_svd_tall(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> Result<SvdResult, String> {
+    let max_sweeps = cfg.max_sweeps.unwrap_or_else(|| default_max_sweeps(n));
     let mut w = mat.to_vec();
     let mut v = vec![0.0; n * n];
     for j in 0..n { v[j * n + j] = 1.0; }
     let (mut sweeps, mut converged) = (0usize, n <= 1);
 
-    while !converged && sweeps < cfg.max_sweeps {
+    while !converged && sweeps < max_sweeps {
         sweeps += 1;
         let mut rotated = false;
         for p in 0..n.saturating_sub(1) {
@@ -340,14 +376,19 @@ fn jacobi_svd_tall(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, comp
                 if alpha == 0.0 || beta == 0.0 || gamma.abs() <= (cfg.tol * sqrt_f64(alpha)) * sqrt_f64(beta) {
                     continue;
                 }
-                rotated = true;
                 let zeta = (beta - alpha) / (2.0 * gamma);
-                let t = if zeta.abs() > 1e150 {
+                let t = if !zeta.is_finite() {
+                    gamma / (beta - alpha)
+                } else if zeta.abs() > 1e150 {
                     0.5 / zeta
                 } else {
                     let sgn = if zeta < 0.0 { -1.0 } else { 1.0 };
                     sgn / (zeta.abs() + sqrt_f64(1.0 + zeta * zeta))
                 };
+                if t == 0.0 {
+                    continue;
+                }
+                rotated = true;
                 let c = 1.0 / sqrt_f64(1.0 + t * t);
                 let s = c * t;
                 for i in 0..m {
@@ -390,14 +431,14 @@ fn jacobi_svd_tall(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, comp
         }
     }
     if complete_nulls && non_null < kept {
-        complete_orthonormal_columns(&mut u, m, kept, non_null, cfg.rank_tol);
+        complete_orthonormal_columns(&mut u, m, kept, non_null)?;
     }
-    SvdResult { u, v: v_out, sigmas, rank: kept, sweeps, converged }
+    Ok(SvdResult { u, v: v_out, sigmas, rank: kept, non_null, sweeps, converged })
 }
 
 /// Pin 4: deterministically complete null columns `filled..k` of `u [m, k]` (`m >= k`)
 /// via two-pass modified Gram–Schmidt against standard basis vectors `e_0, e_1, ...`.
-fn complete_orthonormal_columns(u: &mut [f64], m: usize, k: usize, mut filled: usize, rank_tol: f64) {
+fn complete_orthonormal_columns(u: &mut [f64], m: usize, k: usize, mut filled: usize) -> Result<(), String> {
     let mut w = vec![0.0; m];
     for e_idx in 0..m {
         if filled >= k { break; }
@@ -408,16 +449,21 @@ fn complete_orthonormal_columns(u: &mut [f64], m: usize, k: usize, mut filled: u
             for (i, &wi) in w.iter().enumerate() { dot += u[i * k + c] * wi; }
             for (i, wi) in w.iter_mut().enumerate() { *wi -= dot * u[i * k + c]; }
         }
-        if sqrt_f64(sum_sq(&w)) <= rank_tol { continue; }
+        if sqrt_f64(sum_sq(&w)) <= MGS_INDEP_TOL { continue; }
         for c in 0..filled {
             let mut dot = 0.0;
             for (i, &wi) in w.iter().enumerate() { dot += u[i * k + c] * wi; }
             for (i, wi) in w.iter_mut().enumerate() { *wi -= dot * u[i * k + c]; }
         }
         let norm = sqrt_f64(sum_sq(&w));
+        if !(norm.is_finite() && norm > MGS_INDEP_TOL) { continue; }
         for (i, &wi) in w.iter().enumerate() { u[i * k + filled] = wi / norm; }
         filled += 1;
     }
+    if filled < k {
+        return Err(format!("MGS basis completion filled only {filled} of {k} columns"));
+    }
+    Ok(())
 }
 
 /// Pin 6: thin Householder QR factorization of `a [rows, cols]` (`r = min(rows, cols)`).
@@ -470,12 +516,17 @@ fn apply_householder(mat: &mut [f64], cols: usize, k: usize, v: &[f64], tau: f64
 
 /// Exact sign (`+1.0`, `-1.0`, or `0.0`) of `det(mat)` for square `[d, d]` via partial-pivoting LU.
 fn det_sign(mat: &[f64], d: usize) -> f64 {
+    if mat.iter().any(|v| !v.is_finite()) {
+        return 0.0;
+    }
     let mut a = mat.to_vec();
     let mut sign = 1.0;
     for k in 0..d {
         let (mut piv, mut max_abs) = (k, a[k * d + k].abs());
+        if !max_abs.is_finite() { return 0.0; }
         for i in (k + 1)..d {
             let v = a[i * d + k].abs();
+            if !v.is_finite() { return 0.0; }
             if v > max_abs { max_abs = v; piv = i; }
         }
         if max_abs == 0.0 { return 0.0; }
@@ -487,10 +538,50 @@ fn det_sign(mat: &[f64], d: usize) -> f64 {
         if diag < 0.0 { sign = -sign; }
         for i in (k + 1)..d {
             let f = a[i * d + k] / diag;
-            for j in (k + 1)..d { a[i * d + j] -= f * a[k * d + j]; }
+            if !f.is_finite() { return 0.0; }
+            for j in (k + 1)..d {
+                a[i * d + j] -= f * a[k * d + j];
+                if !a[i * d + j].is_finite() { return 0.0; }
+            }
         }
     }
     sign
+}
+
+fn max_abs(v: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for &x in v { let a = x.abs(); if a > m { m = a; } }
+    m
+}
+
+fn scale_by_inv(v: &[f64], s: f64) -> Vec<f64> {
+    if s == 0.0 { vec![0.0; v.len()] } else { v.iter().map(|&x| x / s).collect() }
+}
+
+fn frobenius_norm_diff(a: &[f64], b: &[f64]) -> f64 {
+    let mut scale = 0.0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x - y).abs();
+        if !d.is_finite() { return d; }
+        if d > scale { scale = d; }
+    }
+    if scale == 0.0 { return 0.0; }
+    let mut ssq = 0.0;
+    for (&x, &y) in a.iter().zip(b.iter()) { let d = (x - y) / scale; ssq += d * d; }
+    scale * sqrt_f64(ssq)
+}
+
+fn verify_fit_finite(res: &ProcrustesFit) -> Result<(), String> {
+    let repr_ok = match &res.repr {
+        ProcrustesRepr::Dense(r) => r.iter().all(|v| v.is_finite()),
+        ProcrustesRepr::Factored { u, v } => u.iter().all(|x| x.is_finite()) && v.iter().all(|x| x.is_finite()),
+    };
+    let ok = res.ortho_err_u.is_finite() && res.ortho_err_v.is_finite()
+        && res.scale.is_finite() && res.scale > 0.0 && !res.fit_rel_err.is_nan()
+        && res.singular_values.iter().all(|v| v.is_finite())
+        && res.mu_x.as_ref().is_none_or(|m| m.iter().all(|v| v.is_finite()))
+        && res.mu_y.as_ref().is_none_or(|m| m.iter().all(|v| v.is_finite())) && repr_ok;
+    if ok { Ok(()) } else { Err("Procrustes fit produced non-finite output".to_string()) }
 }
 
 fn sum_sq(v: &[f64]) -> f64 { let mut acc = 0.0; for &x in v { acc += x * x; } acc }

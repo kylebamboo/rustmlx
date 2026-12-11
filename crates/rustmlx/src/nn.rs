@@ -771,8 +771,8 @@ impl LlamaModel {
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
-        let rope_len = rope_len.unwrap_or((offset + t) as u64);
-        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, rope_len, dev)?;
+        let end = rope_len.unwrap_or((offset + t) as u64);
+        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
@@ -793,9 +793,8 @@ impl LlamaModel {
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     x = add(&x, &y)?;
-                    let hm = layer.post_attn_norm.forward(&x)?;
-                    x = add(&x, &layer.mlp.forward(&hm)?)?;
-                    x = steer::hook(&self.steer, i, x, offset)?;
+                    x = add(&x, &layer.mlp.forward(&layer.post_attn_norm.forward(&x)?)?)?;
+                    x = steer::hook(&self.steer, i, x, offset, end as usize)?;
                     continue;
                 }
             };
@@ -858,7 +857,7 @@ impl LlamaModel {
                 }
             };
             x = add(&x, &yd)?;
-            x = steer::hook(&self.steer, i, x, offset)?;
+            x = steer::hook(&self.steer, i, x, offset, end as usize)?;
         }
         if let Some(cache) = cache {
             cache.commit(new_kv, new_lin, t);
