@@ -251,3 +251,20 @@ fn prefill_schedule_reads_offset_views() {
         }
     }
 }
+
+/// The kernels step keys by the threadgroup in a 32-bit `uint`: a key count past
+/// `kernels::MAX_ROW` is refused when the op is built, on every device (broadcast views, so
+/// nothing is allocated); the bound itself is accepted. D = 1: with D >= 4 the 2^32-1 element
+/// limit on an array already keeps Tk below the bound.
+#[test]
+fn key_counts_past_the_index_bound_are_refused() {
+    for dev in [Device::Gpu, Device::Cpu] {
+        let q = Array::from_slice(&[0.0f32], &[1, 1, 1, 1], dev).unwrap();
+        let kv = |tk: usize| Array::from_slice(&[0.0f32], &[1, 1, 1, 1], dev).unwrap().try_broadcast_to(&[1, 1, tk, 1]).unwrap();
+        let at = |tk: usize| Array::try_attention(&q, &kv(tk), &kv(tk), 0.5, AttnMask::None);
+        assert!(at(kernels::MAX_ROW).is_ok(), "{dev:?}: the bound itself");
+        for tk in [kernels::MAX_ROW + 1, u32::MAX as usize] {
+            assert!(at(tk).is_err(), "{dev:?}: {tk} keys accepted");
+        }
+    }
+}

@@ -1226,14 +1226,14 @@ impl Array {
         }
         let (qs, ks) = (q.shape(), k.shape());
         let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
-        let (hkv, tk) = (ks[1], ks[2]);
+        let hkv = ks[1];
         if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 256 || !scale.is_finite() {
             return Err(invalid(format!(
                 "attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 256, finite scale",
                 v.shape()
             )));
         }
-        let _ = tk;
+        kernels::row_len(ks[2])?;
         // the GPU computes query positions offset + i in uint; keep them exact
         if let AttnMask::Causal { offset, .. } = mask
             && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
