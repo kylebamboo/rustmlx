@@ -1,7 +1,7 @@
 //! Command submission: the `CommandQueue`, `CommandBuffer` and `ComputeEncoder` methods.
 
 use core::ffi::c_void;
-use crate::{Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputeEncoder, ComputePipeline, Error, MTLSize, Pod, Result, autorelease_pool};
+use crate::{Buffer, CommandBuffer, CommandBufferStatus, CommandBufferTimes, CommandQueue, ComputeEncoder, ComputePipeline, Error, MTLSize, Pod, Result, autorelease_pool};
 use crate::objc::{Id, NSUInteger, id, msg, nserror_description};
 
 impl CommandQueue {
@@ -62,6 +62,22 @@ impl CommandBuffer {
         // SAFETY: live MTLCommandBuffer; both properties return CFTimeInterval (double).
         let (start, end) = unsafe { (msg!(f64; self.as_ptr(), "GPUStartTime"), msg!(f64; self.as_ptr(), "GPUEndTime")) };
         (end - start).max(0.0)
+    }
+
+    /// The four timestamps of a completed command buffer, in seconds on the host clock that
+    /// [`crate::sys::host_time`] reads (all 0 before completion): when the driver began and
+    /// finished scheduling it (`kernelStartTime`, `kernelEndTime`) and when the GPU began and
+    /// finished executing it (`GPUStartTime`, `GPUEndTime`). Diagnostics.
+    pub fn timestamps(&self) -> CommandBufferTimes {
+        // SAFETY: live MTLCommandBuffer; the four properties return CFTimeInterval (double).
+        unsafe {
+            CommandBufferTimes {
+                kernel_start: msg!(f64; self.as_ptr(), "kernelStartTime"),
+                kernel_end: msg!(f64; self.as_ptr(), "kernelEndTime"),
+                gpu_start: msg!(f64; self.as_ptr(), "GPUStartTime"),
+                gpu_end: msg!(f64; self.as_ptr(), "GPUEndTime"),
+            }
+        }
     }
 
     /// Commit, block until done, and surface GPU-side errors.

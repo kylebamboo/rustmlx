@@ -38,6 +38,7 @@ mod argmax;
 mod argsort;
 pub(crate) mod matmul;
 pub(crate) mod profile;
+pub(crate) mod timeline;
 mod region;
 use region::run_region;
 use profile::{profile_flush, profile_on};
@@ -70,7 +71,9 @@ pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
 
 /// [`eval_with`] on `ctx`'s kernels (`None`: the process context).
 pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: EvalOptions) -> Result<()> {
+    timeline::mark("eval");
     let order = level_order(topo_order(roots));
+    timeline::mark("ordered");
     if order.is_empty() {
         return Ok(());
     }
@@ -318,6 +321,7 @@ struct InFlight {
     cb: Option<CommandBuffer>,
     nodes: Vec<Array>,
     keep_alive: Vec<Arc<Storage>>,
+    rec: Option<timeline::CbRecord>,
 }
 
 impl InFlight {
@@ -325,7 +329,7 @@ impl InFlight {
     fn wait(&mut self) -> Result<()> {
         match self.cb.take() {
             Some(cb) => {
-                let r = cb.wait();
+                let r = timeline::waited(self.rec.take(), &cb, || cb.wait());
                 GPU_NANOS.fetch_add((cb.gpu_time() * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
                 r
             }
@@ -434,7 +438,7 @@ impl GpuBatch {
     fn submit(&mut self) {
         if let Some(cb) = self.open.take().and_then(OpenBatch::submit) {
             let (nodes, keep_alive) = (std::mem::take(&mut self.nodes), std::mem::take(&mut self.keep_alive));
-            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive });
+            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive, rec: timeline::committed(self.open_dispatches) });
         }
         self.open_dispatches = 0;
     }
@@ -464,8 +468,10 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
     let mut regions: Vec<Option<ReadyRegion>> = vec![];
     if opts.fuse {
         let (users, keep, key) = liveness(&order, roots);
+        timeline::mark("liveness");
         let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let cached = plan_cache_get(&key);
+        timeline::mark("plan_lookup");
         let specs: Vec<Option<Arc<RegionSpec>>> = match &cached {
             Some(specs) => specs.as_ref().clone(),
             None => {
@@ -478,6 +484,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                 specs
             }
         };
+        timeline::mark("plan_ready");
         // instantiate: the spec's member/external positions on this eval's nodes; a region
         // whose members were evaluated concurrently runs per node
         for (r, spec) in specs.into_iter().enumerate() {
@@ -499,6 +506,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
         }
     }
 
+    timeline::mark("planned");
     // Consume `order` so each node is held only by its consumers (and the batch) once
     // processed; that is what lets mid-eval flushes free intermediates.
     for (idx, node) in order.into_iter().enumerate() {
@@ -608,7 +616,10 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
             }
         }
     }
-    flush(&mut batch, &mut resolved)
+    timeline::mark("encoded");
+    flush(&mut batch, &mut resolved)?;
+    timeline::mark("flushed");
+    Ok(())
 }
 
 /// In-eval consumers of each node, whether each node must be materialised regardless (a
@@ -693,6 +704,7 @@ type ReadyRegion = RegionRun;
 /// cached.
 fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> (Vec<Option<Arc<RegionSpec>>>, bool) {
     let plan = crate::fuse::plan(order, users, keep);
+    timeline::mark("fuse_plan");
     let mut transient = false;
     let mut sources = vec![];
     let mut planned = vec![];
@@ -741,6 +753,7 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], k
             }
         }
     }
+    timeline::mark("codegen");
     if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
         // remember the failure (no recompiling every eval) and run these regions per node
         ctx.mark_generated_failed(sources.iter().map(|(n, _, _)| n.clone()));

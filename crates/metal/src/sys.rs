@@ -10,6 +10,26 @@ unsafe extern "C" {
     fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+}
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+/// The host clock Metal stamps command buffers with (`mach_absolute_time`, as seconds; the
+/// clock of `CACurrentMediaTime`), so host events line up with
+/// [`crate::CommandBuffer::timestamps`]. Diagnostics.
+pub fn host_time() -> f64 {
+    let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `tb` is a valid, writable mach_timebase_info_data_t.
+    let ok = unsafe { mach_timebase_info(&raw mut tb) } == 0 && tb.denom != 0;
+    // SAFETY: no arguments; reads a monotonic counter.
+    let ticks = unsafe { mach_absolute_time() } as f64;
+    if ok { ticks * f64::from(tb.numer) / f64::from(tb.denom) * 1e-9 } else { ticks * 1e-9 }
 }
 
 // <sys/mman.h> on Darwin
