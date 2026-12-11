@@ -40,6 +40,7 @@ println!("{}", tok.decode(&out, true)?);
 ## Guides
 
 - [Inference](docs/inference.md): loading models, generation, flags, memory, troubleshooting
+- [Quantising models](docs/quantize-guide.md): GGUF Q4_K_M/Q6_K/Q8_0 from GGUF or Hugging Face directories, imatrix
 - [LoRA / QLoRA](docs/lora.md): training and loading adapters, choosing r and alpha
 - [Unsloth and PEFT adapters](docs/unsloth.md): moving adapters between rustmlx and PEFT/Unsloth
 - [Mixture of experts](docs/moe.md): MoE models, memory, attention-only LoRA

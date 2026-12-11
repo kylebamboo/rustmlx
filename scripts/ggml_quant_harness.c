@@ -6,9 +6,9 @@
 //      -L"$(brew --prefix ggml)/lib" -lggml-base -Wl,-rpath,"$(brew --prefix ggml)/lib"
 // Usage:
 //   ggml_quant_harness fp16                       exhaustive: ggml_fp32_to_fp16 == hardware RNE on all finite f32
-//   ggml_quant_harness <q8_0|q4_K|q6_K> in out    quantise the f32 values in `in` (whole blocks) into `out`
+//   ggml_quant_harness <q8_0|q5_0|q4_K|q5_K|q6_K> in out    quantise the f32 values in `in` (whole blocks) into `out`
 //                                                 with the reference quantisers (`quantize_row_*_ref`, no imatrix)
-//   ggml_quant_harness <q8_0|q4_K|q6_K> in out weights n_per_row
+//   ggml_quant_harness <q8_0|q5_0|q4_K|q5_K|q6_K> in out weights n_per_row
 //                                                 the same through `quantize_<type>(src, dst, nrow, n_per_row,
 //                                                 quant_weights)` with the n_per_row f32 importance weights in
 //                                                 `weights` (one per column, as llama-quantize passes an imatrix):
@@ -23,6 +23,10 @@ extern uint16_t ggml_fp32_to_fp16(float x);
 extern void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q4_K_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q6_K_ref(const float *x, void *y, int64_t k);
+extern void quantize_row_q5_0_ref(const float *x, void *y, int64_t k);
+extern void quantize_row_q5_K_ref(const float *x, void *y, int64_t k);
+extern size_t quantize_q5_0(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
+extern size_t quantize_q5_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q8_0(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q4_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q6_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
@@ -57,6 +61,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "q8_0")) { bytes = n / 32 * 34; q = quantize_row_q8_0_ref; qw_fn = quantize_q8_0; }
     else if (!strcmp(argv[1], "q4_K")) { bytes = n / 256 * 144; q = quantize_row_q4_K_ref; qw_fn = quantize_q4_K; }
     else if (!strcmp(argv[1], "q6_K")) { bytes = n / 256 * 210; q = quantize_row_q6_K_ref; qw_fn = quantize_q6_K; }
+    else if (!strcmp(argv[1], "q5_0")) { bytes = n / 32 * 22; q = quantize_row_q5_0_ref; qw_fn = quantize_q5_0; }
+    else if (!strcmp(argv[1], "q5_K")) { bytes = n / 256 * 176; q = quantize_row_q5_K_ref; qw_fn = quantize_q5_K; }
     else return 2;
     void *y = calloc(1, bytes);
     if (argc == 4) {

@@ -92,11 +92,18 @@ Done:
   on the third (a 0.006-logit near-tie) equal llama.cpp's on the F32 copy of the same weights.
   Decode matvec 4096x4096 (`bench_gguf`, median): Q6_K 93 us f32 / 102 us bf16, between
   Q4_K (80 / 88) and Q8_0 (99 / 104).
-- Quantiser: dense F32/F16/BF16 GGUF to Q8_0, Q4_K, Q6_K or the Q4_K_M mix
-  (`examples/quantize`, `reference::gguf_quant`, `rustmlx::gguf_write`); pinned in FP_CONTRACT
-  "GGUF quantisation (encoder)", researched in docs/QUANTIZE.md. Qwen3-Embedding-0.6B Q8_0,
-  Q6_K and Q4_K_M files are byte-identical to `llama-quantize`'s (no imatrix). Left: imatrix,
-  safetensors input, other mixes and k-quants, a faster encoder (2-10x slower than llama.cpp).
+- Quantiser: dense F32/F16/BF16 GGUF **or Hugging Face safetensors directory** to Q8_0, Q4_K,
+  Q6_K or the Q4_K_M mix, with or without an **imatrix** (`examples/quantize`,
+  `reference::gguf_quant`, `rustmlx::{gguf_quantize, gguf_write, imatrix, hf_to_gguf}`;
+  docs/quantize-guide.md). Pinned in FP_CONTRACT "GGUF quantisation (encoder)", researched in
+  docs/QUANTIZE.md. Encoders: Q8_0, Q5_0, Q4_K, Q5_K, Q6_K, plain and imatrix-weighted, every
+  fused site read from llama.cpp's machine code. Byte-identical to llama.cpp: Qwen3-Embedding-0.6B
+  Q8_0 / Q6_K / Q4_K_M (and pure Q4_K) with and without an imatrix (GGUF or `.dat`); HF directory
+  to F16/BF16/F32 GGUF against `convert_hf_to_gguf.py` (real Qwen3 weights; synthetic llama,
+  qwen2, qwen3); directory to Q4_K_M with imatrix against convert + `llama-quantize --imatrix`;
+  the 70B attn_v Q5_K rule and the Q4_K → Q5_0 fallback on synthetic 80-layer models. Left: other
+  mixes (Q5_K_M, Q3_K_M, ...) and their encoders (Q5_1, Q3_K, Q2_K, IQ), per-expert imatrix, an
+  imatrix collector, a faster encoder (4-20x slower than llama.cpp).
 
 - The remaining common types (type mixing): Q5_K, Q3_K, Q2_K, the legacy Q4_0, Q4_1, Q5_0,
   Q5_1, and the table-based IQ4_NL and IQ4_XS, each pinned in FP_CONTRACT "GGUF quantisation"

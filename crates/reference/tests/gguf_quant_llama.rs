@@ -56,7 +56,7 @@ fn encoder_matches_ggml_reference_quantisers() {
     let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
     let x = corpus(7, 12 * 6 * 40); // 2880 super-blocks
     let mut failed = vec![];
-    for (fmt, ty) in [(GgufFormat::Q8_0, "q8_0"), (GgufFormat::Q4K, "q4_K"), (GgufFormat::Q6K, "q6_K")] {
+    for (fmt, ty) in TYPES {
         let ours = quantize(fmt, &x, None).unwrap();
         let theirs = ggml(&harness, ty, &x);
         assert_eq!(ours.len(), theirs.len());
@@ -80,7 +80,7 @@ fn fnv1a(b: &[u8]) -> u64 {
 #[test]
 fn encoder_bytes_are_pinned() {
     let x = corpus(7, 12 * 6 * 40);
-    let got: Vec<(&str, u64)> = [(GgufFormat::Q8_0, "q8_0"), (GgufFormat::Q4K, "q4_K"), (GgufFormat::Q6K, "q6_K")]
+    let got: Vec<(&str, u64)> = TYPES
         .into_iter()
         .map(|(f, n)| (n, fnv1a(&quantize(f, &x, None).unwrap())))
         .collect();
@@ -88,7 +88,10 @@ fn encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED);
 }
 
-const PINNED: [(&str, u64); 3] = [("q8_0", 0xc537_c1cb_052c_bd8d), ("q4_K", 0x97e7_258a_c814_becd), ("q6_K", 0xd8e8_8326_1003_2378)];
+/// Every type the encoder writes, with the harness's name for it.
+const TYPES: [(GgufFormat, &str); 5] = [(GgufFormat::Q8_0, "q8_0"), (GgufFormat::Q4K, "q4_K"), (GgufFormat::Q6K, "q6_K"), (GgufFormat::Q5_0, "q5_0"), (GgufFormat::Q5K, "q5_K")];
+
+const PINNED: [(&str, u64); 5] = [("q8_0", 0xc537_c1cb_052c_bd8d), ("q4_K", 0x97e7_258a_c814_becd), ("q6_K", 0xd8e8_8326_1003_2378), ("q5_0", 0x35be_e43b_a0ca_de97), ("q5_K", 0x8bb8_a719_9974_ce94)];
 
 // ---- the weighted (imatrix) path ----------------------------------------------------------
 
@@ -119,11 +122,6 @@ pub fn weight_sets() -> Vec<(&'static str, Vec<f32>)> {
     sets
 }
 
-/// `w` (one row's weights) repeated for every row of `n` values.
-fn tile(w: &[f32], n: usize) -> Vec<f32> {
-    (0..n).map(|i| w[i % w.len()]).collect()
-}
-
 fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("rustmlx-quant-harness-w-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -135,7 +133,13 @@ fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
     std::fs::read(&fout).unwrap()
 }
 
-const WEIGHTED: [(GgufFormat, &str); 3] = [(GgufFormat::Q8_0, "q8_0"), (GgufFormat::Q4K, "q4_K"), (GgufFormat::Q6K, "q6_K")];
+const WEIGHTED: [(GgufFormat, &str); 5] = TYPES;
+
+/// Our weighted encoding of `x` (rows of N_PER_ROW) with one row's weights `w`: row by row, as
+/// llama-quantize calls `quantize_<type>` (weighted Q5_0's `sigma2` is per row).
+fn ours_weighted(fmt: GgufFormat, x: &[f32], w: &[f32]) -> Vec<u8> {
+    x.chunks(w.len()).flat_map(|r| quantize(fmt, r, Some(w)).unwrap()).collect()
+}
 
 #[test]
 #[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
@@ -144,9 +148,8 @@ fn weighted_encoder_matches_ggml_quantisers() {
     let x = corpus(7, 12 * 6 * 40);
     let mut failed = vec![];
     for (set, w) in weight_sets() {
-        let wt = tile(&w, x.len());
         for (fmt, ty) in WEIGHTED {
-            let ours = quantize(fmt, &x, Some(&wt)).unwrap();
+            let ours = ours_weighted(fmt, &x, &w);
             let theirs = ggml_weighted(&harness, ty, &x, &w);
             assert_eq!(ours.len(), theirs.len());
             let bb = fmt.block_bytes();
@@ -172,7 +175,7 @@ fn weighted_encoder_bytes_are_pinned() {
         .map(|&(f, n)| {
             let mut h = Vec::new();
             for (_, w) in &sets {
-                h.extend(fnv1a(&quantize(f, &x, Some(&tile(w, x.len()))).unwrap()).to_le_bytes());
+                h.extend(fnv1a(&ours_weighted(f, &x, w)).to_le_bytes());
             }
             (n, fnv1a(&h))
         })
@@ -181,7 +184,7 @@ fn weighted_encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED_WEIGHTED);
 }
 
-const PINNED_WEIGHTED: [(&str, u64); 3] = [("q8_0", 0xede8_73c2_1f38_446c), ("q4_K", 0x8aaa_b407_8cd8_3ba6), ("q6_K", 0x8a69_b089_ee94_73be)];
+const PINNED_WEIGHTED: [(&str, u64); 5] = [("q8_0", 0xede8_73c2_1f38_446c), ("q4_K", 0x8aaa_b407_8cd8_3ba6), ("q6_K", 0x8a69_b089_ee94_73be), ("q5_0", 0x38b5_6c20_91c3_defa), ("q5_K", 0x373c_2854_d9aa_1717)];
 
 /// A stress corpus for llama.cpp's `make_qp_quants` (the weighted 6-bit scale codes): Q4_K
 /// super-blocks whose sub-blocks are constant. A positive constant c gives make_qkx3's exact
@@ -214,11 +217,14 @@ const QP_BLOCKS: usize = 20_000;
 fn weighted_q4_k_scale_codes_match_ggml() {
     let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
     let (x, w) = qp_stress(5, QP_BLOCKS);
-    let ours = quantize(GgufFormat::Q4K, &x, Some(&w)).unwrap();
-    let theirs = ggml_weighted_row(&harness, "q4_K", &x, &w, x.len());
-    let diff: Vec<usize> = (0..QP_BLOCKS).filter(|&b| ours[b * 144..(b + 1) * 144] != theirs[b * 144..(b + 1) * 144]).collect();
-    println!("qp-stress q4_K: {} of {QP_BLOCKS} blocks differ (first: {:?})", diff.len(), diff.iter().take(8).collect::<Vec<_>>());
-    assert!(diff.is_empty());
+    for (fmt, ty) in [(GgufFormat::Q4K, "q4_K"), (GgufFormat::Q5K, "q5_K")] {
+        let ours = quantize(fmt, &x, Some(&w)).unwrap();
+        let theirs = ggml_weighted_row(&harness, ty, &x, &w, x.len());
+        let bb = fmt.block_bytes();
+        let diff: Vec<usize> = (0..QP_BLOCKS).filter(|&b| ours[b * bb..(b + 1) * bb] != theirs[b * bb..(b + 1) * bb]).collect();
+        println!("qp-stress {ty}: {} of {QP_BLOCKS} blocks differ (first: {:?})", diff.len(), diff.iter().take(8).collect::<Vec<_>>());
+        assert!(diff.is_empty());
+    }
 }
 
 /// `weighted_q4_k_scale_codes_match_ggml`'s bytes, pinned (0 blocks differed from llama.cpp).
@@ -226,11 +232,12 @@ fn weighted_q4_k_scale_codes_match_ggml() {
 fn weighted_q4_k_scale_codes_are_pinned() {
     let (x, w) = qp_stress(5, QP_BLOCKS);
     let h = fnv1a(&quantize(GgufFormat::Q4K, &x, Some(&w)).unwrap());
-    println!("{h:#x}");
-    assert_eq!(h, PINNED_QP);
+    let h5 = fnv1a(&quantize(GgufFormat::Q5K, &x, Some(&w)).unwrap());
+    println!("{h:#x} {h5:#x}");
+    assert_eq!((h, h5), PINNED_QP);
 }
 
-const PINNED_QP: u64 = 0x582e_8a0d_5bd4_15ca;
+const PINNED_QP: (u64, u64) = (0x582e_8a0d_5bd4_15ca, 0xe5d1_d9cb_5c28_f7e0);
 
 fn ggml_weighted_row(harness: &str, ty: &str, x: &[f32], w: &[f32], n_per_row: usize) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("rustmlx-quant-harness-qp-{}", std::process::id()));

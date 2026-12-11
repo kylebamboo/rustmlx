@@ -179,7 +179,8 @@ fn layer_of(name: &str) -> i64 {
 }
 
 /// `tensor_type_fallback` for a row length the target's block size does not divide:
-/// Q6_K -> Q8_0, Q8_0 -> F16 (no 32-block type), Q4_K -> Q5_0 (not implemented: an error).
+/// Q6_K -> Q8_0, Q4_K -> Q5_0, Q5_K -> Q5_1 (not implemented: an error), F16 when the fallback
+/// does not fit either (or there is none, Q8_0).
 fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     let nx = t.dims[0];
     if nx.is_multiple_of(ty.block_size()) {
@@ -187,8 +188,9 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     }
     match ty {
         GgmlType::Q6_K if nx.is_multiple_of(32) => Ok(GgmlType::Q8_0),
-        GgmlType::Q4_K if nx.is_multiple_of(32) => Err(Error::Unsupported(format!(
-            "tensor {:?}: row length {nx} is not a multiple of 256; llama.cpp falls back to Q5_0, which is not implemented",
+        GgmlType::Q4_K if nx.is_multiple_of(32) => Ok(GgmlType::Q5_0),
+        GgmlType::Q5_K if nx.is_multiple_of(32) => Err(Error::Unsupported(format!(
+            "tensor {:?}: row length {nx} is not a multiple of 256; llama.cpp falls back to Q5_1, which is not implemented",
             t.name
         ))),
         _ => Ok(GgmlType::F16),
@@ -219,15 +221,13 @@ pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
         if g.get(&format!("{arch}.expert_count")).and_then(Value::as_u64).unwrap_or(0) > 1 {
             return Err(Error::Unsupported("q4_k_m: mixture-of-experts rules are not implemented".into()));
         }
-        // llama.cpp's LLM_TYPE_70B (llama-model.cpp): llama with 80 layers and GQA (80 layers
-        // without GQA is 65B), and qwen2 with 80 layers. Its q4_k_m raises Q4_K attn_v to Q5_K,
-        // which the encoder does not implement: refuse rather than write a different mix.
-        let heads = |k: &str| g.get(&format!("{arch}.attention.{k}")).and_then(Value::as_u64);
-        let gqa = heads("head_count_kv").is_some_and(|kv| Some(kv) != heads("head_count"));
-        if n_layer == 80 && ((arch == "llama" && gqa) || arch == "qwen2") {
-            return Err(Error::Unsupported("q4_k_m: the 70B attn_v rule needs Q5_K encoding, which is not implemented".into()));
-        }
     }
+    // llama.cpp's LLM_TYPE_70B (llama-model.cpp): llama with 80 layers and GQA (80 layers
+    // without GQA is 65B), and qwen2 with 80 layers. Its q4_k_m raises Q4_K attn_v to Q5_K
+    // (`llama-quant.cpp` 662-667).
+    let heads = |k: &str| g.get(&format!("{arch}.attention.{k}")).and_then(Value::as_u64);
+    let gqa = heads("head_count_kv").is_some_and(|kv| Some(kv) != heads("head_count"));
+    let is_70b = n_layer == 80 && ((arch == "llama" && gqa) || arch == "qwen2");
     let tied = !tensors.iter().any(|t| category(&t.name) == Category::Output);
     let n_attn_v = tensors.iter().filter(|t| category(&t.name) == Category::AttnV).count();
     // llama-quantize visits tensors sorted by (layer, name): its attn_v/ffn_down counters follow that order
@@ -253,6 +253,9 @@ pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
                 Category::AttnV => {
                     if use_more_bits(i_attn_v, n_attn_v) {
                         ty = GgmlType::Q6_K;
+                    }
+                    if is_70b && ty == GgmlType::Q4_K {
+                        ty = GgmlType::Q5_K;
                     }
                     i_attn_v += 1;
                 }
@@ -340,6 +343,8 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
         GgmlType::Q8_0 => GgufFormat::Q8_0,
         GgmlType::Q4_K => GgufFormat::Q4K,
         GgmlType::Q6_K => GgufFormat::Q6K,
+        GgmlType::Q5_0 => GgufFormat::Q5_0,
+        GgmlType::Q5_K => GgufFormat::Q5K,
         GgmlType::F16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect()),
         GgmlType::F32 => return Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
         t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),

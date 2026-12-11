@@ -381,8 +381,8 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
 The encoder turns f32 rows into the blocks above. It is a host-only reference function (no kernel), so the
 contract here is **T0 across machines**: the same input gives the same bytes on every run and machine,
 because every step is a `reference::ops` primitive or an exact operation. It mirrors llama.cpp's
-`quantize_row_q8_0_ref`, `quantize_row_q4_K_ref` and `quantize_row_q6_K_ref` (the path `llama-quantize` takes
-without an imatrix) op for op, **including the `a*b + c` sites that the Homebrew build of llama.cpp contracts
+`quantize_row_{q8_0,q5_0,q4_K,q5_K,q6_K}_ref` (the path `llama-quantize` takes without an imatrix) and the
+weighted `quantize_row_{q5_0,q4_K,q5_K,q6_K}_impl` (with `--imatrix`) op for op, **including the `a*b + c` sites that the Homebrew build of llama.cpp contracts
 into one fma** (read from its disassembly; docs/QUANTIZE.md has the derivation). Agreement with llama.cpp is a
 measured claim, not part of the contract. Notation: `fma` is `ops::fma` (one rounding), `mul`/`add`/`sub`/`div`/
 `sqrt` the ops, `-` on a value an exact negation, `|x|` an exact absolute value, `max(a, b)` means
@@ -473,6 +473,24 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
     final quants exactly as in the plain path (a zero `dj` keeps make_qkx3's L).
 - **Weighted Q6_K** (`quantize_row_q6_K_impl`): the plain Q6_K with make_qx's weights `w_i = qw_i` in place of
   `mul(x_i, x_i)`; every other step and fused site is unchanged (the same machine code serves both).
+- **Q5_0** (per block of 32; `quantize_row_q5_0_ref`): `amax`, `mx` from 0: if `amax < |x_j|` (strict, so the
+  first of equal magnitudes) then `amax = |x_j|`, `mx = x_j`. `d = div(mx, -16)` (= `mul(mx, -1/16)`),
+  `id = d != 0 ? div(1, d) : 0`, stored `f16(d)`. Quants from the f32 `id`:
+  `q_j = min(31, trunc(add(mul(x_j, id), 16.5)) as i8)` (not fused; `trunc` toward zero, as `(int8_t)`). Packed:
+  `qs[j] = (q_j & 15) | (q_{j+16} & 15) << 4`, bit 4 of `q_j` to bit j of the little-endian u32 `qh`.
+- **Weighted Q5_0** (`quantize_row_q5_0_impl`; the weights cover **one whole row**: `sigma2` is per row):
+  `sum_x2 = fma(x_i, x_i, sum_x2)` over the row from +0 in order (**fused**, unlike Q4_K's), `sigma2 =
+  div(sum_x2, f32(K))`; per block `w_j = mul(qw_j, sqrt(fma(x_j, x_j, sigma2)))`; `d = make_qx(x, w)` with n = 32,
+  nmax = 16 (Q6_K's make_qx above with 16 for 32 and the weights `w`; `q_j = l_j + 16`), stored `f16(d)`; no
+  recomputation of the quants; packed as Q5_0.
+- **Q5_K** (`quantize_row_q5_K_ref`): Q4_K's plain path with nmax = 31: `make_qkx2` with nmax = 31, rmin = -0.5,
+  rdelta = 0.1f, nstep = 15 (`is` = 0..=15; candidate `iscale = div(add(fma(is, 0.1f, -0.5), 31), sub(max, min))`;
+  clamps to [0, 31]); the same 6-bit codes, `d`, `dmin`; final `L_i = clamp(nearest_int(div(add(x_i, dm), dj)), 0, 31)`
+  (a zero `dj` keeps make_qkx2's L). Packed: for n = 0, 64, 128, 192 (pair c = n/64) and j < 32: `l1 = L[n+j]`,
+  `l2 = L[n+j+32]`; if `l1 > 15` then `l1 -= 16`, `qh[j] |= 1 << 2c`; if `l2 > 15` then `l2 -= 16`,
+  `qh[j] |= 2 << 2c`; `qs[32c + j] = l1 | l2 << 4`.
+- **Weighted Q5_K** (`quantize_row_q5_K_impl`): weighted Q4_K with nmax = 31 in make_qkx3 and in the final
+  clamp, `ls = min(63, Ls_j)` and `lm = min(63, Lm_j)` before packing (Q4_K's impl has no `min`), packed as Q5_K.
 - **Weights from an imatrix** (llama-quantize's `quant_weights`; `rustmlx::imatrix`): for a tensor with rows of
   K values, `qw` of column c is `div(in_sum2[c], f32(count))` (GGUF imatrix; `count` = the entry's `counts`
   rounded to an integer; a zero count gives 1) or `div(sums[c], f32(ncall))` (legacy `.dat`; ncall 0 gives
@@ -489,14 +507,17 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   choices: another build (another compiler, `-ffp-contract=off`, or a different vectoriser decision) can
   quantise differently, while this encoder does not change.
 - **Measured agreement** (Homebrew llama.cpp 1.1.1 / ggml 1.2.0, commit 1579b02, AppleClang 21, M3 Ultra):
-  byte-identical to `quantize_row_{q8_0,q4_K,q6_K}_ref` on 23,040 Q8_0 and 2,880 Q4_K / Q6_K blocks of 12
-  distributions (pinned as hashes); and the Q8_0, Q6_K and Q4_K_M files of Qwen3-Embedding-0.6B (from its F16
-  copy, 595.7M weights) are byte-identical to `llama-quantize`'s, whole file included.
+  byte-identical to `quantize_row_{q8_0,q5_0,q4_K,q5_K,q6_K}_ref` on 23,040 Q8_0 / Q5_0 and 2,880 Q4_K / Q5_K /
+  Q6_K blocks of 12 distributions, to the weighted `quantize_{q8_0,q5_0,q4_K,q5_K,q6_K}` on the same blocks
+  with 7 weight sets and on 20,000 `make_qp_quants` stress blocks (all pinned as hashes); and the Q8_0, Q6_K
+  and Q4_K_M files of Qwen3-Embedding-0.6B (from its F16 copy, 595.7M weights) are byte-identical to
+  `llama-quantize`'s, whole file included, with and without `--imatrix`.
 - Evidence: `reference::gguf_quant` unit tests (hand-worked Q8_0/Q4_K/Q6_K blocks, zero/subnormal/±max/
   spike rows, NaN/inf/overflow errors, round-trip bounds: Q8_0 `|x - w| <= d/2 + 127|d - f16(d)|`, k-quants
-  nearest grid point; determinism), `reference/tests/gguf_quant_llama.rs` (pinned hashes; ignored harness
-  comparison), `rustmlx/tests/gguf_quantize.rs` (file driver; ignored `llama-quantize` comparison). Mutants
-  caught: listed in docs/QUANTIZE.md (19, one per type at least; the grid unfusions are the equivalent forms).
+  nearest grid point; determinism; weighted: Q6_K with weights x² equals the plain path, subnormal weights
+  read as zero), `reference/tests/gguf_quant_llama.rs` (pinned hashes; ignored harness comparison),
+  `rustmlx/tests/gguf_quantize.rs` (file driver, imatrix, 70B plan; ignored `llama-quantize` comparisons).
+  Mutants: listed in docs/QUANTIZE.md with the ones that survive as equivalent or unobservable forms.
 
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:
