@@ -488,3 +488,38 @@ fn real_model_streams_agree_and_answers() {
     let out = g.generate_greedy(&prompt, 20, &stop, |_| {}).unwrap();
     assert_eq!(tok.decode(&out, true).unwrap(), "The capital of France is Paris.");
 }
+
+/// Real models (any of `RUSTMLX_MODEL_DIR`, `RUSTMLX_GGUF`, `RUSTMLX_MOE_DIR` that are set), GPU:
+/// a 40-token prefill equals a 24-token prefill, 9 cached single-token steps (matrix-vector
+/// quantised matmuls), a 4-token and a 3-token chunk, row for row, bit for bit. Their contractions
+/// span many 256-element segments (docs/FP_CONTRACT.md "Quantised matmul family").
+/// `RUSTMLX_MODEL_DIR=<dir> cargo test --release -p rustmlx --test model real_model_cached -- --ignored`
+#[test]
+#[ignore]
+fn real_model_cached_decode_equals_prefill() {
+    let mut ran = 0;
+    for var in ["RUSTMLX_MODEL_DIR", "RUSTMLX_GGUF", "RUSTMLX_MOE_DIR"] {
+        let Ok(path) = std::env::var(var) else { continue };
+        let m = if path.ends_with(".gguf") {
+            rustmlx::gguf::Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap()
+        } else {
+            LlamaModel::load(&path, Device::Gpu).unwrap()
+        };
+        let toks: Vec<u32> = (0..40u32).map(|i| 1000 + (i * 7919) % 20000).collect();
+        let full = m.forward(&toks, &mut m.new_cache(), false).unwrap().to_bits().unwrap();
+        let mut cache = m.new_cache();
+        let mut rows = m.forward(&toks[..24], &mut cache, false).unwrap().to_bits().unwrap();
+        for &t in &toks[24..33] {
+            rows.extend(m.forward(&[t], &mut cache, false).unwrap().to_bits().unwrap());
+        }
+        rows.extend(m.forward(&toks[33..37], &mut cache, false).unwrap().to_bits().unwrap());
+        rows.extend(m.forward(&toks[37..], &mut cache, false).unwrap().to_bits().unwrap());
+        assert_eq!(rows.len(), full.len());
+        let v = full.len() / toks.len();
+        let bad: Vec<usize> = (0..toks.len()).filter(|&i| rows[i * v..(i + 1) * v] != full[i * v..(i + 1) * v]).collect();
+        assert!(bad.is_empty(), "{var}: rows {bad:?} of cached decode differ from the prefill");
+        eprintln!("{var}: 40 rows, cached decode == prefill");
+        ran += 1;
+    }
+    assert!(ran > 0, "set RUSTMLX_MODEL_DIR, RUSTMLX_GGUF or RUSTMLX_MOE_DIR");
+}
