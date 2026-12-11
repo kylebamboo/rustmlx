@@ -322,10 +322,12 @@ Done: root 373 lines / 16.8 KB, `tokenizer.rs` 359 / 19.0 KB, `tensors.rs` 182 /
 - `hf_to_gguf/tensors.rs` (~175): `Conversion`, `permute_rows` (651–824).
 Effort: 30 min.
 
-### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): now
+### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): done
 
 Done (`gguf_quant`): `tests/gguf_quant/main.rs` 28 lines / 1.1 KB, `decoder.rs` 236 / 11.0 KB,
 `blocks.rs` 128 / 5.9 KB (with `w32`, `check_def`), `synthetic.rs` 279 / 15.0 KB, `real.rs` 214 / 9.8 KB.
+Done (`gguf`): `tests/gguf/main.rs` 20 lines / 0.7 KB, `header.rs` 230 / 11.7 KB, `models.rs` 373 /
+18.3 KB, `quantised.rs` 225 / 10.5 KB.
 
 - `tests/gguf_quant/main.rs` + `decoder.rs` (the independent decoder, 22–256),
   `blocks.rs` (generators, 257–366), `synthetic.rs` (367–642), `real.rs` (643–852 with
