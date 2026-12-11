@@ -9,10 +9,11 @@
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
 use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
+pub use crate::kvcache::{KvCache, KvCacheConfig};
 use std::collections::HashMap;
 use std::path::Path;
 
-fn cfg_err(m: impl std::fmt::Display) -> Error {
+pub(crate) fn cfg_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("config.json: {m}"))
 }
 
@@ -39,90 +40,7 @@ pub struct Config {
     pub hybrid: Option<HybridConfig>,
 }
 
-/// The token mixer of one decoder layer.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum LayerKind {
-    /// Softmax attention with the KV cache.
-    Full,
-    /// Gated DeltaNet (gated delta rule) with a recurrent state.
-    Linear,
-}
-
-/// Qwen3.5 hybrid decoder (docs/LINEAR_ATTENTION.md): which layers are linear, their
-/// hyper-parameters, and the full-attention layers' differences from Qwen3.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HybridConfig {
-    pub layer_types: Vec<LayerKind>,
-    pub linear: crate::linear::LinearAttnConfig,
-    /// Features rotated by RoPE: `head_dim * partial_rotary_factor` (the rest pass through).
-    pub rotary_dim: usize,
-    /// `q_proj` also yields a per-head output gate (`attn_output_gate`).
-    pub attn_output_gate: bool,
-    /// Decoder RMSNorm weights are stored zero-centred (applied as `1 + w`, in f32).
-    pub zero_centred_norms: bool,
-}
-
-impl HybridConfig {
-    /// `None` for a config without `layer_types`; errors for hybrids we do not support.
-    fn from_json(t: &Json, head_dim: usize, num_layers: usize, has_moe: bool) -> Result<Option<HybridConfig>> {
-        let mt = t.get("model_type").and_then(Json::as_str).unwrap_or("");
-        if mt == "qwen3_next" || mt.starts_with("qwen3_5_moe") {
-            return Err(Error::Unsupported(format!("model_type {mt:?}: mixture-of-experts hybrid linear attention is not supported (docs/LINEAR_ATTENTION.md)")));
-        }
-        let Some(lt) = t.get("layer_types").filter(|l| !l.is_null()) else {
-            if mt.starts_with("qwen3_5") {
-                return Err(cfg_err(format!("model_type {mt:?} without layer_types")));
-            }
-            return Ok(None);
-        };
-        if !mt.starts_with("qwen3_5") {
-            // transformers v5 writes layer_types for every model (e.g. all "full_attention"
-            // for Qwen3): only a linear layer makes a hybrid, which we support for Qwen3.5 only
-            if matches!(lt, Json::Array(a) if a.iter().any(|x| x.as_str() == Some("linear_attention"))) {
-                return Err(Error::Unsupported(format!("linear_attention layers in a {mt:?} config: only Qwen3.5 (qwen3_5_text) hybrids are supported")));
-            }
-            return Ok(None);
-        }
-        if has_moe {
-            return Err(Error::Unsupported("hybrid linear attention with mixture-of-experts layers".into()));
-        }
-        let arr = match lt {
-            Json::Array(a) => a,
-            _ => return Err(cfg_err("layer_types is not a list")),
-        };
-        let layer_types = arr
-            .iter()
-            .map(|x| match x.as_str() {
-                Some("linear_attention") => Ok(LayerKind::Linear),
-                Some("full_attention") => Ok(LayerKind::Full),
-                other => Err(Error::Unsupported(format!("layer type {other:?}"))),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if layer_types.len() != num_layers {
-            return Err(cfg_err(format!("{} layer_types for {num_layers} layers", layer_types.len())));
-        }
-        let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| cfg_err(format!("missing integer {k}")));
-        let linear = crate::linear::LinearAttnConfig {
-            num_k_heads: int("linear_num_key_heads")?,
-            num_v_heads: int("linear_num_value_heads")?,
-            k_head_dim: int("linear_key_head_dim")?,
-            v_head_dim: int("linear_value_head_dim")?,
-            conv_kernel: int("linear_conv_kernel_dim")?,
-        };
-        let l = &linear;
-        if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
-            return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
-        }
-        let rp = t.get("rope_parameters").filter(|r| !r.is_null());
-        let prf = t.get("partial_rotary_factor").or_else(|| rp.and_then(|r| r.get("partial_rotary_factor"))).and_then(Json::as_f64).unwrap_or(1.0);
-        let rotary_dim = (head_dim as f64 * prf) as usize; // HF: int(head_dim * factor)
-        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
-            return Err(Error::Unsupported(format!("partial_rotary_factor {prf} gives {rotary_dim} rotary dims of {head_dim}")));
-        }
-        let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
-        Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
-    }
-}
+pub use crate::linear::{HybridConfig, LayerKind};
 
 /// MLX `quantization` config: default (group, bits) plus per-module overrides
 /// (`"<module>": {group_size, bits}`, or `false` for a module left unquantised).
@@ -197,7 +115,7 @@ impl Config {
         let num_layers = need("num_hidden_layers")?;
         let head_dim = int("head_dim").unwrap_or(hidden_size / num_heads);
         let moe = crate::moe::MoeConfig::from_json(t)?;
-        let hybrid = HybridConfig::from_json(t, head_dim, num_layers, moe.is_some())?;
+        let hybrid = crate::linear::hybrid_from_json(t, head_dim, num_layers, moe.is_some())?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
@@ -602,44 +520,6 @@ impl Block {
     }
 }
 
-/// Per-layer keys and values of the tokens processed so far. Each layer keeps K and V in
-/// capacity buffers [1, Hkv, cap, head_dim] (positions >= len unused); a step writes its
-/// new rows with `Array::write_slice`, which reuses the buffer in place because the cache
-/// is its only holder, and attention reads a [.., 0..len, ..] view (no copy). Capacity
-/// doubles (from 256) when exhausted.
-pub struct KvCache {
-    layers: Vec<Option<(Array, Array)>>,
-    /// Linear-attention layers' recurrent states (`None` for attention layers and before the
-    /// first token).
-    linear: Vec<Option<crate::linear::LinearState>>,
-    len: usize,
-}
-
-/// Smallest cache capacity, in tokens.
-const KV_MIN_CAPACITY: usize = 256;
-
-impl KvCache {
-    /// Tokens of storage currently reserved per layer.
-    pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
-    }
-}
-
-impl KvCache {
-    /// Tokens cached.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Layer `i`'s recurrent state, if it is a linear-attention layer that has seen tokens.
-    pub fn linear_state(&self, i: usize) -> Option<&crate::linear::LinearState> {
-        self.linear.get(i).and_then(Option::as_ref)
-    }
-}
-
 /// Llama-family decoder: Llama, Qwen2 (q/k/v biases), Qwen3 (q/k norms); tied or separate
 /// output projection.
 pub struct LlamaModel {
@@ -763,17 +643,72 @@ impl LlamaModel {
         Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact })
     }
 
+    /// An empty cache in the default (full) mode.
     pub fn new_cache(&self) -> KvCache {
-        KvCache { layers: (0..self.layers.len()).map(|_| None).collect(), linear: (0..self.layers.len()).map(|_| None).collect(), len: 0 }
+        KvCache::new(self.layers.len(), KvCacheConfig::default())
+    }
+
+    /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other
+    /// than the default is a different model).
+    pub fn new_cache_with(&self, config: KvCacheConfig) -> Result<KvCache> {
+        config.validate(self.config.head_dim)?;
+        Ok(KvCache::new(self.layers.len(), config))
+    }
+
+    /// KV memory of this model for `context` tokens in mode `config` (activations in `dt`,
+    /// the dtype of the model's norms).
+    pub fn kv_estimate(&self, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
+        let c = &self.config;
+        // hybrids: KV rows for the attention layers only, plus the constant-size linear states
+        let attn_layers = self.layers.iter().filter(|l| l.attn().is_some()).count();
+        let dt = crate::linear::activation_dtype(self.embed.linear());
+        let est = crate::kvcache::estimate(attn_layers, c.num_kv_heads, c.head_dim, dt, context, config);
+        crate::linear::state_estimate(self, dt, context, config).map_or(est, |(bytes, transient)| est.with_linear_states(bytes, transient))
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
     /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
     /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
     /// is applied (docs/FP_CONTRACT.md "LoRA").
+    ///
+    /// When the cache's mode bounds the tokens per call ([`KvCacheConfig::chunk`]), longer
+    /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
+    /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
+    /// prefill). The call is atomic: if any chunk fails, the cache is rolled back to its state
+    /// before the call (`KvCache::checkpoint`: its length plus, in window mode with cached
+    /// context, copies of at most `W - 1` ring rows per layer that the chunks overwrite).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        let x = self.hidden(tokens, 1, Some(cache))?;
         let t = tokens.len();
+        if let Some(c) = cache.config().chunk()
+            && t > c
+        {
+            let ck = cache.checkpoint(t)?;
+            let chunks = |cache: &mut KvCache| -> Result<Array> {
+                let mut rows = vec![];
+                for (n, part) in tokens.chunks(c).enumerate() {
+                    let last = (n + 1) * c >= t;
+                    if last || !last_only {
+                        let y = self.forward(part, cache, last_only)?;
+                        let mut roots = cache.arrays();
+                        roots.push(&y);
+                        crate::eval(&roots)?;
+                        rows.push(y);
+                    } else {
+                        // only the cache is needed from this chunk
+                        self.hidden(part, 1, Some(cache))?;
+                        crate::eval(&cache.arrays())?;
+                    }
+                }
+                let refs: Vec<&Array> = rows.iter().collect();
+                if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) }
+            };
+            let out = chunks(cache);
+            if out.is_err() {
+                cache.rollback(ck);
+            }
+            return out;
+        }
+        let x = self.hidden(tokens, 1, Some(cache))?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
         self.logits_from_hidden(&x)
     }
@@ -823,10 +758,10 @@ impl LlamaModel {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
         let offset = match &cache {
-            Some(cache) if cache.layers.len() != self.layers.len() => {
-                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.layers.len(), self.layers.len())));
+            Some(cache) if cache.num_layers() != self.layers.len() => {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.layers.len())));
             }
-            Some(cache) => cache.len,
+            Some(cache) => cache.len(),
             None => 0,
         };
         if let Some(ad) = &self.adapter {
@@ -842,7 +777,8 @@ impl LlamaModel {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
-        // new per-layer keys/values, committed to `cache` only if the whole forward succeeds
+        // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
+        // chunked `forward` rolls back its earlier chunks if a later one fails)
         let mut new_kv = Vec::with_capacity(self.layers.len());
         let mut new_lin = Vec::with_capacity(self.layers.len());
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
@@ -853,10 +789,7 @@ impl LlamaModel {
             let a = match &layer.mixer {
                 Mixer::Attention(a) => a,
                 Mixer::Linear(la) => {
-                    let prev = match cache.as_deref() {
-                        Some(cache) => cache.linear[i].clone(),
-                        None => None,
-                    };
+                    let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let (y, st) = la.forward(&h, prev.as_ref())?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
@@ -893,28 +826,8 @@ impl LlamaModel {
                 // attention whatever `attn_impl` says; flash is for cached generation
                 None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
-                    let need = offset + t;
-                    let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
-                        match buf {
-                            Some(b) if b.shape()[2] >= need => Array::try_write_slice(b, new, 2, offset),
-                            _ => {
-                                // (re)allocate: zeros of the new capacity, old rows, then the new ones
-                                let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
-                                let zeros = Array::scalar(0.0, dev)?.try_astype(new.dtype())?.try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.try_contiguous()?;
-                                let grown = match buf {
-                                    Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
-                                    _ => zeros,
-                                };
-                                Array::try_write_slice(&grown, new, 2, offset)
-                            }
-                        }
-                    };
-                    let (kb, vb) = match &cache.layers[i] {
-                        Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
-                        None => (append(None, &k)?, append(None, &v)?),
-                    };
-                    let o = self.attn_impl.attend(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
-                    new_kv.push(Some((kb, vb)));
+                    let (o, kv) = cache.attend(i, &q, &k, &v, scale, self.attn_impl)?;
+                    new_kv.push(Some(kv));
                     new_lin.push(None);
                     o
                 }
@@ -947,9 +860,7 @@ impl LlamaModel {
             x = add(&x, &yd)?;
         }
         if let Some(cache) = cache {
-            cache.layers = new_kv;
-            cache.linear = new_lin;
-            cache.len += t;
+            cache.commit(new_kv, new_lin, t);
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }
@@ -983,12 +894,27 @@ impl LlamaModel {
         stop: &[u32],
         params: &crate::random::SamplingParams,
         key: crate::random::Key,
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        self.generate_sampled_in(&mut self.new_cache(), prompt, max_new, stop, params, key, on_token)
+    }
+
+    /// As [`LlamaModel::generate_sampled`], continuing `cache` (of any mode, see
+    /// [`LlamaModel::new_cache_with`]): the prompt is appended after the cached tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_in(
+        &self,
+        cache: &mut KvCache,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplingParams,
+        key: crate::random::Key,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
         params.validate()?;
-        let mut cache = self.new_cache();
         let mut out = vec![];
-        let mut next = self.forward(prompt, &mut cache, true)?;
+        let mut next = self.forward(prompt, cache, true)?;
         for s in 0..max_new {
             let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
             let tok = crate::random::sample(&next, params, key.fold_in(step))?.to_bits()?[0];
@@ -997,7 +923,7 @@ impl LlamaModel {
             if stop.contains(&tok) {
                 break;
             }
-            next = self.forward(&[tok], &mut cache, true)?;
+            next = self.forward(&[tok], cache, true)?;
         }
         Ok(out)
     }

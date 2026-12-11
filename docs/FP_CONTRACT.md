@@ -129,7 +129,8 @@ separate primitive (contraction is off):
   padding (0 × inf would give NaN). So tiling never changes bits.
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
-- Split-K and `simdgroup_matrix` are not part of T2.
+- Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
+  segmentation of the quantised matmul family (next section).
 - Evidence: `rustmlx/tests/matmul.rs`, run on shapes across tile edges in every dtype, with transposed
   weights, broadcast and non-collapsible batches, and K = 0, using inputs with heavy cancellation. A
   mutation check (k walked backwards inside a tile) makes the GPU and CPU streams differ.
@@ -258,6 +259,74 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   are each detected. Flash vs default attention is checked for closeness
   only.
 
+## Quantised matmul family: f32 weights in the chain, pinned K segments
+
+**A documented definition change (v2).** It applies to every matmul over quantised weights:
+`quantized_matmul` (MLX affine; `qmatvec`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
+`gguf_qmatmul`) and `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`), in every
+schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
+bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
+embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
+`matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
+`dequantize` / `gguf_dequantize` ops (stored tensors, still rounded to their dtype) keep their
+definitions.
+
+For one output `y[i, n]` with activation row `x` (dtype T, length K) and quantised weight row `n`:
+
+1. **Weights stay f32.** `w_k = dequant_f32(W)[n, k]`: the format's dequantisation formula evaluated in f32
+   with `reference::ops`, **without** the final rounding R to the activation dtype. Affine:
+   `w = fma(load(scale), q, load(bias))` (scale and bias widened exactly from their stored dtype). GGUF:
+   the formula listed under "Dequantisation" before its R (`reference::gguf::dequant_f32`). For f32
+   activations R was already the identity, so rule 1 alone changes no f32 bit.
+2. **Segments.** `S = 256` (`reference::linalg::QSEG`; one K-quant super-block, a multiple of every
+   affine group (32/64/128) and every GGUF block (32/256), so a scale group never straddles a segment).
+   Segment `s` (0 ≤ s < ceil(K/S)) holds k in `[s·S, min(K, (s+1)·S))`; when S does not divide K the last
+   segment is shorter, and K < S is a single segment.
+3. **Segment chains.** `p_s = +0; for k in segment s, in order: p_s = fma(load(x_k), w_k, p_s)`, each
+   chain from +0 (`ops::fma`: one rounding per step, DAZ/FTZ).
+4. **Fold.** A sequential left fold in segment order: `acc = p_0; for s in 1..: acc = add(acc, p_s)`
+   (`ops::add`). Equivalently `acc = -0; acc = add(acc, p_s)` for every s: `-0` is the identity of `add`
+   for every value that is not f32-subnormal (including `-0`, `+0`, ±inf and NaN), and a chain result is
+   never subnormal (FTZ). Kernels use that form.
+5. **Store.** `y = R_T(acc)`: the only rounding to T.
+
+So `y = R_T(fold_s chain_s(load(x_k), dequant_f32(w_k)))`, and for K ≤ 256 `y = R_T(chain_k(...))`, the old
+chain with f32 weights.
+
+- **One definition for every row count.** The bits of an output depend only on its own x row and weight
+  row: never on M, the batch, the number of rows in the call, the kernel chosen (matrix-vector for rows ≤ 4,
+  tiled above; the gathered decode schedule up to 32 rows) or its tile shape. Hence cached decode ==
+  prefill, a batched (or padded) row == the same row alone, and training (prefill-shaped) computes the
+  same function as inference.
+- **The unfused graph.** `y = astype(fold_s(matmul(f32(x)[.., seg s], dequant_f32(W)[:, seg s].T)), T)` with
+  the f32 `add`s in segment order: every op is an existing T2 op (a dense f32 matmul over a K-slice is
+  exactly `p_s`), so the fused kernels are checked against this graph bit for bit.
+- **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
+  atomics, and dense matmul stays one chain per output.
+- **Kernels** (each a schedule of the definition above):
+  - matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): one lane per
+    (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
+    of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
+    the partials go through threadgroup memory and one lane per column folds them in segment order;
+  - tiled (`rx_mm_tiles` with segment size S, every quantised prefill path): each thread's chains restart
+    at +0 at every segment boundary (every 16th k tile) and are added into a running f32 total there (the
+    left fold), so one extra accumulator per output is live.
+- **Autodiff is unchanged:** `quantized_matmul`, `gguf_matmul` and `gather_qmatmul` still differentiate
+  w.r.t. x only, `dx = g @ W` with W the *stored* dequantised weights (`dequantize` in x's dtype, a
+  tensor), as a dense matmul over N. For f32 activations this is the transpose of the forward's weights
+  exactly; for bf16/f16 it uses the weights rounded to T (as before), not the f32 values of rule 1.
+- **Accuracy.** Rule 1 removes one rounding per weight; rule 2 shortens the error-accumulating chain from
+  K to S terms plus a fold of ceil(K/S) terms. Measured against f64 on real Qwen3-VL-4B 4-bit layers
+  (`examples/qmm_quality`; docs/ROADMAP.md, "Performance analysis", split-K round): the f32 accumulator's
+  mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
+  1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
+- Evidence: `rustmlx/tests/quant.rs`, `gguf_quant.rs`, `moe_ops.rs` (GPU == CPU == the unfused graph above
+  == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
+  K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
+  (cached decode == prefill, batched == single). Mutants caught: S changed on one side, the fold order
+  reversed, a segment chain not restarted at +0, the dequantised weight rounded to T again, decode and
+  prefill segmented differently.
+
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)
 
 - **Format (MLX-compatible):** W [N, K] is quantised along K in groups of 32/64/128 at 4 or 8 bits, packed
@@ -265,9 +334,10 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   `scales` and `biases` are [N, K/group] in the model dtype.
 - **Dequantisation:** `w[n,k] = R(fma(scale, q, bias))`, a single FMA rounded to the dtype as a stored
   dequantised weight would be. `q` converts to f32 exactly.
-- `quantized_matmul(x, w)` is *defined* as `matmul(x, dequantize(w).T)`. The fused kernel is the tiled matmul
-  with B tiles dequantised on the fly, so it equals the unfused graph bit for bit. This gives MLX *format*
-  compatibility, not MLX bit compatibility.
+- `quantized_matmul(x, w)` is defined by "Quantised matmul family" above: f32 weights
+  `fma(scale, q, bias)` in 256-element segment chains folded in order, one rounding to x's dtype. (Before
+  v2 it was `matmul(x, dequantize(w).T)`, one chain over the rounded weights.) This gives MLX *format*
+  compatibility, not MLX bit compatibility. `dequantize` itself still rounds: `R(fma(scale, q, bias))`.
 - `rustmlx::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
   (2^bits - 1) (1 for a constant group), both rounded to the dtype; then `q = clamp(rint((w - bias) / scale))`
   using the rounded parameters. Non-finite weights, and groups whose range or rounded parameters are not
@@ -371,9 +441,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     - IQ4_NL: table values ≤ 7 bits: ≤ 18, exact. IQ4_XS: 11 + 5 + 7 = 23 bits ≤ 24: **exact in f32**, R the
       only rounding; the other association is equivalent.
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
-- **Matmul.** `gguf_matmul(x, W)` is *defined* as `matmul(x, dequantize(W, x.dtype).T)`: each output is one
-  FMA chain in k order from +0 over `load(R(w))`, then one store. The decode kernel (rows ≤ 4) and the tiled
-  prefill kernel are two schedules of the same chains; neither splits K.
+- **Matmul.** `gguf_matmul(x, W)` is defined by "Quantised matmul family" above: the f32 values of the
+  formulas here (no R) in 256-element segment chains folded in order, then one store in x's dtype. The
+  decode kernel (rows ≤ 4) and the tiled prefill kernel are two schedules of the same definition. (Before
+  v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
   `d` F16 [N, K/32]. Q4_K: `qs` U32 [N, K/8] (element k in nibble k mod 8 of word k/8, the MLX order) and
@@ -779,9 +850,10 @@ on both streams by construction. These definitions pin the graph.
   (rows < L_b − 1 equal at the input to a layer ⇒ equal at its output):
   - embedding gather, RMSNorm (incl. q/k norms), SwiGLU, residual adds and casts act per row or per element;
     RoPE reads the table row of the position, which is the same position in both runs;
-  - every linear layer (dense, MLX, GGUF) and every adapter matmul computes an output as one K-order FMA chain
-    over its own input row and the weights: the number of rows, and the kernel chosen for it (matrix-vector or
-    tiled), never change it (Matmul, Quantised matmul, GGUF sections);
+  - every linear layer (dense, MLX, GGUF) and every adapter matmul computes an output from its own input row and
+    the weights only (one K-order FMA chain for dense layers and adapters; the pinned segmented definition for
+    quantised layers): the number of rows, and the kernel chosen for it (matrix-vector or tiled), never change
+    it (Matmul, Quantised matmul family sections);
   - attention, per (b, head, query i): keys j ≤ i are the single run's keys (same bits). Every other key, real
     or pad, is masked: `s_j = R(s + −inf) = −inf` (finite s). Right padding appends masked keys **after** the
     single run's keys (j ≥ L_b − 1). The max tree assigns element j to thread `j mod 256` with identity −inf,
@@ -994,9 +1066,10 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 5. **Experts** are packed: one tensor per projection, gate and up [E, I, D], down [E, D, I], dense in dt or
    MLX-quantised along the last axis (`wq` [E, N, K·bits/32], `scales`/`biases` [E, N, K/group]; the
    "Quantised matmul" format per expert). `gather_matmul(x, idx, W)` with x [T, k, K] (slot j's input row):
-   `y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T`, each output **one FMA chain over K in k order from +0** over the
-   dequantised weights `R(fma(scale, q, bias))`, stored once in dt. That is `quantized_matmul(x[t, j], W_e)`
-   (or `matmul(x[t, j], W_e^T)` for dense) row by row. An index ≥ E gives a row of the canonical NaN.
+   `y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T`, row by row exactly `quantized_matmul(x[t, j], W_e)` for
+   quantised experts (the "Quantised matmul family" definition: f32 weights `fma(scale, q, bias)`, 256-element
+   segment chains folded in order, stored once in dt) and `matmul(x[t, j], W_e^T)` for dense experts (one FMA
+   chain over K in k order from +0, stored once). An index ≥ E gives a row of the canonical NaN.
    The layer computes `g = gather_matmul(hb, idx, gate)`, `u = gather_matmul(hb, idx, up)` with `hb` = h
    broadcast over the k axis (a view), `a = swiglu(g, u)` (the dense MLP's definition), and
    `y = gather_matmul(a, idx, down)`, [T, k, D].
@@ -1015,12 +1088,12 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 8. The decoder block is the dense one with the MLP replaced: `x = x + moe(post_attention_norm(x))`.
 
 - **Dense equivalence.** With E = 1, k = 1, no shared expert: `p = exp(0)/exp(0) = 1` for finite logits, the
-  weight is 1 (renormalised or not), the gathered matmuls are the dense chains, and `fma(1, y, +0) = y` for
+  weight is 1 (renormalised or not), the gathered matmuls equal the dense (or quantised) MLP's matmuls, and `fma(1, y, +0) = y` for
   every y except y = -0 (gives +0; y is a stored chain result, so never subnormal). So the layer equals the
   dense MLP bit for bit except that a -0 output becomes +0, which changes the residual sum only when the
   residual is also -0.
 - **Autodiff.** Expert weights are frozen: `gather_matmul` differentiates w.r.t. x only (like
-  `quantized_matmul`), `dx[t, j, :] = g[t, j, :] @ W_e` with W the dense (or dequantised) experts, each output
+  `quantized_matmul`), `dx[t, j, :] = g[t, j, :] @ W_e` with W the dense (or `dequantize`d, rounded to dt) experts, each output
   one FMA chain over N in order from +0; the broadcast of h over the k axis sums the slot gradients with the
   fixed tree (`sum_to_shape`). The combine's gradient is the matmul VJP (to w and to y). `gather_last`
   differentiates as a per-slot scatter of the gradient into its row position, summed over slots with the fixed
@@ -1046,92 +1119,146 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   forward; gradients == hand-built graphs and finite differences; the plan cache hits across routings;
   mutation checks listed there.
 
-## Linear attention (gated delta rule; `reference::linear_attention` ↔ `linear_attention.metal`; `rustmlx::linear`)
+## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustmlx::kvcache`)
 
-The Qwen3.5 hybrid decoder (sources and the HF comparison: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md)).
-Notation: `R(x)` = store-then-load in the activation dtype dt; `+ − · / fma rsqrt` are `reference::ops`;
-`exp`, `log` the owned `exp_f32`/`log_f32`; `neg` the sign-bit flip. Everything except the recurrence is a
-graph of contracted ops (so GPU == CPU by construction, and fusion never changes it); the recurrence is one
-primitive, `Prim::GatedDeltaRule`.
+The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops or quantises cached keys is a
+different model** from the default: its logits are not the default model's logits, and nothing here promises
+they are close. Each mode is defined below exactly, so its bits are GPU == CPU (T2) under that mode. Quality
+against the default is measured and reported (docs/inference.md, ROADMAP item 3), never assumed.
 
-Shared definitions (f32, each op rounded once):
-- `silu(x) = x / (1 + exp(neg(x)))` (the SwiGLU gate's definition); `sigmoid(x) = 1 / (1 + exp(neg(x)))`.
-- `softplus(x) = where(x > 20, x, log(1 + exp(x)))` (PyTorch's threshold 20; there is no `log1p`, see
-  LINEAR_ATTENTION.md for the difference below x ≈ −17).
-- **Zero-centred RMSNorm** (every Qwen3.5 decoder norm, and q/k norm): the stored weight w is applied as
-  `w1 = f32(w) + 1`, computed once at load (one f32 rounding); `y = R(rms_norm(f32(x), w1))` with the RMSNorm
-  definition above run in f32, so the only rounding to dt is the last one.
+Notation: a forward call appends T tokens at positions `offset .. offset + T`; query row i has position
+`p = offset + i`. K and V rows are the post-RoPE keys and the values of one KV head, D = head_dim. R = store
+then load in the activation dtype dt. Positions are u32: `offset + T ≤ 2^32 - 1`.
 
-**Linear-attention layer**, input `h` [B, T, D] in dt, with Hk key heads of dim Dk, Hv value heads of dim Dv
-(Hv a multiple of Hk), C = 2·Hk·Dk + Hv·Dv conv channels, kernel K:
-1. `qkv = Linear(h)` [B, T, C], `z = Linear(h)` [B, T, Hv·Dv], `b = Linear(h)`, `a = Linear(h)` [B, T, Hv]
-   (dense or quantised `Linear`, dt).
-2. **Conv.** `xp = concat(conv_state, qkv)` along time, [B, K−1+T, C] (bit moves; the state starts as +0).
-   `c[t, ch] = R(acc)` with `acc = f32(xp[t, ch]) · f32(w[ch, 0])`, then for j = 1..K−1 in order
-   `acc = acc + f32(xp[t+j, ch]) · f32(w[ch, j])` (a product and a sum, each rounded; no fma). `w` is the
-   `[C, 1, K]` checkpoint tensor as [C, K]: tap K−1 multiplies the current token (PyTorch's
-   cross-correlation). Then `u = R(silu(f32(c)))`. The new conv state is `xp[T .. T+K−1]` (bit move).
-3. `q, k, v` = the three consecutive channel ranges of u, as [B, T, Hk, Dk], [B, T, Hk, Dk], [B, T, Hv, Dv].
-4. **L2 norm** (f32, not rounded to dt): for x = f32(q) and x = f32(k), per head
-   `s = tree-sum(x_i · x_i)` (the fixed tree over Dk), `r = rsqrt(s + 1e-6)`, `x̂_i = x_i · r`; then
-   `q̂_i = x̂_i · σ` with `σ = rsqrt(f32(Dk))` (correctly rounded).
-5. **Gates** (f32): `β = f32(R(sigmoid(f32(b))))` (rounded to dt once, as HF's bf16 sigmoid);
-   `g = A · softplus(f32(a) + f32(dt_bias))` with `A = neg(exp(f32(A_log)))` computed once at load;
-   `α = exp(g)`.
-6. **The recurrence** (`Prim::GatedDeltaRule`, the definition; one call may cover any T ≥ 1 tokens). State
-   `S` [B, Hv, Dv, Dk] in f32: row (h, j) is value column j of head h (HF's `S[.., i, j]` is our
-   `S[.., j, i]`). Value head h reads key head `κ = h / (Hv / Hk)`. For each (b, h, j) independently, for
-   t = 0..T−1 in order, with `k = k̂[b, t, κ]`, `q = q̂[b, t, κ]`, `a = α[b, t, h]`, `β_t = β[b, t, h]`,
-   `v_j = f32(v[b, t, h, j])`:
-   1. **decay first:** `s_i = S[j, i] · a` for every i (one rounding).
-   2. **read** `kv = Σ_i s_i · k_i` as 32 lanes and a butterfly: lane l (0..31) owns
-      `i = l, l + 32, l + 64, …` (< Dk) and computes `p_l = fma(s_i, k_i, p_l)` over its i in ascending
-      order from `p_l = +0` (a lane with no i keeps +0); then the xor butterfly over the 32 lanes, offsets
-      16, 8, 4, 2, 1 in that order, `p[l] = p[l] + p[l ^ off]`; `kv = p[0]`.
-   3. `δ = (v_j − kv) · β_t` (a subtraction, then a product).
-   4. **update:** `S[j, i] = fma(k_i, δ, s_i)` (one rounding per element).
-   5. **output:** `y[b, t, h, j]` = the same lane/butterfly sum of `S[j, i] · q_i` over the updated state
-      (`o_l = fma(S[j, i], q_i, o_l)` from +0, then the butterfly).
-   Both y and the final S are stored as f32 (canonical NaN). Splitting the tokens over several calls, the
-   state stored in between, gives the same bits as one call (f32 stores are exact; NaN stays NaN): **cached
-   decode == prefill** by construction.
-7. **Output.** `o = R(y)` (one rounding to dt); per value head over Dv, `n = R(rms_norm(o, 1))` (= R(x · r));
-   `m = f32(n) · w_norm` in the promoted dtype: kept in f32 when the weight is stored in f32 (as in the
-   published checkpoints), `R(n · w_norm)` when it is stored in dt; `out = R(f32(m) · silu(f32(z)))`; then
-   `out_proj`. These are HF's rounding points (`Qwen3_5RMSNormGated` under PyTorch type promotion, with the
-   checkpoint's dtypes; HF loaded in bf16 rounds that weight and `A_log` to bf16 first).
+**Modes.**
 
-**Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
-hd features are the query and the last hd the gate. q and k get the zero-centred RMSNorm over hd, then RoPE
-over the first `rd = int(hd · partial_rotary_factor)` features only (tables of "RoPE" with dims = rd, split-half
-pairs `(i, i + rd/2)`; features ≥ rd pass through). The model's mRoPE sections reduce to this for text
-(all three position streams are equal). Attention is the default exact attention (scale `hd^-0.5`), then
-`o = R(o · R(sigmoid(f32(gate))))` and `o_proj`.
+| Mode | Visible keys of query p | Storage per (token, KV head) | Default? |
+|---|---|---|---|
+| full | `0 ..= p` | D values in dt | yes |
+| window W, sinks S | `{j ≤ p : j < S} ∪ {j ≤ p : p - j < W}` | D values in dt | no |
+| quantised (bits, G) | as full or window | one packed row (below) | no |
 
-**Prefill is the recurrence.** No chunked (WY/UT-transform) form is used: it sums in a different order and is
-not bit-identical to step 6. Prefill runs the same per-column sequential loop; it is parallel over (b, h, j)
-and sequential over t.
+`window` W ≥ 1; `sinks` S ≥ 0 (S > 0 needs a window). Quantisation combines with either.
 
-**Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
-4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
-for all T steps, loads its N values of q̂ and k̂ per step (issued one token ahead: the same loads, earlier),
-and runs steps 1-5 with the shared butterfly (`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **In place:** when the state
-input is an evaluated row-major array at offset 0 whose buffer nothing else holds or binds and is large enough,
-the scheduler hands that buffer to the node as its output (each lane reads its state elements before writing
-them, and nothing else reads them), as `write_slice` does for the KV cache; the CPU stream always writes a new
-buffer. The donated buffer is declared as the node's write.
+**Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
+re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic
+sliding-window semantics. StreamingLLM's variant, which re-positions the cached keys relative to the window
+(rotating at read time, so sinks sit at positions 0..S-1 and window keys right after), is a different model
+and is **not** implemented.
 
-**Not in v1.** Autodiff through `Prim::GatedDeltaRule` is refused (`Error::Unsupported`); the conv, gates and
-norms are differentiable graphs. LoRA targets on linear-attention layers are refused. MoE hybrids
-(Qwen3.5-MoE, Qwen3-Next) are refused at load.
+**Visible set and logical order (window mode).** `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p - j < W}`. A position
+that is both a sink and in the window is counted once. So:
+- `|V(p)| ≤ S + W`; while `p < S + W`, `V(p) = {0 ..= p}`, exactly the full model's visible set;
+- with `s_vis = min(S, p + 1)` and `w0 = max(S, p + 1 - W)` (taking `p + 1 - W` as 0 when W > p + 1),
+  `V(p) = [0, s_vis) ∪ [w0, p]`, the second range empty when `w0 > p`;
+- the **logical key order** is ascending position, which is "sinks first, then window keys in position order"
+  (every sink position is below every non-sink window position).
 
-- **Evidence:** `rustmlx/tests/linear_attention.rs`: the recurrence GPU == CPU == an independent hand-written
-  oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
-  v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a
-  multiple of 32, Hv = 2·Hk), chunked calls == one call; the in-place path equals the copying one; a layer
-  (conv, norms, gates) GPU == CPU == a per-token host oracle; a synthetic hybrid model GPU == CPU logits and
-  cached decode == prefill; oracle mutants (S^T k chain reversed, butterfly order reversed, decay after the
-  update, conv taps reversed, no L2 norm, no output gate, no attention gate) are each detected.
+**Window-mode attention (the definition).** For query p, with the "Attention" definitions of a score and a
+probability:
+- `s_j = R(R(R(dot_chain_d(q, k_j)) * R(scale)) + 0)` for `j ∈ V(p)`: the masked-mode score sequence, with
+  the `+0` of a visible mask entry (so a score of -0 becomes +0, as in the full model).
+- `m` = max over V(p) (flushed selection, as softmax). `sum` = the fixed reduction tree with **key position j in
+  tree slot j**: thread `j mod 256` adds the terms `exp_f32(s_j - m)` of its positions in ascending j, then the
+  butterflies. This is the tree the full model's masked softmax builds over positions `0 ..= p`, where every
+  invisible key adds `exp(-inf - m) = +0` to a non-negative partial (an exact identity); those terms are
+  therefore skipped, not computed.
+- `p_j = R(div(exp_f32(s_j - m), sum))` for `j ∈ V(p)`.
+- `o_d = dot_chain` over `j ∈ V(p)` **in logical order**, from +0, stored once. Invisible keys take no step
+  (their values may have been evicted).
+
+Relation to the full model's masked `attention` (the existing `AttnMask` window mode) over the same keys:
+- **Decode rows with S = 0 are identical**: for query p over keys `0 ..= p` with `Causal { offset: p, window: W }`,
+  the masked full computation has the same scores, max, tree partials (invisible terms are exact +0
+  additions), probabilities, and its P·V chain has extra *leading* steps `fma(+0, v_j, +0) = +0`, provided the
+  evicted v_j are finite. So the window cache equals the full cache plus a window mask, bit for bit.
+- With sinks, the full model's chain would have steps for the keys between the sinks and the window:
+  `fma(+0, v, acc)` is `acc` unless `acc = -0` (an FTZ underflow) and v has a clear sign bit, when it is +0.
+  Multi-row (prefill) rows of the full model also take *trailing* steps for keys after p (the causal-skip
+  correction exists for exactly this). In both cases the only possible difference is the sign of an exactly
+  zero output element reached through FTZ.
+- Hence with `W ≥ offset + T` and S = 0 the window mode equals the full mode: decode rows bit for bit, prefill
+  rows up to that zero-sign corner.
+
+**Physical layout (window mode).** Per layer, K and V are buffers of `S + R` rows, `R = W + C`, C = the most tokens
+one forward call writes (`prefill_chunk`, default 512 in window mode). Position j is stored at row j if j < S,
+else at row `S + (j - S) mod R`. The buffer grows by doubling from 256 rows up to `S + R`; below that the map is
+the identity. (Full mode grows the same way: doubling from 256 rows up to 32768, then by 32768 rows.) A call appending positions `P0 .. P0 + T - 1` (T ≤ C) overwrites positions `j - R`, all below
+`P0 - W + 1`, the oldest key its first query still sees, because `R ≥ W + T - 1`. So memory is bounded by
+`S + W + C` rows per layer for any context length, and evicted rows are reused. The kernels read keys through
+this map in logical order (sinks, then the window keys as at most two contiguous ring runs); the map moves bits
+only, so the physical layout never changes a result. Forward calls longer than C are split into chunks of C.
+The KV-attention op takes any `(S, W, R)` layout but refuses a call of T > 1 query rows unless `R ≥ W + T - 1`
+(with a smaller ring the call's own writes would evict keys its first rows see). A grown buffer is written
+once: the old rows, the new rows and zero padding as one concatenation (bit copies).
+
+**Schedules (window mode; any schedule must give the bits above).**
+- Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
+  scores per (key, row), the softmax with position tree slots, P·V chains over the visible keys as at most
+  three contiguous storage runs (sinks, ring up to its end, ring from its start).
+- Several query rows (prefill chunks): the call's key range (the sinks, then the first row's window start to
+  the last position) is gathered dense (bit copies; dequantised for a quantised cache, which is its
+  definition). The dot products are one `matmul` (each output is exactly `R(dot_chain_d)`); a softmax kernel
+  applies the score roundings, the max, the position-slot tree and the division per row over that row's
+  visible columns and writes +0 at every other column; P·V is one `matmul` over all gathered columns. Its
+  extra steps `fma(+0, v, acc)` for a row's invisible columns are identities except that they turn an
+  accumulator of -0 into +0 (v with a clear sign bit) and that `0 · inf` is NaN; so a matmul output can
+  differ from the definition only when it is a zero or a NaN, and exactly those elements are recomputed as
+  the chain over the visible columns (`kv_pv_fix`). The query rows run in blocks whose scores fit a scratch
+  budget (128 MiB), each block exactly the rows above over the same gathered columns: rows are independent, so
+  the blocking never changes a bit. A quantised cache dequantises only the gathered range.
+
+**Quantised cache.** On write, each (token, KV head) row of D values is quantised in groups of G values
+(G divides D; G = 64 is the default and the CLI's, 32 is allowed) with `bits = 8` (4 is an experiment, not a
+supported mode). Per group, exactly `reference::quant::quantize`:
+- values flushed; `lo` = min, `hi` = max as selections in the order `-0 < +0` (no arithmetic);
+- `range = sub(hi, lo)`; `scale = range > 0 ? div(range, 2^bits - 1) : 1`; `s = R(scale)`, `b = R(lo)`;
+- `q = clamp(rint(div(sub(v, b), s)), 0, 2^bits - 1)`, a NaN quotient giving 0;
+- non-finite: if the group holds a NaN or ±inf, or `range`, `s` or `b` is not finite, then `s = b =` the canonical
+  NaN of dt and every `q = 0`, so the group dequantises to NaN (the host `quantize` rejects such input instead).
+
+Packed row (U32 words): `D·bits/32` value words (value k of a word at bits `[k·bits, (k+1)·bits)`, MLX's
+packing), then per group the parameters: for f16/bf16 one word `s_bits | b_bits << 16`, for f32 two words `s`,
+`b`. For D = 128, G = 64, 8-bit, bf16: 34 words = 136 bytes instead of 256.
+
+Dequantised value `x̂ = R(fma(s, q, b))` (the "Quantised matmul" dequantisation). **Attention is defined over
+the dequantised cache**: every attention row is the row the unquantised mode computes with every cached K and V
+row, the current call's own rows included, replaced by its dequantised copy. Kernels read the packed rows and
+dequantise in registers; the result is the same bits. In full mode, single-query calls run the KV-cache kernels
+(for one query at the last position they compute exactly `attention`'s decode row: no trailing keys), and
+multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged (every
+row is visible to the call's rows, so one layer's dense K and V at the context is a transient of that call,
+counted by `kvcache::estimate`).
+
+**Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the
+logits of one call over the whole prompt, because every op except attention is row-independent and attention
+rows depend only on the cache contents and the query position:
+- window and quantised-window modes: exact (each query row has its own visible set; no trailing keys);
+- full and quantised-full modes: exact up to the zero-sign corner above (a one-shot row takes trailing masked
+  steps that a chunk's last rows do not).
+- a chunked call is atomic: if any chunk fails, the cache returns to its state before the call (its length and
+  every row still visible from it; in window mode the call saves, before its first chunk, copies of the ring
+  rows its later chunks overwrite while still visible: at most `W - 1` rows per layer, none for an empty cache).
+
+**Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
+shared caches across sequences (PLAN_NEXT E).
+
+**Evidence:** `rustmlx/tests/kvcache.rs` and the `reference::kvcache` tests: KV quantise GPU == CPU ==
+`reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
+poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
+single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
+window ≥ length == full cache; quantised attention == attention over the dequantised copy; the multi-row schedule == the per-row kernels
+(with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
+prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call leaves
+the cache's length and visible rows unchanged and a retry equals a fresh run; ring layouts one row too small for a
+multi-row call refused; the measured growth peak == the estimate; bounded live buffers over 10k+ decode steps; the
+mutation checks listed there.
+
+## Linear attention (gated delta rule)
+
+Pinned in its own file: [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md) (the Qwen3.5
+hybrid decoder: `Prim::GatedDeltaRule`, the Gated DeltaNet layer graph, the gated partial-RoPE attention, the
+zero-centred norms, and the recurrent states in the KV cache).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

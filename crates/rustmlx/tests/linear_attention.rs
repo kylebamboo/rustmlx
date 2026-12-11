@@ -550,7 +550,7 @@ fn layer_gpu_eq_cpu_eq_oracle_and_mutants() {
 const V: usize = 96;
 const H: usize = 4;
 const HKV: usize = 2;
-const HD: usize = 16;
+const HD: usize = 64; // a q8/q4 KV cache quantises groups of 64
 const I: usize = 64;
 const THETA: f64 = 1e7;
 
@@ -747,6 +747,91 @@ fn hybrid_model_equals_hand_forward_and_attention_mutants() {
         assert!(got != hand_forward(&m, &w, &toks, false, HD / 2), "{dev:?}: attention gate omitted not detected");
         assert!(got != hand_forward(&m, &w, &toks, true, HD), "{dev:?}: full instead of partial RoPE not detected");
     }
+}
+
+/// A chunked forward is atomic for the recurrent states too: a failure in the last chunk leaves
+/// the length, the KV rows and every conv/S state exactly as before the call, and a retry equals
+/// a fresh run bit for bit (logits, states, the next step).
+#[test]
+fn failed_chunked_forward_restores_linear_states() {
+    use rustmlx::nn::KvCacheConfig;
+    let dir = synth_model(&HYBRID, 7, "atomic");
+    let cfgs = [
+        KvCacheConfig { prefill_chunk: Some(4), ..Default::default() },
+        KvCacheConfig { window: Some(8), sinks: 2, prefill_chunk: Some(4), ..Default::default() },
+    ];
+    let (prefix, good) = (tokens(9, 7), tokens(15, 8));
+    let mut bad = good.clone();
+    bad[14] = V as u32; // out of range: refused while building the last chunk
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = LlamaModel::load(&dir, dev).unwrap();
+        for cfg in cfgs {
+            let mut fresh = m.new_cache_with(cfg).unwrap();
+            m.forward(&prefix, &mut fresh, true).unwrap().eval().unwrap();
+            let want = m.forward(&good, &mut fresh, false).unwrap().to_bits().unwrap();
+            let want_states = linear_states(&m, &fresh);
+            let want_next = m.forward(&[3], &mut fresh, true).unwrap().to_bits().unwrap();
+
+            let mut cache = m.new_cache_with(cfg).unwrap();
+            m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
+            let before = linear_states(&m, &cache);
+            assert!(m.forward(&bad, &mut cache, false).is_err());
+            assert_eq!(cache.len(), prefix.len(), "{dev:?} {cfg:?}: length advanced");
+            assert!(linear_states(&m, &cache) == before, "{dev:?} {cfg:?}: conv/S states changed by a failed call");
+            let got = m.forward(&good, &mut cache, false).unwrap().to_bits().unwrap();
+            assert!(got == want, "{dev:?} {cfg:?}: retry logits != fresh run");
+            assert!(linear_states(&m, &cache) == want_states, "{dev:?} {cfg:?}: retry states != fresh run");
+            assert!(m.forward(&[3], &mut cache, true).unwrap().to_bits().unwrap() == want_next, "{dev:?} {cfg:?}: next step");
+        }
+    }
+}
+
+/// KV cache modes apply to the full-attention layers only; the linear layers keep their
+/// constant-size states. A window (with sinks) and a q8 cache on a hybrid: GPU == CPU, and one
+/// call == chunks == token-by-token decode in each mode.
+#[test]
+fn kv_modes_on_hybrid_models() {
+    use rustmlx::nn::KvCacheConfig;
+    let dir = synth_model(&HYBRID, 8, "modes");
+    let toks = tokens(26, 9);
+    let cfgs = [
+        KvCacheConfig { window: Some(8), sinks: 2, prefill_chunk: Some(5), ..Default::default() },
+        KvCacheConfig { quant: Some(rustmlx::kvcache::KvQuant::Q8), ..Default::default() },
+        KvCacheConfig { window: Some(6), sinks: 1, quant: Some(rustmlx::kvcache::KvQuant::Q8), prefill_chunk: Some(3) },
+    ];
+    for cfg in cfgs {
+        let mut per_dev = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let m = LlamaModel::load(&dir, dev).unwrap();
+            let mut c = m.new_cache_with(cfg).unwrap();
+            let one = m.forward(&toks, &mut c, false).unwrap().to_bits().unwrap();
+            let st = linear_states(&m, &c);
+            let mut d = m.new_cache_with(cfg).unwrap();
+            let mut steps = vec![];
+            for t in &toks {
+                steps.extend(m.forward(&[*t], &mut d, false).unwrap().to_bits().unwrap());
+            }
+            assert!(steps == one, "{dev:?} {cfg:?}: decode != one call");
+            assert!(linear_states(&m, &d) == st, "{dev:?} {cfg:?}: decode states != one call");
+            per_dev.push((one, st));
+        }
+        assert!(per_dev[0] == per_dev[1], "{cfg:?}: GPU != CPU");
+    }
+}
+
+/// `kv_estimate` counts KV rows for the attention layers only, plus the linear states.
+#[test]
+fn kv_estimate_counts_linear_states() {
+    let dir = synth_model(&HYBRID, 10, "estimate");
+    let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let mut cache = m.new_cache();
+    m.forward(&tokens(20, 1), &mut cache, true).unwrap().eval().unwrap();
+    let est = m.kv_estimate(20, &Default::default());
+    assert_eq!(cache.bytes(), est.bytes, "stored bytes != estimate");
+    let states = 6 * ((KC - 1) * C * 2 + HV * DV * DK * 4);
+    let attn_only = rustmlx::kvcache::estimate(2, HKV, HD, Dtype::BF16, 20, &Default::default());
+    assert_eq!(est.bytes, attn_only.bytes + states);
+    assert!(est.peak_bytes >= est.bytes + attn_only.growth_bytes);
 }
 
 /// An mlx-lm conversion stores conv weights as [C, K, 1] and the zero-centred norms already

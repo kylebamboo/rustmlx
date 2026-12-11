@@ -227,6 +227,121 @@ Left:
 - Adapters for models whose decoder prefix is not `model.` (e.g. VL checkpoints'
   `model.language_model.`): names are always written as `model.layers...`.
 
+### Long context (item 3)
+
+Status: KV cache modes done (plan D, plus a sliding window with sinks and chunked prefill). Semantics:
+FP_CONTRACT "KV cache modes"; user guide: [inference.md](inference.md#long-context).
+
+Done:
+- `rustmlx::kvcache`: `KvCacheConfig { window, sinks, quant, prefill_chunk }`, `KvCache` (moved out of
+  `nn`), `LlamaModel::new_cache_with`, `kv_estimate`, `generate_sampled_in`; `kvcache::estimate` and
+  `check_memory` (weights + KV above 90% of the recommended working set is refused). `generate` gains
+  `--kv-window`, `--kv-sinks`, `--kv-quant q8`, `--prefill-chunk`. Works for every model `LlamaModel`
+  runs (dense, MoE, MLX safetensors, GGUF).
+- **Window W with S sinks** (a different model): visible keys `{j < S} ∪ {p - j < W}`, keys keep their
+  original RoPE positions (StreamingLLM re-positioning not done). Ring storage of `S + W + chunk` rows per
+  layer, evicted rows reused; reads through the position map in logical order (no copies). Softmax tree
+  slot = key position, so a window cache with S = 0 equals the full cache with the `AttnMask` window mask
+  bit for bit (decode rows; tested). Decode: three-stage KV kernels; multi-row calls: gathered key range,
+  dot products and P x V as matmuls, the per-row softmax kernel, and an exact fix of the only outputs the
+  matmul's invisible +0 steps can change (zeros and NaNs).
+- **Quantised KV** (a different model): per (token, KV head) row, MLX affine 8-bit in groups of 64 (32
+  allowed), `quant::quantize`'s formula on the GPU, packed with the parameters in one u32 row (136 bytes
+  instead of 256 for head_dim 128 bf16); attention defined over the dequantised cache. 4-bit runs (tests
+  cover it) but is an experiment, not a supported mode.
+- **Chunked prefill**: `forward` splits calls longer than the mode's chunk and evaluates the cache between
+  chunks. Window and quantised-window modes: chunked == one call, exactly. Full modes: exact up to the sign
+  of an FTZ-produced zero output (a one-shot row takes trailing masked steps); identical in every test.
+- Full-mode growth: doubling up to 32768 rows, then +32768 (a doubled 128k cache reserved 256k rows).
+- Tests (`tests/kvcache.rs`, 13): quantise/dequantise == reference == `quant::quantize`; KV attention ==
+  an independent visible-set oracle (full masked softmax over 0..=p) in every layout, dtype and storage, at
+  p = S, W, S + W, the ring end and 7 wraps, +-1; split dispatches; window == full + mask; quantised ==
+  attention over the dequantised copy; multi-row schedule == per-row (with forced -0 and 0 x inf cases);
+  models: 8 modes x {bf16, 4-bit weights} GPU == CPU == chunks of 1, 2, 3, 7, 16; window >= length ==
+  full; 700-token decode through 50+ ring wraps GPU == CPU; MoE in window mode; live bytes and buffers
+  constant over 10,200 window-mode decode steps (bf16 and q8); config errors and estimates; RoPE tables
+  at positions to 1M within 1 ULP of f64 libm and split-invariant.
+- Mutations caught: window off-by-one (`p - W` for `p + 1 - W`), sinks omitted, ring read in physical
+  order (runs swapped), round-half-up instead of rint in the quantiser, a ring without the chunk margin
+  (chunked != one call), tree slot = compact index instead of position, a dropped `i0` in split
+  dispatches, the zero fix and the NaN fix of the multi-row schedule.
+
+Measurements (M3 Ultra, synthetic prompt, 16 decode steps; taken before merging main's concurrent
+encoding and flash work; other agents shared the GPU, so +-15%):
+
+`bench_long <model> <context> 16 [mode]`: prefill of a synthetic prompt (chunks of 2048; window modes
+512), then decode. "Attention" is the profiled GPU time per decode token in attention (all layers).
+KV is the storage reserved; peak live includes the weights (4.4 GB for the 4B model, 17.6 GB for the MoE).
+
+| Model, context | Mode | Prefill | Decode | Attention / token | KV reserved | Peak live |
+|---|---|---|---|---|---|---|
+| 4B, 8k | full | 758 tok/s (10.8 s) | 29.7 tok/s | 14.7 ms | 2.42 GB | 7.1 GB |
+| 4B, 8k | q8 | 767 tok/s | 25.0 tok/s | 19.9 ms | 1.28 GB | 5.9 GB |
+| 4B, 8k | window 32k + 4 sinks | 708 tok/s | 29.3 tok/s | 15.5 ms | 2.42 GB | 7.1 GB |
+| 4B, 32k | full | 327 tok/s (100 s) | 13.3 tok/s | 55.3 ms | 9.66 GB | 14.3 GB |
+| 4B, 32k | q8 | 320 tok/s | 10.5 tok/s | 74.9 ms | 5.13 GB | 9.8 GB |
+| 4B, 32k | window 32k + 4 sinks | 377 tok/s | 13.1 tok/s | 57.1 ms | 4.91 GB | 11.6 GB |
+| 4B, 32k | window 8k + 4 sinks | 590 tok/s | 29.1 tok/s | 15.7 ms | 1.28 GB | 6.5 GB |
+| 4B, 128k | window 32k + 4 sinks | 249 tok/s (527 s) | 13.2 tok/s | 57.0 ms | 4.91 GB | 11.8 GB |
+| 4B, 128k | q8 | 40 tok/s (3237 s) | 3.1 tok/s | 304 ms | 12.8 GB | 17.6 GB |
+| 4B, 128k | full | 41 tok/s (3191 s) | 4.0 tok/s | 227 ms | 24.2 GB | 29.2 GB |
+| 30B-A3B MoE, 32k | full | 241 tok/s (136 s) | 10.4 tok/s | 72.9 ms | 6.44 GB | 25.3 GB |
+| 30B-A3B MoE, 32k | q8 | 249 tok/s | 8.1 tok/s | 99.4 ms | 3.42 GB | 22.2 GB |
+
+Full-mode KV reserved is above the context because growth rounds up (32k + 16 tokens reserve 64k rows;
+128k + 16 reserve 160k). The window rows stay at `S + W + chunk` = 33,284 at 32k and at 128k: decode speed
+and memory at 128k equal those at 32k.
+
+Findings:
+- **Decode attention is latency-bound, not bandwidth-bound.** At 32k keys one layer's decode attention
+  takes 1.5-1.6 ms of GPU time for 134 MB of bf16 K+V (about 85 GB/s): the P·V stage is one sequential FMA
+  chain per output (the contract's key order), 4096 chains of 32k steps. Halving the bytes (q8) does not
+  speed it up; dequantising in the chain makes each step longer: q8 attention 2.06 ms vs 1.60 ms dense at
+  32k (`bench_kv_attention`). So q8 saves memory (47%) at a decode cost of 15-25%. A tiled scores variant
+  (keys staged in threadgroup memory, shared by the GQA heads) was slower and dropped. Faster decode
+  attention needs a different, contract-level P·V order (e.g. split-K with a pinned combine), which is a
+  new definition, not a schedule.
+- **Full-mode prefill at 128k is slow (40 tok/s, 54 min).** The existing prefill attention schedule sizes
+  its score scratch at 128 MB, which at 128k keys is 16 query rows per pass; every P·V output is one
+  sequential chain over all keys, so each pass has few, very long chains. A scratch that grows with the
+  key count (more rows per pass), or the window mode (249 tok/s at 128k), avoids it. That schedule lives
+  in eval.rs / attention.metal and is left to the performance work.
+- Window prefill used per-row kernels at first (265 tok/s at 8k); the matmul schedule brought it to the
+  full model's speed (560-710 tok/s at 8k). Its transient memory is two [H, chunk, S + W + chunk] matrices
+  (about 2 x 1.1 GB for W = 32k, chunk 512).
+- Nothing broke at 128k: buffers (a layer's 128k bf16 K is 268 MB; the largest transient is a 1.1 GB window-prefill matrix) are far below
+  `maxBufferLength`; every u32 index in the KV kernels covers 1M-token caches (elements per store
+  `Hkv · rows · D` < 2^32 up to 4M rows); positions are u32. RoPE tables are refused beyond |pos| = 1.6e6
+  (the owned sin/cos range reduction), so contexts end at 1.6M positions.
+
+Quality gate (q8 vs bf16 KV): measured with `kv_quality` on the 4B model, 4096 tokens of real
+text (teacher-forced, chunks of 512), and 100-token greedy runs from five chat prompts.
+
+| Text | Mode | KL(full ‖ mode) mean | KL > 1 nat | Top-1 agreement | Perplexity full → mode |
+|---|---|---|---|---|---|
+| libjpeg.txt (libjpeg-turbo docs) | q8 | 1.66e-2 nats (max 11.6) | 0.5% of positions | 97.70% | 6.478 → 6.425 |
+| this repository's ROADMAP.md (held out: written after the model) | q8 | 4.14e-3 nats (max 7.1) | not recorded | 97.88% | 23.60 → 23.55 |
+| libjpeg.txt | q4 (experiment) | 2.17 nats | not recorded | 43.1% | 6.478 → 48.7 |
+| libjpeg.txt | window 1024 + 4 sinks | 0.15 nats (0.20 past position 1024) | not recorded | 91.1% | 6.478 → 7.139 |
+| libjpeg.txt, first 2048 tokens | window 100000 (covers all) | 0 (bit-identical) | 0 | 100% | equal |
+
+Greedy, q8 vs bf16 KV over 100 tokens: identical prefix 54, 5, 39, 39, 22 tokens (31.8 on average),
+position-wise agreement 42% (divergence then compounds). Q8 is near-neutral on average (perplexity
+unchanged or slightly lower), but not uniformly: about 0.5% of positions move by more than 1 nat, in
+both directions (e.g. a year digit after "Copyright (C) 1994-2": bf16 0.55, q8 0.997; a code
+identifier: bf16 0.94, q8 < 0.001). Groups of 32 instead of 64 do not change this (KL 2.5e-2 vs 2.2e-2
+on 2048 tokens), so it is not one outlier dimension per group. Q4 is unusable as is.
+
+Open issues:
+- Decode attention speed (above). Q8 does not pay for itself in speed on this chip.
+- Window-mode multi-row memory (the two dot/probability matrices) grows with W x chunk; a smaller chunk
+  bounds it.
+- Full-mode prefill attention at very long contexts is quadratic (the existing prefill schedule).
+- **Paged attention for multi-sequence serving (plan E): out of scope here.** It needs the `KvPool`
+  design review (shared mutable pool, block tables, copy-on-write prefixes) first.
+- **The `qwen4exp` architecture: out of scope.** A local GGUF of it is a hybrid SSM + sparse-attention
+  MoE, which needs its own architecture work (state-space layers have no KV cache in this sense).
+
 ## Mixture of experts (v1: frozen experts; done)
 
 Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustmlx::moe`):
@@ -318,94 +433,11 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 
 ## Hybrid linear attention (Qwen3.5; v1 done)
 
-Research and sources: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md). Semantics: FP_CONTRACT.md "Linear
-attention (gated delta rule)". `Qwen3_5ForConditionalGeneration` text decoders (Qwen3.5-0.8B ... 27B,
-Qwen3.8-27B): Gated DeltaNet layers with a gated full-attention layer every 4th layer.
-
-API: `Array::try_gated_delta_rule(q, k, v, alpha, beta, state) -> (state', y)` (f32;
-`Prim::GatedDeltaRule`, `linear_attention.metal`, `reference::linear_attention`), the layer
-`linear::GatedDeltaNet` (`forward(h, Option<&LinearState>) -> (out, LinearState)`), `LinearState
-{ conv, s }`. `Block.mixer` is now `Mixer::{Attention(Attention), Linear(Box<GatedDeltaNet>)}` (with
-`Block::attn()`/`attn_mut()`); `Config.hybrid: Option<HybridConfig>` (`layer_types`, the `linear_*`
-sizes, `rotary_dim`, `attn_output_gate`, `zero_centred_norms`); `KvCache` keeps one `LinearState` per
-linear layer (`KvCache::linear_state(i)`). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
-supported.
-
-What is exact and how it is checked (`tests/linear_attention.rs`):
-- The recurrence is the definition (no chunked/WY prefill, which sums in another order): prefill runs
-  it per value column, parallel over (b, h, j), sequential over tokens. GPU == CPU == an independent
-  oracle (HF's [Dk, Dv] state layout), random and adversarial inputs (NaN/inf, decays 0/1/underflow,
-  beta 0/1, subnormals, 3e38 values), T = 300, Dk 1 .. 256 off the 32-lane grid, Hv = 2·Hk.
-- Chunked calls == one call == single-token decode, for the primitive and the whole model: logits and
-  final conv/S states identical whatever the split (`chunk_boundaries_and_decode_equal_one_call`).
-  Decode updates the state buffer in place (`alloc::in_place_states`), bit-identical to the copying path.
-- Named model tests: `pure_linear_model_gpu_eq_cpu` (4 linear layers), `hybrid_3_to_1_model_gpu_eq_cpu`
-  (L L L F L L L F), `hybrid_model_equals_hand_forward_and_attention_mutants`,
-  `long_decode_500_states_gpu_eq_cpu` (500 decode steps, logits equal every step, every conv and S
-  state equal every 50 steps).
-- Numeric health (`gdr_long_decode_drift_vs_f64`, Dk 128, 500 steps of realistic inputs, f32 vs an
-  f64 recurrence; error relative to max |ref| / mean |ref|): step 1: S 6.1e-8 / 3.1e-8, y 1.1e-7 /
-  6.9e-8; step 100: S 7.7e-8 / 4.8e-8, y 1.8e-7 / 1.3e-7; step 250: S 1.1e-7 / 4.2e-8, y 1.9e-7 /
-  8.3e-8; step 500: S 9.7e-8 / 6.1e-8, y 8.8e-8 / 8.6e-8. No growth: the decayed recurrence forgets
-  its rounding errors.
-- Mutation checks (each caught; test in brackets). Oracle mutants [`gdr_mutants_are_detected`]: S^T k
-  lane chains reversed, S^T q chains reversed, butterfly offsets reversed, S^T k as one sequential
-  chain, the update `s + k·δ` with two roundings instead of one fma, the decay after the update.
-  Kernel mutants, applied to `linear_attention.metal` and reverted [`gdr_gpu_eq_cpu_eq_oracle_random`]:
-  S^T k chain reversed, S^T q chain reversed, unfused update, decay after update, butterfly offsets
-  ascending, unfused S^T k product. Layer mutants in `linear.rs` [`layer_gpu_eq_cpu_eq_oracle_and_mutants`]:
-  conv taps reversed, conv sum in reverse tap order, no q L2 norm, output gate omitted, decay without
-  A; the same test's oracle mutants (taps reversed, no L2 norm, no gate). Model
-  [`hybrid_model_equals_hand_forward_and_attention_mutants`]: attention gate omitted, full instead of
-  partial RoPE. Tokenizer: dropping the mark rule fails `qwen35_style_matches_hf`. (Reordering the
-  outer-product update over i is not a mutant: each element is one independent fma.)
-
-Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --test linear_attention -- --ignored`):
-- **Qwen3.5-0.8B:** GPU == CPU bit for bit: the logits of an 18-token chat prompt, 8 greedy decode
-  steps and every final conv/S state (`qwen35_real_gpu_eq_cpu`, 146 s, the CPU stream dominating).
-  Greedy chat output is coherent ("What is the capital of France? Answer briefly." -> "Paris"; a
-  150-token answer on learning languages). Decode 25.8 tok/s, prefill 3750 tok/s at 512 tokens.
-- **Agreement with HF transformers 5.27.0** (torch 2.15 CPU, eager attention, HF's torch fallbacks
-  for the conv and the chunked delta rule; `scripts/peft_reference.py logits` against
-  `examples/peft_logits` on the same 32 ids). With the checkpoint widened to f32 on both sides, rustmlx
-  and HF agree to max |diff| / row max |ref| = 5.8e-6 (KL 2e-11, top-1 32/32): the definitions match
-  HF's, and the bf16 gaps are rounding. bf16 rustmlx vs HF f32: row-relative max 4.6e-2 (mean 1.2e-2),
-  KL mean 8.1e-4, top-1 28/32 (the 4 misses are f32 near-ties, top-2 gaps 0.02-0.2). For scale, HF's
-  own bf16 vs its f32: 2.5e-2 (1.0e-2), KL 3.6e-4, 32/32; HF bf16 decode vs HF bf16 chunked prefill:
-  KL 5.2e-4.
-- **Qwen3.5-9B** (bf16, 18 GB, separate head): loads (vision tower and MTP head skipped), coherent
-  greedy output (a structured three-sentence explanation of Rayleigh scattering). Decode 5.3 tok/s
-  (190 ms/token, median of 20 after a 20-token prompt), prefill 496 tok/s at 512 tokens. Peak memory
-  footprint 10.3 GB (decode) / 11.1 GB (prefill 512) as `/usr/bin/time -l` reports it; the weights are
-  memory-mapped. GPU time per decode step: 89% the dense bf16 matmuls (128 fused + the head: the
-  tiled 64x64 kernel runs one row for M = 1, about 100 GB/s), the 24 recurrences 0.36 ms, all other
-  linear-attention ops about 3 ms. Prefill 512: matmuls 88%, recurrences 44 ms (4.4%).
-- **llama.cpp** (build 12977, commit 1579b0254) supports the architecture (`qwen35`; its converter
-  registers `Qwen3_5ForConditionalGeneration`). Its BF16 GGUF of the 9B (made with its own converter):
-  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`). rustmlx: 0.46x prefill, 0.14x decode; the decode
-  gap is the dense matmul schedule above (llama.cpp uses a matrix-vector kernel), not linear attention.
-
-Prefill recurrence cost (0.8B, 512 tokens, 18 layers): 24.4 ms before, 17.9 ms after software
-pipelining the per-token loads (same ops, same bits, logits hash unchanged): about 1 ms per layer, 2 us
-per token step.
-
-### Open issues
-- **Dense bf16 decode.** A matrix-vector schedule for dense `Matmul` with few rows (one chain per output,
-  as `qmatvec`), including the fused-epilogue path, would remove the 9B's decode bottleneck. It touches
-  `matmul.metal` and the fusion heads.
-- **Recurrence speed.** One simdgroup per value column re-reads q and k per column; sharing them through
-  threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
-  8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
-  about 40 small nodes per layer (fused into a few dispatches).
-- **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load. GGUF `qwen35`
-  files: the GGUF loader does not map the `ssm_*` tensors yet. LoRA on hybrid models and autodiff
-  through the recurrence: refused (`Error::Unsupported`). mlx-lm conversions (conv weights [C, K, 1], norms
-  already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
-  Qwen3.5 checkpoint was tried. Qwen4 (hyper-connections, indexed attention, n-gram embeddings): notes
-  in LINEAR_ATTENTION.md.
-- **bf16 agreement.** Our bf16 logits are about 2x further from HF f32 than HF's own bf16 run (KL 8e-4
-  vs 4e-4), most of it at the first token. The f32 comparison shows the definitions agree; which
-  rounding points account for the rest is not yet traced.
+Qwen3.5 text decoders (Gated DeltaNet + gated attention, dense) run bit-exactly on both streams, with the
+recurrent states in the KV cache (atomic chunked calls; window/quant modes apply to the attention layers).
+API, tests, mutation checks, real-model results (0.8B GPU == CPU, HF agreement, 9B speed), llama.cpp
+comparison and open issues: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Next: a
+matrix-vector schedule for dense bf16 decode (9B: 5.3 tok/s vs llama.cpp's 37.9).
 
 ## Done
 
@@ -805,7 +837,85 @@ against 2 / 6 us FMA-chain floors: per 64-element chunk the producer/consumer st
 - The 32x64 prefill configuration up to M = 512 for GGUF (more threadgroups for N = 1024):
   inconclusive (identical runs differed 2x on the shared GPU), not shipped.
 
-**Contract-level options (for the user to decide; not implemented).**
+**Split-K round: quantised matmul contract v2** (docs/FP_CONTRACT.md, "Quantised matmul family";
+the two contract options below, decided and implemented). Every quantised matmul (MLX affine,
+every GGUF format, MoE gathered; decode and prefill) keeps the dequantised weights in f32 and
+sums 256-element K-segment chains (each from +0) with a sequential left fold, one rounding to
+the activation dtype. A documented definition change: logits hashes move (bf16/f16 activations
+through the f32 weights, every model through the segments); GPU == CPU and cached decode ==
+prefill hold as before. Kernels:
+- Matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): the
+  producer/consumer tile is gone. One lane per (output column, segment): 32 columns per
+  simdgroup, one simdgroup per segment (up to 8; longer K runs in rounds), each lane loading,
+  dequantising and chaining its own segment (4 sub-blocks of 16 loaded ahead); the segment's x
+  is staged once per simdgroup in threadgroup memory (f32, read as float4 broadcasts); simdgroup
+  0 folds the partials in segment order. Staging x was the step that mattered: with x read from
+  device memory per lane the new layout was 1.6x *slower* than the old kernel (per-layer sum
+  274 against 167 us); with it, 87 us.
+- Tiled prefill: `rx_mm_tiles<..., SEG = 256>`: at each segment boundary (every 16th k tile)
+  the 8x4 block's chains are added into a running total and restart at +0 (the left fold), so
+  one extra accumulator per output is live. Tile loaders no longer round the dequantised value.
+  Rejected (same bits, slower): the 32x64 small-tile configuration for every M (Q8_0 pp512 -7%,
+  4B -17% against the shipped kernel); 64x64 tiles on 16x16 threads with 4x4 blocks (the dense
+  block's 32 registers including the total: Q8_0 -12%, 4B -16%).
+
+Measured (M3 Ultra, interleaved A/B, previous build = the GGUF round's code; medians):
+
+| | before | after | |
+|---|---|---|---|
+| `bench_qmatvec` 4B layer shapes, bf16 4-bit g64, per-layer sum | 167 us | 87 us | 1.9x (350 -> 600-700 GB/s) |
+| `bench_gguf` 4096x4096 f32 matvec, Q8_0 / Q4_K / Q6_K / Q4_0 | 55.8 / 54.4 / 61.8 / 51.0 us | 38.5 / 41.7 / 51.1 / 34.9 us | -17% to -38% (all 12 GGUF formats and affine 4/8-bit) |
+| Qwen3-VL-4B 4-bit decode (20-token context) | 64.9 tok/s | 95.2 tok/s | +47% |
+| Qwen3-VL-4B 4-bit prefill 512 (GPU) | 507 ms | 516 ms | -2% |
+| Qwen3-VL-30B-A3B 4-bit decode | 56 tok/s | 71.5 tok/s | +27% |
+| Qwen3-VL-30B-A3B 4-bit prefill 512 (GPU) | 733 ms | 781 ms | -6% |
+| 0.6B Q8_0 tg128 at depth 0 / 2048 / 8192 | 159.8 / 120.3 / 63.3 | 186.2 / 136.2 / 68.5 | +17% / +13% / +8% |
+| 0.6B Q4_K_M tg128 at depth 0 / 2048 / 8192 | 153.4 / 117.4 / 63.6 | 176.5 / 130.6 / 67.5 | +15% / +11% / +6% |
+| 0.6B Q8_0 / Q4_K_M pp512 | 5649 / 5530 | 5330 / 5167 | -6% / -7% |
+
+Prefill pays for the second accumulator (GGUF files have f32 activations, so there is no
+rounding to remove; the 4B's removed bf16 rounding offsets most of it). Long-context decode
+gains less because attention dominates there.
+
+llama.cpp on the same files, same build and command as above (`llama-bench -p 512 -n 128 -r 5
+-d 0,2048,8192 -fa 0,1`, f16 KV), run right after ours on a quieter GPU than the previous table
+(its Q8_0 tg128 was 286 here against 227 there), so compare ratios within this table:
+
+| Qwen3 0.6B, tok/s | ours before | ours after | llama.cpp fa 0 | after / fa 0 | llama.cpp fa 1 | after / fa 1 |
+|---|---|---|---|---|---|---|
+| Q8_0 pp512 | 5649 | 5330 | 11343 | 0.47 | 12842 | 0.42 |
+| Q8_0 tg128 | 159.8 | 186.2 | 286.2 | 0.65 | 310.9 | 0.60 |
+| Q8_0 tg128 at depth 2048 | 120.3 | 136.2 | 205.6 | 0.66 | 282.3 | 0.48 |
+| Q8_0 tg128 at depth 8192 | 63.3 | 68.5 | 117.3 | 0.58 | 215.4 | 0.32 |
+| Q4_K_M pp512 | 5530 | 5167 | 11037 | 0.47 | 12464 | 0.41 |
+| Q4_K_M tg128 | 153.4 | 176.5 | 293.9 | 0.60 | 319.6 | 0.55 |
+| Q4_K_M tg128 at depth 2048 | 117.4 | 130.6 | 206.1 | 0.63 | 288.3 | 0.45 |
+| Q4_K_M tg128 at depth 8192 | 63.6 | 67.5 | 116.4 | 0.58 | 225.8 | 0.30 |
+
+Against llama.cpp's exact attention (fa 0), decode went from 0.52-0.59 of its speed (the
+previous build, same session) to 0.58-0.66; prefill from 0.50 to 0.47. The previous round's
+0.46-0.65 came from a busier session. The decode gap is now about 1.5-1.7x at every depth;
+short-context decode is again bound by the chain of light steps (candidate 5), long context
+by attention (`--attn flash` closes most of that: see below).
+
+Quality (`examples/qmm_quality`, Qwen3-VL-4B 4-bit layers 0, 17 and 35: q_proj, o_proj and
+down_proj on 16 rows of bf16 inputs: embedding rows, their q_proj outputs and their SwiGLU;
+errors against an f64 computation over the exact weights `scale * q + bias`, in units of the
+outputs' RMS). Old = v1 (bf16 weights, one chain), new = v2:
+- the f32 accumulator before the output rounding: mean 6.0e-4 to 1.2e-3 (old) against 3.7e-8 to
+  1.3e-7 (new), max 8.0e-3 to 1.9e-2 against 0.9e-6 to 6.0e-6: the old error was the bf16
+  rounding of each weight, which v2 removes;
+- the stored bf16 outputs: mean 1.17e-3 to 1.68e-3 (old) against 0.92e-3 to 1.12e-3 (new), max
+  equal or lower in every layer (e.g. o_proj 1.56e-2 -> 1.16e-2); v2 is at the floor of rounding
+  the exact value to bf16. 28-39% of the stored outputs change.
+- Greedy decoding, 5 chat prompts x 100 tokens, before against after: 3 identical; 2 diverge
+  late at near-equivalent tokens (char 425 of 442: "O(1)**" vs "O(1)" plus bold; char 86 of 300:
+  "Why are they prime?" vs "Why they are prime:").
+GGUF files with f32 activations change only through the segment fold (a shorter error chain);
+not measured separately.
+
+**Contract-level options** (the first two were decided and are implemented: the split-K round
+above; the third is the opt-in flash attention).
 - *Unrounded dequantised weights in fused kernels.* The contract defines `quantized_matmul` as
   `matmul(x, dequantize(w).T)`, so each w is rounded to the weight dtype before its FMA. Dropping
   that rounding (w in f32) measured 281 -> 238 us per layer (-15%) on the qmatvec ablation. It

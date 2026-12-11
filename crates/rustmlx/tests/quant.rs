@@ -1,11 +1,40 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! Phase 3.2: MLX-format affine quantisation. dequantize == reference oracle, and the fused
-//! quantized_matmul == the unfused matmul(x, dequantize(w).t()), on both streams.
+//! quantized_matmul == the contract's unfused graph (f32 weights, 256-element K segments folded
+//! in order; docs/FP_CONTRACT.md "Quantised matmul family") == a host oracle, on both streams.
 
+#[path = "support/qmm.rs"]
+mod qmm;
 use reference::dtype::Dtype;
-use reference::quant::{QuantSpec, dequant_at};
+use reference::quant::{QuantSpec, dequant_at, q_at};
 use reference::rng::Rng;
 use rustmlx::{Array, Device, quantize};
+
+
+/// f32 dequantised weights [n, k], written out independently of `reference::quant`:
+/// fma(scale, q, bias) with no rounding to the dtype.
+#[allow(clippy::too_many_arguments)]
+fn w32(wq: &Array, sc: &Array, bi: &Array, n: usize, k: usize, group: usize, bits: u32, dt: Dtype) -> Vec<f32> {
+    let (p, s, b) = (wq.to_bits().unwrap(), sc.to_bits().unwrap(), bi.to_bits().unwrap());
+    (0..n * k)
+        .map(|e| {
+            let (row, kk) = (e / k, e % k);
+            let g = row * (k / group) + kk / group;
+            reference::ops::fma(dt.load(s[g]), q_at(&p, k, bits, row, kk) as f32, dt.load(b[g]))
+        })
+        .collect()
+}
+
+/// The fused kernel == the unfused graph == the host oracle, on both streams.
+#[allow(clippy::too_many_arguments)]
+fn check_def(fused: &[u32], x: &Array, wq: &Array, sc: &Array, bi: &Array, group: usize, bits: u32, dt: Dtype, tag: &str) {
+    let (n, k) = (wq.shape()[0], *x.shape().last().unwrap());
+    let w = w32(wq, sc, bi, n, k, group, bits, dt);
+    let unfused = on_both(|d| qmm::unfused(&x.on(d), &Array::from_slice(&w, &[n, k], d).unwrap(), dt));
+    assert_eq!(fused, unfused, "fused vs unfused {tag}");
+    let xv: Vec<f32> = x.astype(Dtype::F32).to_vec().unwrap();
+    assert_eq!(fused, qmm::oracle(&xv, &w, k, dt), "fused vs oracle {tag}");
+}
 
 fn on_both(build: impl Fn(Device) -> Array) -> Vec<u32> {
     let g = build(Device::Gpu).to_bits().unwrap();
@@ -22,7 +51,9 @@ fn fused_qmatmul_equals_unfused_and_dequantize_matches_oracle() {
             for group in [32usize, 64, 128] {
                 // m <= 4 uses the matrix-vector kernel: partial last chunk (K = 96 or 160
                 // with group 32), N not a multiple of 32, several rows
-                for &(m, k, n) in &[(1usize, 128usize, 70usize), (33, 256, 1), (5, 128, 33), (1, 96, 40), (3, 160, 65), (4, 640, 33), (1, 1024, 3)] {
+                // K < 256, = 256, a multiple (1024) and not (640, 800); M = 4 and 5 (decode /
+                // prefill boundary)
+                for &(m, k, n) in &[(1usize, 128usize, 70usize), (33, 256, 1), (5, 128, 33), (1, 96, 40), (3, 160, 65), (4, 640, 33), (5, 640, 33), (1, 1024, 3), (4, 800, 9)] {
                     if k % group != 0 {
                         continue;
                     }
@@ -39,15 +70,13 @@ fn fused_qmatmul_equals_unfused_and_dequantize_matches_oracle() {
                     let want: Vec<u32> = (0..n * k).map(|e| dt.store(dequant_at(&spec, &p, &s, &b, e / k, e % k))).collect();
                     assert_eq!(deq, want, "dequantize {tag}");
 
-                    // fused == unfused graph
-                    let fused = on_both(|d| {
-                        Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits)
-                    });
-                    let unfused = on_both(|d| {
-                        let wd = Array::dequantize(&wq.on(d), &sc.on(d), &bi.on(d), group, bits);
-                        Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).matmul(&wd.t())
-                    });
-                    assert_eq!(fused, unfused, "qmatmul {tag}");
+                    // fused == unfused graph == oracle
+                    let xa = Array::from_slice(&x, &[m, k], Device::Gpu).unwrap().astype(dt);
+                    let fused = on_both(|d| xa.on(d).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
+                    check_def(&fused, &xa, &wq, &sc, &bi, group, bits, dt, &tag);
+                    // a row alone == the same row in the call (decode == prefill, batched == single)
+                    let row = on_both(|d| xa.on(d).slice(0, m - 1, m).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
+                    assert_eq!(row[..], fused[(m - 1) * n..], "last row alone {tag}");
                 }
             }
         }
@@ -62,19 +91,19 @@ fn batched_qmatmul_and_quantisation_quality() {
     let x: Vec<f32> = (0..2 * 3 * 7 * k).map(|_| r.uniform(-1.0, 1.0)).collect();
     let wa = Array::from_slice(&w, &[n, k], Device::Gpu).unwrap().astype(Dtype::BF16);
     let (wq, sc, bi) = quantize(&wa, 64, 4).unwrap();
-    let fused = on_both(|d| {
-        Array::from_slice(&x, &[2, 3, 7, k], d).unwrap().astype(Dtype::BF16).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4)
-    });
-    let unfused = on_both(|d| {
-        let wd = Array::dequantize(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4);
-        Array::from_slice(&x, &[2, 3, 7, k], d).unwrap().astype(Dtype::BF16).matmul(&wd.t())
-    });
-    assert_eq!(fused, unfused);
-    // batched decode shape: 2 x [1, K] rows (matrix-vector kernel), strided x
-    let xb = || Array::from_slice(&x[..2 * 2 * k], &[2, 2, k], Device::Gpu).unwrap().astype(Dtype::BF16).slice(1, 1, 2);
-    let f = xb().quantized_matmul(&wq, &sc, &bi, 64, 4).to_bits().unwrap();
-    let u = xb().matmul(&Array::dequantize(&wq, &sc, &bi, 64, 4).t()).to_bits().unwrap();
-    assert_eq!(f, u);
+    let xa = Array::from_slice(&x, &[2, 3, 7, k], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let fused = on_both(|d| xa.on(d).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4));
+    check_def(&fused, &xa, &wq, &sc, &bi, 64, 4, Dtype::BF16, "batched");
+    // batched decode shape: 2 x [1, K] rows (matrix-vector kernel), strided x; each row equals
+    // the same row of the prefill-shaped call
+    let xb = |d| Array::from_slice(&x[..2 * 2 * k], &[2, 2, k], d).unwrap().astype(Dtype::BF16).slice(1, 1, 2);
+    let f = on_both(|d| xb(d).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4));
+    check_def(&f, &xb(Device::Gpu), &wq, &sc, &bi, 64, 4, Dtype::BF16, "strided decode");
+    let all = on_both(|d| Array::from_slice(&x[..4 * k], &[4, k], d).unwrap().astype(Dtype::BF16).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4));
+    let wide = on_both(|d| Array::from_slice(&x[..42 * k], &[42, k], d).unwrap().astype(Dtype::BF16).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), 64, 4));
+    assert_eq!(f[..n], all[n..2 * n], "decode row == the same row among 4");
+    assert_eq!(f[n..], all[3 * n..4 * n]);
+    assert_eq!(all[..], wide[..4 * n], "rows 0..4 alone (matrix-vector) == in a 42-row call (tiled)");
     // 4-bit, group 64 on U(-1, 1): reconstruction error within half a step (+ bf16 rounding)
     let deq = Array::dequantize(&wq, &sc, &bi, 64, 4).to_vec().unwrap();
     let wb = wa.to_vec().unwrap();
@@ -122,7 +151,7 @@ fn quant_argument_errors() {
 #[test]
 fn tiled_qmatmul_edges_both_configurations() {
     let mut r = Rng::new(83);
-    let cases = [(5usize, 32usize, 65usize), (31, 96, 31), (33, 32, 130), (64, 96, 65), (65, 32, 64), (192, 64, 33), (193, 96, 65), (257, 32, 31), (5, 4096, 31), (193, 4096, 7)];
+    let cases = [(5usize, 32usize, 65usize), (31, 96, 31), (33, 32, 130), (64, 96, 65), (65, 32, 64), (192, 64, 33), (193, 96, 65), (257, 32, 31), (5, 4096, 31), (193, 4096, 7), (70, 576, 40), (200, 1312, 17)];
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
         for bits in [4u32, 8] {
             for group in [32usize, 64] {
@@ -135,12 +164,9 @@ fn tiled_qmatmul_edges_both_configurations() {
                     let wa = Array::from_slice(&w, &[n, k], Device::Gpu).unwrap().astype(dt);
                     let (wq, sc, bi) = quantize(&wa, group, bits).unwrap();
                     let tag = format!("{dt:?} bits={bits} group={group} m={m} k={k} n={n}");
-                    let fused = on_both(|d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
-                    let unfused = on_both(|d| {
-                        let wd = Array::dequantize(&wq.on(d), &sc.on(d), &bi.on(d), group, bits);
-                        Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).matmul(&wd.t())
-                    });
-                    assert_eq!(fused, unfused, "qmatmul {tag}");
+                    let xa = Array::from_slice(&x, &[m, k], Device::Gpu).unwrap().astype(dt);
+                    let fused = on_both(|d| xa.on(d).quantized_matmul(&wq.on(d), &sc.on(d), &bi.on(d), group, bits));
+                    check_def(&fused, &xa, &wq, &sc, &bi, group, bits, dt, &tag);
                     if k <= 96 {
                         // x stored [K, M], read transposed (rows are not unit-stride)
                         let xt: Vec<f32> = (0..k * m).map(|i| x[(i % m) * k + i / m]).collect();

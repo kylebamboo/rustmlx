@@ -66,21 +66,24 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
 
 - GPU and `--cpu` give identical bits; a prompt fed in one call, in pieces or token by token gives
   identical logits and states (docs/FP_CONTRACT.md, "Linear attention").
+- KV cache modes (`--kv-window`, sinks, `--kv-quant`, chunked prefill) apply to the full-attention layers;
+  the linear layers' states are constant-size and exact in every mode, and a chunked call that fails is
+  rolled back, states included. `kv_estimate` counts the states.
 - Prefill runs the exact recurrence token by token (no chunked approximation of the sum order); it is
   parallel over heads and state columns.
 - Not supported: the MoE variants (Qwen3.5-A3B/A17B, Qwen3-Next), Qwen3.5 GGUF files, LoRA adapters on
   hybrid models. These are refused with a clear error.
-- Speed and agreement with Hugging Face transformers: ROADMAP, "Hybrid linear attention". Dense bf16
+- Speed and agreement with Hugging Face transformers: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Dense bf16
   decode is slow (9B: 5.3 tok/s) because dense matmuls have no matrix-vector schedule yet.
 
 ## Speed (M3 Ultra, Qwen3-VL-4B 4-bit unless noted)
 
 | | |
 |---|---|
-| Decode | about 64 tok/s at short context (50 before the qmatvec and scheduling work of December 2026), about 30 tok/s at 8k |
+| Decode | about 95 tok/s at short context (65 before the split-K quantised matmuls, 50 before the qmatvec and scheduling work of December 2026), about 30 tok/s at 8k |
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
-| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 145 / 140 tok/s decode at short context, 85 / 83 at 2k, 51 / 50 at 8k; about 3400 / 3350 tok/s prefill at 512 tokens (measured on a shared GPU, where the previous build ran 70 / 73 decode and 1340 / 1215 prefill). That is 0.5-0.65x llama.cpp's exact-attention (fa 0) speed on the same files: see ROADMAP, "Performance analysis" |
-| Qwen3-VL-30B-A3B MoE 4-bit | about 53 tok/s decode, 665-740 tok/s prefill |
+| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see ROADMAP, "Performance analysis" (split-K round) |
+| Qwen3-VL-30B-A3B MoE 4-bit | about 71 tok/s decode (56 before the split-K quantised matmuls), about 650 tok/s prefill at 512 tokens |
 | Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
 | `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill slower than the default. Details: ROADMAP, "Flash attention (opt-in)" |
 
@@ -119,6 +122,74 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   48 GB machine, 4 GiB from 64 GB up). `rustmlx::device_info()` reports physical memory and the cap
   in effect, and `rustmlx::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
   at once). The `device_info` example prints all of this.
+
+## Long context
+
+The KV cache has a default mode and opt-in modes. **Every opt-in mode is a different model**: its
+logits are not the full model's, and its distance from it is measured (below), never assumed. Each
+mode is exact on its own terms: GPU and CPU give identical bits, and so do chunked and one-shot
+prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes".
+
+| Flag (`generate`) | API (`KvCacheConfig`) | Effect |
+|---|---|---|
+| (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 32768, then grow by 32768 |
+| `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
+| `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
+| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) stores the activation dtype (dtype names such as `bf16` are refused) |
+| `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
+
+```rust
+use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+let cfg = KvCacheConfig { window: Some(32768), sinks: 4, quant: Some(KvQuant::Q8), ..Default::default() };
+let mut cache = model.new_cache_with(cfg)?;
+let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, |_| {})?;
+let est = model.kv_estimate(ids.len() + 256, &cfg); // bytes/token, rows, bytes
+```
+
+`--attn flash` combines with the full cache (chunked or not); a window or a quantised cache defines
+its own exact attention, so `--attn flash` with `--kv-window` or `--kv-quant` is refused with an error.
+
+Before generating, `generate` estimates the peak KV memory for the prompt plus max-tokens
+(`kvcache::estimate`) and refuses a context whose peak KV plus weights exceed 90% of Metal's recommended
+working set (or of physical memory, if smaller; `kvcache::check_memory`). The peak is the stored rows plus:
+- the growth overlap: growing from C to C' rows holds both until the old rows are copied (counted for every
+  layer, an upper bound);
+- prefill temporaries of one layer: in full q8 mode a multi-token call dequantises every cached row of the
+  layer (dense K and V at the context); in window mode the call's key range (at most `S + W + chunk` rows) is
+  gathered dense, and its scores run in blocks of at most 128 MiB.
+
+A chunked call is atomic: if a chunk fails (e.g. an out-of-range token id), the cache keeps its state from
+before the call, and a retry gives the same logits as a fresh run.
+
+**KV bytes per token** (K + V, all layers; one stored row per token and KV head):
+
+| Model | layers x KV heads x head_dim | bf16 | q8 | 32k context, bf16 / q8 | 128k context, bf16 / q8 |
+|---|---|---|---|---|---|
+| Qwen3-VL-4B | 36 x 8 x 128 | 147,456 B (144 KiB) | 78,336 B (76.5 KiB) | 4.8 / 2.6 GB | 19.3 / 10.3 GB |
+| Qwen3-VL-30B-A3B (MoE) | 48 x 4 x 128 | 98,304 B (96 KiB) | 52,224 B (51 KiB) | 3.2 / 1.7 GB | 12.9 / 6.8 GB |
+
+A window of W tokens with S sinks caps this at `S + W + chunk` rows per layer whatever the context:
+for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
+
+**Measured** (M3 Ultra, 4B model; full table, MoE numbers and method in
+[ROADMAP.md](ROADMAP.md) "Long context"; `examples/bench_long.rs`, `kv_quality.rs`):
+
+| Context | full | q8 | window 32k + 4 sinks |
+|---|---|---|---|
+| 8k | 29.7 tok/s decode, 2.4 GB KV | 25.0 tok/s, 1.3 GB | 29.3 tok/s, 2.4 GB |
+| 32k | 13.3 tok/s, 9.7 GB | 10.5 tok/s, 5.1 GB | 13.1 tok/s, 4.9 GB |
+| 128k | 4.0 tok/s, 24.2 GB | 3.1 tok/s, 12.8 GB | 13.2 tok/s, 4.9 GB |
+
+- **q8** halves KV memory but decodes 15-25% slower: decode attention here is bound by its
+  sequential P·V chains, not by memory bandwidth, and dequantising lengthens each step. Quality
+  against the bf16 cache: mean KL 4e-3 to 1.7e-2 nats per token, top-1 agreement about 97.8%,
+  perplexity unchanged, but about 0.5% of positions change by more than 1 nat. Use it when memory is
+  the limit. (`q4` is an experiment: perplexity 6.5 → 48.7.)
+- **A window** keeps decode speed and memory constant however long the context; keys outside it are
+  forgotten (window 1024 + 4 sinks: mean KL 0.15 nats, perplexity 6.48 → 7.14 on a 4k-token text).
+- **Chunked prefill** bounds activation memory; it never changes the result. Very long full-mode
+  prompts are slow to prefill (128k tokens: about 40 tok/s); window mode prefills 128k at about
+  250 tok/s.
 
 ## Troubleshooting
 

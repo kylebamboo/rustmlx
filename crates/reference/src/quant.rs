@@ -6,8 +6,9 @@
 //!
 //! Dequantisation (the spec; mirrored by `quant.metal`):
 //!   w[n, k] = R(fma(scale[n, k/group], q[n, k], bias[n, k/group]))   R = round to dtype
-//! `quantized_matmul(x, w) := matmul(x, dequantize(w).T)`, so the fused kernel must equal the
-//! unfused graph bit for bit. This is MLX *format* compatibility, not MLX bit compatibility.
+//! `quantized_matmul` uses the f32 value [`dequant_f32`] (no R) in the segmented chains of
+//! [`crate::linalg::seg_dot`] (docs/FP_CONTRACT.md "Quantised matmul family"). This is MLX
+//! *format* compatibility, not MLX bit compatibility.
 
 use crate::dtype::Dtype;
 use crate::fp::flush;
@@ -50,14 +51,22 @@ pub struct QuantSpec {
     pub dt: Dtype,
 }
 
-/// Dequantised value w[n, k] (the spec): R(fma(scale, q, bias)). `scales`/`biases` are
-/// stored bits.
+/// Dequantised value w[n, k] in f32 before the rounding R: fma(scale, q, bias) with the
+/// parameters widened exactly from `spec.dt`. The weight value of `quantized_matmul`
+/// (docs/FP_CONTRACT.md "Quantised matmul family": weights stay f32 in the chain).
 #[inline]
-pub fn dequant_at(spec: &QuantSpec, packed: &[u32], scales: &[u32], biases: &[u32], n: usize, k: usize) -> f32 {
+pub fn dequant_f32(spec: &QuantSpec, packed: &[u32], scales: &[u32], biases: &[u32], n: usize, k: usize) -> f32 {
     let QuantSpec { k: k_total, group, bits, dt } = *spec;
     let g = n * (k_total / group) + k / group;
     let q = q_at(packed, k_total, bits, n, k) as f32; // exact (< 256)
-    dt.load(dt.store(fma(dt.load(scales[g]), q, dt.load(biases[g]))))
+    fma(dt.load(scales[g]), q, dt.load(biases[g]))
+}
+
+/// Dequantised value w[n, k] (the spec of `dequantize`): R(fma(scale, q, bias)).
+/// `scales`/`biases` are stored bits.
+#[inline]
+pub fn dequant_at(spec: &QuantSpec, packed: &[u32], scales: &[u32], biases: &[u32], n: usize, k: usize) -> f32 {
+    spec.dt.load(spec.dt.store(dequant_f32(spec, packed, scales, biases, n, k)))
 }
 
 /// (packed u32 words, scale bits, bias bits) as produced by [`quantize`].

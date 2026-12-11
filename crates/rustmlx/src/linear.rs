@@ -13,6 +13,7 @@
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
 use crate::layout::{Win, span};
+use crate::json::Json;
 use crate::nn::{Linear, Projections, Quantization, Weights};
 use crate::{BinaryOp, CompareOp, Device, Dtype, Error, Result};
 use kernels::metal::MTLSize;
@@ -23,6 +24,12 @@ use std::sync::Arc;
 const GDR_COLS: usize = 4;
 
 impl Array {
+    /// A row-major copy in a buffer of its own, even if `self` is already row-major (e.g. to
+    /// let a large buffer that `self` views go).
+    pub fn try_copy(&self) -> Result<Array> {
+        Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+
     /// The gated delta rule over T tokens (docs/FP_CONTRACT.md, step 6), all f32: `q`, `k`
     /// [B, T, Hk, Dk] (L2-normalised, q scaled), `v` [B, T, Hv, Dv], `alpha` (= exp(g)) and
     /// `beta` [B, T, Hv], `state` [B, Hv, Dv, Dk] (value column j of head h is row (h, j)).
@@ -131,6 +138,90 @@ pub(crate) fn run_cpu(inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>
 }
 
 // ---- the layer -------------------------------------------------------------------------------
+
+/// The token mixer of one decoder layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Softmax attention with the KV cache.
+    Full,
+    /// Gated DeltaNet (gated delta rule) with a recurrent state.
+    Linear,
+}
+
+/// Qwen3.5 hybrid decoder (docs/LINEAR_ATTENTION.md): which layers are linear, their
+/// hyper-parameters, and the full-attention layers' differences from Qwen3.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridConfig {
+    pub layer_types: Vec<LayerKind>,
+    pub linear: crate::linear::LinearAttnConfig,
+    /// Features rotated by RoPE: `head_dim * partial_rotary_factor` (the rest pass through).
+    pub rotary_dim: usize,
+    /// `q_proj` also yields a per-head output gate (`attn_output_gate`).
+    pub attn_output_gate: bool,
+    /// Decoder RMSNorm weights are stored zero-centred (applied as `1 + w`, in f32).
+    pub zero_centred_norms: bool,
+}
+
+/// The hybrid part of a text config: `None` for a config without linear layers; errors for
+/// hybrids we do not support.
+pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has_moe: bool) -> Result<Option<HybridConfig>> {
+    let mt = t.get("model_type").and_then(Json::as_str).unwrap_or("");
+    if mt == "qwen3_next" || mt.starts_with("qwen3_5_moe") {
+        return Err(Error::Unsupported(format!("model_type {mt:?}: mixture-of-experts hybrid linear attention is not supported (docs/LINEAR_ATTENTION.md)")));
+    }
+    let Some(lt) = t.get("layer_types").filter(|l| !l.is_null()) else {
+        if mt.starts_with("qwen3_5") {
+            return Err(crate::nn::cfg_err(format!("model_type {mt:?} without layer_types")));
+        }
+        return Ok(None);
+    };
+    if !mt.starts_with("qwen3_5") {
+        // transformers v5 writes layer_types for every model (e.g. all "full_attention"
+        // for Qwen3): only a linear layer makes a hybrid, which we support for Qwen3.5 only
+        if matches!(lt, Json::Array(a) if a.iter().any(|x| x.as_str() == Some("linear_attention"))) {
+            return Err(Error::Unsupported(format!("linear_attention layers in a {mt:?} config: only Qwen3.5 (qwen3_5_text) hybrids are supported")));
+        }
+        return Ok(None);
+    }
+    if has_moe {
+        return Err(Error::Unsupported("hybrid linear attention with mixture-of-experts layers".into()));
+    }
+    let arr = match lt {
+        Json::Array(a) => a,
+        _ => return Err(crate::nn::cfg_err("layer_types is not a list")),
+    };
+    let layer_types = arr
+        .iter()
+        .map(|x| match x.as_str() {
+            Some("linear_attention") => Ok(LayerKind::Linear),
+            Some("full_attention") => Ok(LayerKind::Full),
+            other => Err(Error::Unsupported(format!("layer type {other:?}"))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if layer_types.len() != num_layers {
+        return Err(crate::nn::cfg_err(format!("{} layer_types for {num_layers} layers", layer_types.len())));
+    }
+    let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| crate::nn::cfg_err(format!("missing integer {k}")));
+    let linear = crate::linear::LinearAttnConfig {
+        num_k_heads: int("linear_num_key_heads")?,
+        num_v_heads: int("linear_num_value_heads")?,
+        k_head_dim: int("linear_key_head_dim")?,
+        v_head_dim: int("linear_value_head_dim")?,
+        conv_kernel: int("linear_conv_kernel_dim")?,
+    };
+    let l = &linear;
+    if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
+        return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
+    }
+    let rp = t.get("rope_parameters").filter(|r| !r.is_null());
+    let prf = t.get("partial_rotary_factor").or_else(|| rp.and_then(|r| r.get("partial_rotary_factor"))).and_then(Json::as_f64).unwrap_or(1.0);
+    let rotary_dim = (head_dim as f64 * prf) as usize; // HF: int(head_dim * factor)
+    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
+        return Err(Error::Unsupported(format!("partial_rotary_factor {prf} gives {rotary_dim} rotary dims of {head_dim}")));
+    }
+    let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
+    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
+}
 
 /// Gated DeltaNet hyper-parameters (`linear_*` keys of a Qwen3.5 text config).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,4 +411,44 @@ impl GatedDeltaNet {
         let out = self.out.forward(&g.try_reshape(&[b, t, nv])?)?;
         Ok((out, LinearState { conv: conv_next, s: s1 }))
     }
+}
+
+impl crate::kvcache::KvEstimate {
+    /// Adds the linear-attention layers' recurrent states (`bytes` per sequence, constant in the
+    /// context) to the stored and peak bytes, plus `transient` bytes (one multi-token call's
+    /// state copy) to the peak.
+    pub fn with_linear_states(mut self, bytes: usize, transient: usize) -> crate::kvcache::KvEstimate {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.transient_bytes = self.transient_bytes.saturating_add(transient);
+        self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(transient);
+        self
+    }
+}
+
+/// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
+pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
+    match l {
+        Linear::Dense { w, .. } => w.dtype(),
+        Linear::Quantized { scales, .. } => scales.dtype(),
+        Linear::Gguf { .. } => Dtype::F32,
+    }
+}
+
+/// The linear layers' recurrent states for `kv_estimate`: (stored bytes, transient bytes), or
+/// `None` without linear layers. Stored: per layer the conv window (K-1 rows of C channels in
+/// `dt`) and S (Hv·Dv·Dk f32), whatever the context. Transient, an upper bound for one
+/// multi-token call (a chunk, or the whole context): every layer's `[S | y]` buffer and its
+/// state copy, alive together.
+pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, context: usize, config: &crate::kvcache::KvCacheConfig) -> Option<(usize, usize)> {
+    let t = config.chunk().map_or(context, |c| c.min(context)).max(1);
+    let (mut stored, mut transient) = (0usize, 0usize);
+    for l in &m.layers {
+        if let crate::nn::Mixer::Linear(la) = &l.mixer {
+            let c = &la.cfg;
+            let s = c.num_v_heads * c.v_head_dim * c.k_head_dim * 4;
+            stored = stored.saturating_add((c.conv_kernel - 1) * c.conv_dim() * dt.size() + s);
+            transient = transient.saturating_add(2 * s + t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
+        }
+    }
+    (stored > 0).then_some((stored, if t > 1 { transient } else { 0 }))
 }

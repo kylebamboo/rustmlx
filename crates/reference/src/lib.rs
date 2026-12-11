@@ -16,6 +16,7 @@ pub mod fp;
 pub mod gguf;
 pub mod gguf_quant;
 pub mod index;
+pub mod kvcache;
 pub mod linalg;
 pub mod linear_attention;
 pub mod math;

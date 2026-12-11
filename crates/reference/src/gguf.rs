@@ -343,7 +343,8 @@ fn byte(w: &[u32], i: usize) -> u32 {
     (w[i / 4] >> (8 * (i % 4))) & 0xff
 }
 
-/// Dequantised w[n, kk] of a [.., k_total] matrix in f32, before the output rounding R.
+/// Dequantised w[n, kk] of a [.., k_total] matrix in f32, before the output rounding R: the
+/// weight value of `gguf_matmul` (docs/FP_CONTRACT.md "Quantised matmul family").
 #[inline]
 pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
     let word = p.qs[n * (k_total / fmt.per_word()) + kk / fmt.per_word()];

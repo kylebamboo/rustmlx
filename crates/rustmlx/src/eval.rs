@@ -196,7 +196,7 @@ impl OpenBatch {
         let hazard = reads.iter().any(|s| self.written.contains(&id(s))) || writes.iter().any(|s| self.written.contains(&id(s)) || self.read.contains(&id(s)));
         if hazard {
             self.encoder()?.memory_barrier_buffers();
-            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count(0, 1);
             self.read.clear();
             self.written.clear();
         }
@@ -213,6 +213,8 @@ impl OpenBatch {
         let cb = self.cb.take()?;
         cb.commit();
         COMMAND_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        LOCAL_COMMAND_BUFFERS.with(|c| c.set(c.get() + 1));
         Some(cb)
     }
 }
@@ -256,7 +258,7 @@ impl<'a> NodeEncoder<'a> {
         if self.dispatches.replace(self.dispatches.get() + 1) > 0 {
             self.barriers.set(self.barriers.get() + 1);
             self.enc.memory_barrier_buffers();
-            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count(0, 1);
         }
     }
 
@@ -344,6 +346,31 @@ pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// Memory barriers encoded by eval so far (diagnostics: dispatches - barriers - command
 /// buffers is how many dispatches could overlap their predecessor).
 pub(crate) static BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread twins of DISPATCHES / BARRIERS for tests: eval encodes on the calling thread,
+    /// so a test reads only its own counts even while other tests evaluate concurrently.
+    static LOCAL_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Per-thread twin of COMMAND_BUFFERS for tests (same reason).
+    static LOCAL_COMMAND_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `d` dispatches and `b` barriers (process-wide diagnostics; per thread in tests).
+fn count(d: usize, b: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if d > 0 {
+        DISPATCHES.fetch_add(d, Relaxed);
+    }
+    if b > 0 {
+        BARRIERS.fetch_add(b, Relaxed);
+    }
+    #[cfg(test)]
+    LOCAL_COUNTS.with(|c| {
+        let (d0, b0) = c.get();
+        c.set((d0 + d, b0 + b));
+    });
+}
 
 /// GPU execution time of all command buffers eval has completed, in nanoseconds
 /// (diagnostics: separates GPU time from host overhead and machine noise).
@@ -602,7 +629,7 @@ fn run(order: Vec<Array>, roots: &HashSet<*const Node>, opts: EvalOptions) -> Re
                     enc.check_bindings(&declared, &batch.keep_alive[held..])?;
                     batch.dispatches += k;
                     batch.open_dispatches += k;
-                    DISPATCHES.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
+                    count(k, 0);
                 }
                 // memory this node added to the batch: its output unless donated (no new
                 // buffer), plus any scratch the encoder allocated (pushed to keep_alive)
@@ -908,7 +935,7 @@ fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resol
     }
     batch.dispatches += 1;
     batch.open_dispatches += 1;
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count(1, 0);
     // each written member's buffer; shared alias views take their source's (members are in
     // evaluation order, so a source is resolved before its views)
     let mut storage: Vec<Option<Arc<Storage>>> = vec![None; members.len()];
@@ -984,8 +1011,16 @@ pub(crate) static ATTN_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::a
 /// Scratch bytes per prefill-attention chunk ([B, H, chunk, Tk] scores): sets the chunk.
 const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
 
-/// Producer simdgroups per qmatvec threadgroup (RX_QMV_NP in quant.metal).
-const QMV_PRODUCERS: usize = 4;
+/// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX
+/// in quant.metal).
+const QMV_SG_MAX: usize = 8;
+
+/// Threads per quantised matrix-vector threadgroup for contraction length `k`: one simdgroup
+/// per 256-element K segment, up to QMV_SG_MAX (more segments run in rounds). A schedule
+/// choice only: the fold order is fixed by the definition, never by this.
+pub(crate) fn qmv_threads(k: usize) -> usize {
+    32 * k.div_ceil(reference::linalg::QSEG).clamp(1, QMV_SG_MAX)
+}
 
 /// Rows (batch * M) up to which quantized_matmul uses the matrix-vector kernel. The two
 /// kernels are bit-identical; this only picks the faster schedule.
@@ -1567,8 +1602,8 @@ fn encode_gpu(
         Prim::QMatmul { group, bits } => {
             let p = qmatmul_params(&inputs[0], &inputs[1])?;
             let rows = p.m as usize * p.batch as usize;
-            // few rows: the producer/consumer matrix-vector kernel (fixed ~8-17 KiB of
-            // threadgroup tiles of 64-element chunks, so K is unbounded); else the tiled kernel
+            // few rows: the matrix-vector kernel (K segments in parallel, a fixed 1 KiB of
+            // threadgroup partials, so K is unbounded); else the tiled kernel. Same definition.
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
             let kernel = match () {
@@ -1586,9 +1621,9 @@ fn encode_gpu(
             enc.set_value(6, group);
             enc.set_value(7, bits);
             if matvec {
-                // 1 consumer + 4 producer simdgroups per 32 output columns; group and bits
-                // are template parameters (buffers 6/7 unused)
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+                // 32 output columns x one simdgroup per K segment; group and bits are
+                // template parameters (buffers 6/7 unused)
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
             } else if small {
                 let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
                 enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
@@ -1631,7 +1666,7 @@ fn encode_gpu(
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
             if matvec {
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(32 * (1 + QMV_PRODUCERS)));
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
             } else if small {
                 let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
                 enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
@@ -1711,13 +1746,17 @@ fn encode_gpu(
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
         }
+        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
+            dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
 }
 
-/// CPU stream of `x [batch.., M, K] @ W.T` for a dequantised W [nrows, K] (values already
-/// rounded to `odt`): one `dot_chain` per output, stored once.
+/// CPU stream of the quantised matmul family, `x [batch.., M, K] @ W.T` for W [nrows, K] given
+/// as its f32 dequantised values (not rounded to `odt`): one `seg_dot` per output (pinned K
+/// segments folded in order), stored once.
 fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usize, k: usize, odt: Dtype) -> Result<Vec<u32>> {
     let p = qmatmul_params(x, w_rows)?;
     let xb = bits_of(xs, x)?;
@@ -1730,7 +1769,7 @@ fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usiz
         for i in 0..p.m as usize {
             for j in 0..nrows {
                 let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
-                y.push(odt.store(reference::linalg::dot_chain(k, xa, |kk| w[j * k + kk])));
+                y.push(odt.store(reference::linalg::seg_dot(k, xa, |kk| w[j * k + kk])));
             }
         }
     }
@@ -2057,7 +2096,8 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let (wq, sc, bi) = (raw(qi)?, raw(qi + 1)?, raw(qi + 2)?);
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi + 1].shape()[1] * group as usize);
             let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_at(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
+            // dequantize rounds to the dtype; quantized_matmul keeps the f32 values in its chains
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
             if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
         }
         Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) => {
@@ -2070,7 +2110,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             };
             let planes = reference::gguf::Planes { qs: raw(qi)?, meta: raw(qi + 1)? };
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi].shape()[1] * fmt.per_word());
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_at(fmt, odt, &planes, k, e / k, e % k)).collect();
+            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_f32(fmt, &planes, k, e / k, e % k)).collect();
             if qi == 0 { w.into_iter().map(|v| odt.store(v)).collect() } else { matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt)? }
         }
         Prim::Matmul => {
@@ -2127,6 +2167,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
         Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule => crate::linear::run_cpu(inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
+        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
@@ -2193,10 +2234,10 @@ mod tests {
                 Array::write_slice(&dest, &row, 0, 3) // dest dropped here: donatable
             })
             .collect();
-        let (before, inplace) = (COMMAND_BUFFERS.load(Ordering::Relaxed), IN_PLACE_WRITES.load(Ordering::Relaxed));
+        let (before, inplace) = (LOCAL_COMMAND_BUFFERS.with(|c| c.get()), IN_PLACE_WRITES.load(Ordering::Relaxed));
         eval(&outs.iter().collect::<Vec<_>>()).unwrap();
         assert!(IN_PLACE_WRITES.load(Ordering::Relaxed) - inplace >= 8);
-        assert_eq!(COMMAND_BUFFERS.load(Ordering::Relaxed) - before, 1, "donated writes forced a flush");
+        assert_eq!(LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - before, 1, "donated writes forced a flush");
     }
 
     /// Host/GPU overlap: a long graph is committed in chunks of SUBMIT_DISPATCHES without
@@ -2206,7 +2247,6 @@ mod tests {
     #[test]
     fn long_graphs_are_committed_in_chunks() {
         use crate::{Array, Device};
-        use std::sync::atomic::Ordering;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let n = 1 << 20;
         let one = Array::from_slice(&vec![1.0; n], &[n], Device::Gpu).unwrap();
@@ -2215,25 +2255,24 @@ mod tests {
         for _ in 0..steps {
             x = &x + &one;
         }
-        let before = COMMAND_BUFFERS.load(Ordering::Relaxed);
+        let before = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
         eval_with(&[&x], EvalOptions { fuse: false }).unwrap(); // one dispatch per step
-        assert_eq!(COMMAND_BUFFERS.load(Ordering::Relaxed) - before, steps.div_ceil(SUBMIT_DISPATCHES));
+        assert_eq!(LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - before, steps.div_ceil(SUBMIT_DISPATCHES));
         assert!(x.to_vec().unwrap().iter().all(|&v| v == steps as f32));
     }
 
     #[test]
     fn batch_cap_counts_dispatches() {
         use crate::{Array, Device};
-        use std::sync::atomic::Ordering;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let x = Array::from_slice(&[1.0], &[1], Device::Gpu).unwrap();
         let parts: Vec<Array> = (0..2048).map(|_| &x + &x).collect(); // 2048 dispatches
         let refs: Vec<&Array> = parts.iter().collect();
         let cats: Vec<Array> = (0..4).map(|_| Array::concatenate(&refs, 0)).collect();
         let all: Vec<&Array> = cats.iter().collect();
-        let before = COMMAND_BUFFERS.load(Ordering::Relaxed);
+        let before = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
         eval(&all).unwrap();
-        let used = COMMAND_BUFFERS.load(Ordering::Relaxed) - before;
+        let used = LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - before;
         // 2048 adds + 4 * 2048 concat dispatches = 10240 dispatches -> at least 3 buffers
         assert!(used >= 3, "only {used} command buffers for 10240 dispatches");
         assert!(cats.iter().all(|c| c.to_vec().unwrap().iter().all(|&v| v == 2.0)));
@@ -2246,7 +2285,6 @@ mod tests {
     #[test]
     fn independent_nodes_overlap_dependent_ones_do_not() {
         use crate::{Array, Device};
-        use std::sync::atomic::Ordering;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let n = 1 << 20;
         let xs: Vec<f32> = (0..n).map(|i| (i % 1000) as f32).collect();
@@ -2256,10 +2294,12 @@ mod tests {
         let a = &(&x + &one) + &one;
         let b = &(&x * &two) * &two;
         let z = &a + &b;
-        let (d0, b0) = (DISPATCHES.load(Ordering::Relaxed), BARRIERS.load(Ordering::Relaxed));
+        // per-thread counts: other lib tests evaluate concurrently and move the global ones
+        let (d0, b0) = LOCAL_COUNTS.with(|c| c.get());
         eval_with(&[&z], EvalOptions { fuse: false }).unwrap();
-        assert_eq!(DISPATCHES.load(Ordering::Relaxed) - d0, 5);
-        assert_eq!(BARRIERS.load(Ordering::Relaxed) - b0, 2, "a level's independent nodes should share one barrier interval");
+        let (d1, b1) = LOCAL_COUNTS.with(|c| c.get());
+        assert_eq!(d1 - d0, 5);
+        assert_eq!(b1 - b0, 2, "a level's independent nodes should share one barrier interval");
         let got = z.to_vec().unwrap();
         assert!(got.iter().zip(&xs).all(|(&g, &v)| g == (v + 2.0) + v * 4.0));
     }
