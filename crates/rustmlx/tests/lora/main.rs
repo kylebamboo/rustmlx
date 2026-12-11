@@ -101,7 +101,7 @@ fn config(k: Kind) -> Config {
     let Dims { d, h, hkv, hd, f } = k.dims();
     let q = if k == Kind::Mlx4 { r#","quantization":{"group_size":32,"bits":4,"mode":"affine"}"# } else { "" };
     let text = format!(
-        r#"{{"hidden_size":{d},"num_hidden_layers":{L},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},
+        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{L},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},
         "intermediate_size":{f},"vocab_size":{V},"rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":{}{q}}}"#,
         !k.qwen2()
     );

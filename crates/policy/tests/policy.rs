@@ -431,14 +431,14 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    // split-K arms + gated-delta-rule arms; profiling and fused-region dispatch moved to eval/
-    ("crates/rustmlx/src/eval.rs", 2194, 111_854),
+    // argsort and two-stage argmax dispatch moved to eval/; + eval timeline marks; + matvec guard
+    ("crates/rustmlx/src/eval.rs", 2143, 109_578),
     // + Prim::GatedDeltaRule (hybrid linear attention)
     ("crates/rustmlx/src/array.rs", 1397, 64_024),
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
     ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
-    ("docs/FP_CONTRACT.md", 1313, 112_233),
+    ("docs/FP_CONTRACT.md", 1313, 112_339), // +106 B: matvec narrow-layer mutants
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     ("docs/ROADMAP.md", 1095, 83_807),
 ];
@@ -548,14 +548,49 @@ fn size_scanner_sees_the_workspace() {
 /// docs/FP_CONTRACT_LINEAR_ATTENTION.md: the gated delta rule's recurrence is the only schedule
 /// allowed to run. `linear_attention.metal` holds exactly one kernel (the recurrence, one
 /// instantiation per number of state elements per lane), so a second schedule, e.g. a chunkwise
-/// prefill, cannot appear without changing this check and the contract.
+/// prefill, cannot appear without changing this check and the contract. The one other entry
+/// point is `gdr_params_layout`, which only echoes the parameter struct for a layout test.
 #[test]
 fn gated_delta_rule_has_one_schedule() {
     let f = root().join("crates/kernels/src/msl/linear_attention.metal");
     let code: Vec<(usize, String)> = code_lines(&f);
     let kernels = code.iter().filter(|(_, l)| l.contains("[[kernel]]")).count();
     assert_eq!(kernels, 1, "linear_attention.metal must have exactly one kernel (the recurrence)");
+    let plain: Vec<&String> = code.iter().map(|(_, l)| l).filter(|l| l.contains("kernel void")).collect();
+    assert!(
+        plain.len() == 1 && plain[0].contains("kernel void gdr_params_layout("),
+        "linear_attention.metal: the only plain `kernel void` is the layout echo: {plain:?}"
+    );
     for (n, l) in code.iter().filter(|(_, l)| l.contains("RX_INSTANTIATE(")) {
         assert!(l.contains("\"gdr_f32_e") && l.contains(", rx_gdr_f32,"), "line {n}: only the recurrence may be instantiated: {l}");
     }
+}
+
+/// Every text `model_type` the loaders name (the dense, MoE and hybrid config parsers and the
+/// GGUF/HF architecture maps) has a default partial RoPE factor in `rope::DEFAULT_PARTIAL_FACTORS`,
+/// unless the loader only names it to refuse it: a new architecture cannot be added without
+/// deciding how much of each head it rotates.
+#[test]
+fn model_types_the_loaders_accept_have_a_partial_factor() {
+    let rope = fs::read_to_string(root().join("crates/rustmlx/src/rope.rs")).unwrap();
+    let table = &rope[rope.find("pub const DEFAULT_PARTIAL_FACTORS").unwrap()..];
+    let table = &table[..table.find("];").unwrap()];
+    let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+    let known = quoted(table);
+    assert!(known.contains(&"qwen3".to_string()) && known.contains(&"qwen3_5_text".to_string()), "table parse: {known:?}");
+    // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
+    let refused = ["qwen3_next", "qwen3_5_moe"];
+    let mut v = vec![];
+    for f in ["nn.rs", "moe.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs"] {
+        let p = root().join("crates/rustmlx/src").join(f);
+        for (n, l) in code_lines(&p) {
+            for q in quoted(&l) {
+                let model_type = ["qwen", "llama", "mistral"].iter().any(|p| q.starts_with(p)) && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                if model_type && !known.contains(&q) && !refused.contains(&q.as_str()) {
+                    v.push(format!("crates/rustmlx/src/{f}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));
+                }
+            }
+        }
+    }
+    report(v, "every model_type a loader accepts needs a default partial RoPE factor");
 }

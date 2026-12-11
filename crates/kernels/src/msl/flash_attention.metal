@@ -59,7 +59,8 @@ static inline uint2 rx_fl_vis_range(constant RxAttnParams& P, uint pos) {
     return uint2(lo, min(pos + 1u, P.tk));
 }
 
-// Per-dispatch constants beyond RxAttnParams. Must match `rustmlx::flash::flash_params`.
+// Per-dispatch constants beyond RxAttnParams. Mirrors `kernels::FlashParams` (layout checked by
+// flash_params_layout below).
 struct RxFlashParams {
     uint nseg;   // ceil(Tk / RX_FL_S)
     uint mode;   // 0: write segment partials (decode, nseg > 1); 1: final output
@@ -348,3 +349,10 @@ template <typename T, uint R, uint DC>
 RX_INST_FLASH(f32, RxF32)
 RX_INST_FLASH(f16, RxF16)
 RX_INST_FLASH(bf16, RxBF16)
+
+// Echoes sizeof and the fields in declaration order: the kernels unit test checks
+// FlashParams::to_bytes against the compiler's layout.
+kernel void flash_params_layout(constant RxFlashParams& P [[buffer(0)]], device uint* y [[buffer(1)]],
+                                uint i [[thread_position_in_grid]]) {
+    if (i == 0) { y[0] = uint(sizeof(RxFlashParams)); y[1] = P.nseg; y[2] = P.mode; }
+}

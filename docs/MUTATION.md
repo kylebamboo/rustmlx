@@ -163,3 +163,21 @@ These need more than a fold define. They are covered elsewhere:
   `fma`/`add`, measured by `fp_probe::ftz_tininess_is_detected_before_rounding` and
   `arithmetic_matches_reference_ops`, and by fpcheck. The software bit-flushes (max, argmax, top-k
   comparisons) are covered by those ops' own suites.
+
+## Two-stage argmax (hand-applied mutants)
+
+Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax_merge`
+(reduce.metal, `eval/argmax.rs`). Each mutant below was applied to the MSL by hand and
+`cargo test --release -p rustmlx --test argmax` run (measured 2026-12, M3 Ultra):
+
+| mutant | killed by |
+|---|---|
+| merge's tree picks the later index on a tie | 6 of 7 tests (ties across blocks, signed zeros, all-equal, ...) |
+| merge's per-thread combine picks the later index on a tie | `all_equal_rows` (only an all `-inf` row reaches that tie) |
+| block stage picks the later index on a tie | `all_equal_rows`, `random_rows_every_length` |
+| merge ignores NaN candidates | `nan_anywhere_selects_the_first_nan` |
+| block stage ignores NaN | `nan_anywhere_selects_the_first_nan` |
+| candidate written without its index (block start / 0) | 6 of 7 tests |
+| every block reads row 0 | 4 tests (rows are independent) |
+| the last element of each block skipped | 4 tests |
+| block stage without the bit flush | **survives: equivalent on this GPU**, which flushes subnormal compare operands itself (as for the comparison ops, FP_CONTRACT.md); the flush keeps the result chip-independent |

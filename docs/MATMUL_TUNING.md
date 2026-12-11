@@ -476,3 +476,49 @@ which must be unchanged):
   --profile` (4B 4-bit, 512 and 2048 tokens) and a `lora_train` step at 2048 rows. Commit the tuning
   harness as an example only if the policy allows its raw encoder use outside the scheduler
   (`raw_compute_encoder_confined_to_the_scheduler`).
+
+## Decode matrix-vector: narrow layers
+
+Study of 2026-12-11 at `main` f9f293d (no kernel change kept; no contract change). Goal: cut the chain's
+step so N = 4096 layers reach the bandwidth bound. Finding: in decode they are not bound by the
+chain. `bench_matvec` now also times each shape inside a chain of dependent dispatches with about
+1 GB of distinct weights (as decode runs them; one command buffer), fastest of 20, besides the old
+single-dispatch time, which carries the command buffer's fixed cost (about 9 us: a 64x64 matvec
+"takes" 9-15 us).
+
+| bf16, M = 1, us, chained (GB/s) | 12352x4096 | 24576x4096 | 4096x12288 | 4096x4096 | 248320x4096 |
+|---|---|---|---|---|---|
+| matvec (unchanged) | 135.5 (747) | 279 (722) | 148-153 (660-680) | 51.7-52.6 (640-650) | 2570 (791) |
+| bandwidth at 790 GB/s | 128 | 255 | 127 | 42.5 | 2575 |
+| M = 2..4 (`matvec4`) | 198-207 | 344-363 | 217-219 | 74-76 | 2938-2971 |
+
+- Where 4096x4096's time goes (variants of the kernel, chained, bits aside): as is 51.7 us; chains
+  removed (producers stage, consumers idle) 50.5; weights not loaded (constant tiles, chains kept)
+  37; neither 20-35; a pure register FMA chain in place of the tile reads equals "neither". So the
+  chain is hidden behind the weight staging; a cheaper step cannot shorten these layers. With one
+  threadgroup per core (N = 1024 or 1920, K = 4096) the layer takes 26-29 us, 0.8-0.9 us per
+  128-k tile: a barrier (about 0.2 us per tile measured alone) plus a load round trip or 128
+  consumer steps, whichever is longer, so the "8.7 ns step" is a tile period, not an FMA chain.
+- Loads do not overlap a barrier: prefetching tiles 2-4 ahead in producer registers gives the
+  same or worse time, and lanes loading their own columns straight from memory (no barrier, 8-32
+  16-byte vectors in flight per lane) run 3x slower whatever the depth. Each tile period thus pays
+  the load latency, and what a core has in flight is its threadgroups' tiles.
+- Tried, all bit-identical (output hashes unchanged), none faster chained: register prefetch 2 or
+  4 tiles; a software-pipelined consumer (next vector and x read before the current FMAs); tiles of
+  384, 512 or 768 bytes per column (double-buffered, or one buffer with the next tile in producer
+  registers: 2-35% slower); 8, 16 or 40 columns per threadgroup with 32-320 producers; 16-40
+  columns per threadgroup chosen to spread N = 4096 evenly over the cores (152-256 groups). One
+  observation not turned into a gain: N = 3840 (120 groups, 2 per core) runs at 778 GB/s against
+  N = 4096's 640, but no split of 4096 columns into other group counts reproduced it.
+- Decode, interleaved, medians of 3 (the commit adds only the dispatch guard below):
+  Qwen3.5-9B 26.3-26.6 tok/s before and after, logits hash `e834e865fdc5804a` both; Qwen3.5-0.8B
+  84-88 tok/s both, `d428b5f8736667a5` both.
+- Dispatch guard: the matvec runs `MV_THREADS` (288) threads per threadgroup while pipeline
+  creation only guarantees 256, so `eval::matmul::dispatch` now refuses (`Unsupported`) a pipeline,
+  plain or fused, whose `maxTotalThreadsPerThreadgroup` is below the schedule's threadgroup.
+- Tests: `matvec_order_sensitive` (inputs where every small product's rounding depends on its
+  position between large cancelling ones; the test first shows in the reference that k reversed in
+  a 16-byte block, two neighbouring columns swapped and K split into two partials each change at
+  least a quarter of the outputs). Kernel mutants, each failing `tests/matvec.rs`: k reversed in a
+  16-byte block, neighbouring columns' outputs swapped, each tile's partial added to the sum, a -0
+  start, a 2^-20 start, the sum rounded to T per tile.

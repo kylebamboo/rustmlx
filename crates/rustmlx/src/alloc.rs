@@ -9,6 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+#[doc(hidden)]
+pub use crate::eval::timeline::CbRecord;
+#[doc(hidden)]
+pub use kernels::metal::sys::host_time;
+
 /// Upper limit of the default cap on idle bytes kept in the free lists (4 GiB). Large prompts
 /// reuse per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at
 /// 1 GiB they were freed and reallocated every layer (about 0.7 s of host time at 8k).
@@ -337,6 +342,27 @@ pub fn kernel_profile() -> Vec<(String, usize, f64)> {
 /// seconds) in dispatch order. Clears it.
 pub fn kernel_trace() -> Vec<(String, f64)> {
     std::mem::take(&mut *crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// Record a host/GPU timeline of evaluations (diagnostics): host-clock marks at eval's phase
+/// boundaries and every command buffer's commit, wait and GPU timestamps; see [`timeline`].
+/// Recording only reads clocks: the schedule is unchanged.
+#[doc(hidden)]
+pub fn set_timeline(on: bool) {
+    crate::eval::timeline::ON.store(on, Ordering::Relaxed);
+}
+
+/// Take the timeline recorded so far: (mark, host seconds) in order, and per command buffer
+/// its record. Clears it.
+#[doc(hidden)]
+pub fn timeline() -> (Vec<(&'static str, f64)>, Vec<CbRecord>) {
+    crate::eval::timeline::take()
+}
+
+/// Add a mark to the timeline (when recording), e.g. around a caller's own phases.
+#[doc(hidden)]
+pub fn timeline_mark(tag: &'static str) {
+    crate::eval::timeline::mark(tag);
 }
 
 /// Force the query rows per chunk of the prefill attention schedule (0 restores the

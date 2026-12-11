@@ -51,7 +51,7 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
                 }
                 enc.set_buffer(1, head_in(1)?.buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
-                matmul::dispatch(enc, &p);
+                matmul::dispatch(enc, &p, pso)?;
             }
             Some((j, h)) => {
                 // identical to the plain row-kernel dispatch: one threadgroup per row

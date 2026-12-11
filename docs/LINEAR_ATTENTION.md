@@ -208,7 +208,15 @@ What is exact and how it is checked (`tests/linear_attention/`):
   atomic the same way: checkpoint, then roll back on an error
   (`linear::tests::unchunked_hybrid_prefill_is_atomic_under_allocation_failures`: full, window + sinks,
   Q8; empty, short, ring-wrapping and store-growing prefixes; GPU and CPU). Mutants caught: no rollback;
-  no pre-call store handles (a growing call then poisons the cache).
+  no pre-call store handles (a growing call then poisons the cache). Exactly one checkpoint per call: a
+  chunked call's chunks run under its checkpoint, not one each (`kvcache::checkpoints_taken`).
+  `kv_estimate` counts the checkpoint of every later multi-token call (`MultiTurn`): the pre-call states,
+  plus the whole KV stores on the CPU stream in window mode. Measured
+  (`hybrid_call_checkpoints_are_single_and_within_the_estimate`): what an unchunked call's checkpoint
+  holds, read from the cache's arrays before the call, is 6.49 MB of states (estimate 6.59 MB), plus the
+  KV stores on the CPU in window mode (7.21 MB, estimate 7.31 MB); a chunked window call's peak exceeds
+  the same parts as separate calls by 5.54 MB on the GPU (estimate 6.95 MB) and 0.46 MB on the CPU
+  (7.31 MB).
 - Measured memory (`tests/linear_memory.rs`, layers (L L L F) x 2 with 1 MiB of S per linear layer, so the
   6.3 MiB of states dominate). The live bytes a cache holds after a prompt and decode steps equal
   `kv_estimate`'s stored bytes exactly in full, window and Q8 modes, under both `KvUse` values (each state

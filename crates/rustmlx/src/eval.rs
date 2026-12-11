@@ -34,8 +34,11 @@ use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+mod argmax;
+mod argsort;
 pub(crate) mod matmul;
 pub(crate) mod profile;
+pub(crate) mod timeline;
 mod region;
 use region::run_region;
 use profile::{profile_flush, profile_on};
@@ -68,7 +71,9 @@ pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
 
 /// [`eval_with`] on `ctx`'s kernels (`None`: the process context).
 pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: EvalOptions) -> Result<()> {
+    timeline::mark("eval");
     let order = level_order(topo_order(roots));
+    timeline::mark("ordered");
     if order.is_empty() {
         return Ok(());
     }
@@ -316,6 +321,7 @@ struct InFlight {
     cb: Option<CommandBuffer>,
     nodes: Vec<Array>,
     keep_alive: Vec<Arc<Storage>>,
+    rec: Option<timeline::CbRecord>,
 }
 
 impl InFlight {
@@ -323,7 +329,7 @@ impl InFlight {
     fn wait(&mut self) -> Result<()> {
         match self.cb.take() {
             Some(cb) => {
-                let r = cb.wait();
+                let r = timeline::waited(self.rec.take(), &cb, || cb.wait());
                 GPU_NANOS.fetch_add((cb.gpu_time() * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
                 r
             }
@@ -432,7 +438,7 @@ impl GpuBatch {
     fn submit(&mut self) {
         if let Some(cb) = self.open.take().and_then(OpenBatch::submit) {
             let (nodes, keep_alive) = (std::mem::take(&mut self.nodes), std::mem::take(&mut self.keep_alive));
-            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive });
+            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive, rec: timeline::committed(self.open_dispatches) });
         }
         self.open_dispatches = 0;
     }
@@ -462,8 +468,10 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
     let mut regions: Vec<Option<ReadyRegion>> = vec![];
     if opts.fuse {
         let (users, keep, key) = liveness(&order, roots);
+        timeline::mark("liveness");
         let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let cached = plan_cache_get(&key);
+        timeline::mark("plan_lookup");
         let specs: Vec<Option<Arc<RegionSpec>>> = match &cached {
             Some(specs) => specs.as_ref().clone(),
             None => {
@@ -476,6 +484,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                 specs
             }
         };
+        timeline::mark("plan_ready");
         // instantiate: the spec's member/external positions on this eval's nodes; a region
         // whose members were evaluated concurrently runs per node
         for (r, spec) in specs.into_iter().enumerate() {
@@ -497,6 +506,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
         }
     }
 
+    timeline::mark("planned");
     // Consume `order` so each node is held only by its consumers (and the batch) once
     // processed; that is what lets mid-eval flushes free intermediates.
     for (idx, node) in order.into_iter().enumerate() {
@@ -606,7 +616,10 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
             }
         }
     }
-    flush(&mut batch, &mut resolved)
+    timeline::mark("encoded");
+    flush(&mut batch, &mut resolved)?;
+    timeline::mark("flushed");
+    Ok(())
 }
 
 /// In-eval consumers of each node, whether each node must be materialised regardless (a
@@ -691,6 +704,7 @@ type ReadyRegion = RegionRun;
 /// cached.
 fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> (Vec<Option<Arc<RegionSpec>>>, bool) {
     let plan = crate::fuse::plan(order, users, keep);
+    timeline::mark("fuse_plan");
     let mut transient = false;
     let mut sources = vec![];
     let mut planned = vec![];
@@ -739,6 +753,7 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], k
             }
         }
     }
+    timeline::mark("codegen");
     if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
         // remember the failure (no recompiling every eval) and run these regions per node
         ctx.mark_generated_failed(sources.iter().map(|(n, _, _)| n.clone()));
@@ -1198,7 +1213,10 @@ fn encode_gpu(
                 Prim::Reduce(ReduceOp::Sum) => "sum_rows",
                 Prim::Reduce(ReduceOp::Mean) => "mean_rows",
                 Prim::Reduce(ReduceOp::Max) => "max_rows",
-                Prim::Reduce(ReduceOp::Argmax) => "argmax_rows",
+                Prim::Reduce(ReduceOp::Argmax) => match argmax::encode(ctx, enc, a, &ins[0], out, (rows, row), scratch)? {
+                    Some(d) => return Ok(d),
+                    None => "argmax_rows",
+                },
                 Prim::Softmax => "softmax_rows",
                 Prim::RmsNorm { .. } => "rms_norm_rows",
                 _ => "layer_norm_rows",
@@ -1538,12 +1556,13 @@ fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("{}_{}", matmul::kernel(&p), node.dtype().name()))?);
+            let pso = ctx.pipeline(&format!("{}_{}", matmul::kernel(&p), node.dtype().name()))?;
+            enc.set_pipeline(&pso);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            matmul::dispatch(enc, &p);
+            matmul::dispatch(enc, &p, &pso)?;
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
@@ -1555,7 +1574,7 @@ fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n.div_ceil(4)), MTLSize::x(THREADGROUP));
         }
         Prim::Argsort => {
-            dispatches = encode_argsort(ctx, enc, &inputs[0], &ins[0], out, scratch)?;
+            dispatches = argsort::encode(ctx, enc, &inputs[0], &ins[0], out, scratch)?;
         }
         Prim::InvertPermutation => {
             let a = &inputs[0];
@@ -1634,76 +1653,6 @@ fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usiz
         }
     }
     Ok(y)
-}
-
-/// Keys per threadgroup pass of the bitonic sort (`RX_SORT_BLOCK` in sort.metal).
-const SORT_BLOCK: usize = 2048;
-/// Threads per threadgroup pass (`RX_SORT_TPG`).
-const SORT_TPG: usize = 256;
-
-/// Argsort of the last axis of row-major `a` into `out` (docs/FP_CONTRACT.md "Sampling"):
-/// unique 64-bit keys per row, a bitonic network (global steps for distances >= SORT_BLOCK,
-/// threadgroup passes below), then the low words. Returns the number of dispatches.
-fn encode_argsort(ctx: &kernels::Context, enc: &NodeEncoder, a: &Array, x: &Arc<Storage>, out: &Storage, scratch: &mut Vec<Arc<Storage>>) -> Result<usize> {
-    let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("argsort size beyond 2^32-1".into()));
-    let n = a.size();
-    let row = a.shape()[a.ndim() - 1];
-    let rows = n / row; // n > 0, so row > 0
-    let npow2 = row.next_power_of_two();
-    let total = rows.checked_mul(npow2).ok_or_else(|| Error::Unsupported("argsort size overflows".into()))?;
-    let keys = Arc::new(Storage::alloc(total * 8)?);
-    let mut dispatches = 0;
-    enc.set_pipeline(&*ctx.pipeline(&format!("sort_keys_{}", a.dtype().name()))?);
-    enc.set_buffer(0, x.buffer(), 0);
-    enc.set_buffer(1, keys.buffer(), 0);
-    enc.set_value(2, u(row)?);
-    enc.set_value(3, u(a.offset())?);
-    enc.set_value(4, u(npow2)?);
-    enc.set_value(5, u(total)?);
-    enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
-    dispatches += 1;
-    if npow2 >= 2 {
-        let bs = npow2.min(SORT_BLOCK);
-        let local = |k_start: usize, k_end: usize| -> Result<()> {
-            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_local")?);
-            enc.set_buffer(0, keys.buffer(), 0);
-            enc.set_value(1, u(k_start)?);
-            enc.set_value(2, u(k_end)?);
-            enc.set_value(3, u(npow2)?);
-            enc.dispatch_threadgroups(MTLSize::x(total / bs), MTLSize::x(SORT_TPG));
-            Ok(())
-        };
-        local(2, bs)?;
-        dispatches += 1;
-        let mut k = bs * 2;
-        while k <= npow2 {
-            enc.set_pipeline(&*ctx.pipeline("sort_bitonic_step")?);
-            enc.set_buffer(0, keys.buffer(), 0);
-            let mut j = k / 2;
-            while j >= bs {
-                enc.set_value(1, u(j)?);
-                enc.set_value(2, u(k)?);
-                enc.set_value(3, u(npow2)?);
-                enc.set_value(4, u(total)?);
-                enc.dispatch_threads(MTLSize::x(total), MTLSize::x(THREADGROUP));
-                dispatches += 1;
-                j /= 2;
-            }
-            local(k, k)?;
-            dispatches += 1;
-            k *= 2;
-        }
-    }
-    enc.set_pipeline(&*ctx.pipeline("sort_emit")?);
-    enc.set_buffer(0, keys.buffer(), 0);
-    enc.set_buffer(1, out.buffer(), 0);
-    enc.set_value(2, u(row)?);
-    enc.set_value(3, u(npow2)?);
-    enc.set_value(4, u(n)?);
-    enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
-    dispatches += 1;
-    scratch.push(keys);
-    Ok(dispatches)
 }
 
 /// The window of `st` that view `a` addresses, as stored bits.
