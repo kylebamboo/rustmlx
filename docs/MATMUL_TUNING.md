@@ -289,15 +289,79 @@ rows of 1 to 4096 around the 32/256 boundaries, exact dispatch counts). Mutants,
 **Left** (per token on the 9B after this round: about 2.9 ms of non-matvec GPU time):
 - argmax over the 248k vocabulary is one threadgroup, 0.41 ms. Max/argmax combines are commutative
   and associative (FP_CONTRACT "Reductions"), so a multi-threadgroup argmax gives the same index.
-- SwiGLU (32 dispatches) needs the gate/up interleave and a pair epilogue in the matvec (fusion 2), or
-  a SwiGLU prologue in the down matvec's x staging: matvec kernel work.
+- SwiGLU (32 dispatches): see the next section (a down-projection prologue was built, measured slower
+  and refused).
 - The L2 norms' broadcast product `x * r` (2 dispatches per linear layer) needs a third phase in the
   row kernel (per-row members broadcast through threadgroup memory).
-- RoPE after q/k-norm needs each element's rotation partner; a fused norm + RoPE kernel would recompute
-  the partner's normed value (same bits). About 2 dispatches per full-attention layer.
+- RoPE after q/k-norm: done (next section).
 - The conv window copy and concat (2 per linear layer) are off the critical path; reading the window
   in place changes when the next window's inputs are released (a pending state pins the projection
   output), which the memory estimate measures exactly.
+
+## q/k-norm + RoPE and SwiGLU (decode)
+
+Three patterns the region builder (`fuse.rs`) matches on any graph, with no model switch:
+
+| Pattern | Region | T2 |
+|---|---|---|
+| `rope(transpose(R(rms_norm(x, w))))`, also with the f32 norm between casts (Qwen3.5) | RoPE joins the RMSNorm head's epilogue: 1 dispatch per q and k instead of 2 | RoPE reads its own and its partner's *rounded* normed value; the partner's is recomputed by the norm body's own store expression with the row's r (`RxNormAt`, `rx_rms_norm_out`), the chain between them (casts, views) member by member (FP_CONTRACT_ROPE.md "Fusion") |
+| RoPE in a headless region (prefill: the transpose copy + RoPE) | 1 dispatch instead of 2 | the same, with the partner's input recomputed from externals |
+| a cheap elementwise region feeding a matvec (M <= 4): the attention-output gate product, linear attention's gated outputs | the matvec's x prologue (`rx_matvec_src_body`): one dispatch | every column group computes x element by element exactly as the region kernel did (stored bits, same ops), then widens it as the plain stager does |
+
+The partial-rotary boundary needs nothing special: features >= dims pass through (load, store), and a
+pair never leaves its rope row. A rope joins a norm only when the norm row is a multiple of the rope
+row.
+
+**SwiGLU: measured, refused.** Before building, the upper bound is the SwiGLU dispatch itself (a
+few us in its own command buffer, about 1-2 us in a batch; 32 per token on the 9B, 24 on the 0.8B,
+36 on the 4B, whose MLP is quantised so `QMatmul` cannot head a region anyway). Options:
+- (b) SwiGLU as the down matvec's x prologue. Built and measured: every column group (N / 32 of
+  them: 128 on the 9B, 32 on the 0.8B) recomputes `silu(g) * u` over all K, an exp and a division
+  per element per group. In isolation (a 16-layer gate_up -> SwiGLU -> down chain) it was 2-4%
+  faster per layer at the 0.8B, 4B and 9B shapes; in the models it was slower: interleaved A/B
+  against the same build without it, the 9B GPU 31.52 vs 31.69 ms (27.9 vs 27.5 tok/s) and the 0.8B
+  7.46 vs 7.59 ms, five rounds each. So matvec prologues are restricted to cheap ops: SwiGLU, Exp,
+  Log, Sqrt, Rsqrt, Div and RoPE never join one (`costly_prologue`, a fixed rule).
+- (a) Gate/up interleaved rows + a pair epilogue. No recompute, but the stacked gate_up layout
+  changes (strided g/u for the unfused graph, LoRA's slices, the CPU path) and the matvec body
+  needs a lane exchange per column pair; the gain is bounded by the in-batch dispatch cost above
+  (about 0.2% on the 9B, 0.5% on the 0.8B). Memory: none (the stacked weight is already a copy, an
+  interleave is the same copy); load time: the same copy. Not built.
+
+SwiGLU stays its own dispatch in decode; it is still a fusible member (prefill: the copies that
+gather strided g and u fuse with it).
+
+Interleaved A/B (6 rounds, medians, `bench_decode` defaults) against the previous main:
+
+| Model | tok/s | GPU ms/token | dispatches / barriers per token | plan per step (us) |
+|---|---|---|---|---|
+| 9B | 27.4 -> 27.55 | 31.79 -> 31.56 | 660 / 450 -> 634 / 434 | 2314 -> 2283 |
+| 0.8B | 93.15 -> 93.7 | 7.49 -> 7.47 | 493 / 338 -> 475 / 327 | 1672 -> 1602 |
+| 4B 4-bit (dense, attention in all 36 layers) | 93.5 -> 93.45 | 9.35 -> 9.26 | 583 / 464 -> 511 / 430 | 345 -> 410 |
+
+The 9B saves 16 RoPE dispatches (8 full-attention layers of 32) and 10 prologues; the 0.8B 12 and
+6; the 4B 72 RoPE dispatches. In a dependent chain a norm + RoPE step went from 6.6 to 5.1 us; in the
+models the q and k chains overlap other work, so the GPU gain is 0.1-0.2 ms. The plan is rebuilt on
+every decode step (the plan cache key includes the K/V lengths), so planning is wall time: the 4B's
+72 extra joins cost about 65 us per step, which cancels its GPU gain; on the hybrids the planner
+now computes head kinds once and checks prologues on indices, so planning got cheaper. Logits
+hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
+
+Evidence: `tests/fusion_rope.rs`. Mutants, each run against that file:
+
+| Mutant | Killed by |
+|---|---|
+| the partner's normed value as `(x * w) * r` | `qk_norm_rope_one_dispatch` |
+| the norm's rounding point dropped (partner read as the unrounded f32 norm) | `qk_norm_rope_one_dispatch`, `decoder_graphs_*` |
+| RoPE pair signs swapped | all RoPE tests |
+| wrong partner (split-half `dd + half - 1`; traditional: itself) | `qk_norm_rope_one_dispatch`, `rope_in_elementwise_regions` |
+| RoPE output not stored | all RoPE tests |
+| norm-row / rope-row guard removed | `rope_not_fused_across_rows` |
+| SwiGLU member: gate and up swapped | `matvec_prologue`, `decoder_graphs_*` |
+| SwiGLU member rounded through f16 (rounding point moved) | `matvec_prologue`, `decoder_graphs_*` |
+| matvec prologue members never written (keep) | `matvec_prologue` |
+| costly-prologue rule removed | `matvec_prologue`, `decoder_graphs_*` |
+| SwiGLU's runtime -1 as a literal | survives: equivalent here (a sign flip and the multiply differ only on subnormal gates, and `rx_exp` flushes them: both give exp(0)) |
 
 ## What limits each shape
 

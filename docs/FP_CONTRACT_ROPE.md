@@ -106,10 +106,33 @@ For positions `p = offset .. offset + t` and `j < d/2`, with `s_pos` the positio
 (split-half) or `(2i, 2i + 1)` (traditional). Features at index ≥ d pass through (load, then store).
 The backward is the same op with `−sin` (a rotation by −angle, scaled by a when a ≠ 1: still the transpose).
 
+## Fusion (`fuse::rope`)
+
+RoPE may be a member of a fused region (FP_CONTRACT.md "Fusion"); the bits are the unfused graph's. Element i
+of the rotation reads its own input as any member does (the stored bits of its producer) and its partner's input
+from the rope's **chain**: the in-region ancestors of its input, recomputed at the partner index with the same
+ops and roundings. Where the chain reaches an RMSNorm head (q/k-norm + RoPE: `rope(transpose(R(rms_norm(x, w))))`,
+with or without the f32 norm between casts), the head's stored output at the partner is the norm body's `at(gi)`:
+`R((x · r) · w)` with the row's own r, the expression of the body's store (`rx_rms_norm_out`). So RoPE always
+reads the rounded normed value of itself and of its partner, as the separate kernels do. Then the rotation above,
+op for op (rope.metal's sequence, the tables read from the same device buffers). A rope joins:
+- a region without a head, or an RMSNorm-headed region's epilogue (never a prologue, a matmul or a reduction);
+- if its chain reaches the norm, only when the norm row length is a multiple of the rope row length (a pair then
+  never leaves the norm row whose r is in hand);
+- with no other rope in its chain (no recursion).
+
+In decode (T = 1) the `[1, T, H, D] → [1, H, T, D]` transpose is an alias view, so q/k-norm + RoPE is one
+dispatch per tensor; in prefill the transpose is a copy, and RoPE fuses with that copy instead.
+
 ## Evidence
 
 - `rustmlx/tests/rope.rs`: rotation GPU == CPU == `reference::rope::rotate` in f32/f16/bf16, both layouts,
   partial rotary, position offsets.
+- `rustmlx/tests/fusion_rope.rs`: fused == unfused == CPU for q/k-norm + RoPE (both norm styles, both pair
+  layouts, rotary dims 2, d/4, d/2, d, odd head counts, GQA, NaN/inf/subnormal/±0/huge/tiny activations,
+  weights and tables), RoPE in headless regions (input computed in the region or read from an external, T > 1,
+  batch dims), the refusals (norm row not a multiple of the rope row; prefill), and decoder graphs in which the
+  fused kernels appear exactly where the pattern is. Mutants: MATMUL_TUNING.md "q/k-norm + RoPE and SwiGLU".
 - `rustmlx/tests/rope_scaling.rs`: for every scheme (with real and non-dyadic parameters, so that every
   reordering inside a formula shows), the f64 `inv_j` bits and the uploaded GPU and CPU tables == an
   independent re-derivation of the formulas above, bit for bit; the rotation with scaled tables GPU == CPU at

@@ -32,6 +32,8 @@ template <typename T>
 struct RxRowStoreEpi {
     device typename T::bits* y;
     void operator()(ulong i, typename T::bits v) const thread { y[i] = v; }
+    template <typename At>
+    void operator()(ulong i, typename T::bits v, thread const At&) const thread { y[i] = v; }
 };
 
 #define RX_ROW_ARGS uint row, uint t, uint lane, uint sg, threadgroup float* partial

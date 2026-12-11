@@ -35,6 +35,7 @@ use kernels::MAX_DIMS;
 use std::collections::HashMap;
 
 mod msl;
+mod rope;
 
 /// Buffer slots: head inputs (<= 4) + externals + member outputs (at most one per member)
 /// + 1 layout must stay within Metal's 31.
@@ -67,9 +68,10 @@ impl HeadKind {
         }
     }
 
-    /// Whether the head can read its row input `x` from members of its own region.
+    /// Whether the head can read its row input `x` (a matvec: its `A`) from members of its
+    /// own region.
     pub(crate) fn takes_prologue(self) -> bool {
-        matches!(self, HeadKind::Sum | HeadKind::RmsNorm)
+        matches!(self, HeadKind::Sum | HeadKind::RmsNorm | HeadKind::Matvec1 | HeadKind::Matvec4)
     }
 }
 
@@ -150,7 +152,7 @@ fn fusible(a: &Array) -> Option<(Prim, Vec<Array>)> {
         return None;
     }
     let (prim, inputs) = a.pending()?;
-    matches!(prim, Prim::Binary(_) | Prim::Unary(_) | Prim::Cast | Prim::Copy | Prim::Compare(_) | Prim::Where).then_some((prim, inputs))
+    matches!(prim, Prim::Binary(_) | Prim::Unary(_) | Prim::Cast | Prim::Copy | Prim::Compare(_) | Prim::Where | Prim::SwiGlu | Prim::Rope { .. }).then_some((prim, inputs))
 }
 
 /// `users[i]`: in-eval consumers of node i; `keep[i]`: node i is materialised regardless.
@@ -159,24 +161,35 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
     let mut region_of: Vec<Option<usize>> = vec![None; order.len()];
     // working regions: members (order indices); merged regions are emptied
     let mut regions: Vec<Vec<usize>> = vec![];
-    let heads: Vec<bool> = order.iter().map(|a| head_kind(a).is_some()).collect();
+    // head kinds computed once (planning runs on every eval whose plan is not cached)
+    let kinds: Vec<Option<HeadKind>> = order.iter().map(head_kind).collect();
+    let heads: Vec<bool> = kinds.iter().map(Option::is_some).collect();
     let aliases: Vec<bool> = order.iter().map(|a| alias_view(a).is_some()).collect();
-    let inputs_of: Vec<Option<Vec<Array>>> = order
-        .iter()
-        .zip(heads.iter().zip(&aliases))
-        .map(|(a, (&h, &v))| if h || v { a.pending().map(|(_, i)| i) } else { fusible(a).map(|(_, i)| i) })
-        .collect();
+    let mut ropes: Vec<bool> = vec![false; order.len()];
+    let mut costly: Vec<bool> = vec![false; order.len()];
+    let mut inputs_of: Vec<Option<Vec<Array>>> = Vec::with_capacity(order.len());
+    for (i, a) in order.iter().enumerate() {
+        inputs_of.push(if heads[i] || aliases[i] {
+            a.pending().map(|(_, i)| i)
+        } else {
+            fusible(a).map(|(p, ins)| {
+                ropes[i] = matches!(p, Prim::Rope { .. });
+                costly[i] = costly_prologue(p);
+                ins
+            })
+        });
+    }
     for (idx, node) in order.iter().enumerate() {
         let Some(inputs) = &inputs_of[idx] else { continue };
         if heads[idx] {
             // a head starts its own region, or (a row head) joins the region computing its row
             // input as that region's prologue
-            if head_kind(node).is_some_and(HeadKind::takes_prologue)
+            if kinds[idx].is_some_and(HeadKind::takes_prologue)
                 && let Some(r) = pos.get(&inputs[0].ptr_id()).and_then(|&p| region_of[p])
             {
                 let mut members = regions[r].clone();
                 members.push(idx);
-                if valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+                if valid(order, &inputs_of, &kinds, &ropes, &costly, &pos, users, keep, &members) {
                     regions[r] = members;
                     region_of[idx] = Some(r);
                     continue;
@@ -192,7 +205,7 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
             if let Some(r) = r {
                 let mut members = regions[r].clone();
                 members.push(idx);
-                if valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+                if valid(order, &inputs_of, &kinds, &ropes, &costly, &pos, users, keep, &members) {
                     regions[r] = members;
                     region_of[idx] = Some(r);
                 }
@@ -217,17 +230,17 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
             m
         };
         let mut members = with(&cands);
-        if cands.len() > 1 && !valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+        if cands.len() > 1 && !valid(order, &inputs_of, &kinds, &ropes, &costly, &pos, users, keep, &members) {
             // all candidates together do not form a valid region (e.g. two heads): join the
             // one whose last member is latest that does, leaving the others as they are
             let mut by_last: Vec<usize> = cands.clone();
             by_last.sort_by_key(|&r| std::cmp::Reverse(regions[r].last().copied()));
-            if let Some(r) = by_last.into_iter().find(|&r| valid(order, &inputs_of, &heads, &pos, users, keep, &with(&[r]))) {
+            if let Some(r) = by_last.into_iter().find(|&r| valid(order, &inputs_of, &kinds, &ropes, &costly, &pos, users, keep, &with(&[r]))) {
                 cands = vec![r];
                 members = with(&cands);
             }
         }
-        if cands.is_empty() || !valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+        if cands.is_empty() || !valid(order, &inputs_of, &kinds, &ropes, &costly, &pos, users, keep, &members) {
             regions.push(vec![idx]);
             region_of[idx] = Some(regions.len() - 1);
             continue;
@@ -259,18 +272,27 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
     Plan { region_of: final_of, regions: out }
 }
 
+/// An op too costly to recompute in every column group of a matvec prologue: measured, a
+/// SwiGLU prologue on the down projection costs more than the dispatch it saves (MATMUL_TUNING.md,
+/// "q/k-norm + RoPE and SwiGLU"); the transcendentals and the division are as costly.
+fn costly_prologue(p: Prim) -> bool {
+    matches!(p, Prim::SwiGlu | Prim::Rope { .. } | Prim::Binary(BinaryOp::Div) | Prim::Unary(UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Rsqrt))
+}
+
 /// Size limits hold, at most one head, and every external input precedes the first member.
 #[allow(clippy::too_many_arguments)]
 fn valid(
     order: &[Array],
     inputs_of: &[Option<Vec<Array>>],
-    heads: &[bool],
+    kinds: &[Option<HeadKind>],
+    ropes: &[bool],
+    costly: &[bool],
     pos: &HashMap<*const crate::array::Node, usize>,
     users: &[Vec<usize>],
     keep: &[bool],
     members: &[usize],
 ) -> bool {
-    let head_slots: Vec<usize> = members.iter().filter(|&&m| heads[m]).filter_map(|&m| head_kind(&order[m]).map(HeadKind::slots)).collect();
+    let head_slots: Vec<usize> = members.iter().filter_map(|&m| kinds[m].map(HeadKind::slots)).collect();
     if members.len() > MAX_MEMBERS || head_slots.len() > 1 {
         return false;
     }
@@ -282,7 +304,7 @@ fn valid(
     for &m in members {
         for (n_in, i) in inputs_of[m].iter().flatten().enumerate() {
             if ids.contains(&i.ptr_id()) {
-                if heads[m] && !(n_in == 0 && head_kind(&order[m]).is_some_and(HeadKind::takes_prologue)) {
+                if kinds[m].is_some() && !(n_in == 0 && kinds[m].is_some_and(HeadKind::takes_prologue)) {
                     return false; // a head cannot read a value computed in its own dispatch
                 }
                 continue;
@@ -291,12 +313,19 @@ fn valid(
                 return false; // computed after the region would run
             }
             let e = (i.ptr_id(), order[m].shape());
-            if !heads[m] && !externals.contains(&e) {
+            if kinds[m].is_none() && !externals.contains(&e) {
                 externals.push(e);
             }
         }
     }
-    if !prologue_ok(order, inputs_of, heads, members) {
+    // a matvec's prologue runs in every column group: only cheap ones (MATMUL_TUNING.md)
+    if let Some(&h) = members.iter().find(|&&m| matches!(kinds[m], Some(HeadKind::Matvec1 | HeadKind::Matvec4)))
+        && members.iter().any(|&m| m < h && costly[m])
+    {
+        return false;
+    }
+    let with_rope = members.iter().any(|&m| ropes[m]);
+    if !prologue_ok(inputs_of, kinds, pos, members) || (with_rope && !rope::ok(order, inputs_of, kinds, ropes, members)) {
         return false;
     }
     // outputs: members kept or consumed outside this member set (exactly what will be written
@@ -335,19 +364,30 @@ fn prologue_of(members: &[Array]) -> Vec<bool> {
 /// A region with a prologue is well formed: every member before the head computes its row
 /// input (no unrelated member would have an index to run at), and only RMSNorm's epilogue
 /// (per input element) may read prologue members.
-fn prologue_ok(order: &[Array], inputs_of: &[Option<Vec<Array>>], heads: &[bool], members: &[usize]) -> bool {
-    let Some(&h) = members.iter().find(|&&m| heads[m]) else { return true };
-    let arrays: Vec<Array> = members.iter().map(|&m| order[m].clone()).collect();
-    let pro = prologue_of(&arrays);
-    if !pro.contains(&true) {
-        return true;
+fn prologue_ok(inputs_of: &[Option<Vec<Array>>], kinds: &[Option<HeadKind>], pos: &HashMap<*const crate::array::Node, usize>, members: &[usize]) -> bool {
+    // `prologue_of` on order indices (members are sorted): the head's x and its in-region
+    // ancestors before the head
+    let Some(hl) = members.iter().position(|&m| kinds[m].is_some()) else { return true };
+    let h = members[hl];
+    let local = |a: &Array| pos.get(&a.ptr_id()).and_then(|p| members.binary_search(p).ok());
+    let mut pro = vec![false; members.len()];
+    let Some(x) = inputs_of[h].as_ref().and_then(|ins| ins.first()).and_then(local) else { return true };
+    pro[x] = true;
+    for j in (0..hl).rev() {
+        if pro[j] {
+            for i in inputs_of[members[j]].iter().flatten() {
+                if let Some(k) = local(i) {
+                    pro[k] = true;
+                }
+            }
+        }
     }
-    let per_element = head_kind(&order[h]) == Some(HeadKind::RmsNorm);
+    let per_element = kinds[h] == Some(HeadKind::RmsNorm);
     members.iter().zip(&pro).all(|(&m, &p)| {
         if m < h {
             return p;
         }
-        m == h || per_element || inputs_of[m].iter().flatten().all(|i| !arrays.iter().zip(&pro).any(|(a, &q)| q && a.ptr_id() == i.ptr_id()))
+        m == h || per_element || inputs_of[m].iter().flatten().all(|i| !local(i).is_some_and(|k| pro[k]))
     })
 }
 
@@ -362,7 +402,7 @@ enum Src {
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
-const GENERATOR_VERSION: u8 = 5;
+const GENERATOR_VERSION: u8 = 6;
 
 /// A generated region kernel: its name, `(key, source)` if not cached yet, the externals in
 /// buffer order with the shape class each is indexed in, the class shapes, and the head.
@@ -389,6 +429,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     let ids: HashMap<*const crate::array::Node, usize> = members.iter().enumerate().map(|(j, m)| (m.ptr_id(), j)).collect();
     let mut body: Vec<Member> = vec![];
     let mut head: Option<(usize, HeadKind)> = None;
+    let mut ropes: Vec<rope::RopeGen> = vec![];
     for (j, m) in members.iter().enumerate() {
         let (prim, inputs) = m.pending().ok_or_else(|| crate::Error::Internal("fused member already evaluated".into()))?;
         if let Some(h) = head_kind(m) {
@@ -400,32 +441,27 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
             continue;
         }
         let view = prim == Prim::View;
+        let is_rope = matches!(prim, Prim::Rope { .. });
         let mut srcs = vec![];
-        for (n_in, i) in inputs.iter().enumerate() {
+        // a rope's operand is its x; its tables are bound below, indexed by (position, pair)
+        for (n_in, i) in inputs.iter().enumerate().take(if is_rope { 1 } else { inputs.len() }) {
             let s = match ids.get(&i.ptr_id()) {
                 Some(&j) => Src::Member(j),
                 None if view => return Err(crate::Error::Internal("alias view of a non-member".into())),
                 None => {
-                    let c = match classes.iter().position(|c| c.as_slice() == m.shape()) {
-                        Some(c) => c,
-                        None => {
-                            classes.push(m.shape().to_vec());
-                            classes.len() - 1
-                        }
-                    };
-                    let k = match externals.iter().zip(&ext_class).position(|(e, &ec)| e.ptr_id() == i.ptr_id() && ec == c) {
-                        Some(k) => k,
-                        None => {
-                            externals.push(i.clone());
-                            ext_refs.push((j, n_in));
-                            ext_class.push(c);
-                            externals.len() - 1
-                        }
-                    };
-                    Src::Ext(k)
+                    let c = class_of(&mut classes, m.shape());
+                    Src::Ext(ext_of(&mut externals, &mut ext_refs, &mut ext_class, i, c, (j, n_in)))
                 }
             };
             srcs.push((s, i.dtype()));
+        }
+        if is_rope {
+            let (cos, sin) = inputs.get(1).zip(inputs.get(2)).ok_or_else(|| crate::Error::Internal("rope without tables".into()))?;
+            let class = class_of(&mut classes, m.shape());
+            let table_class = class_of(&mut classes, cos.shape());
+            let cos = ext_of(&mut externals, &mut ext_refs, &mut ext_class, cos, table_class, (j, 1));
+            let sin = ext_of(&mut externals, &mut ext_refs, &mut ext_class, sin, table_class, (j, 2));
+            ropes.push(rope::RopeGen { member: j, class, table_class, cos, sin });
         }
         body.push((prim, m.dtype(), srcs));
     }
@@ -461,6 +497,9 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     if let Some((j, h)) = head {
         key.extend([0xc0, j as u8, h as u8]);
     }
+    for g in &ropes {
+        key.extend([0xc2, g.member as u8, g.class as u8, g.table_class as u8, g.cos as u8, g.sin as u8]);
+    }
     // a prologue head's row input (the prologue itself follows from the wiring)
     let pro = prologue_of(members);
     let pro_x = head.and_then(|(j, _)| members[j].pending()).and_then(|(_, ins)| ins.first().and_then(|x| ids.get(&x.ptr_id()).copied()));
@@ -475,9 +514,27 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     if cached(&name, &key)? {
         return Ok(Generated { name, source: None, externals, ext_refs, ext_class, classes, head });
     }
-    let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, contig: &contig, head, pro: &pro, pro_x };
+    let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, contig: &contig, head, pro: &pro, pro_x, ropes: &ropes };
     let s = msl::source(&region)?;
     Ok(Generated { name, source: Some((key, s)), externals, ext_refs, ext_class, classes, head })
+}
+
+/// The class (index into `classes`) of `shape`, added if new.
+fn class_of(classes: &mut Vec<Vec<usize>>, shape: &[usize]) -> usize {
+    classes.iter().position(|c| c.as_slice() == shape).unwrap_or_else(|| {
+        classes.push(shape.to_vec());
+        classes.len() - 1
+    })
+}
+
+/// The external slot of `a` indexed in class `c`, added (with its first use `at`) if new.
+fn ext_of(externals: &mut Vec<Array>, ext_refs: &mut Vec<(usize, usize)>, ext_class: &mut Vec<usize>, a: &Array, c: usize, at: (usize, usize)) -> usize {
+    externals.iter().zip(ext_class.iter()).position(|(e, &ec)| e.ptr_id() == a.ptr_id() && ec == c).unwrap_or_else(|| {
+        externals.push(a.clone());
+        ext_refs.push(at);
+        ext_class.push(c);
+        externals.len() - 1
+    })
 }
 
 /// Compact structural code of a primitive: exact for every primitive fusion can use;
@@ -493,12 +550,15 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::Matmul => [7, 0],
         Prim::Reduce(op) => [8, op as u8],
         Prim::View => [9, 0],
+        Prim::Rope { traditional } => [10, traditional as u8],
+        Prim::SwiGlu => [11, 0],
         _ => [0xfe, 0],
     }
 }
 
 /// The layout buffer: [n, then per class: ndim, shape[MAX_DIMS], then per external: offset,
-/// strides[MAX_DIMS]] (strides broadcast to the external's class shape).
+/// strides[MAX_DIMS]] (strides broadcast to the external's class shape), then the bits of
+/// -1.0f32.
 pub(crate) fn layout(n: usize, classes: &[Vec<usize>], externals: &[Array], ext_class: &[usize]) -> Result<Vec<u8>> {
     let mut v: Vec<i64> = vec![n as i64];
     for shape in classes {
@@ -518,6 +578,9 @@ pub(crate) fn layout(n: usize, classes: &[Vec<usize>], externals: &[Array], ext_
         v.push(e.offset() as i64);
         v.extend(s8);
     }
+    // SwiGLU's -1 multiplier arrives at run time (as the plain kernel's), so the compiler
+    // cannot turn the multiply into a sign flip
+    v.push(i64::from((-1.0f32).to_bits()));
     Ok(v.iter().flat_map(|x| x.to_ne_bytes()).collect())
 }
 
