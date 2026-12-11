@@ -43,6 +43,7 @@ println!("{}", tok.decode(&out, true)?);
 - [LoRA / QLoRA](docs/lora.md): training and loading adapters, choosing r and alpha
 - [Unsloth and PEFT adapters](docs/unsloth.md): moving adapters between rustmlx and PEFT/Unsloth
 - [Mixture of experts](docs/moe.md): MoE models, memory, attention-only LoRA
+- [Output quality vs llama.cpp](docs/EVAL.md): perplexity and KL divergence, measured with llama-perplexity's own method
 - [The bit-exact contract](docs/contract.md): what "identical bits" means and how it is enforced
 - [Developing rustmlx](docs/developing.md): crate layout, engineering rules, checks
 
