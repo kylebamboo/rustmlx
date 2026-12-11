@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
-//! Decode matvec (1 x 4096 @ 4096 x 4096) GPU time: GGUF Q8_0, Q4_K and Q6_K vs MLX affine
-//! 4/8-bit.
+//! Decode matvec (1 x 4096 @ 4096 x 4096) GPU time: every GGUF format vs MLX affine 4/8-bit.
 //! `rustmlx::alloc::gpu_seconds()` deltas, one dispatch per eval, variants interleaved in
 //! every repetition. The GPU may be shared, so expect noise: compare min and p25.
 //! `cargo run --release -p rustmlx --example bench_gguf`
@@ -33,34 +32,39 @@ fn time_us(runs: &[&dyn Fn() -> Array]) -> Vec<(f64, f64, f64)> {
         .collect()
 }
 
+/// Random blocks with every f16 field (d, dmin, m) set to ~2^-7 (finite).
 fn raw_blocks(fmt: GgufFormat, r: &mut Rng) -> Vec<u8> {
+    let fields: &[usize] = match fmt {
+        GgufFormat::Q6K => &[208],
+        GgufFormat::Q3K => &[108],
+        GgufFormat::Q2K => &[80, 82],
+        GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q4_1 | GgufFormat::Q5_1 => &[0, 2],
+        _ => &[0],
+    };
     let nb = N * K / fmt.block_elems();
     let mut raw = Vec::with_capacity(nb * fmt.block_bytes());
     for _ in 0..nb {
-        let d: u16 = 0x2000 | (r.next_u32() & 0x3ff) as u16; // ~2^-7, finite
-        if fmt == GgufFormat::Q6K {
-            // ql, qh, int8 scales, then d last
-            raw.extend((0..208).map(|_| r.next_u32() as u8));
-            raw.extend(d.to_le_bytes());
-            continue;
+        let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| r.next_u32() as u8).collect();
+        for &o in fields {
+            let d: u16 = 0x2000 | (r.next_u32() & 0x3ff) as u16;
+            b[o..o + 2].copy_from_slice(&d.to_le_bytes());
         }
-        raw.extend(d.to_le_bytes());
-        if fmt == GgufFormat::Q4K {
-            raw.extend([0x00, 0x20]); // dmin
-        }
-        let rest = fmt.block_bytes() - raw.len() % fmt.block_bytes();
-        raw.extend((0..rest).map(|_| r.next_u32() as u8));
+        raw.extend(b);
     }
     raw
+}
+
+/// Bits per weight of the repacked planes (`qs` words + meta).
+fn bpw(fmt: GgufFormat) -> f64 {
+    let bytes = 4 * fmt.block_elems() / fmt.per_word() + fmt.meta_dtype().size() * fmt.meta_per_block();
+    (8 * bytes) as f64 / fmt.block_elems() as f64
 }
 
 fn main() {
     let mut r = Rng::new(1);
     let xv: Vec<f32> = (0..K).map(|_| r.uniform(-1.0, 1.0)).collect();
     let wv: Vec<f32> = (0..N * K).map(|_| r.uniform(-0.05, 0.05)).collect();
-    let q8 = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q8_0, &mut r), GgufFormat::Q8_0, &[N, K], Device::Gpu).unwrap();
-    let q4k = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q4K, &mut r), GgufFormat::Q4K, &[N, K], Device::Gpu).unwrap();
-    let q6k = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q6K, &mut r), GgufFormat::Q6K, &[N, K], Device::Gpu).unwrap();
+    let gg: Vec<GgufWeight> = GgufFormat::ALL.iter().map(|&f| GgufWeight::from_blocks(&raw_blocks(f, &mut r), f, &[N, K], Device::Gpu).unwrap()).collect();
     println!("decode matvec 1x{K} @ {K}x{N}, GPU time over {REPS} interleaved reps (shared GPU: noisy)");
     for dt in [Dtype::BF16, Dtype::F32] {
         let x = Array::from_slice(&xv, &[1, K], Device::Gpu).unwrap().astype(dt);
@@ -70,17 +74,16 @@ fn main() {
         let (q8m, s8, b8) = rustmlx::quantize(&w, 64, 8).unwrap();
         rustmlx::eval(&[&x, &q4, &s4, &b4, &q8m, &s8, &b8]).unwrap();
         // bits per weight incl. scales (16-bit scale + bias per 64 for MLX)
-        let names = [("MLX affine 4-bit g64", 4.5), ("MLX affine 8-bit g64", 8.5), ("GGUF Q8_0", 8.5), ("GGUF Q4_K", 4.5), ("GGUF Q6_K", 6.625)];
-        let t = time_us(&[
-            &|| x.quantized_matmul(&q4, &s4, &b4, 64, 4),
-            &|| x.quantized_matmul(&q8m, &s8, &b8, 64, 8),
-            &|| x.gguf_matmul(&q8),
-            &|| x.gguf_matmul(&q4k),
-            &|| x.gguf_matmul(&q6k),
-        ]);
-        for ((name, bpw), (min, p25, med)) in names.into_iter().zip(t) {
+        let mut names = vec![("MLX affine 4-bit g64".to_string(), 4.5), ("MLX affine 8-bit g64".to_string(), 8.5)];
+        names.extend(GgufFormat::ALL.iter().map(|&f| (format!("GGUF {}", f.name()), bpw(f))));
+        let mut runs: Vec<Box<dyn Fn() -> Array + '_>> = vec![Box::new(|| x.quantized_matmul(&q4, &s4, &b4, 64, 4)), Box::new(|| x.quantized_matmul(&q8m, &s8, &b8, 64, 8))];
+        for g in &gg {
+            runs.push(Box::new(|| x.gguf_matmul(g)));
+        }
+        let refs: Vec<&dyn Fn() -> Array> = runs.iter().map(|b| b.as_ref()).collect();
+        for ((name, bpw), (min, p25, med)) in names.into_iter().zip(time_us(&refs)) {
             let gbs = (N * K) as f64 * bpw / 8.0 / (min * 1e-6) / 1e9;
-            println!("  {dt:?} {name:22} {bpw:4.1} bpw  min {min:6.1} us ({gbs:4.0} GB/s)  p25 {p25:6.1}  median {med:6.1}");
+            println!("  {dt:?} {name:22} {bpw:5.3} bpw  min {min:6.1} us ({gbs:4.0} GB/s)  p25 {p25:6.1}  median {med:6.1}");
         }
     }
 }

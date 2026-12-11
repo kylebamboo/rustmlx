@@ -98,8 +98,47 @@ Done:
   Q6_K and Q4_K_M files are byte-identical to `llama-quantize`'s (no imatrix). Left: imatrix,
   safetensors input, other mixes and k-quants, a faster encoder (2-10x slower than llama.cpp).
 
+- The remaining common types (type mixing): Q5_K, Q3_K, Q2_K, the legacy Q4_0, Q4_1, Q5_0,
+  Q5_1, and the table-based IQ4_NL and IQ4_XS, each pinned in FP_CONTRACT "GGUF quantisation"
+  (formula in llama.cpp's op order, exactness per type) with the same planes/policy/kernels
+  pattern. Every product is exact in f32; only the Q2_K/Q5_K subtract and Q4_1/Q5_1 add round.
+  On `llama-quantize` copies of Qwen3-Embedding-0.6B (Q5_K_M, Q5_K_S, Q3_K_M, Q3_K_L, Q2_K,
+  Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS), every quantised tensor equals llama.cpp's F32
+  dequantisation bit for bit (0 differing of about 4.6G weights compared), and 43 of 44 greedy
+  20-token continuations equal `llama-simple`'s; the other (Q2_K) equals llama.cpp's on the
+  F32 copy of the same weights. A synthetic model using all 12 types equals its dequantised
+  dense twin on GPU and CPU.
+
+  | ggml type | status | planes (bpw; GGUF) | decode matvec 4096x4096, bf16 median (`bench_gguf`) |
+  |---|---|---|---|
+  | Q8_0 | supported | 8.5; 8.5 | 110 us |
+  | Q6_K | supported | 6.625; 6.5625 | 110 us |
+  | Q5_K | supported | 5.5; 5.5 | 113 us |
+  | Q4_K | supported | 4.5; 4.5 | 94 us |
+  | Q3_K | supported | 3.5; 3.4375 | 82 us |
+  | Q2_K | supported | 2.625; 2.625 | 72 us |
+  | Q5_0 | supported | 6.0; 5.5 | 97 us |
+  | Q5_1 | supported | 6.0; 6.0 | 97 us |
+  | Q4_1 | supported | 5.0; 5.0 | 86 us |
+  | Q4_0 | supported | 4.5; 4.5 | 86 us |
+  | IQ4_NL | supported | 4.5; 4.5 | 90 us |
+  | IQ4_XS | supported | 4.25; 4.25 | 92 us |
+  | F32, F16, BF16 | supported (dense) | | MLX affine 4-bit 80 us, 8-bit 104 us |
+  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | `Unsupported` | | |
+  | TQ1_0, TQ2_0, MXFP4 | `Unsupported` | | |
+  | Q8_1, Q8_K | `Unsupported` (llama.cpp-internal activation types; not found in model files) | | |
+  | I8, I16, I32, I64, F64 | `Unsupported` as weights | | |
+
+  An unsupported tensor type fails `Gguf::load_model` with `Error::Unsupported` naming the
+  tensor, its type and the supported list. Medians measured on a shared GPU (one run of 300
+  interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
+
 Left:
-- Other k-quants (Q5_K, Q3_K, Q2_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits unchanged).
+- The remaining GGUF types: the IQ1/IQ2/IQ3 grid types (lookup tables of 256-2048 entries plus
+  sign tables; each needs its table pinned and copied into MSL), TQ1_0/TQ2_0 (ternary) and
+  MXFP4 (E8M0 scale, E2M1 values). Faster decode for Q5_K (its matvec re-parses the 6-bit
+  scales per word; slower than Q6_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits
+  unchanged).
 - First-use compile cost: each new fusion pattern compiles the whole kernel library (about
   0.4 s, or more on a cold Metal cache). Generated kernels should compile against a small
   header instead.

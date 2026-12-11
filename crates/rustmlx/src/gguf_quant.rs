@@ -1,4 +1,5 @@
-//! GGUF block-quantised weights (Q8_0, Q4_K, Q6_K) as rustmlx primitives.
+//! GGUF block-quantised weights (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+//! IQ4_NL, IQ4_XS) as rustmlx primitives.
 //!
 //! The dequantisation is pinned in docs/FP_CONTRACT.md ("GGUF quantisation") and specified by
 //! `reference::gguf`. A [`GgufWeight`] is built from the raw GGUF block bytes of one tensor;
@@ -40,6 +41,20 @@ impl GgufWeight {
     ///   `scales: [i8; 16]` (one per 16 weights), `d: f16`; element `128h + 32t + l` takes
     ///   its low 4 bits from `ql[64h + 32(t & 1) + l]` (low nibble for t < 2, high otherwise)
     ///   and its high 2 bits from `qh[32h + l] >> 2t`; `w = d * scales[e / 16] * (q - 32)`.
+    /// - `Q5K` (176 bytes): Q4_K's `d`, `dmin`, `scales[12]`, then `qh: [u8; 32]`, `qs: [u8;
+    ///   128]` (Q4_K nibble order); the fifth bit of element e is bit e/32 of `qh[e % 32]`.
+    /// - `Q3K` (110 bytes): `hmask: [u8; 32]`, `qs: [u8; 64]` (2-bit), `scales: [u8; 12]` (16
+    ///   6-bit scales), `d: f16`; `w = d * (s - 32) * (lo - (hmask bit ? 0 : 4))`.
+    /// - `Q2K` (84 bytes): `scales: [u8; 16]` (scale | min << 4), `qs: [u8; 64]`, `d`, `dmin`;
+    ///   `w = d*sc*q - dmin*min`.
+    /// - `Q4_0` (QK = 32, 18 bytes: `d`, `qs[16]`), `Q4_1` (20: `d`, `m`, `qs`), `Q5_0` (22:
+    ///   `d`, `qh[4]`, `qs`), `Q5_1` (24: `d`, `m`, `qh`, `qs`), `IQ4NL` (18, as Q4_0): element
+    ///   j < 16 is the low nibble of `qs[j]`, j + 16 its high nibble, the fifth bit is bit e of
+    ///   `qh`; `w = (q - 8) d`, `q d + m`, `(q - 16) d`, `q d + m`, `d * kvalues_iq4nl[q]`.
+    /// - `IQ4XS` (136 bytes): `d`, `scales_h: u16`, `scales_l: [u8; 4]`, `qs: [u8; 128]`;
+    ///   `w = d * (ls - 32) * kvalues_iq4nl[q]` with a 6-bit `ls` per 32 weights.
+    ///
+    /// The exact bit layouts and op orders are pinned in docs/FP_CONTRACT.md.
     ///
     /// `raw.len()` must equal `N * K / QK * block_bytes`. No alignment is required. The bytes
     /// are copied (repacked) into new device-visible storage; `raw` may be dropped afterwards.
@@ -79,9 +94,10 @@ impl GgufWeight {
         self.qs.device()
     }
 
-    /// The aligned planes `(qs U32 [N, K/per_word], meta)`: Q8_0 meta is F16 `d` [N, K/32];
-    /// Q4_K meta is U32 [N, 4*K/256], each super-block's first 16 bytes verbatim; Q6_K meta
-    /// is U32 [N, 21*K/256] (`d`, 4 scale words, 16 words of high 2-bit pairs).
+    /// The aligned planes `(qs U32 [N, K/per_word], meta [N, meta_per_row(K)])`: meta is F16
+    /// `d` for Q8_0, Q4_0 and IQ4_NL, U32 words otherwise (layouts: `reference::gguf::repack`;
+    /// e.g. Q4_K: each super-block's first 16 bytes verbatim; Q6_K: `d`, 4 scale words, 16
+    /// words of high 2-bit pairs).
     pub fn planes(&self) -> (&Array, &Array) {
         (&self.qs, &self.meta)
     }
