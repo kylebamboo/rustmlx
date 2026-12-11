@@ -40,15 +40,66 @@ pub const DEFAULT_WINDOW_CHUNK: usize = 512;
 /// Scratch bytes per dispatch of the KV attention scores ([rows, keys] in the dtype).
 const KV_SCRATCH: usize = 128 << 20;
 
+/// Bytes of one block of the multi-row (window-mode) schedule's dot products
+/// [1, Hkv, G·rows, keys] in the dtype: a call's query rows run in blocks of at most this many
+/// score bytes (the probabilities have the same size). Rows are independent, so only the
+/// schedule changes, never a bit.
+const KV_PREFILL_SCRATCH: usize = 128 << 20;
 
-/// Query rows per KV-attention dispatch when nonzero (tests: forces several dispatches);
-/// 0 = sized by KV_SCRATCH. Only the schedule changes, never a bit.
+/// Query rows per KV-attention dispatch, and per block of the multi-row window schedule, when
+/// nonzero (tests: forces several dispatches / blocks); 0 = sized by KV_SCRATCH /
+/// KV_PREFILL_SCRATCH. Only the schedule changes, never a bit.
 static QUERY_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Force the query rows per KV-attention dispatch (0 restores the default). A schedule knob
-/// for tests: results are identical for every value.
+/// Force the query rows per KV-attention dispatch and per multi-row window block (0 restores
+/// the default). A schedule knob for tests: results are identical for every value.
 pub fn set_query_chunk_rows(rows: usize) {
     QUERY_CHUNK_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Parse a KV storage name as the `generate` CLI takes it: `none` (keys and values stored in
+/// the model's activation dtype), `q8`, or `q4` (an experiment). Dtype names (`bf16`, `f16`,
+/// ...) are refused: the unquantised cache always stores the activation dtype, so naming one
+/// would suggest a choice that does not exist.
+pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
+    match s {
+        "none" => Ok(None),
+        "q8" => Ok(Some(KvQuant::Q8)),
+        "q4" => Ok(Some(KvQuant::Q4)),
+        "bf16" | "f16" | "f32" | "fp16" | "fp32" | "half" | "float" => Err(invalid(format!(
+            "KV storage {s:?}: an unquantised cache always stores the model's activation dtype; use \"none\" (or q8, or the q4 experiment)"
+        ))),
+        _ => Err(invalid(format!("KV storage {s:?}: expected none or q8 (or the q4 experiment)"))),
+    }
+}
+
+/// Storage row runs of positions `a .. b` through `layout`'s map, in position order:
+/// (first row, rows). At most three runs (sinks, the ring to its end, the ring from its
+/// start); one without a ring.
+fn row_runs(layout: KvLayout, a: usize, b: usize) -> Vec<(usize, usize)> {
+    let (s, r) = (layout.sinks as usize, layout.ring as usize);
+    let mut runs = vec![];
+    let mut pos = a;
+    while pos < b {
+        let row = layout.row(pos);
+        let end = if r == 0 {
+            b
+        } else if pos < s {
+            b.min(s)
+        } else {
+            b.min(pos + (s + r - row))
+        };
+        runs.push((row, end - pos));
+        pos = end;
+    }
+    runs
+}
+
+/// Query rows per block of the multi-row window schedule: scores of `row_bytes` per query row
+/// (all heads) within KV_PREFILL_SCRATCH, at least 1, at most `t`.
+fn prefill_block_rows(row_bytes: usize, t: usize) -> usize {
+    let forced = QUERY_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    if forced > 0 { forced } else { KV_PREFILL_SCRATCH / row_bytes.max(1) }.clamp(1, t)
 }
 
 /// How a [`KvCache`] stores and exposes keys and values.
@@ -143,15 +194,26 @@ pub struct KvCache {
     config: KvCacheConfig,
     layers: Vec<Option<(Array, Array)>>,
     len: usize,
+    /// Set when a failed chunked forward could not be rolled back: every later forward is
+    /// refused (a retry would otherwise append at wrong positions).
+    poisoned: bool,
 }
 
 /// Per-layer (K, V) stores produced by one forward, committed only if it succeeds.
 pub(crate) type NewKv = Vec<Option<(Array, Array)>>;
 
+/// What [`KvCache::rollback`] needs to undo a chunked forward (see [`KvCache::checkpoint`]).
+pub(crate) struct Checkpoint {
+    len: usize,
+    /// Per layer: (first storage row, K rows, V rows), copies of rows the call will overwrite
+    /// while they are still visible after `len`.
+    saved: Vec<Vec<(usize, Array, Array)>>,
+}
+
 impl KvCache {
     /// An empty cache for `layers` layers (checked against the model in `LlamaModel::new_cache_with`).
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
-        KvCache { config, layers: (0..layers).map(|_| None).collect(), len: 0 }
+        KvCache { config, layers: (0..layers).map(|_| None).collect(), len: 0, poisoned: false }
     }
 
     pub fn config(&self) -> &KvCacheConfig {
@@ -186,9 +248,69 @@ impl KvCache {
         self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).collect()
     }
 
+    /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
+    /// modes": position j at row `config().layout().row(j)`; packed U32 rows when quantised),
+    /// or `None` before the first forward. For inspection and tests.
+    pub fn stores(&self, layer: usize) -> Option<(&Array, &Array)> {
+        self.layers.get(layer)?.as_ref().map(|(k, v)| (k, v))
+    }
+
     pub(crate) fn commit(&mut self, new: NewKv, t: usize) {
         self.layers = new;
         self.len += t;
+    }
+
+    /// Prepare to undo a forward of `t` tokens that runs as several chunks, each evaluated and
+    /// committed in turn. The chunks keep updating the cache's buffers in place (no copy of the
+    /// cache): rows below `len` are never written in full mode, so the checkpoint is `len` plus,
+    /// in window mode, evaluated copies of the ring rows the call will overwrite while a query
+    /// at `len` still sees them, positions `[max(S, len + 1 - W), min(len, len + t - R))`: at
+    /// most `min(W - 1, t - chunk)` rows per layer, none for a fresh cache.
+    pub(crate) fn checkpoint(&self, t: usize) -> Result<Checkpoint> {
+        let (len, layout) = (self.len, self.config.layout());
+        let mut saved: Vec<Vec<(usize, Array, Array)>> = self.layers.iter().map(|_| vec![]).collect();
+        let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
+        let (a, b) = (s.max((len + 1).saturating_sub(w)), len.min((len + t).saturating_sub(r)));
+        if r > 0 && a < b {
+            // real copies: a slice would be a view of the buffer the chunks overwrite in place
+            let copy = |x: &Array, row: usize, n: usize| -> Result<Array> {
+                let sl = x.try_slice(2, row, row + n)?;
+                Array::op(Prim::Copy, sl.dtype(), sl.shape().to_vec(), sl.device(), vec![sl])
+            };
+            for (keep, layer) in saved.iter_mut().zip(&self.layers) {
+                if let Some((k, v)) = layer {
+                    for (row, n) in row_runs(layout, a, b) {
+                        keep.push((row, copy(k, row, n)?, copy(v, row, n)?));
+                    }
+                }
+            }
+            let roots: Vec<&Array> = saved.iter().flatten().flat_map(|(_, k, v)| [k, v]).collect();
+            crate::eval(&roots)?;
+        }
+        Ok(Checkpoint { len, saved })
+    }
+
+    /// Undo a failed chunked forward: `len` and every row visible after it return to their
+    /// state at [`KvCache::checkpoint`]. Rows at or beyond `len` (and evicted ring rows) may keep
+    /// the failed call's data; nothing reads them before they are rewritten. The stores are
+    /// evaluated here, so a cache left holding a failed chunk's pending graph re-runs it once;
+    /// if that fails too, the cache refuses every later forward.
+    pub(crate) fn rollback(&mut self, ck: Checkpoint) {
+        self.len = ck.len;
+        let restored = (|| -> Result<()> {
+            for (layer, keep) in self.layers.iter_mut().zip(ck.saved) {
+                if let Some((k, v)) = layer {
+                    for (row, sk, sv) in keep {
+                        *k = Array::try_write_slice(k, &sk, 2, row)?;
+                        *v = Array::try_write_slice(v, &sv, 2, row)?;
+                    }
+                }
+            }
+            crate::eval(&self.arrays())
+        })();
+        if restored.is_err() {
+            self.poisoned = true;
+        }
     }
 
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions
@@ -196,6 +318,9 @@ impl KvCache {
     /// [1, H, T, D] and the layer's new stores (to commit).
     pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
         let cfg = &self.config;
+        if self.poisoned {
+            return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
+        }
         if attn != crate::AttnImpl::Exact && (cfg.window.is_some() || cfg.quant.is_some()) {
             return Err(Error::Unsupported(format!(
                 "flash attention runs on the full bf16 cache only; the KV cache mode {cfg:?} defines its own (exact) attention: use the default attention"
@@ -224,6 +349,23 @@ impl KvCache {
                     // region: below S + R every position is at its own row)
                     let w = new.shape()[3];
                     let zero = if new.dtype() == Dtype::U32 { Array::from_indices(&[0], &[1, 1, 1, 1], new.device())? } else { Array::scalar(0.0, new.device())?.try_astype(new.dtype())? };
+                    let (s, r) = (layout.sinks as usize, layout.ring as usize);
+                    let old = buf.map_or(0, |b| offset.min(b.shape()[2]));
+                    if old == offset && (r == 0 || need <= s + r) {
+                        // the new rows land at their own rows too: one buffer, written once (old
+                        // rows, new rows, zeros), instead of zeros plus chained copies (each
+                        // write_slice on a store pending in the same evaluation copies it)
+                        let mut parts = vec![];
+                        if let Some(b) = buf.filter(|_| old > 0) {
+                            parts.push(b.try_slice(2, 0, old)?);
+                        }
+                        parts.push(new.clone());
+                        if target > need {
+                            parts.push(zero.try_broadcast_to(&[1, hkv, target - need, w])?);
+                        }
+                        let refs: Vec<&Array> = parts.iter().collect();
+                        return Array::try_concatenate(&refs, 2);
+                    }
                     let zeros = zero.try_broadcast_to(&[1, hkv, target, w])?.try_contiguous()?;
                     match buf {
                         Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset.min(b.shape()[2]))?, 2, 0)?,
@@ -232,20 +374,10 @@ impl KvCache {
                 }
             };
             // the new rows as contiguous storage runs
-            let (s, r) = (layout.sinks as usize, layout.ring as usize);
-            let (mut pos, mut src) = (offset, 0);
-            while pos < need {
-                let row = layout.row(pos);
-                let end = if r == 0 {
-                    need
-                } else if pos < s {
-                    need.min(s)
-                } else {
-                    need.min(pos + (s + r - row))
-                };
-                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + end - pos)?, 2, row)?;
-                src += end - pos;
-                pos = end;
+            let mut src = 0;
+            for (row, n) in row_runs(layout, offset, need) {
+                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
+                src += n;
             }
             Ok(store)
         };
@@ -265,41 +397,44 @@ impl KvCache {
             }
             (Some(_), quant) if t > 1 => {
                 // multi-row calls: the call's key range (sinks, then the first row's window start
-                // to the last position) gathered dense, the dot products as one matmul (each
-                // R(dot_chain_d) exactly), then the per-row softmax and P.V over the visible keys
+                // to the last position) gathered dense (only those rows dequantised), the dot
+                // products by matmul (each R(dot_chain_d) exactly), then the per-row softmax and
+                // P.V over the visible keys. Query rows are independent, so they run in blocks
+                // whose scores fit KV_PREFILL_SCRATCH: bounded memory, the same bits.
                 let (s, first, last) = (layout.sinks as usize, layout.visible(offset), need - 1);
                 let su = s.min(need);
                 let wl = first.w0.max(s);
                 let gather = |store: &Array| -> Result<Array> {
                     let mut parts = vec![];
-                    let mut piece = |a: usize, b: usize| -> Result<()> {
-                        let sl = store.try_slice(2, a, b)?;
-                        parts.push(match quant {
-                            Some(qz) => Array::try_kv_dequantize(&sl, d, qz, q.dtype())?,
-                            None => sl,
-                        });
-                        Ok(())
-                    };
                     if su > 0 {
-                        piece(0, su)?;
+                        parts.push(store.try_slice(2, 0, su)?);
                     }
-                    let mut pos = wl;
-                    while pos <= last {
-                        let row = layout.row(pos);
-                        let end = (last + 1).min(pos + (s + layout.ring as usize - row));
-                        piece(row, row + end - pos)?;
-                        pos = end;
+                    for (row, n) in row_runs(layout, wl, last + 1) {
+                        parts.push(store.try_slice(2, row, row + n)?);
                     }
                     let refs: Vec<&Array> = parts.iter().collect();
-                    if refs.len() == 1 { refs[0].try_contiguous() } else { Array::try_concatenate(&refs, 2) }
+                    let rows = if refs.len() == 1 { parts[0].clone() } else { Array::try_concatenate(&refs, 2)? };
+                    match quant {
+                        Some(qz) => Array::try_kv_dequantize(&rows, d, qz, q.dtype()),
+                        None => rows.try_contiguous(),
+                    }
                 };
                 let (ku, vu) = (gather(&kb)?, gather(&vb)?);
+                let kt = ku.try_transpose(&[0, 1, 3, 2])?;
                 let g = q.shape()[1] / hkv;
-                let qg = q.try_contiguous()?.try_reshape(&[1, hkv, g * t, d])?;
-                let dots = qg.try_matmul(&ku.try_transpose(&[0, 1, 3, 2])?)?;
                 let flat = KvLayout { ring: 0, ..layout };
                 let shift = u32::try_from(wl - su).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-                Array::try_kv_attention_dots(&dots, &vu, scale, off32, t, flat, shift)?
+                let block = prefill_block_rows(hkv * g * ku.shape()[2] * q.dtype().size(), t);
+                let mut outs = vec![];
+                for i0 in (0..t).step_by(block) {
+                    let tb = block.min(t - i0);
+                    let qb = if tb == t { q.try_contiguous()? } else { q.try_slice(2, i0, i0 + tb)?.try_contiguous()? };
+                    let dots = qb.try_reshape(&[1, hkv, g * tb, d])?.try_matmul(&kt)?;
+                    let off = u32::try_from(offset + i0).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+                    outs.push(Array::try_kv_attention_dots(&dots, &vu, scale, off, tb, flat, shift)?);
+                }
+                let refs: Vec<&Array> = outs.iter().collect();
+                if refs.len() == 1 { outs.swap_remove(0) } else { Array::try_concatenate(&refs, 2)? }
             }
             (_, quant) => Array::try_kv_attention(q, &kb, &vb, scale, off32, layout, quant)?,
         };
@@ -318,36 +453,80 @@ pub struct KvEstimate {
     pub rows: usize,
     /// K + V bytes reserved, all layers.
     pub bytes: usize,
+    /// Extra bytes while the last growth copies the old rows into the new buffers: growing
+    /// from C to C' rows holds C + C' rows per layer until the copy completes. An upper bound:
+    /// every layer's old buffer, since one evaluation may keep all of them alive together.
+    pub growth_bytes: usize,
+    /// Temporaries of one layer's multi-row (prefill) KV attention beyond the stores: full
+    /// quantised mode dequantises every cached row of the layer to dense K and V; window mode
+    /// gathers the call's key range (at most `S + W + chunk` rows, dequantised when quantised)
+    /// and splits the scores and probabilities into blocks of at most 128 MiB each. Eval's
+    /// batch flushes (256 MiB) bound how many layers' temporaries are alive together.
+    pub transient_bytes: usize,
+    /// `bytes + growth_bytes + transient_bytes`: what [`check_memory`] counts.
+    pub peak_bytes: usize,
+}
+
+/// Rows of the growth step below `rows` (the capacity a cache of `rows` rows grew from), or 0
+/// if `rows` is the first allocation's size.
+fn rows_before_growth(rows: usize) -> usize {
+    if rows <= KV_MIN_CAPACITY {
+        0
+    } else if rows <= KV_GROWTH_STEP {
+        (rows - 1).next_power_of_two() / 2
+    } else {
+        (rows - 1) / KV_GROWTH_STEP * KV_GROWTH_STEP
+    }
 }
 
 /// KV bytes for `context` tokens of a model with `layers`, `kv_heads` and `head_dim`, activations
 /// in `dt`, in mode `cfg`. Full mode reserves [`KvCacheConfig::rows_at`] rows (growth); window
-/// mode at most `S + W + chunk` rows.
+/// mode at most `S + W + chunk` rows. The peak adds the growth overlap and the prefill
+/// attention temporaries (see [`KvEstimate`]).
 pub fn estimate(layers: usize, kv_heads: usize, head_dim: usize, dt: Dtype, context: usize, cfg: &KvCacheConfig) -> KvEstimate {
     let per_row = cfg.row_bytes(head_dim, dt);
     let bytes_per_token = 2 * layers * kv_heads * per_row;
     let rows = cfg.rows_at(context);
-    KvEstimate { bytes_per_token, rows, bytes: bytes_per_token.saturating_mul(rows) }
+    let bytes = bytes_per_token.saturating_mul(rows);
+    let growth_bytes = bytes_per_token.saturating_mul(rows_before_growth(rows));
+    // dense K + V rows of one layer
+    let dense = |n: usize| 2usize.saturating_mul(kv_heads).saturating_mul(n).saturating_mul(head_dim * dt.size());
+    let transient_bytes = match (cfg.max_rows(), cfg.quant) {
+        (None, None) => 0, // attention reads the stores directly
+        (None, Some(_)) => dense(context),
+        (Some(m), quant) => {
+            let keys = context.min(m);
+            // the packed gather (quantised), its dense copy, scores and probabilities blocks
+            let packed = if quant.is_some() { 2usize.saturating_mul(kv_heads).saturating_mul(keys).saturating_mul(per_row) } else { 0 };
+            dense(keys).saturating_add(packed).saturating_add(2 * KV_PREFILL_SCRATCH)
+        }
+    };
+    let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(transient_bytes);
+    KvEstimate { bytes_per_token, rows, bytes, growth_bytes, transient_bytes, peak_bytes }
 }
 
 /// Fraction of Metal's recommended working set that weights plus KV may use.
 pub const WORKING_SET_FRACTION: f64 = 0.9;
 
-/// Refuse a context whose KV estimate plus `weight_bytes` exceeds [`WORKING_SET_FRACTION`] of the
-/// device's recommended working set (or of physical memory, if smaller). Returns the limit.
+/// Refuse a context whose peak KV estimate ([`KvEstimate::peak_bytes`]: stores, growth overlap,
+/// prefill temporaries) plus `weight_bytes` exceeds [`WORKING_SET_FRACTION`] of the device's
+/// recommended working set (or of physical memory, if smaller). Returns the limit.
 pub fn check_memory(weight_bytes: usize, kv: &KvEstimate) -> Result<u64> {
     let info = crate::device_info()?;
     let mut limit = (info.recommended_working_set as f64 * WORKING_SET_FRACTION) as u64;
     if let Some(p) = info.physical_memory {
         limit = limit.min((p as f64 * WORKING_SET_FRACTION) as u64);
     }
-    let want = weight_bytes as u64 + kv.bytes as u64;
+    let want = weight_bytes as u64 + kv.peak_bytes as u64;
     if want > limit {
         let gb = |b: u64| b as f64 / 1e9;
         return Err(Error::Unsupported(format!(
-            "weights {:.1} GB + KV cache {:.1} GB ({} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",
+            "weights {:.1} GB + KV cache {:.1} GB at peak ({:.1} GB stored, {:.1} GB while growing, {:.1} GB prefill temporaries; {} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",
             gb(weight_bytes as u64),
+            gb(kv.peak_bytes as u64),
             gb(kv.bytes as u64),
+            gb(kv.growth_bytes as u64),
+            gb(kv.transient_bytes as u64),
             kv.rows,
             kv.bytes_per_token,
             WORKING_SET_FRACTION * 100.0,
@@ -421,6 +600,11 @@ impl Array {
         let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
         if (r > 0 && (w == 0 || r < w)) || (s > 0 && w == 0) {
             return Err(invalid(format!("kv_attention: layout {layout:?} needs a window, and a ring of at least the window")));
+        }
+        // every row reads the store after all Tq writes: the last write must not have evicted
+        // a key the first row sees, so R >= W + Tq - 1 (FP_CONTRACT "Physical layout")
+        if r > 0 && r + 1 < w + tq {
+            return Err(invalid(format!("kv_attention: a ring of {r} rows cannot serve {tq} query rows with window {w}: need ring >= window + Tq - 1")));
         }
         let rows_needed = if r == 0 { last } else { last.min(s + r) };
         if ks[2] < rows_needed {
@@ -762,5 +946,31 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(out.into_iter().flatten().collect())
         }
         p => Err(Error::Internal(format!("{p:?} is not a KV-cache prim"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At the scale of the review finding (Qwen3-VL-4B: 8 KV heads x 4 query heads each, window
+    /// 32k + 4 sinks, chunk 512, bf16) a window-mode chunk's scores run in blocks of at most
+    /// KV_PREFILL_SCRATCH bytes instead of one block of over 1 GB.
+    #[test]
+    fn window_prefill_scores_are_split_within_the_scratch_budget() {
+        let keys = 4 + 32_768 + 512 - 1;
+        let row_bytes = 8 * 4 * keys * 2;
+        let rows = prefill_block_rows(row_bytes, 512);
+        assert!(rows > 1 && rows < 512 && rows * row_bytes <= KV_PREFILL_SCRATCH, "{rows} rows of {row_bytes} bytes");
+        assert!(512 * row_bytes > 1_000_000_000, "the unsplit block is over 1 GB");
+        assert_eq!(prefill_block_rows(100, 7), 7);
+        assert_eq!(prefill_block_rows(usize::MAX, 7), 1);
+    }
+
+    #[test]
+    fn rows_before_growth_follows_the_growth_steps() {
+        for (rows, from) in [(256, 0), (300, 256), (512, 256), (32_768, 16_384), (33_284, 32_768), (65_536, 32_768), (98_304, 65_536)] {
+            assert_eq!(rows_before_growth(rows), from, "{rows}");
+        }
     }
 }

@@ -597,29 +597,39 @@ impl LlamaModel {
     /// When the cache's mode bounds the tokens per call ([`KvCacheConfig::chunk`]), longer
     /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
     /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
-    /// prefill).
+    /// prefill). The call is atomic: if any chunk fails, the cache is rolled back to its state
+    /// before the call (`KvCache::checkpoint`: its length plus, in window mode with cached
+    /// context, copies of at most `W - 1` ring rows per layer that the chunks overwrite).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
         let t = tokens.len();
         if let Some(c) = cache.config().chunk()
             && t > c
         {
-            let mut rows = vec![];
-            for (n, part) in tokens.chunks(c).enumerate() {
-                let last = (n + 1) * c >= t;
-                if last || !last_only {
-                    let y = self.forward(part, cache, last_only)?;
-                    let mut roots = cache.arrays();
-                    roots.push(&y);
-                    crate::eval(&roots)?;
-                    rows.push(y);
-                } else {
-                    // only the cache is needed from this chunk
-                    self.hidden(part, 1, Some(cache))?;
-                    crate::eval(&cache.arrays())?;
+            let ck = cache.checkpoint(t)?;
+            let chunks = |cache: &mut KvCache| -> Result<Array> {
+                let mut rows = vec![];
+                for (n, part) in tokens.chunks(c).enumerate() {
+                    let last = (n + 1) * c >= t;
+                    if last || !last_only {
+                        let y = self.forward(part, cache, last_only)?;
+                        let mut roots = cache.arrays();
+                        roots.push(&y);
+                        crate::eval(&roots)?;
+                        rows.push(y);
+                    } else {
+                        // only the cache is needed from this chunk
+                        self.hidden(part, 1, Some(cache))?;
+                        crate::eval(&cache.arrays())?;
+                    }
                 }
+                let refs: Vec<&Array> = rows.iter().collect();
+                if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) }
+            };
+            let out = chunks(cache);
+            if out.is_err() {
+                cache.rollback(ck);
             }
-            let refs: Vec<&Array> = rows.iter().collect();
-            return if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) };
+            return out;
         }
         let x = self.hidden(tokens, 1, Some(cache))?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
@@ -686,7 +696,8 @@ impl LlamaModel {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
-        // new per-layer keys/values, committed to `cache` only if the whole forward succeeds
+        // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
+        // chunked `forward` rolls back its earlier chunks if a later one fails)
         let mut new_kv = Vec::with_capacity(self.layers.len());
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {

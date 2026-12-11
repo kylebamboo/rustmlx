@@ -17,11 +17,12 @@
 //! KV cache modes (docs/inference.md "Long context"; each mode other than the default is a
 //! different model, docs/FP_CONTRACT.md "KV cache modes"): `--kv-window N` keeps the last N
 //! positions visible (plus `--kv-sinks S` first positions), in bounded memory; `--kv-quant q8`
-//! stores keys and values 8-bit (`q4`: an experiment); `--prefill-chunk N` feeds long prompts N
-//! tokens at a time (bounded activation memory). Before generating, the KV memory for the prompt
-//! plus max-tokens is estimated, and a context that would not fit is refused.
+//! stores keys and values 8-bit (`q4`: an experiment; `none`, the default, stores the activation
+//! dtype); `--prefill-chunk N` feeds long prompts N tokens at a time (bounded activation
+//! memory). Before generating, the peak KV memory for the prompt plus max-tokens is estimated,
+//! and a context that would not fit is refused.
 
-use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::nn::LlamaModel;
 use rustmlx::random::{Key, SamplingParams};
 use rustmlx::tokenizer::Tokenizer;
@@ -32,7 +33,7 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
         );
         std::process::exit(2)
     };
@@ -75,12 +76,10 @@ fn main() -> Result<()> {
                 "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-quant" => {
-                    kv.quant = match value.as_str() {
-                        "q8" => Some(KvQuant::Q8),
-                        "q4" => Some(KvQuant::Q4),
-                        "none" | "bf16" => None,
-                        _ => bad("q8 (or the q4 experiment)"),
-                    }
+                    kv.quant = rustmlx::kvcache::parse_kv_quant(&value).unwrap_or_else(|e| {
+                        eprintln!("{name}: {e}");
+                        usage()
+                    })
                 }
                 "--attn" => attn = value.parse().unwrap_or_else(|_| bad("exact or flash")),
                 _ => {
@@ -157,11 +156,12 @@ fn main() -> Result<()> {
     let limit = rustmlx::kvcache::check_memory(weight_bytes, &est)?;
     if kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
         eprintln!(
-            "KV cache {kv:?}: {} bytes/token, {} rows/layer, {:.2} GB for {} tokens (weights {:.2} GB, limit {:.1} GB)",
+            "KV cache {kv:?}: {} bytes/token, {} rows/layer, {:.2} GB for {} tokens ({:.2} GB at peak) (weights {:.2} GB, limit {:.1} GB)",
             est.bytes_per_token,
             est.rows,
             est.bytes as f64 / 1e9,
             ids.len() + max_new,
+            est.peak_bytes as f64 / 1e9,
             weight_bytes as f64 / 1e9,
             limit as f64 / 1e9
         );

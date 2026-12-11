@@ -1115,6 +1115,9 @@ the identity. (Full mode grows the same way: doubling from 256 rows up to 32768,
 `S + W + C` rows per layer for any context length, and evicted rows are reused. The kernels read keys through
 this map in logical order (sinks, then the window keys as at most two contiguous ring runs); the map moves bits
 only, so the physical layout never changes a result. Forward calls longer than C are split into chunks of C.
+The KV-attention op takes any `(S, W, R)` layout but refuses a call of T > 1 query rows unless `R ≥ W + T - 1`
+(with a smaller ring the call's own writes would evict keys its first rows see). A grown buffer is written
+once: the old rows, the new rows and zero padding as one concatenation (bit copies).
 
 **Schedules (window mode; any schedule must give the bits above).**
 - Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
@@ -1128,7 +1131,9 @@ only, so the physical layout never changes a result. Forward calls longer than C
   extra steps `fma(+0, v, acc)` for a row's invisible columns are identities except that they turn an
   accumulator of -0 into +0 (v with a clear sign bit) and that `0 · inf` is NaN; so a matmul output can
   differ from the definition only when it is a zero or a NaN, and exactly those elements are recomputed as
-  the chain over the visible columns (`kv_pv_fix`).
+  the chain over the visible columns (`kv_pv_fix`). The query rows run in blocks whose scores fit a scratch
+  budget (128 MiB), each block exactly the rows above over the same gathered columns: rows are independent, so
+  the blocking never changes a bit. A quantised cache dequantises only the gathered range.
 
 **Quantised cache.** On write, each (token, KV head) row of D values is quantised in groups of G values
 (G divides D; G = 64 is the default and the CLI's, 32 is allowed) with `bits = 8` (4 is an experiment, not a
@@ -1148,7 +1153,9 @@ the dequantised cache**: every attention row is the row the unquantised mode com
 row, the current call's own rows included, replaced by its dequantised copy. Kernels read the packed rows and
 dequantise in registers; the result is the same bits. In full mode, single-query calls run the KV-cache kernels
 (for one query at the last position they compute exactly `attention`'s decode row: no trailing keys), and
-multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged.
+multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged (every
+row is visible to the call's rows, so one layer's dense K and V at the context is a transient of that call,
+counted by `kvcache::estimate`).
 
 **Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the
 logits of one call over the whole prompt, because every op except attention is row-independent and attention
@@ -1156,6 +1163,9 @@ rows depend only on the cache contents and the query position:
 - window and quantised-window modes: exact (each query row has its own visible set; no trailing keys);
 - full and quantised-full modes: exact up to the zero-sign corner above (a one-shot row takes trailing masked
   steps that a chunk's last rows do not).
+- a chunked call is atomic: if any chunk fails, the cache returns to its state before the call (its length and
+  every row still visible from it; in window mode the call saves, before its first chunk, copies of the ring
+  rows its later chunks overwrite while still visible: at most `W - 1` rows per layer, none for an empty cache).
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
 shared caches across sequences (PLAN_NEXT E).
@@ -1166,8 +1176,10 @@ poison); KV attention GPU == CPU == a hand-written reference over the visible se
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
 window ≥ length == full cache; quantised attention == attention over the dequantised copy; the multi-row schedule == the per-row kernels
 (with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
-prefill on synthetic models in every mode; bounded live buffers over 10k+ decode steps; the mutation checks
-listed there.
+prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call leaves
+the cache's length and visible rows unchanged and a retry equals a fresh run; ring layouts one row too small for a
+multi-row call refused; the measured growth peak == the estimate; bounded live buffers over 10k+ decode steps; the
+mutation checks listed there.
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit
