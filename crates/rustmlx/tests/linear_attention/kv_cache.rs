@@ -7,6 +7,7 @@ use super::*;
 /// a fresh run bit for bit (logits, states, the next step).
 #[test]
 pub(crate) fn failed_chunked_forward_restores_linear_states() {
+    let _g = super::serial();
     use rustmlx::nn::KvCacheConfig;
     let dir = synth_model(&HYBRID, 7, "atomic");
     let cfgs = [
@@ -44,6 +45,7 @@ pub(crate) fn failed_chunked_forward_restores_linear_states() {
 /// call == chunks == token-by-token decode in each mode.
 #[test]
 pub(crate) fn kv_modes_on_hybrid_models() {
+    let _g = super::serial();
     use rustmlx::nn::KvCacheConfig;
     let dir = synth_model(&HYBRID, 8, "modes");
     let toks = tokens(26, 9);
@@ -75,6 +77,7 @@ pub(crate) fn kv_modes_on_hybrid_models() {
 /// `kv_estimate` counts KV rows for the attention layers only, plus the linear states.
 #[test]
 pub(crate) fn kv_estimate_counts_linear_states() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 10, "estimate");
     let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let mut cache = m.new_cache();
@@ -96,6 +99,7 @@ pub(crate) fn kv_estimate_counts_linear_states() {
 /// multi-token call as the prompt, though a later call can be up to `context - prompt` long.
 #[test]
 pub(crate) fn hybrid_estimates_saturate_and_count_a_later_long_call() {
+    let _g = super::serial();
     use rustmlx::kvcache::{KvQuant, KvUse};
     use rustmlx::nn::KvCacheConfig;
     let dir = synth_model(&HYBRID, 13, "huge");

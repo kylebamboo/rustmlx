@@ -7,6 +7,7 @@ use super::*;
 #[test]
 #[ignore]
 pub(crate) fn qwen35_real_gpu_eq_cpu() {
+    let _g = super::serial();
     let dir = std::env::var("RUSTMLX_QWEN35_DIR").expect("RUSTMLX_QWEN35_DIR");
     let tok = rustmlx::tokenizer::Tokenizer::from_file(PathBuf::from(&dir).join("tokenizer.json")).unwrap();
     let ids = tok.encode("<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n", false).unwrap();
@@ -123,6 +124,7 @@ pub(crate) fn first_mismatch(a: &Segments, b: &Segments) -> Option<String> {
 #[test]
 #[ignore]
 pub(crate) fn qwen35_real_kv_modes_gpu_eq_cpu() {
+    let _g = super::serial();
     use rustmlx::kvcache::KvQuant;
     use rustmlx::nn::KvCacheConfig;
     const STEPS: usize = 8;

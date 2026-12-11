@@ -235,13 +235,26 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Pos
     // threads, or broke the dispatch contract) is planned again without the prologue, so the
     // prologue's members still fuse among themselves: decided by the pipelines' reported
     // limits only (deterministic), and at most once per head
-    let mut no_prologue = vec![];
+    let mut no_prologue: Vec<usize> = vec![];
     loop {
-        let (specs, transient, retry) = plan_once(ctx, order, pos, live, &no_prologue);
+        let (specs, transient, mut retry) = plan_once(ctx, order, pos, live, &no_prologue);
+        // only heads not excluded yet: `no_prologue` grows on every pass and holds order
+        // indices, so this ends after at most order.len() passes (each a pure function of it)
+        retry.retain(|h| !no_prologue.contains(h));
+        retry.dedup();
         if retry.is_empty() {
             return (specs, transient);
         }
         no_prologue.extend(retry);
+    }
+}
+
+/// The matvec head (order index) of a region with a prologue: a matvec head after the
+/// region's first member (the members before a head are its prologue).
+fn matvec_prologue_head(head: Option<(usize, crate::fuse::HeadKind)>, members: &[usize]) -> Option<usize> {
+    match head {
+        Some((j, crate::fuse::HeadKind::Matvec1 | crate::fuse::HeadKind::Matvec4)) if j > 0 => members.get(j).copied(),
+        _ => None,
     }
 }
 
@@ -254,6 +267,8 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
     let mut transient = false;
     let mut sources = vec![];
     let mut planned = vec![];
+    // matvec heads whose region with a prologue cannot run (re-planned without the prologue)
+    let mut retry = vec![];
     for r in &plan.regions {
         let members: Vec<Array> = r.members.iter().map(|&m| order[m].clone()).collect();
         if members.iter().any(|m| m.pending().is_none()) {
@@ -277,7 +292,13 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
             }
         }
         match crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k)) {
-            Ok(g) if ctx.generated_failed(&g.name) => planned.push(None),
+            Ok(g) if ctx.generated_failed(&g.name) => {
+                // failed before (this or an earlier eval): the same decision as when it failed
+                if let Some(h) = matvec_prologue_head(g.head, &r.members) {
+                    retry.push(h);
+                }
+                planned.push(None);
+            }
             Ok(g) => {
                 let layout = match crate::fuse::layout(members[0].size(), &g.classes, &g.externals, &g.ext_class) {
                     Ok(l) => l,
@@ -300,12 +321,12 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
         }
     }
     timeline::mark("codegen");
-    if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
-        // remember the failure (no recompiling every eval) and run these regions per node
-        ctx.mark_generated_failed(sources.iter().map(|(n, _, _)| n.clone()));
+    if !sources.is_empty() {
+        // failures are remembered per kernel (no recompiling every eval; never a kernel already
+        // stored, which another plan may hold): those regions run per node, or are re-planned
+        let _ = ctx.compile_generated(&sources);
     }
     // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
-    let mut retry = vec![];
     let specs = planned
         .into_iter()
         .map(|p| {
@@ -321,12 +342,8 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
                     false
                 }
             };
-            // a matvec head after its region's first member has a prologue: plan it again without
-            if let Some((j, crate::fuse::HeadKind::Matvec1 | crate::fuse::HeadKind::Matvec4)) = head
-                && j > 0
-                && cannot_run
-            {
-                retry.push(members[j]);
+            if cannot_run && let Some(h) = matvec_prologue_head(head, &members) {
+                retry.push(h);
             }
             None
         })

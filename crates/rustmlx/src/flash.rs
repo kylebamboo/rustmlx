@@ -76,6 +76,8 @@ impl Array {
                 v.shape()
             )));
         }
+        // keys are stepped in a 32-bit uint: refused on every device, as `try_attention`
+        kernels::row_len(ks[2])?;
         if let AttnMask::Causal { offset, .. } = mask
             && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
         {

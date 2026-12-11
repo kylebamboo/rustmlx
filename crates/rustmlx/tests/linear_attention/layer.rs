@@ -144,6 +144,7 @@ pub(crate) fn layer_oracle(t: &HashMap<String, (Vec<f32>, Dtype)>, h: &[f32], tt
 
 #[test]
 pub(crate) fn layer_gpu_eq_cpu_eq_oracle_and_mutants() {
+    let _g = super::serial();
     for (dt, norm_f32) in [(Dtype::BF16, true), (Dtype::BF16, false), (Dtype::F32, true), (Dtype::F16, false)] {
         let mut r = Rng::new(42);
         let mut ts = vec![];

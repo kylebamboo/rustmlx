@@ -7,6 +7,7 @@ use super::*;
 /// the HF layout up to that bf16 rounding of 1 + w.
 #[test]
 pub(crate) fn mlx_converted_layout_loads() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 6, "mlx-src");
     let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
     let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mlx", std::process::id()));
@@ -43,6 +44,7 @@ pub(crate) fn mlx_converted_layout_loads() {
 
 #[test]
 pub(crate) fn unsupported_hybrids_are_refused() {
+    let _g = super::serial();
     let base = |mt: &str, kinds: &str, extra: &str| {
         // partial RoPE belongs to the Qwen3.5 configs only (a dense Qwen3 has none; head_dim 4
         // needs 0.5 to give an even rotary dim)
@@ -74,6 +76,7 @@ pub(crate) fn unsupported_hybrids_are_refused() {
 
 #[test]
 pub(crate) fn gradient_through_the_recurrence_is_refused() {
+    let _g = super::serial();
     let x = inputs(GdrDims { b: 1, t: 2, hk: 1, hv: 1, dk: 4, dv: 2 }, 1);
     let q = arr(&x.q, &[1, 2, 1, 4], Device::Cpu);
     let f = |q: &[Array]| -> rustmlx::Result<Array> {
@@ -88,6 +91,7 @@ pub(crate) fn gradient_through_the_recurrence_is_refused() {
 /// set it only in `text_config.rope_parameters` (0.25).
 #[test]
 pub(crate) fn partial_rotary_factor_defaults_to_a_quarter_and_null_is_absent() {
+    let _g = super::serial();
     let cfg = |top: &str, rp: &str| {
         let s = format!(
             r#"{{"text_config":{{"model_type":"qwen3_5_text","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":16,
@@ -108,6 +112,7 @@ pub(crate) fn partial_rotary_factor_defaults_to_a_quarter_and_null_is_absent() {
 /// error, not a silently truncated rotation.
 #[test]
 pub(crate) fn hybrid_rotary_dims_use_the_shared_validator() {
+    let _g = super::serial();
     let parse = |prf: &str| {
         let s = format!(
             r#"{{"text_config":{{"model_type":"qwen3_5_text","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":16,
@@ -127,6 +132,7 @@ pub(crate) fn hybrid_rotary_dims_use_the_shared_validator() {
 /// to f32 anyway, so the same values stored in f32 give the same bits.
 #[test]
 pub(crate) fn mixed_dtype_conv_weight_gives_the_same_bits() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 11, "mixed-src");
     let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
     let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mixed", std::process::id()));
@@ -150,6 +156,7 @@ pub(crate) fn mixed_dtype_conv_weight_gives_the_same_bits() {
 /// conv kernel underflowed `kernel - 1` (a debug panic). Both are format errors now.
 #[test]
 pub(crate) fn malformed_hybrid_configs_are_errors_not_panics() {
+    let _g = super::serial();
     let dir = synth_model(&HYBRID, 12, "malformed");
     let w = Weights::open_dir(&dir, Device::Cpu).unwrap();
     let base = rustmlx::nn::Config::from_json(&rustmlx::json::parse_bytes(&std::fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
@@ -165,6 +172,7 @@ pub(crate) fn malformed_hybrid_configs_are_errors_not_panics() {
 /// `rope::DEFAULT_PARTIAL_FACTORS` for its `model_type`, else a config error naming the type.
 #[test]
 pub(crate) fn partial_factor_resolution_uses_the_table() {
+    let _g = super::serial();
     use rustmlx::rope::{default_partial_factor, resolve_partial_factor};
     let j = |s: &str| rustmlx::json::parse_bytes(s.as_bytes()).unwrap();
     assert_eq!(default_partial_factor("qwen3_5_text"), Some(0.25));
@@ -198,6 +206,7 @@ pub(crate) fn partial_factor_resolution_uses_the_table() {
 /// config with neither, or an unknown type, and no factor is refused first, by name.
 #[test]
 pub(crate) fn wrapper_configs_take_the_root_model_type() {
+    let _g = super::serial();
     let j = |s: &str| rustmlx::json::parse_bytes(s.as_bytes()).unwrap();
     let dense = r#""hidden_size":64,"num_hidden_layers":4,"num_attention_heads":4,"head_dim":32,"intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_theta":1e4"#;
     let load = |root: &str, text: &str| rustmlx::nn::Config::from_json(&j(&format!(r#"{{{root}"text_config":{{{text}{dense}}}}}"#)));
@@ -225,6 +234,7 @@ pub(crate) fn wrapper_configs_take_the_root_model_type() {
 #[test]
 #[ignore]
 pub(crate) fn real_configs_load() {
+    let _g = super::serial();
     let mut n = 0;
     for var in ["RUSTMLX_MODEL_DIR", "RUSTMLX_QWEN35_DIR", "RUSTMLX_MOE_DIR", "RUSTMLX_HF_DIR"] {
         let Ok(dir) = std::env::var(var) else { continue };
