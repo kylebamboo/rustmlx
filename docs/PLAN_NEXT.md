@@ -53,12 +53,17 @@ Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kerne
 
 ## Known small issues (from the quantiser work)
 
-- `tokenizer.json` with `add_prefix_space: true` differs from Hugging Face on a leading newline (seen
-  on a GPT-2-style fixture; not in the supported Qwen/Llama-3 families, but a tokenizer bug to fix).
-- safetensors -> GGUF: `general.basename`/`finetune`/`size_label` derivation from model cards and
-  dashed names is not ported; Llama checkpoints must declare `PreTrainedTokenizerFast`.
-- Quantiser: no imatrix collector yet (the file writer exists), no per-expert imatrix entries, no
-  Q5_K -> Q5_1 fallback; the encoder is 4-20x slower than llama-quantize.
+- Fixed: the `add_prefix_space` "tokenizer" difference on a leading newline. Our tokenizer.json
+  encoding equals HF `tokenizers`; the converter fingerprints through transformers'
+  `AutoTokenizer`, which overrides a top-level ByteLevel's `add_prefix_space` from
+  `tokenizer_config.json` (default false). The fingerprint now applies that override
+  (docs/QUANTIZE.md, "Pre-tokenizer fingerprint").
+- Fixed: safetensors -> GGUF writes `general.name`/`basename`/`finetune`/`version`/`size_label`
+  and the model-card keys as `convert_hf_to_gguf.py` derives them (`hf_to_gguf::metadata`; a model
+  card whose relevant keys use YAML outside our subset is refused). Still open: Llama checkpoints
+  must declare `PreTrainedTokenizerFast`.
+- Quantiser: no per-expert imatrix entries, no Q5_K -> Q5_1 fallback. The imatrix collector
+  (future) and encoder speed (deferred) are in ROADMAP.md, "Quantiser".
 
 ## Precision policy
 

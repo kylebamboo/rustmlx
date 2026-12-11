@@ -348,7 +348,8 @@ Q5_K and "Weights from an imatrix".
 
 ### Collecting an imatrix with rustmlx
 
-Not implemented. `rustmlx::imatrix::Imatrix::to_gguf_bytes` writes the GGUF format (llama-quantize
+Not implemented (a future item: ROADMAP.md, "Quantiser"; it is only needed to make imatrix quants
+without llama.cpp). `rustmlx::imatrix::Imatrix::to_gguf_bytes` writes the GGUF format (llama-quantize
 reads it: the 80-layer tests below feed the same rustmlx-written imatrix to both quantisers), so a
 collector would only need the per-linear-input Σx² and row counts. It would follow
 `llama-imatrix`'s statistic definition (Σx² per input column of each `blk.*` matmul input, f32
@@ -511,7 +512,7 @@ report.
 
 **Speed.** Ours is slower: 2.2 s for Q8_0, 7.9 s for Q6_K and 16 s for Q4_K_M on all cores,
 against llama-quantize's 0.6 s, 1.1 s and 1.5 s. The encoder is the scalar reference; nothing is
-vectorised yet.
+vectorised. Speeding it up is deferred (ROADMAP.md, "Quantiser"): quantising is an offline step.
 
 ### Loading our files
 

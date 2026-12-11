@@ -78,6 +78,7 @@ See [inference.md](inference.md). The same file runs in llama.cpp (`llama-cli`, 
 - The output depends only on the input, the type and the imatrix. The thread count (`--threads N`)
   does not change it.
 - The encoder is a scalar reference implementation: 4-20x slower than `llama-quantize`
-  (seconds for a 0.6B model, minutes for 8B).
+  (seconds for a 0.6B model, minutes for 8B). Quantising is a one-off offline step, so speeding it
+  up is deferred.
 - Split GGUF inputs, `--tensor-type` overrides and other mixes (Q5_K_M, Q3_K_M, ...) are not
   supported.
