@@ -144,6 +144,9 @@ static inline RxStridedTile<T, C, X> rx_strided_tile(device const typename T::bi
     return RxStridedTile<T, C, X>{base + off, s_mn, s_k, lim_mn, lim_k, k_fast, vec};
 }
 
+// K-segment size of the quantised matmul family (reference::linalg::QSEG; pinned).
+#define RX_QSEG 256u
+
 // Generic tiled body. LA / LB stage the A tile [k][row] and the B tile [k][col] for k0:
 // fetch(mn0, k0, tid) reads device memory into the loader's registers, commit(tile, tid)
 // writes them to threadgroup memory. With PF the next tile's fetch is issued before the
@@ -152,13 +155,25 @@ static inline RxStridedTile<T, C, X> rx_strided_tile(device const typename T::bi
 // chain starts at +0 and takes k = 0..K-1 in order: full k tiles run a constant-trip loop,
 // a partial last tile stops at K. epi(row, col, acc) receives each in-range output's
 // final chain value; epilogues round it to T exactly once (T::store).
-template <typename T, typename C, bool PF, typename LA, typename LB, typename Epi>
+//
+// SEG = 0: one chain per output (dense matmul). SEG > 0 (the quantised matmul family,
+// docs/FP_CONTRACT.md "Quantised matmul family", SEG = RX_QSEG): the chains restart at +0
+// at every SEG-element K boundary (every SEG / BK tiles) and at the end of K, where each
+// segment's chain is added into a running total `tot` that starts at -0 (the identity of
+// add for every non-subnormal value; chain results are never subnormal): the sequential
+// left fold of the segment partials, with one extra accumulator per output.
+template <typename T, typename C, bool PF, uint SEG = 0, typename LA, typename LB, typename Epi>
 inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, uint row0, uint col0,
                         uint3 lt, threadgroup RxMmSmem<C>& sm, thread const Epi& epi) {
+    static_assert(SEG % C::BK == 0u, "segment boundaries fall on k-tile boundaries");
     const uint tid = lt.y * C::WX + lt.x;
     float acc[C::RM][C::RN];
+    float tot[C::RM][C::RN]; // SEG only (unused, and removed, otherwise)
     _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
-        _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) acc[i][j] = 0.0f;
+        _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
+            acc[i][j] = 0.0f;
+            tot[i][j] = -0.0f;
+        }
     if (PF && K > 0) {
         la.fetch(row0, 0, tid);
         lb.fetch(col0, 0, tid);
@@ -181,12 +196,19 @@ inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, ui
         } else {
             for (uint kk = 0; kk < kmax; ++kk) rx_mm_fma_step<C>(sm, lt.y, lt.x, kk, acc);
         }
+        if (SEG != 0u && ((k0 + C::BK) % max(SEG, 1u) == 0u || k0 + C::BK >= K)) {
+            _Pragma("unroll") for (uint i = 0; i < C::RM; ++i)
+                _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
+                    tot[i][j] = tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0f;
+                }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     _Pragma("unroll") for (uint i = 0; i < C::RM; ++i) {
         _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
             const uint r = row0 + lt.y * C::RM + i, c = col0 + lt.x * C::RN + j;
-            if (r < m && c < n) epi(r, c, acc[i][j]);
+            if (r < m && c < n) epi(r, c, SEG != 0u ? tot[i][j] : acc[i][j]);
         }
     }
 }

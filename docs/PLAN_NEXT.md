@@ -32,7 +32,7 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   engineering rules and checks, moved out of the README). Loading a PEFT adapter is
   `generate --adapter`, so it has no separate example.
 
-## Decided contract changes for quantised matmul (decided, not yet implemented)
+## Decided contract changes for quantised matmul (1 and 2 done; 3 done as an opt-in mode)
 
 Taken to reach the llama.cpp speed target, all still GPU == CPU exact (T2); only the definition of
 the bits moves, with the reference updated in lock-step and FP_CONTRACT written before code:
@@ -52,13 +52,21 @@ the bits moves, with the reference updated in lock-step and FP_CONTRACT written 
 Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kernels).
 
 4. **Opt-in "f32 residual stream, half-precision matmul operands" mode for F16/BF16 GGUF files**
-   (decided; after split-K). The residual stream, norms and attention stay f32; only the values
+   (decided; next, now that split-K has landed). The residual stream, norms and attention stay f32; only the values
    entering a matmul are rounded to the weights' storage dtype, and the FMA chain accumulates in
    f32, with the result stored as f32. This matches llama.cpp's Metal precision and removes the
    F16-file reversal measured in docs/EVAL.md. It is a loader flag/model option, documented in
    FP_CONTRACT as a bit-changing choice. The DEFAULT stays the current f16 residual stream (existing
    hashes and tests unchanged). It comes after split-K so both bit-changing decisions land in a
    known order and the suite locks the combination.
+
+**1 + 2 done** (FP_CONTRACT "Quantised matmul family", v2): f32 dequantised weights, segments of
+S = 256 (`reference::linalg::QSEG`), each chain from +0, a sequential left fold in segment order,
+one rounding to the activation dtype; identical for decode (matrix-vector, one lane per (column,
+segment)) and prefill (tiled, a running total folded at every segment boundary) and for the MoE
+gathered kernels. Measured in ROADMAP "Performance analysis" (split-K round). The x-gradient
+through quantised layers is unchanged (`g @ dequantize(W)`, the stored weights rounded to x's
+dtype): an option for later is the f32 weights there too.
 
 ## Known small issues (from the quantiser work)
 

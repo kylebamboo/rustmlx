@@ -130,8 +130,19 @@ fn per_row(x: &Array, idx: &[u32], e: usize, f: impl Fn(&Array, usize) -> Array)
 fn gathered_quantized_matmul_equals_per_row_quantized_matmul() {
     let mut r = Rng::new(903);
     // (E, N, K, group, bits, T, slots): decode (rows <= 32: matrix-vector), prefill with 32-row
-    // tiles (<= 48 rows per expert) and with 64-row tiles (the last case)
-    let cases = [(4, 40, 128, 64, 4, 1, 2), (8, 96, 64, 32, 8, 3, 4), (6, 72, 256, 128, 4, 37, 3), (16, 64, 128, 64, 4, 70, 8), (3, 33, 64, 64, 8, 9, 2), (2, 96, 128, 64, 4, 60, 2)];
+    // tiles (<= 48 rows per expert) and with 64-row tiles (the 2-expert cases); K below, at and
+    // above one 256-element segment, including a short last segment (640)
+    let cases = [
+        (4, 40, 128, 64, 4, 1, 2),
+        (8, 96, 64, 32, 8, 3, 4),
+        (6, 72, 256, 128, 4, 37, 3),
+        (16, 64, 128, 64, 4, 70, 8),
+        (3, 33, 64, 64, 8, 9, 2),
+        (2, 96, 128, 64, 4, 60, 2),
+        (4, 40, 640, 64, 4, 2, 2),
+        (6, 72, 640, 128, 8, 37, 3),
+        (2, 96, 1024, 64, 4, 60, 2),
+    ];
     for (e, n, k, group, bits, t, s) in cases {
         let p = packed(&mut r, e, n, k);
         let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
@@ -199,8 +210,14 @@ fn out_of_range_expert_rows_are_nan() {
             let (wq, sc, bi) = quant_planes(&p, Dtype::BF16, 64, 4, d);
             let ix = Array::from_indices(&idx, &[t, 2], d).unwrap();
             let x = Array::from_slice(&xv, &[t, 2, k], d).unwrap().astype(Dtype::BF16);
-            let w = Array::dequantize(&wq.reshape(&[e * n, 8]), &sc.reshape(&[e * n, 1]), &bi.reshape(&[e * n, 1]), 64, 4).reshape(&[e, n, k]);
-            for y in [x.try_gather_qmatmul(&ix, &wq, &sc, &bi, 64, 4).unwrap(), x.try_gather_matmul(&ix, &w).unwrap()] {
+            // dense twin: f32 weights fma(scale, q, bias) and an f32 x, rounded once to bf16 (K = 64
+            // is one segment, so the gathered quantised matmul is this one chain)
+            let (pq, ps, pb) = (wq.to_bits().unwrap(), sc.to_bits().unwrap(), bi.to_bits().unwrap());
+            let spec = reference::quant::QuantSpec { k, group: 64, bits: 4, dt: Dtype::BF16 };
+            let wv: Vec<f32> = (0..e * n * k).map(|i| reference::quant::dequant_f32(&spec, &pq, &ps, &pb, i / k, i % k)).collect();
+            let w = Array::from_slice(&wv, &[e, n, k], d).unwrap();
+            let dense = x.astype(Dtype::F32).try_gather_matmul(&ix, &w).unwrap().astype(Dtype::BF16);
+            for y in [x.try_gather_qmatmul(&ix, &wq, &sc, &bi, 64, 4).unwrap(), dense] {
                 let b = y.to_bits().unwrap();
                 for (row, &ex) in idx.iter().enumerate() {
                     let rb = &b[row * n..(row + 1) * n];
@@ -214,7 +231,7 @@ fn out_of_range_expert_rows_are_nan() {
             }
         }
         assert_eq!(res[..2], res[2..], "GPU != CPU");
-        assert_eq!(res[0], res[1], "quantised == dense dequantised");
+        assert_eq!(res[0], res[1], "quantised == dense over the f32 weights");
     }
 }
 

@@ -21,8 +21,10 @@ exactly. So:
   - owned `exp`/`log` instead of Metal's library functions.
 - **Fixed orders:**
   - every reduction uses a fixed tree;
-  - every matmul output is one FMA chain in k order starting from +0;
-  - no atomics and no split-K.
+  - every dense matmul output is one FMA chain in k order starting from +0;
+  - quantised matmuls keep the dequantised weights in f32 and split K into pinned 256-element
+    segments (each a chain from +0), folded in segment order: the same for every row count;
+  - no atomics and no other split-K.
 - **Exact roundings:** values are widened exactly, computed in f32, and rounded once to the storage
   dtype, exactly where the reference rounds.
 - **Formats are pinned:** quantisation formats (MLX affine, GGUF Q8_0/Q4_K/Q6_K) have exact
