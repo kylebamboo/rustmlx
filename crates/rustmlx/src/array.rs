@@ -61,6 +61,8 @@ pub(crate) enum Prim {
     Rope { traditional: bool },
     /// Fused attention; inputs [q [B,H,Tq,D], k [B,Hkv,Tk,D], v [B,Hkv,Tk,D]], row-major.
     Attention { scale_bits: u32, mask: reference::attention::Mask },
+    /// Opt-in flash attention (`crate::flash`); inputs as `Attention`.
+    FlashAttention { scale_bits: u32, mask: reference::attention::Mask },
     /// Dequantise; inputs [wq U32 [N, K*bits/32], scales [N, K/G], biases [N, K/G]] -> [N, K].
     Dequantize { group: u32, bits: u32 },
     /// x [.., M, K] @ dequantize(w).T; inputs [x view (batch collapsible), wq, scales, biases].

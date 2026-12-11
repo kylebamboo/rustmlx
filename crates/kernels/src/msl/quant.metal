@@ -103,117 +103,164 @@ template <typename T, uint BITS, uint GROUP, typename C, bool PF>
 //   RX_QMV_NP producer simdgroups;
 // - producers dequantise the next RX_QMV_CH-element chunk of those 32 weight rows (and the
 //   x chunk) into a double-buffered threadgroup tile, keeping their device loads two
-//   chunks ahead in registers (latency hiding);
-// - the consumer runs only the chain: per element one tile load and one FMA.
-// The tile holds dtype bits (the dequantised value is exactly R(...)), so threadgroup
-// memory is fixed and K is unbounded. Grid: (ceil(N / 32), rows); 32 * (1 + NP) threads.
-// (Measured on M3 Ultra: 4 producers and 64-element chunks were best among {2,4,8} x {64,128}.)
+//   chunks ahead in registers (latency hiding). Each producer lane takes the RX_QMV_SEG
+//   consecutive elements (JPL packed words) of one row, so it loads their parameters once;
+// - the consumer runs only the chain.
+// The tile holds the dequantised values widened to f32 (T::load(T::store(...)), exact), one
+// row per output column, so a producer writes a packed word's values with float4 stores and
+// the consumer reads 4 consecutive k per float4 load (x likewise): per element, the chain
+// costs one FMA and half a load. Rows are padded by 4 floats so the 32 lanes' float4 loads
+// spread over the banks. Threadgroup memory is fixed, so K is unbounded.
+// Grid: (ceil(N / 32), rows); 32 * (1 + NP) threads.
+// Measured on M3 Ultra (docs/ROADMAP.md, "Performance analysis"): 4 producers beat 2 and 8,
+// 64-element chunks beat 128, and loads 4 or 6 chunks ahead (RX_QMV_D) were slower than 2.
+// The weight format is a word source `Src` (affine below, the GGUF formats in gguf.metal):
+//   Src::PER, Src::JPL      elements per packed word; words per lane (JPL * PER = RX_QMV_SEG)
+//   Src::Meta               the parameters of one lane's RX_QMV_SEG elements
+//   src.load(w, m, col, k, ok)  words [k / PER, + JPL) of row col and their Meta (ok false:
+//                           zero words and parameters, never consumed by a stored chain)
+//   src.deq(w[j], j, e, m)  the f32 value of element e of word j before the rounding R
 #define RX_QMV_NP 4
 #define RX_QMV_CH 64u
+#define RX_QMV_D 2  // chunks of device loads in flight (even: the loop runs two steps per pass)
+#define RX_QMV_SEG (RX_QMV_CH / RX_QMV_NP) // elements per producer lane per chunk (32 rows, 32 * NP lanes)
+#define RX_QMV_ROW (RX_QMV_CH / 4u + 1u) // float4s per tile row, one of padding
 template <typename Bits>
 struct RxQmvSmem {
-    Bits  tile[2][RX_QMV_CH][32];
-    float xs[2][RX_QMV_CH];
+    float4 tile[2][32][RX_QMV_ROW];
+    float  xs[2][RX_QMV_CH]; // written per element, read as float4 (16-byte aligned: after tile)
 };
 
-// The schedule shared by `qmatvec` and the gathered (mixture-of-experts) `gather_qmatvec`:
-// one output row. The row of x at `a_base` (k stride a_cs) against the weight planes
-// WQ/S/Bz (already offset to the N x K matrix used); outputs C[c_base + col] for the 32
-// columns from n0.
+// Affine word source: a lane's words share one scale and bias (RX_QMV_SEG divides GROUP).
+template <typename T, uint BITS, uint GROUP>
+struct RxQmvAffine {
+    enum : uint { PER = 32u / BITS, JPL = RX_QMV_SEG / PER, MASK = (1u << BITS) - 1u };
+    static_assert(GROUP % RX_QMV_SEG == 0u, "a lane's words share one scale and bias");
+    struct Meta {
+        float s, b;
+    };
+    device const uint* WQ;
+    device const typename T::bits* S;
+    device const typename T::bits* Bz;
+    uint K;
+    void load(thread uint (&w)[JPL], thread Meta& m, uint col, uint k, bool ok) const thread {
+        const ulong wi = ulong(col) * (K / PER) + k / PER, gi = ulong(col) * (K / GROUP) + k / GROUP;
+        for (uint jj = 0; jj < JPL; ++jj) w[jj] = ok ? WQ[wi + jj] : 0u;
+        m.s = ok ? T::load(S[gi]) : 0.0f;
+        m.b = ok ? T::load(Bz[gi]) : 0.0f;
+    }
+    float deq(uint w, uint, uint e, Meta m) const thread {
+        const float q = float((w >> (e * BITS)) & MASK); // exact (< 256)
+        return fma(m.s, q, m.b);
+    }
+};
+
+// The schedule shared by `qmatvec`, `gguf_qmatvec` and the gathered (mixture-of-experts)
+// `gather_qmatvec`: one output row. The row of x at `a_base` (k stride a_cs) against the
+// N x K weight matrix of `src`; outputs C[c_base + col] for the 32 columns from n0.
+template <typename T, typename Src>
+static inline void rx_qmv_row(device const typename T::bits* A, long a_base, long a_cs, thread const Src& src,
+                              uint N, uint K, device typename T::bits* C, ulong c_base, uint n0, uint tid,
+                              threadgroup RxQmvSmem<typename T::bits>& sm) {
+    constexpr uint PER = Src::PER, JPL = Src::JPL;
+    constexpr uint WPC = RX_QMV_CH / PER;              // packed words per row per chunk
+    constexpr uint NPL = 32u * RX_QMV_NP;              // producer lanes
+    constexpr uint LPR = WPC / JPL;                    // producer lanes per weight row
+    static_assert(PER % 4u == 0u, "a packed word fills whole float4s of the tile");
+    static_assert(JPL * PER == RX_QMV_SEG && JPL * NPL == 32u * WPC, "lanes split the chunk's rows evenly");
+    typedef typename Src::Meta Meta;
+    threadgroup float4 (&tile)[2][32][RX_QMV_ROW] = sm.tile;
+    threadgroup float (&xs)[2][RX_QMV_CH] = sm.xs;
+
+    const bool consumer = tid < 32u;
+    const uint plane = tid - 32u;                       // producer lane (valid if !consumer)
+    const uint nch = (K + RX_QMV_CH - 1u) / RX_QMV_CH;
+
+    // producer register sets: RX_QMV_D chunks in flight; set r holds a chunk c = r mod D
+    uint  wR[RX_QMV_D][JPL];
+    Meta  mR[RX_QMV_D];
+    float xR[RX_QMV_D];
+
+#define RX_QMV_LOAD(r, c)                                                                   \
+    if (!consumer) {                                                                        \
+        const uint o = plane / LPR, w0 = (plane % LPR) * JPL;                               \
+        const uint col = n0 + o, k = (c) * RX_QMV_CH + w0 * PER;                            \
+        src.load(wR[r], mR[r], col, k, col < N && (c) < nch && k < K);                      \
+        const uint kx = (c) * RX_QMV_CH + plane;                                            \
+        xR[r] = (plane < RX_QMV_CH && (c) < nch && kx < K) ? T::load(A[a_base + long(kx) * a_cs]) : 0.0f; \
+    }
+#define RX_QMV_FILL(r, slot)                                                                \
+    if (!consumer) {                                                                        \
+        const uint o = plane / LPR, w0 = (plane % LPR) * JPL;                               \
+        for (uint jj = 0; jj < JPL; ++jj) {                                                 \
+            for (uint e4 = 0; e4 < PER; e4 += 4u) {                                         \
+                float4 v;                                                                   \
+                for (uint u = 0; u < 4u; ++u) v[u] = T::load(T::store(src.deq(wR[r][jj], jj, e4 + u, mR[r]))); \
+                tile[slot][o][((w0 + jj) * PER + e4) / 4u] = v;                             \
+            }                                                                               \
+        }                                                                                   \
+        if (plane < RX_QMV_CH) xs[slot][plane] = xR[r];                                     \
+    }
+
+    float acc = 0.0f;
+    // the chain over one chunk: w = tile value == R(deq), the dequantised weight. Full
+    // chunks load 16 elements (4 + 4 float4s) ahead of their 16 FMAs, which stay in k
+    // order; a partial last chunk is scalar.
+#define RX_QMV_CONSUME(slot, c)                                                             \
+    if (consumer && (c) < nch) {                                                            \
+        const uint kmax = min(uint(RX_QMV_CH), K - (c) * RX_QMV_CH);                        \
+        if (kmax == RX_QMV_CH) {                                                            \
+            for (uint e0 = 0; e0 < RX_QMV_CH / 4u; e0 += 4u) {                              \
+                float4 xv[4], wv[4];                                                        \
+                for (uint u = 0; u < 4u; ++u) {                                             \
+                    xv[u] = *(threadgroup const float4*)&xs[slot][4u * (e0 + u)];           \
+                    wv[u] = tile[slot][tid][e0 + u];                                        \
+                }                                                                           \
+                for (uint u = 0; u < 4u; ++u) {                                             \
+                    acc = fma(xv[u].x, wv[u].x, acc);                                       \
+                    acc = fma(xv[u].y, wv[u].y, acc);                                       \
+                    acc = fma(xv[u].z, wv[u].z, acc);                                       \
+                    acc = fma(xv[u].w, wv[u].w, acc);                                       \
+                }                                                                           \
+            }                                                                               \
+        } else {                                                                            \
+            for (uint e = 0; e < kmax; ++e) acc = fma(xs[slot][e], tile[slot][tid][e / 4u][e % 4u], acc); \
+        }                                                                                   \
+    }
+
+    _Pragma("unroll") for (uint r = 0; r < RX_QMV_D; ++r) { RX_QMV_LOAD(r, r) }
+    RX_QMV_FILL(0, 0)
+    RX_QMV_LOAD(0, uint(RX_QMV_D))
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // step c: the consumer runs chunk c (slot c % 2) while producers dequantise chunk c + 1
+    // (register set (c + 1) % D) into the other slot and load chunk c + 1 + D into that set
+#define RX_QMV_STEP(i)                                                                      \
+    RX_QMV_CONSUME((i) % 2u, c + (i))                                                       \
+    if (c + (i) + 1u < nch) { RX_QMV_FILL(((i) + 1u) % RX_QMV_D, ((i) + 1u) % 2u) }         \
+    RX_QMV_LOAD(((i) + 1u) % RX_QMV_D, c + (i) + 1u + RX_QMV_D)                             \
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = 0; c < nch; c += RX_QMV_D) {
+        RX_QMV_STEP(0u)
+        RX_QMV_STEP(1u)
+    }
+    static_assert(RX_QMV_D == 2, "the loop body above runs RX_QMV_D steps");
+#undef RX_QMV_STEP
+#undef RX_QMV_LOAD
+#undef RX_QMV_FILL
+#undef RX_QMV_CONSUME
+    if (consumer && n0 + tid < N) C[c_base + n0 + tid] = T::store(acc);
+}
+
+// The affine row (qmatvec, gather_qmatvec): weight planes WQ/S/Bz already offset to the
+// N x K matrix used.
 template <typename T, uint BITS, uint GROUP>
 static inline void rx_qmatvec_row(device const typename T::bits* A, long a_base, long a_cs,
                                   device const uint* WQ, device const typename T::bits* S,
                                   device const typename T::bits* Bz, uint N, uint K,
                                   device typename T::bits* C, ulong c_base, uint n0, uint tid,
                                   threadgroup RxQmvSmem<typename T::bits>& sm) {
-    typedef typename T::bits Bits;
-    constexpr uint PER = 32u / BITS, MASK = (1u << BITS) - 1u;
-    constexpr uint WPC = RX_QMV_CH / PER;              // packed words per row per chunk
-    constexpr uint NPL = 32u * RX_QMV_NP;              // producer lanes
-    constexpr uint JPL = (32u * WPC + NPL - 1u) / NPL; // word jobs per producer lane
-    threadgroup Bits (&tile)[2][RX_QMV_CH][32] = sm.tile;
-    threadgroup float (&xs)[2][RX_QMV_CH] = sm.xs;
-
-    const bool consumer = tid < 32u;
-    const uint plane = tid - 32u;                       // producer lane (valid if !consumer)
-    const uint wpr = K / PER, gpr = K / GROUP;
-    const uint nch = (K + RX_QMV_CH - 1u) / RX_QMV_CH;
-
-    // producer register sets (two chunks in flight)
-    uint  wA[JPL], wB[JPL];
-    float sA[JPL], bA[JPL], sB[JPL], bB[JPL];
-    float xA = 0.0f, xB = 0.0f;
-
-#define RX_QMV_LOAD(W, SS, BB, XV, c)                                                       \
-    if (!consumer) {                                                                        \
-        for (uint jj = 0; jj < JPL; ++jj) {                                                 \
-            const uint j = plane + jj * NPL, o = j / WPC, w = j % WPC; \
-            const uint col = n0 + o, k = (c) * RX_QMV_CH + w * PER;                         \
-            const bool ok = j < 32u * WPC && col < N && (c) < nch && k < K;               \
-            W[jj]  = ok ? WQ[ulong(col) * wpr + k / PER] : 0u;                              \
-            SS[jj] = ok ? T::load(S[ulong(col) * gpr + k / GROUP]) : 0.0f;                  \
-            BB[jj] = ok ? T::load(Bz[ulong(col) * gpr + k / GROUP]) : 0.0f;                 \
-        }                                                                                   \
-        const uint kx = (c) * RX_QMV_CH + plane;                                            \
-        XV = (plane < RX_QMV_CH && (c) < nch && kx < K) ? T::load(A[a_base + long(kx) * a_cs]) : 0.0f; \
-    }
-#define RX_QMV_FILL(W, SS, BB, XV, slot)                                                    \
-    if (!consumer) {                                                                        \
-        for (uint jj = 0; jj < JPL; ++jj) {                                                 \
-            const uint j = plane + jj * NPL, o = j / WPC, w = j % WPC; \
-            if (j < 32u * WPC) {                                                            \
-                for (uint e = 0; e < PER; ++e) {                                            \
-                    const float q = float((W[jj] >> (e * BITS)) & MASK); /* exact */        \
-                    tile[slot][w * PER + e][o] = T::store(fma(SS[jj], q, BB[jj]));          \
-                }                                                                           \
-            }                                                                               \
-        }                                                                                   \
-        if (plane < RX_QMV_CH) xs[slot][plane] = XV;                                        \
-    }
-
-    float acc = 0.0f;
-    // the chain over one chunk: w = T::load(tile bits) == R(fma(s, q, b)) as in rx_dequant
-// Full chunks take a constant-trip path whose loads are issued RX_QMV_U ahead of the FMAs
-// that use them (the FMAs themselves stay in k order); a partial last chunk is scalar.
-#define RX_QMV_U 16
-#define RX_QMV_CONSUME(slot, c)                                                             \
-    if (consumer && (c) < nch) {                                                            \
-        const uint kmax = min(uint(RX_QMV_CH), K - (c) * RX_QMV_CH);                        \
-        if (kmax == RX_QMV_CH) {                                                            \
-            for (uint e0 = 0; e0 < RX_QMV_CH; e0 += RX_QMV_U) {                             \
-                float xv[RX_QMV_U], wv[RX_QMV_U];                                           \
-                for (uint u = 0; u < RX_QMV_U; ++u) {                                       \
-                    xv[u] = xs[slot][e0 + u];                                               \
-                    wv[u] = T::load(tile[slot][e0 + u][tid]);                               \
-                }                                                                           \
-                for (uint u = 0; u < RX_QMV_U; ++u) acc = fma(xv[u], wv[u], acc);           \
-            }                                                                               \
-        } else {                                                                            \
-            for (uint e = 0; e < kmax; ++e) acc = fma(xs[slot][e], T::load(tile[slot][e][tid]), acc); \
-        }                                                                                   \
-    }
-
-    RX_QMV_LOAD(wA, sA, bA, xA, 0u)
-    RX_QMV_LOAD(wB, sB, bB, xB, 1u)
-    RX_QMV_FILL(wA, sA, bA, xA, 0)
-    RX_QMV_LOAD(wA, sA, bA, xA, 2u)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = 0; c < nch; c += 2) {
-        // consumer: chunk c (slot 0); producers: chunk c+1 -> slot 1, prefetch c+3
-        RX_QMV_CONSUME(0, c)
-        if (c + 1 < nch) { RX_QMV_FILL(wB, sB, bB, xB, 1) }
-        RX_QMV_LOAD(wB, sB, bB, xB, c + 3u)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // consumer: chunk c+1 (slot 1); producers: chunk c+2 -> slot 0, prefetch c+4
-        RX_QMV_CONSUME(1, c + 1)
-        if (c + 2 < nch) { RX_QMV_FILL(wA, sA, bA, xA, 0) }
-        RX_QMV_LOAD(wA, sA, bA, xA, c + 4u)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-#undef RX_QMV_LOAD
-#undef RX_QMV_FILL
-#undef RX_QMV_CONSUME
-    if (consumer && n0 + tid < N) C[c_base + n0 + tid] = T::store(acc);
+    const RxQmvAffine<T, BITS, GROUP> src{WQ, S, Bz, K};
+    rx_qmv_row<T>(A, a_base, a_cs, src, N, K, C, c_base, n0, tid, sm);
 }
 
 template <typename T, uint BITS, uint GROUP>

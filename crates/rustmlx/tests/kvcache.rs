@@ -633,6 +633,15 @@ fn configs_estimates_and_bad_inputs() {
     // a context that cannot fit is refused
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &full, 1 << 30)).is_err());
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &win, 1 << 30)).is_ok());
+    // flash attention: refused with a window or a quantised cache, allowed (chunked) on the full cache
+    let mut mf = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    mf.attn_impl = rustmlx::AttnImpl::Flash;
+    for cfg in [KvCacheConfig { window: Some(8), ..Default::default() }, KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() }] {
+        let err = mf.forward(&tokens(4, 1), &mut mf.new_cache_with(cfg).unwrap(), true).unwrap_err();
+        assert!(format!("{err}").contains("flash"), "{err}");
+    }
+    let chunked = KvCacheConfig { prefill_chunk: Some(3), ..Default::default() };
+    assert_eq!(mf.forward(&tokens(10, 1), &mut mf.new_cache_with(chunked).unwrap(), true).unwrap().shape(), &[1, V]);
     // a window-mode call longer than the chunk is split, not refused; empty input is refused
     let mut cache = m.new_cache_with(KvCacheConfig { window: Some(4), prefill_chunk: Some(2), ..Default::default() }).unwrap();
     assert!(m.forward(&[], &mut cache, true).is_err());

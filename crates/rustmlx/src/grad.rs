@@ -198,6 +198,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             vec![Some(gx)]
         }
         Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation => vec![None; inputs.len()],
+        Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
         Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
         Prim::GatherLast => {
             // each slot's gradient placed at its index, then summed over the slots with the

@@ -174,6 +174,7 @@ fn build_weights(k: Kind, dev: Device) -> (Weights, LlamaModel) {
                     GgufFormat::Q8_0 => q8_0_blocks(&mut r, shape[0], shape[1]),
                     GgufFormat::Q4K => q4_k_blocks(&mut r, shape[0], shape[1]),
                     GgufFormat::Q6K => q6_k_blocks(&mut r, shape[0], shape[1]),
+                    other => unreachable!("{other:?}"),
                 };
                 gguf.insert(n.clone(), GgufWeight::from_blocks(&raw, fmt, shape, dev).unwrap());
             }

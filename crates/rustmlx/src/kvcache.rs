@@ -22,7 +22,7 @@ use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
 use crate::layout::{Win, span};
 use crate::{AttnMask, Dtype, Error, Result};
-use kernels::metal::{ComputeEncoder, MTLSize};
+use kernels::metal::MTLSize;
 use kernels::{KvParams, THREADGROUP};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 use std::sync::Arc;
@@ -194,8 +194,13 @@ impl KvCache {
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions
     /// `len .. len + T` and attend `q` [1, H, T, D] over the cache. Returns the attention output
     /// [1, H, T, D] and the layer's new stores (to commit).
-    pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
         let cfg = &self.config;
+        if attn != crate::AttnImpl::Exact && (cfg.window.is_some() || cfg.quant.is_some()) {
+            return Err(Error::Unsupported(format!(
+                "flash attention runs on the full bf16 cache only; the KV cache mode {cfg:?} defines its own (exact) attention: use the default attention"
+            )));
+        }
         let (offset, t) = (self.len, k.shape()[2]);
         let need = offset + t;
         let (hkv, d) = (k.shape()[1], k.shape()[3]);
@@ -251,7 +256,7 @@ impl KvCache {
         let (kb, vb) = (append(pk, &kn)?, append(pv, &vn)?);
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
-            (None, None) => Array::try_attention(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: 0 })?,
+            (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: 0 })?,
             (None, Some(qz)) if t > 1 => {
                 // multi-row calls: attention over the dequantised rows (FP_CONTRACT)
                 let dk = Array::try_kv_dequantize(&kb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
@@ -506,7 +511,7 @@ fn kind(quant: Option<KvQuant>) -> &'static str {
 /// GPU stream of the KV-cache prims. Returns the number of dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
-    (ctx, enc): (&kernels::Context, &ComputeEncoder),
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
     prim: Prim,
     node: &Array,
     inputs: &[Array],

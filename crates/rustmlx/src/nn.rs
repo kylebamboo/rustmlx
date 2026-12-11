@@ -493,6 +493,9 @@ pub struct LlamaModel {
     pub device: Device,
     /// A LoRA adapter applied by every forward (`None`: the base model).
     pub adapter: Option<crate::lora::LoraAdapter>,
+    /// Attention implementation: `Exact` (default) or the opt-in `Flash` (a different
+    /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
+    pub attn_impl: crate::AttnImpl,
 }
 
 impl LlamaModel {
@@ -564,7 +567,7 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None })
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact })
     }
 
     /// An empty cache in the default (full) mode.
@@ -624,8 +627,11 @@ impl LlamaModel {
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
-    /// without a KV cache: the training path. Bit-identical to the rows a cached prefill
-    /// computes (attention reads the keys directly instead of a cache view).
+    /// without a KV cache: the training path. Always uses the default exact attention
+    /// (differentiable), whatever [`LlamaModel::attn_impl`] is. So it is bit-identical to the
+    /// rows a cached prefill computes with `AttnImpl::Exact` (attention reads the keys directly
+    /// instead of a cache view), but not to a cached prefill with `AttnImpl::Flash`, which is a
+    /// different numerical definition.
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
         self.hidden(tokens, 1, None)
     }
@@ -702,9 +708,11 @@ impl LlamaModel {
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
             let o = match cache.as_deref() {
-                None => Array::try_attention(&q, &k, &v, scale, mask)?,
+                // without a cache: the training/loss path, always the default (exact, differentiable)
+                // attention whatever `attn_impl` says; flash is for cached generation
+                None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
-                    let (o, kv) = cache.attend(i, &q, &k, &v, scale)?;
+                    let (o, kv) = cache.attend(i, &q, &k, &v, scale, self.attn_impl)?;
                     new_kv.push(Some(kv));
                     o
                 }

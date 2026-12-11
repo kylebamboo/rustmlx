@@ -304,6 +304,12 @@ pub fn dispatches() -> usize {
     crate::eval::DISPATCHES.load(Ordering::Relaxed)
 }
 
+/// Memory barriers `eval` has encoded so far between dependent dispatches (process-wide
+/// diagnostics; dispatches without one may overlap the previous dispatch).
+pub fn barriers() -> usize {
+    crate::eval::BARRIERS.load(Ordering::Relaxed)
+}
+
 /// GPU execution time of every command buffer `eval` has completed so far, in seconds.
 /// Process-wide: the difference of two readings times a workload only while no other
 /// thread is evaluating (concurrent evals add their own, possibly overlapping, time).

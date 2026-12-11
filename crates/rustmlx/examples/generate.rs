@@ -3,14 +3,16 @@
 //! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
 //! (default 0). The same seed gives the same text on every run and on `--cpu`.
 //!
-//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--] <model-dir> "<prompt>" [max-tokens]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
 //! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
 //! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
 //! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
-//! saved in PEFT's layout (e.g. by the `lora_train` example).
+//! saved in PEFT's layout (e.g. by the `lora_train` example). `--attn flash` selects the opt-in
+//! flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"): a different numerical
+//! definition from the default `exact` attention, so its text may differ.
 //!
 //! KV cache modes (docs/inference.md "Long context"; each mode other than the default is a
 //! different model, docs/FP_CONTRACT.md "KV cache modes"): `--kv-window N` keeps the last N
@@ -30,7 +32,7 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--kv-window N] [--kv-sinks S] [--kv-quant q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
         );
         std::process::exit(2)
     };
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
+    let mut attn = rustmlx::AttnImpl::Exact;
     let mut only_pos = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -79,6 +82,7 @@ fn main() -> Result<()> {
                         _ => bad("q8 (or the q4 experiment)"),
                     }
                 }
+                "--attn" => attn = value.parse().unwrap_or_else(|_| bad("exact or flash")),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -115,7 +119,15 @@ fn main() -> Result<()> {
     if let Some(a) = &adapter {
         model.adapter = Some(rustmlx::lora::LoraAdapter::load(a, &model)?);
     }
-    eprintln!("loaded in {:.2?} ({} layers, {:?}{})", t0.elapsed(), model.config.num_layers, device, if adapter.is_some() { ", with LoRA adapter" } else { "" });
+    model.attn_impl = attn;
+    eprintln!(
+        "loaded in {:.2?} ({} layers, {:?}{}{})",
+        t0.elapsed(),
+        model.config.num_layers,
+        device,
+        if adapter.is_some() { ", with LoRA adapter" } else { "" },
+        if attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
+    );
     let weight_bytes = rustmlx::alloc::live_bytes().max(0) as usize;
 
     let text = if flags.iter().any(|a| a == "--raw") {
