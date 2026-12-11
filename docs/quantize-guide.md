@@ -2,8 +2,8 @@
 
 rustmlx writes GGUF files that llama.cpp (and rustmlx) load: Q8_0, Q6_K, Q4_K, the Q4_K_M mix, and
 plain F16/BF16/F32 conversions of Hugging Face checkpoints. On the models measured, the output is
-byte-identical to `convert_hf_to_gguf.py` and `llama-quantize` (docs/QUANTIZE.md has the evidence
-and the exact rules).
+byte-identical to `convert_hf_to_gguf.py` and `llama-quantize` (docs/QUANTIZE_MEASUREMENTS.md has the
+evidence, docs/QUANTIZE.md the exact rules).
 
 ```
 cargo run --release -p rustmlx --example quantize -- --type TYPE --input IN --output OUT.gguf [options]
