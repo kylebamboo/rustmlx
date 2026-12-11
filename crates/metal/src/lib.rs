@@ -556,6 +556,17 @@ impl CommandBuffer {
             .ok_or(Error::ObjectCreation("computeCommandEncoder"))
     }
 
+    /// A compute encoder whose dispatches may overlap (`MTLDispatchTypeConcurrent`): the
+    /// caller orders dependent dispatches with [`ComputeEncoder::memory_barrier_buffers`].
+    pub fn compute_encoder_concurrent(&self) -> Result<ComputeEncoder> {
+        const MTL_DISPATCH_TYPE_CONCURRENT: NSUInteger = 1;
+        // SAFETY: live MTLCommandBuffer; (MTLDispatchType = NSUInteger); returns an
+        // autoreleased encoder or nil (retained).
+        unsafe { Id::retain(msg!(id; self.as_ptr(), "computeCommandEncoderWithDispatchType:", MTL_DISPATCH_TYPE_CONCURRENT => NSUInteger)) }
+            .map(|id| ComputeEncoder { id, ended: core::cell::Cell::new(false) })
+            .ok_or(Error::ObjectCreation("computeCommandEncoderWithDispatchType"))
+    }
+
     pub fn commit(&self) {
         // SAFETY: live MTLCommandBuffer; `commit` takes no arguments.
         unsafe { msg!((); self.as_ptr(), "commit") };
@@ -655,6 +666,15 @@ impl ComputeEncoder {
             msg!((); self.as_ptr(), "dispatchThreadgroups:threadsPerThreadgroup:",
                 groups => MTLSize, threads_per_group => MTLSize)
         };
+    }
+
+    /// Every buffer write of the dispatches encoded before this call is visible to the
+    /// dispatches encoded after it, which start only once those finish
+    /// (`memoryBarrierWithScope:MTLBarrierScopeBuffers`; for concurrent encoders).
+    pub fn memory_barrier_buffers(&self) {
+        const MTL_BARRIER_SCOPE_BUFFERS: NSUInteger = 1;
+        // SAFETY: live encoder; (MTLBarrierScope = NSUInteger).
+        unsafe { msg!((); self.as_ptr(), "memoryBarrierWithScope:", MTL_BARRIER_SCOPE_BUFFERS => NSUInteger) };
     }
 
     /// Non-uniform grid dispatch (supported on all Apple silicon).

@@ -47,9 +47,9 @@ fn main() -> Result<()> {
     m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?;
     println!("prefill {} tokens: {:.2?}", prompt.len(), t.elapsed());
     let mut ts: Vec<Duration> = vec![];
-    let (mut builds, mut gpus, mut disp) = (vec![], vec![], vec![]);
+    let (mut builds, mut gpus, mut disp, mut bars) = (vec![], vec![], vec![], vec![]);
     for _ in 0..steps {
-        let (g0, d0) = (alloc::gpu_seconds(), alloc::dispatches());
+        let (g0, d0, b0) = (alloc::gpu_seconds(), alloc::dispatches(), alloc::barriers());
         let t = Instant::now();
         let y = m.forward(&[1234], &mut cache, true)?.try_argmax(-1)?;
         builds.push(t.elapsed().as_secs_f64());
@@ -57,15 +57,17 @@ fn main() -> Result<()> {
         ts.push(t.elapsed());
         gpus.push(alloc::gpu_seconds() - g0);
         disp.push((alloc::dispatches() - d0) as f64);
+        bars.push((alloc::barriers() - b0) as f64);
     }
     ts.sort();
     let med = ts[ts.len() / 2];
     println!("decode: median {med:.2?}/token ({:.1} tok/s), best {:.2?}", 1.0 / med.as_secs_f64(), ts[0]);
     println!(
-        "  per step: graph build {:.2} ms, gpu {:.2} ms, {} dispatches (medians)",
+        "  per step: graph build {:.2} ms, gpu {:.2} ms, {} dispatches, {} barriers (medians)",
         median(&mut builds) * 1e3,
         median(&mut gpus) * 1e3,
-        median(&mut disp)
+        median(&mut disp),
+        median(&mut bars)
     );
     let logits = m.forward(&[1234], &mut cache, true)?;
     println!("  logits hash {:016x}", fnv(&logits.to_bits()?));
