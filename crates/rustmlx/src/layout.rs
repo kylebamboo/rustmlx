@@ -50,6 +50,15 @@ pub(crate) fn validate_shape(shape: &[usize]) -> Result<usize> {
     Ok(numel(shape))
 }
 
+/// The row length of a row op's input (its last dim; sum/mean/max/argmax, softmax, the norms),
+/// refused past `kernels::MAX_ROW` (`kernels::row_len`) on every device: the GPU's 32-bit row
+/// indices would wrap there, and the CPU refuses the same rows so both give the same result.
+pub(crate) fn row_of(shape: &[usize]) -> Result<usize> {
+    let row = shape.last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
+    kernels::row_len(row)?;
+    Ok(row)
+}
+
 /// NumPy broadcasting of two shapes.
 pub(crate) fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let n = a.len().max(b.len());
@@ -221,6 +230,21 @@ mod tests {
         assert_eq!(collapse_batch(&[2, 1, 3], &[30, 7, 10]), Some(10));
         assert_eq!(collapse_batch(&[2, 3], &[0, 10]), None);
         assert_eq!(collapse_batch(&[], &[]), Some(0));
+    }
+
+    /// Review finding: the two-stage argmax ran before the row-length guard, so a row past
+    /// `kernels::MAX_ROW` reached `argmax_blocks`, whose `i += RX_TG` could wrap (a GPU hang).
+    /// Every row op, GPU and CPU, now takes its row length through `row_of`. Broadcast views:
+    /// nothing is allocated.
+    #[test]
+    fn rows_past_the_index_bound_are_refused() {
+        use crate::{Array, Device};
+        let row_in = |n: usize| row_of(Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[1, n]).unwrap().shape());
+        assert_eq!(row_in(kernels::MAX_ROW), Ok(kernels::MAX_ROW));
+        for bad in [kernels::MAX_ROW + 1, u32::MAX as usize] {
+            assert!(matches!(row_in(bad), Err(Error::Unsupported(_))), "{bad}");
+        }
+        assert!(matches!(row_of(&[]), Err(Error::Internal(_))));
     }
 
     #[test]
