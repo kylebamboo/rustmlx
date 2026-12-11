@@ -356,14 +356,25 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   - Final quants: `dj = mul(f32(d), scales[j])`; if `dj == 0` the sub-block keeps make_qx's L; else
     `L_i = clamp(nearest_int(div(x_i, dj)), -32, 31) + 32`. Packed into `ql`/`qh` as in the block layout.
 - **Equivalences that are not mutants.** `div(sum_x2, 32)` and `mul(sum_x2, 2^-5)` are identical; so are
-  `-(a·b)` and `a·(-b)`, and `div(-32, mx)` and `-div(32, mx)`. Fusing the unfused sites, or unfusing the fused
-  ones, **changes bytes** (it is how the build was identified, docs/QUANTIZE.md).
+  `-(a·b)` and `a·(-b)`, and `div(-32, mx)` and `-div(32, mx)`. The two candidate grids are fusion-independent:
+  `add(fma(is, 0.1f, -1), 15)` equals `add(add(mul(is, 0.1f), -1), 15)` for every is in 0..=20, and
+  `fma(is, 0.1f, 32)` equals `add(mul(is, 0.1f), 32)` for every is in -9..=9 (unit test). Every other fused
+  site, unfused, and the unfused `sum_x2`, fused, **change bytes** (mutants in docs/QUANTIZE.md).
 - **Where it can differ from llama.cpp.** llama.cpp computes on the CPU with IEEE subnormals; `ops` flush
   them. The paths differ only if an intermediate falls below 2^-126 in magnitude, e.g. `x³` for
   `|x| < 2^-42` in Q6_K's `w·x·l`. Inputs widened from f16 (smallest nonzero 2^-24) never get there; bf16 or
   f32 inputs with tiny nonzero weights can. And llama.cpp's own bits depend on its compiler's contraction
   choices: another build (another compiler, `-ffp-contract=off`, or a different vectoriser decision) can
   quantise differently, while this encoder does not change.
+- **Measured agreement** (Homebrew llama.cpp 1.1.1 / ggml 1.2.0, commit 1579b02, AppleClang 21, M3 Ultra):
+  byte-identical to `quantize_row_{q8_0,q4_K,q6_K}_ref` on 23,040 Q8_0 and 2,880 Q4_K / Q6_K blocks of 12
+  distributions (pinned as hashes); and the Q8_0, Q6_K and Q4_K_M files of Qwen3-Embedding-0.6B (from its F16
+  copy, 595.7M weights) are byte-identical to `llama-quantize`'s, whole file included.
+- Evidence: `reference::gguf_quant` unit tests (hand-worked Q8_0/Q4_K/Q6_K blocks, zero/subnormal/±max/
+  spike rows, NaN/inf/overflow errors, round-trip bounds: Q8_0 `|x - w| <= d/2 + 127|d - f16(d)|`, k-quants
+  nearest grid point; determinism), `reference/tests/gguf_quant_llama.rs` (pinned hashes; ignored harness
+  comparison), `rustmlx/tests/gguf_quantize.rs` (file driver; ignored `llama-quantize` comparison). Mutants
+  caught: listed in docs/QUANTIZE.md (19, one per type at least; the grid unfusions are the equivalent forms).
 
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:

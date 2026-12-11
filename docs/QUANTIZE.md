@@ -1,0 +1,365 @@
+# GGUF quantiser: research notes and measurements
+
+rustmlx can write GGUF Q8_0, Q4_K and Q6_K files from dense F32/F16/BF16 weights:
+
+```
+cargo run --release -p rustmlx --example quantize -- --type q8_0|q4_k|q6_k|q4_k_m --input <model.gguf> --output <out.gguf> [--threads N]
+```
+
+- `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md, "GGUF quantisation (encoder)".
+- `rustmlx::gguf_quantize`: the tensor-type rules and the file driver.
+- `rustmlx::gguf_write`: the GGUF writer.
+
+This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
+closely we match it.
+
+**Result.** On Qwen3-Embedding-0.6B, our Q8_0, Q6_K and Q4_K_M files are **byte-identical to
+`llama-quantize`'s**, whole file included (metadata, tensor directory and data). The input was the
+model's F16 copy, and Homebrew llama.cpp built it.
+
+## Sources
+
+| What | Where |
+|---|---|
+| llama.cpp source read | `ggml/src/ggml-quants.c`, `ggml/src/ggml.c`, `ggml/src/ggml-impl.h`, `src/llama-quant.cpp` and `src/llama-model-loader.h` at commit **1579b02** (2026-12-04, "bump version to 1.1.1"). That is the commit of the installed Homebrew build: `llama-cli --version` prints `1.1.1 (build 12977, commit 1579b0254)`. |
+| Other checkouts | The quantiser functions are textually identical at **312cf03** and **3a4d304**. This was checked function by function. |
+| Binary measured | Homebrew `llama.cpp` 1.1.1, linked against Homebrew `ggml` 1.2.0 (`libggml-base.1.2.0.dylib`, poured bottle). It was built with AppleClang 21.0.0 for arm64. |
+| Line numbers below | `ggml-quants.c` at 1579b02. At 312cf03 the same functions sit 74 to 127 lines earlier (`quantize_row_q8_0_ref` 199, `make_qkx2_quants` 682, `quantize_row_q4_K_ref` 1340, `quantize_row_q6_K_ref` 1752). |
+
+The relevant functions in `ggml-quants.c` (1579b02):
+
+| Function | Line |
+|---|---|
+| `GROUP_MAX_EPS` | 20 |
+| `quantize_row_q8_0_ref` | 273 |
+| `nearest_int` | 630 |
+| `make_qx_quants` | 637 |
+| `make_qkx2_quants` | 808 |
+| `get_scale_min_k4` | 889 |
+| `make_qkx3_quants` | 1002 |
+| `make_qp_quants` | 1086 |
+| `quantize_row_q4_K_ref` | 1467 |
+| `quantize_row_q4_K_impl` | 1563 |
+| `quantize_q4_K` | 1636 |
+| `quantize_row_q6_K_ref` | 1879 |
+| `quantize_row_q6_K_impl` | 1980 |
+| `quantize_q6_K` | 2064 |
+| `quantize_q8_0` | 2305 |
+
+The dispatch is `ggml_quantize_chunk` in `ggml.c` (8322).
+
+## Which path `llama-quantize` takes
+
+`llama-quantize` calls `ggml_quantize_chunk(new_type, ..., imatrix)` per chunk of rows
+(`llama-quant.cpp` 852/884). Without `--imatrix` the imatrix pointer is NULL, and then:
+
+- `quantize_q8_0` ignores `quant_weights` and always calls `quantize_row_q8_0_ref`.
+- `quantize_q4_K` and `quantize_q6_K` call `quantize_row_q4_K_ref` and `quantize_row_q6_K_ref` when
+  `quant_weights == NULL`. They call the weighted `_impl` versions only with an imatrix.
+
+So **without an imatrix, the `_ref` functions are the whole story**. The weighted `_impl` paths
+(`make_qkx3_quants` with 36 steps from rmin −0.9, `make_qp_quants` for the 6-bit scales, and
+`make_qx_quants` with the imatrix as weights) are out of scope.
+
+## The algorithms
+
+`nearest_int(v)` (630) adds 1.5·2²³ in f32 and reads the low 23 mantissa bits minus 2²². For
+`|v| ≤ 2²² − 1` that is round half to even. The assert that guards the range is compiled out in
+release builds. Our `nearest_int` computes the same bits.
+
+### Q8_0 (273)
+
+For each block of 32 values:
+
+1. `amax = MAX(amax, fabsf(x))` from 0. The macro is `a > b ? a : b`, so a NaN in the block is
+   replaced by the next element unless the NaN comes last.
+2. `d = amax/127` and `id = d ? 1/d : 0`.
+3. The stored scale is `fp16(d)`.
+4. Each quant is `roundf(x·id)`, round half away from zero, converted to int8.
+
+The quants use the f32 `d`, not the f16-rounded one. There is no search.
+
+### Q4_K (1467)
+
+For each super-block of 256 values (8 sub-blocks of 32):
+
+1. **Weights.** For each sub-block, `sum_x2 = Σ x²` and `av_x = sqrt(sum_x2/32)`. Each value's
+   weight is `w = av_x + |x|`.
+2. **Sub-block scale and min.** `make_qkx2_quants(32, nmax = 15, x, w, rmin = −1, rdelta = 0.1,
+   nstep = 20, use_mad = false)` (808):
+   1. Find the sub-block's min and max, clamp the min to ≤ 0, and accumulate `sum_w` and
+      `sum_x = Σ w·x`.
+   2. If max == min, all quants are 0 and the function returns scale 0 and `the_min = −min`.
+   3. The start point is `iscale = 15/(max − min)`, with error `Σ w·(scale·L + min − x)²`.
+   4. **Search.** It tries 21 candidates `iscale = (−1 + 0.1·is + 15)/(max − min)` for
+      `is = 0..=20`. For each, it rounds the quants, then solves the weighted least-squares fit of
+      `x ≈ scale·L + min`:
+      - `D = Σw·Σwl² − (Σwl)²`, `scale = (Σw·Σwlx − Σwx·Σwl)/D` and `min = (Σwl²·Σwx − Σwl·Σwlx)/D`.
+      - If `min > 0`, it sets min to 0 and `scale = Σwlx/Σwl²`.
+      - It keeps the candidate when its error is strictly smaller.
+   5. **Subtle point.** An accepted candidate replaces `min`, and later candidates use the new
+      `min`, both in `x − min` and in `max − min`. The function returns `(scale, −min)`.
+3. **6-bit codes.** Let `max_scale` and `max_min` be the largest sub-block scale and min.
+   - The codes are `ls = MIN(63, (uint8)nearest_int(63/max_scale · scale_j))`, and likewise `lm`
+     for the mins.
+   - `d = fp16(max_scale/63)` and `dmin = fp16(max_min/63)`.
+   - The codes are packed as `get_scale_min_k4` (889) unpacks them:
+     - For j < 4, the low 6 bits of bytes j and j+4.
+     - For j ≥ 4, the low nibbles of byte j+4, with the top 2 bits in bits 6–7 of bytes j−4 and j.
+4. **Final quants.** The quants are recomputed against the *stored* f16 scales:
+   `L = clamp(nearest_int((x + fp16(dmin)·m)/(fp16(d)·sc)), 0, 15)`. A sub-block whose `fp16(d)·sc`
+   is 0 **keeps make_qkx2's L**, because L is not reset.
+
+### Q6_K (1879)
+
+For each super-block of 256 values (16 sub-blocks of 16):
+
+1. **Sub-block scale.** `make_qx_quants(16, nmax = 32, x, rmse_type = 1, qw = NULL)` (637), with
+   weights `w = x²`:
+   1. `max` is the signed value of largest |x|, the first one on ties.
+   2. If `amax < 1e-15` (`GROUP_MAX_EPS`), all quants are 0 and the scale is 0.
+   3. Start from `iscale = −32/max` and `l = clamp(nearest_int(iscale·x), −32, 31)`, giving
+      `scale = Σwxl/Σwl²` and `best = scale·Σwxl`.
+   4. **Search.** It tries 18 candidates `iscale = −(32 + 0.1·is)/max` for `is = −9..=9`, skipping
+      0. It accepts one when `Σwl² > 0` and `(Σwxl)² > best·Σwl²` (strict).
+2. **Block scale.** `max_scale` is the sub-block scale of largest magnitude. If that magnitude is
+   below `GROUP_MAX_EPS`, the block is all zero bytes.
+3. **Int8 scales.** `iscale = −128/max_scale`, `d = fp16(1/iscale)` and
+   `scales[ib] = MIN(127, nearest_int(iscale·scale_ib))` as int8. The result is ≥ −128, because
+   |scale_ib| ≤ |max_scale|.
+4. **Final quants.** `L = clamp(nearest_int(x/(fp16(d)·sc)), −32, 31) + 32`. A sub-block whose
+   `fp16(d)·sc` is 0 keeps make_qx's L.
+
+### Ties, NaN, inf and subnormals
+
+- **Ties.** `nearest_int` rounds half to even. Q8_0's `roundf` rounds half away from zero. Every
+  search keeps the earlier candidate on equal error (strict `<` or `>`). On equal |x|, the first
+  value is the max.
+- **NaN and inf.** llama.cpp has no policy for them. NaN poisons the sums, and `(int8)NaN` is
+  undefined behaviour. `llama-quantize` then rejects its own output in `ggml_validate_row_data`
+  (`llama-quant.cpp` 853). **We pin non-finite input as an error.** A finite input whose f16 scale
+  would overflow, e.g. a Q8_0 block with amax > 65504·127, is also an error, as is a sub-block
+  search that overflows to NaN.
+- **Subnormals.** llama.cpp runs on the CPU with IEEE subnormals (macOS arm64 leaves `FPCR.FZ` off).
+  `reference::ops` flushes them (DAZ/FTZ), so a subnormal input reads as ±0.
+
+## Determinism: the fma question
+
+llama.cpp's quantiser is plain C float code, so its bits depend on the compiler. The question is
+whether `a*b + c` is contracted into an fma. ggml's CMake sets no `-ffp-contract`, so AppleClang
+applies its C default, **`-ffp-contract=on`**: contraction is allowed *within one expression*,
+never across statements or across inlined calls such as `nearest_int`. Whether a contractible
+expression is actually fused is then the optimiser's choice: clang emits `llvm.fmuladd`, which may
+become one `fmadd` or a separate `fmul` and `fadd`. The only reliable answer is the machine code.
+
+The functions were read in the Homebrew `libggml-base.1.2.0.dylib` (`otool -tV`). The counts are of
+`fmadd`/`fmsub`/`fnmadd`/`fmla` instructions:
+
+| Function | fma | Fused sites | Not fused |
+|---|---|---|---|
+| `quantize_row_q8_0_ref` | 0 | — | — |
+| `quantize_row_q4_K_ref` | 0 | — | `sum_x2 += x*x`: the loop is vectorised as `fmul.4s` then 4 ordered `fadd`s, so the product is rounded and the sum keeps index order. `fabsf` is used for the weights. |
+| `make_qkx2_quants` | 12 | `sum_x += w*x`; `diff = scale*L + min - x` (fused `scale*L + min`); `best += w*diff²` (fused `w*diff2 + best`, with `diff*diff` a separate `fmul`); `rmin + rdelta*is` (fused; then `+ nmax` is a separate add); `sum_l += w*l`; `sum_l2 += (w*l)*l` (`w*l` rounded first); `sum_xl += (w*l)*x`; `D = fma(sum_w, sum_l2, -(sum_l*sum_l))`; `this_scale = fma(sum_w, sum_xl, sum_x*(-sum_l))/D`; `this_min = fma(sum_l2, sum_x, -(sum_xl*sum_l))/D` | `sum_w += w`; `sum_x` starts from `w0*x0` (`fmul`) |
+| `make_qx_quants` | 5 | `sumlx += (w*x)*l`, `suml2 += (w*l)*l` (inner product rounded); candidate `-(nmax + 0.1*is)` is one `fnmadd` | `w = x*x`; `best = sumlx*scale`; the acceptance test `sumlx² > best·suml2` is two `fmul`s |
+| `quantize_row_q6_K_ref` | 0 | — | — |
+
+The conversion `GGML_FP32_TO_FP16` is ggml's software routine (`ggml-impl.h` 462). It is not a
+hardware `fcvt`. An exhaustive check over all finite f32 found it equal to hardware RNE, i.e.
+`fp::f32_to_f16` (`scripts/ggml_quant_harness.c fp16`: 0 mismatches).
+
+**What exact reproduction needs.** Each fused site is written `ops::fma`, and each unfused one
+`ops::mul` then `ops::add`, in source order. The pinned definitions in FP_CONTRACT.md spell out
+every site. `x/32` versus `x·2⁻⁵` is the same in IEEE, so it needs no choice. We measured how much
+this matters by unfusing one site at a time (the mutants below): each of `sum_x`, `D`, `diff` and
+Q6_K's `sumlx` changes 0.3–1% of super-blocks, and fusing the unfused `sum_x2` changes 0.2%.
+
+Two fused sites are **provably invisible**, Q4_K's `rmin + rdelta·is` and Q6_K's `nmax + 0.1·is`.
+The fused and unfused results differ only for Q4_K's `is` = 7 and 9, and adding 15 rounds both to
+the same f32 (test `candidate_grids_do_not_depend_on_fusion`).
+
+**What stays uncertain.**
+
+1. **Another llama.cpp build can quantise differently.** That includes another compiler, another
+   clang version whose vectoriser splits or keeps different `fmuladd`s, `-ffp-contract=off/fast`,
+   or a non-Apple target. Our encoder does not change; our agreement with that build is then
+   unmeasured. `scripts/ggml_quant_harness.c` plus the ignored test
+   `reference/tests/gguf_quant_llama.rs` re-measure it in seconds against any installed
+   `libggml-base`.
+2. **Subnormal intermediates.** llama.cpp keeps them and we flush them. They arise only for tiny
+   nonzero weights, e.g. Q6_K's `w·x·l = x³·l` for |x| < 2⁻⁴². F16-sourced inputs (smallest nonzero
+   2⁻²⁴) never reach that range, but BF16/F32 inputs with such weights could quantise differently.
+   A subnormal *input* reads as 0 in our encoder. llama.cpp would also give it a quant of 0, but it
+   can still influence llama.cpp's scale search.
+
+## `llama-quantize`'s type rules (Q4_K_M) and what we implement
+
+These are from `llama_tensor_get_type_impl` (`llama-quant.cpp` 517) and its callers.
+
+**Implemented**, for the `llama`, `qwen2` and `qwen3` dense architectures:
+
+- **What is quantised** (`tensor_allows_quantization`, 288): tensors with `ggml_n_dims ≥ 2`, a name
+  ending in `weight`, and no `_norm.weight`, `ffn_gate_inp.weight` or similar in it. Others are
+  copied in their input type. A `[K, 1]` tensor counts as 1-D.
+- **Output embedding** (578): `output.weight`, or `token_embd.weight` when the file has no
+  `output.weight` (tied), becomes Q6_K. If the row length is not a multiple of 256 it becomes Q8_0
+  instead. This rule applies to every non-pure ftype, but only changes the type for Q4_K_M among
+  ours.
+- **`attn_v`** (and `attn_qkv`, `attn_kv_b`; 659): Q6_K when `use_more_bits(i, n)`, where i counts
+  attn_v tensors and n is their total.
+  `use_more_bits(i, n) = i < n/8 || i ≥ 7n/8 || (i − n/8) % 3 == 2` (522).
+- **`ffn_down`** (700): Q6_K when `use_more_bits(i_ffn_down, n_layer)`, with
+  `n_layer = {arch}.block_count`.
+- **Everything else** that is quantised becomes Q4_K.
+- **Counter order.** llama-quantize visits tensors in `weights_map` order, sorted by layer number
+  and then name (`llama-model-loader.h` `weight_name_comparer`). The counters follow that order.
+  **We keep the input's tensor order in the output.** llama-quantize writes the sorted order, so the
+  two files are byte-identical only when the input is already sorted. llama.cpp's own F16 export
+  is sorted.
+- **Row-length fallbacks** (`tensor_type_fallback`, 487, applied even with `--pure`):
+  - Q6_K becomes Q8_0.
+  - A type with no 32-block fallback, or a row not divisible by 32, becomes F16.
+  - Q4_K becomes **Q5_0, which we do not implement, so that case is an error**.
+- **Metadata** (3316–3318): every key is copied with its type tag.
+  - `general.quantization_version = 2` (u32) and `general.file_type` (u32) are set:
+    7 Q8_0, 15 Q4_K_M, 18 Q6_K. Our pure `q4_k` writes 15, as `--pure ... Q4_K_M` does.
+  - The `split.*` keys are not handled; split files are not supported.
+- **Required keys.** We refuse an input that lacks `general.architecture`, `{arch}.block_count`,
+  `.context_length`, `.embedding_length`, `.attention.head_count` or `tokenizer.ggml.model`.
+
+**Refused or out of scope:**
+
+- **The imatrix**, i.e. the weighted `_impl` paths. The API takes optional per-value weights
+  (`quantize(fmt, row, weights: Option<&[f32]>)`) so it can be added later:
+  - Q8_0 ignores the weights, as llama.cpp does.
+  - Q4_K and Q6_K return an error for `Some`.
+- **Type mixes other than Q4_K_M**, and Q4_K_M rules for other architectures (falcon, MoE
+  `n_expert == 8`, the 70B attn_v → Q5_K bump, glm5/raon1/muse_spark floors). These are refused
+  for q4_k_m. The pure types work for any architecture.
+- **Other llama-quantize options:** `--tensor-type`, `--output-tensor-type`,
+  `--token-embedding-type`, `--prune-layers`, `--keep-split`, `--target-bpw`, and requantising
+  already-quantised inputs (`--allow-requantize`). A quantised input tensor is an error.
+- **Q5_0, Q5_K and the other k-quants**, so the Q4_K → Q5_0 fallback is refused.
+- **Safetensors directory input**, which needs Hugging Face → GGUF tensor naming plus the `llama`
+  Q/K permutation (`LlamaModel.permute`). Convert to an F16 GGUF first.
+
+## Measurements
+
+### Encoder against the library
+
+The ignored test `reference/tests/gguf_quant_llama.rs` drives `scripts/ggml_quant_harness.c`
+linked to the installed `libggml-base`. The corpus has 2880 super-blocks from 12 distributions:
+Gaussian-like, uniform, heavy-tailed, one-signed, sparse, constant, f16- and bf16-valued, offset
+and spiky, at scales from 3e-5 to 37.
+
+| Type | Blocks | Byte-identical |
+|---|---|---|
+| Q8_0 | 23,040 | 100% |
+| Q4_K | 2,880 | 100% |
+| Q6_K | 2,880 | 100% |
+
+Those bytes are pinned as hashes in the always-on test `encoder_bytes_are_pinned`.
+
+### Whole model against `llama-quantize`
+
+The ignored test `rustmlx/tests/gguf_quantize.rs::agrees_with_llama_quantize` used this setup:
+
+- **Input:** `llama-quantize --allow-requantize Qwen3-Embedding-0.6B-Q8_0.gguf f16.gguf F16`, which
+  has 310 tensors, 197 of them quantisable (595.7M weights).
+- **Comparison:** our tool against `llama-quantize f16.gguf out.gguf <TYPE>`.
+
+| Type | Tensors byte-identical | Whole file identical |
+|---|---|---|
+| Q8_0 | 310 / 310 | yes (639,150,656 bytes) |
+| Q6_K | 310 / 310 | yes (494,876,928 bytes) |
+| Q4_K_M | 310 / 310 | yes (396,474,624 bytes) |
+
+The Q4_K_M mix includes Q6_K `token_embd` (tied) and the use_more_bits `attn_v`/`ffn_down` layers.
+Because the bytes match, there were no differing blocks and no reconstruction-error differences to
+report.
+
+**Speed.** Ours is slower: 2.2 s for Q8_0, 7.9 s for Q6_K and 16 s for Q4_K_M on all cores,
+against llama-quantize's 0.6 s, 1.1 s and 1.5 s. The encoder is the scalar reference; nothing is
+vectorised yet.
+
+### Loading our files
+
+Our files are byte-identical to llama.cpp's, so both engines load them. The table compares 20
+greedy tokens from rustmlx (`generate --raw --add-special`) and `llama-simple` on the same file
+(the file sets `add_eos_token`). The prompts were "The capital of France is", "def fibonacci(n):"
+and "Once upon a time, in a small village,".
+
+| File | Identical continuations |
+|---|---|
+| ours Q8_0 | 3 / 3 |
+| ours Q6_K | 3 / 3 |
+| ours Q4_K_M | 2 / 3 |
+| F16 source | 3 / 3 |
+
+The Q4_K_M miss ("The capital of France is") agrees for 5 tokens and then flips between `Paris`
+and `巴黎`. This is the near-tie noted in FP_CONTRACT "GGUF quantisation": llama.cpp's k-quant
+matmul quantises activations to 8 bits, ours does not.
+
+### Tests and mutation checks
+
+**Tests:**
+
+- **Known blocks** (`reference::gguf_quant` unit tests): zero, −0 and subnormal rows; Q8_0's `roundf`
+  ties, ±127, constant and spike blocks, and the f16-overflow edge; Q4_K constant ±1 and a spike,
+  with hand-derived scale bytes; Q6_K constant 1 and a spike (hand-worked bytes, exact
+  reconstruction).
+- **Error policy:** NaN and ±inf with the index reported, bad lengths, `f32::MAX`, and the weights
+  argument.
+- **Round-trip bounds:**
+  - Q8_0: `|x − ŵ| ≤ d/2 + 127·|d − fp16(d)|` with `d = amax/127`, i.e. ≤ 0.562·d for a normal-f16
+    d.
+  - Q4_K and Q6_K: every value decodes to the **nearest point of its sub-block's grid**
+    (`d·sc·q − dmin·m`, q ∈ 0..=15, or `d·sc·(q − 32)`, q ∈ 0..=63) up to the rounding of the
+    division that picks it. So `|x − ŵ| ≤ d·sc/2` inside the grid's range. The range itself, chosen
+    by the search, may clip outliers.
+  - Relative RMS error on Gaussian-with-outliers rows is below 0.12 (Q4_K) and 0.05 (Q6_K).
+- **Determinism:** two runs, and per-row versus whole-tensor calls, give the same bytes. The file
+  driver gives the same file for 1 and 3 threads.
+- **Driver** (`rustmlx/tests/gguf_quantize.rs`): on a synthetic 8-layer qwen3 it checks the types
+  by rule, bytes equal to the encoder's, metadata keys, order and tags, loading, and GPU == CPU
+  logits. Relative logit error against the dense model is 0.005 (Q8_0), 0.019 (Q6_K), 0.055
+  (Q4_K_M) and 0.078 (pure Q4_K). Fallbacks and errors are also checked, and a failed run removes
+  the partial file.
+
+**Mutants.** Each was applied in turn by `mutate.py` (scratch) and caught as listed. "Pinned" means
+the pinned-hash test failed. The last column is the share of blocks that differed from llama.cpp on
+the 2880-super-block corpus.
+
+| Mutant | Caught by | vs llama.cpp |
+|---|---|---|
+| Q8_0 scale `amax/128` | known blocks, round-trip bound, pinned | 23039/23040 blocks |
+| Q8_0 rint instead of roundf | known blocks, pinned | 7 |
+| Q8_0 quants from the f16-rounded d | pinned | 7558 |
+| Q4_K search 0..20 (off by one) | pinned | 45 |
+| Q4_K `sum_x2` fused | pinned | 7 |
+| Q4_K `sum_x` unfused | pinned | 8 |
+| Q4_K `D` unfused | pinned | 29 |
+| Q4_K `diff` unfused | pinned | 19 |
+| Q4_K search keeps the initial min | pinned | 2068 |
+| Q4_K `av_x` without sqrt | pinned | 2517 |
+| Q4_K 6-bit code capped at 62 | known blocks, pinned | 2880 |
+| Q4_K zero-d sub-block L reset to 0 | pinned | 40 |
+| Q6_K search −8..=9 (off by one) | pinned | 1287 |
+| Q6_K `iscale = −127/max` | known blocks, pinned | 2880 |
+| Q6_K `sumlx` unfused | pinned | 89 |
+| Q6_K `>=` in the acceptance test | pinned | 383 |
+| Q6_K weights \|x\| instead of x² | pinned | 2566 |
+| `nearest_int` ties away from zero | `constants`, pinned | 201 (Q4_K) |
+| Q4_K / Q6_K candidate grid unfused | **survives**: an equivalent form | 0 (also 0 on the real Q4_K_M model) |
+
+## Reproducing
+
+```sh
+# encoder against the installed ggml-base
+cc -O2 -o /tmp/qh scripts/ggml_quant_harness.c -L"$(brew --prefix ggml)/lib" -lggml-base -Wl,-rpath,"$(brew --prefix ggml)/lib"
+RUSTMLX_GGML_QUANT_HARNESS=/tmp/qh cargo test --release -p reference --test gguf_quant_llama -- --ignored --nocapture
+# whole model
+llama-quantize --allow-requantize model-Q8_0.gguf /tmp/f16.gguf F16
+for t in Q8_0 Q6_K Q4_K_M; do llama-quantize /tmp/f16.gguf /tmp/llama_$t.gguf $t; done
+RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_QUANT_LLAMA_Q8_0=/tmp/llama_Q8_0.gguf RUSTMLX_QUANT_LLAMA_Q6_K=/tmp/llama_Q6_K.gguf \
+  RUSTMLX_QUANT_LLAMA_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustmlx --test gguf_quantize -- --ignored --nocapture
+```
