@@ -1,0 +1,109 @@
+//! Fused-region dispatch under a concurrent commit and under a pipeline's threadgroup limit
+//! (review findings): both fall back to the unfused bits instead of failing the eval.
+
+use super::*;
+use crate::fuse::HeadKind;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+type Hook = Box<dyn FnOnce(&[Option<RegionRun>])>;
+
+thread_local! {
+    /// Runs once (taken) on this thread between instantiating an eval's regions and
+    /// dispatching them: where another thread's commit can land.
+    static BEFORE_DISPATCH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+pub(super) fn before_dispatch(regions: &[Option<RegionRun>]) {
+    if let Some(f) = BEFORE_DISPATCH.with(|h| h.borrow_mut().take()) {
+        f(regions);
+    }
+}
+
+fn leaf(n: usize, shape: &[usize], seed: f32, dev: Device) -> Array {
+    let v: Vec<f32> = (0..n).map(|i| ((i as f32 + seed) * 0.61).sin() * 3.0).collect();
+    let a = Array::from_slice(&v, shape, dev).unwrap();
+    a.eval().unwrap();
+    a
+}
+
+/// Dispatches this thread encodes while `f` runs.
+fn dispatches(f: impl FnOnce()) -> usize {
+    let d0 = LOCAL_COUNTS.with(|c| c.get().0);
+    f();
+    LOCAL_COUNTS.with(|c| c.get().0) - d0
+}
+
+/// The fused RMSNorm dispatch read eps from the head's pending state, so a head committed
+/// (by another thread) between instantiation and dispatch failed the eval with Internal
+/// "fused RMSNorm head without its weight". The hook commits the head at exactly that point:
+/// the region still runs (recomputing the head) and gives the unfused bits.
+#[test]
+fn rms_norm_head_committed_before_dispatch() {
+    let n = 37; // a structure of its own (plan cache)
+    let build = || {
+        let y = leaf(3 * n, &[3, n], 0.0, Device::Gpu).try_rms_norm(&leaf(n, &[n], 5.0, Device::Gpu), 1e-5).unwrap();
+        y.try_binary(&y, BinaryOp::Mul).unwrap().try_neg().unwrap()
+    };
+    let want = build();
+    eval_with(&[&want], EvalOptions { fuse: false }).unwrap();
+    let z = build();
+    let committed = Rc::new(Cell::new(false));
+    let c = committed.clone();
+    BEFORE_DISPATCH.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |regions: &[Option<RegionRun>]| {
+            for r in regions.iter().flatten() {
+                if let Some((j, HeadKind::RmsNorm)) = r.spec.head {
+                    eval_with(&[&r.members[j]], EvalOptions { fuse: false }).unwrap();
+                    c.set(r.members[j].is_evaluated());
+                }
+            }
+        }))
+    });
+    eval(&[&z]).unwrap();
+    assert!(committed.get(), "no fused RMSNorm region: the test no longer covers the race");
+    assert_eq!(z.to_bits().unwrap(), want.to_bits().unwrap());
+}
+
+/// A matvec-headed region whose generated pipeline allows fewer than `MV_THREADS` threads
+/// failed the whole eval with Unsupported (and again on every eval: the plan is cached)
+/// instead of running per node. With the limit lowered to 256 on this thread: per node, at
+/// planning and from the cached plan, with the unfused (and CPU) bits; unlimited, it fuses.
+#[test]
+fn matvec_head_over_the_pipeline_limit_runs_per_node() {
+    let (k, n) = (52, 76); // a structure of its own (plan cache)
+    let build = |dev: Device| {
+        let y = leaf(k, &[1, k], 1.0, dev).try_matmul(&leaf(k * n, &[k, n], 2.0, dev)).unwrap();
+        y.try_binary(&leaf(n, &[n], 3.0, dev), BinaryOp::Add).unwrap().try_relu().unwrap()
+    };
+    let run = |dev: Device, fuse: bool| {
+        let y = build(dev);
+        let d = dispatches(|| eval_with(&[&y], EvalOptions { fuse }).unwrap());
+        (y.to_bits().unwrap(), d)
+    };
+    let (want, unfused) = run(Device::Gpu, false);
+    assert_eq!(want, run(Device::Cpu, false).0);
+    matmul::GENERATED_LIMIT.with(|l| l.set(Some(kernels::THREADGROUP)));
+    let limited = [run(Device::Gpu, true), run(Device::Gpu, true)]; // planned, then cached
+    matmul::GENERATED_LIMIT.with(|l| l.set(None));
+    for (bits, d) in limited {
+        assert_eq!((bits == want, d), (true, unfused), "per node, unfused bits");
+    }
+    clear_plan_cache();
+    let (bits, d) = run(Device::Gpu, true);
+    assert_eq!((bits == want, d), (true, 1), "without the limit the region fuses: the test covers it");
+}
+
+/// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
+/// (the plain dispatch refuses it through the same `kernels::row_len`); one at the bound does.
+/// Broadcast views: nothing is allocated.
+#[test]
+fn rows_past_the_index_bound_head_no_region() {
+    let heads = |n: usize| {
+        let x = Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[1, n]).unwrap();
+        let w = Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[n]).unwrap();
+        [crate::fuse::head_kind(&x.try_rms_norm(&w, 1e-5).unwrap()), crate::fuse::head_kind(&x.try_sum(-1).unwrap())]
+    };
+    assert_eq!(heads(kernels::MAX_ROW), [Some(HeadKind::RmsNorm), Some(HeadKind::Sum)]);
+    assert_eq!(heads(kernels::MAX_ROW + 1), [None, None]);
+}

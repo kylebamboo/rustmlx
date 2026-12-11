@@ -190,3 +190,56 @@ pub(crate) fn partial_factor_resolution_uses_the_table() {
     assert!(dense("qwen3").is_ok() && dense("llama").is_ok());
     assert!(matches!(dense("gemma"), Err(rustmlx::Error::Format(_))));
 }
+
+/// Review finding: `Config::from_json` read `model_type` only from `text_config`, so a wrapper
+/// config naming its type at the top level (`{"model_type":"qwen3_vl","text_config":{...}}`)
+/// failed the partial-RoPE check (and a Qwen3-VL-MoE one lost its `norm_topk_prob` default).
+/// The root's type now applies when the text config has none; the text config's own wins; a
+/// config with neither, or an unknown type, and no factor is refused first, by name.
+#[test]
+pub(crate) fn wrapper_configs_take_the_root_model_type() {
+    let j = |s: &str| rustmlx::json::parse_bytes(s.as_bytes()).unwrap();
+    let dense = r#""hidden_size":64,"num_hidden_layers":4,"num_attention_heads":4,"head_dim":32,"intermediate_size":8,"vocab_size":8,"rms_norm_eps":1e-6,"rope_theta":1e4"#;
+    let load = |root: &str, text: &str| rustmlx::nn::Config::from_json(&j(&format!(r#"{{{root}"text_config":{{{text}{dense}}}}}"#)));
+    // dense VL wrapper: loads with full RoPE
+    assert!(load(r#""model_type":"qwen3_vl","#, "").is_ok());
+    // MoE VL wrapper: the type's norm_topk_prob default (true) applies
+    let moe = r#""num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":8,"#;
+    assert!(load(r#""model_type":"qwen3_vl_moe","#, moe).unwrap().moe.unwrap().norm_topk_prob);
+    assert!(!load(r#""model_type":"qwen3_vl_moe","#, &format!(r#""model_type":"qwen3_moe",{moe}"#)).unwrap().moe.unwrap().norm_topk_prob, "text type wins");
+    // hybrid wrapper: the qwen3_5 default factor (0.25) and its layer_types
+    let hybrid = r#""layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,
+        "linear_key_head_dim":8,"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_value_head_dim":8,"#;
+    assert_eq!(load(r#""model_type":"qwen3_5","#, hybrid).unwrap().hybrid.unwrap().rotary_dim, 8);
+    // neither, or unknown, without a factor: refused by name; with a factor: loads
+    let err = |r: rustmlx::Result<rustmlx::nn::Config>| format!("{}", r.err().unwrap());
+    assert!(err(load("", "")).contains("no model_type"));
+    assert!(err(load(r#""model_type":"gemma3","#, "")).contains("\"gemma3\""));
+    assert!(err(load(r#""model_type":"qwen3_vl","#, r#""model_type":"gemma3","#)).contains("\"gemma3\""));
+    assert!(load(r#""model_type":"gemma3","#, r#""partial_rotary_factor":1.0,"#).is_ok());
+}
+
+/// Every real config.json named by the env vars loads, also as a wrapper whose text config lost
+/// its `model_type` (the root's then applies):
+/// `RUSTMLX_MODEL_DIR=.. RUSTMLX_QWEN35_DIR=.. RUSTMLX_MOE_DIR=.. cargo test --release -p rustmlx --test linear_attention -- --ignored real_configs`
+#[test]
+#[ignore]
+pub(crate) fn real_configs_load() {
+    let mut n = 0;
+    for var in ["RUSTMLX_MODEL_DIR", "RUSTMLX_QWEN35_DIR", "RUSTMLX_MOE_DIR", "RUSTMLX_HF_DIR"] {
+        let Ok(dir) = std::env::var(var) else { continue };
+        let text = std::fs::read_to_string(PathBuf::from(dir).join("config.json")).unwrap();
+        let root = rustmlx::json::parse(&text).unwrap();
+        let want = format!("{:?}", rustmlx::nn::Config::from_json(&root).unwrap_or_else(|e| panic!("{var}: {e}")));
+        if let rustmlx::json::Json::Object(kv) = &root
+            && let Some(rustmlx::json::Json::Object(t)) = root.get("text_config")
+        {
+            let t: Vec<_> = t.iter().filter(|(k, _)| k != "model_type").cloned().collect();
+            let kv: Vec<_> = kv.iter().map(|(k, v)| (k.clone(), if k == "text_config" { rustmlx::json::Json::Object(t.clone()) } else { v.clone() })).collect();
+            let got = rustmlx::nn::Config::from_json(&rustmlx::json::Json::Object(kv)).unwrap_or_else(|e| panic!("{var} without text model_type: {e}"));
+            assert_eq!(format!("{got:?}"), want, "{var}: the root model_type gives the same config");
+        }
+        n += 1;
+    }
+    assert!(n > 0, "set at least one of the env vars");
+}

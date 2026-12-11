@@ -338,8 +338,15 @@ pub fn kernel_profile() -> Vec<(String, usize, f64)> {
     tab
 }
 
-/// Take the per-dispatch trace collected so far (profile mode): (node or region detail, GPU
-/// seconds) in dispatch order. Clears it.
+/// Turn the per-dispatch trace of profile mode on or off (diagnostics). Off by default: the
+/// trace grows by a line per dispatch until [`kernel_trace`] drains it. Either way, clears it.
+pub fn set_kernel_trace(on: bool) {
+    crate::eval::profile::TRACE.store(on, Ordering::Relaxed);
+    crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
+/// Take the per-dispatch trace collected so far (profile mode with [`set_kernel_trace`] on):
+/// (node or region detail, GPU seconds) in dispatch order. Clears it.
 pub fn kernel_trace() -> Vec<(String, f64)> {
     std::mem::take(&mut *crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }

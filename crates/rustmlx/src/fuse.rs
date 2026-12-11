@@ -94,7 +94,7 @@ pub(crate) fn head_kind(a: &Array) -> Option<HeadKind> {
             }),
         Prim::Reduce(op) => {
             let row = *inputs[0].shape().last()?;
-            if u32::try_from(row).is_err() || u32::try_from(inputs[0].offset()).is_err() || row == 0 {
+            if kernels::row_len(row).is_err() || u32::try_from(inputs[0].offset()).is_err() || row == 0 {
                 return None;
             }
             match op {
@@ -107,7 +107,7 @@ pub(crate) fn head_kind(a: &Array) -> Option<HeadKind> {
         Prim::RmsNorm { .. } => {
             let row = *inputs[0].shape().last()?;
             let fits = |v: usize| u32::try_from(v).is_ok();
-            (row > 0 && fits(row) && fits(inputs[0].offset()) && fits(inputs[1].offset()) && inputs[1].size() == row).then_some(HeadKind::RmsNorm)
+            (row > 0 && kernels::row_len(row).is_ok() && fits(inputs[0].offset()) && fits(inputs[1].offset()) && inputs[1].size() == row).then_some(HeadKind::RmsNorm)
         }
         _ => None,
     }

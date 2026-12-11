@@ -40,6 +40,8 @@ pub(crate) mod matmul;
 pub(crate) mod profile;
 pub(crate) mod timeline;
 mod region;
+#[cfg(test)]
+mod region_tests;
 use region::run_region;
 use profile::{profile_flush, profile_on};
 
@@ -490,12 +492,12 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
         for (r, spec) in specs.into_iter().enumerate() {
             let ready = spec.and_then(|spec| {
                 let members: Vec<Array> = spec.members.iter().map(|&m| order[m].clone()).collect();
-                let inputs: Vec<Vec<Array>> = members.iter().map(|m| m.pending().map(|(_, i)| i)).collect::<Option<_>>()?;
+                let (prims, inputs): (Vec<Prim>, Vec<Vec<Array>>) = members.iter().map(|m| m.pending()).collect::<Option<Vec<_>>>()?.into_iter().unzip();
                 let externals = spec.ext_refs.iter().map(|&(m, n)| inputs[m].get(n).cloned()).collect::<Option<Vec<_>>>()?;
-                // the head's inputs, captured now: a concurrent commit of the head cannot
-                // take them away before the dispatch (it then simply recomputes, same bits)
+                // the head's inputs and every primitive (the head's parameters), captured now: a
+                // concurrent commit cannot take them away before the dispatch (it recomputes, same bits)
                 let head_inputs = spec.head.map_or(vec![], |(j, _)| inputs[j].clone());
-                Some(RegionRun { spec, members, externals, head_inputs })
+                Some(RegionRun { spec, members, prims, externals, head_inputs })
             });
             if let Some(run) = &ready {
                 for &m in &run.spec.members {
@@ -504,6 +506,8 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
             }
             regions.push(ready);
         }
+        #[cfg(test)]
+        region_tests::before_dispatch(&regions);
     }
 
     timeline::mark("planned");
@@ -522,7 +526,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                         Some((_, h)) => format!("fused+{h:?}"),
                         None => "fused elementwise".to_string(),
                     };
-                    let detail = profile::region_detail(&label, &region.members);
+                    let detail = profile::region_detail(&label, &region.members, &region.prims);
                     profile_flush(&label, detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
@@ -694,6 +698,8 @@ struct RegionSpec {
 struct RegionRun {
     spec: Arc<RegionSpec>,
     members: Vec<Array>,
+    /// each member's primitive at instantiation (dispatch never reads a member's state)
+    prims: Vec<Prim>,
     externals: Vec<Array>,
     head_inputs: Vec<Array>,
 }
@@ -764,6 +770,7 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], users: &[Vec<usize>], k
         .map(|p| {
             let (name, members, write, share, ext_refs, head, layout) = p?;
             match ctx.generated_pipeline(&name) {
+                Ok(pso) if !matmul::head_fits(head, &pso) => None, // runs per node (deterministic)
                 Ok(pso) => Some(Arc::new(RegionSpec { members, pso, write, share, ext_refs, head, layout })),
                 Err(_) => {
                     // failed compiles were marked above (permanent); otherwise a concurrent
@@ -1224,7 +1231,7 @@ fn encode_gpu(
             enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", a.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, out.buffer(), 0);
-            enc.set_value(2, u32_of(row, "row length")?);
+            enc.set_value(2, kernels::row_len(row)?);
             enc.set_value(3, u32_of(a.offset(), "offset")?);
             match prim {
                 Prim::Reduce(ReduceOp::Mean) => enc.set_value(4, nf),
@@ -1562,7 +1569,7 @@ fn encode_gpu(
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            matmul::dispatch(enc, &p, &pso)?;
+            matmul::dispatch(enc, &p, pso.max_total_threads_per_threadgroup())?;
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
@@ -2115,29 +2122,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod plan_cache_tests {
-    use super::*;
-
-    /// Review fix: a plan built before a clear is never stored after it, oversized keys are
-    /// not kept, and the total key size stays bounded.
-    #[test]
-    fn generation_guard_and_bounds() {
-        let has = |k: &[u64]| plan_cache_get(k).is_some();
-        let stale = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-        clear_plan_cache(); // a clear lands between planning and the put
-        let key = vec![u64::MAX, 0xdead, 3];
-        plan_cache_put(key.clone(), Arc::new(vec![]), stale);
-        assert!(!has(&key), "stale plan stored after a clear");
-        let now = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-        plan_cache_put(key.clone(), Arc::new(vec![]), now);
-        assert!(has(&key));
-        let big = vec![u64::MAX - 7; PLAN_CACHE_MAX_WORDS / 4 + 1];
-        plan_cache_put(big.clone(), Arc::new(vec![]), now);
-        assert!(!has(&big), "oversized key kept");
-        for i in 0..8u64 {
-            plan_cache_put(vec![i + 100; PLAN_CACHE_MAX_WORDS / 4], Arc::new(vec![]), now);
-        }
-        let words: usize = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.values().flatten().map(|(k, _)| k.len()).sum());
-        assert!(words <= PLAN_CACHE_MAX_WORDS, "{words} key words kept");
-    }
-}
+mod plan_cache_tests;

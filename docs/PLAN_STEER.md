@@ -25,7 +25,7 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 2. **Host-side pure-Rust `f64` Procrustes + SVD**
    - Follows the pattern of `reference::rope` and `reference::gguf_quant`. Apple GPUs lack `f64`, and fitting $R$ is an offline one-off step where `f64` preserves $\|U^\top U - I\|_F \sim 10^{-15}$.
    - Computing the fit in pure-Rust `f64` (IEEE `+ - * /` with no FMA, plus `sqrt_f64`, in pinned index order) guarantees **T0 cross-machine bit-identity**. Uploading the resulting `f32` arrays as constants guarantees **T2 GPU == CPU** inference.
-   - **Policy rule (`reference_math_goes_through_ops`)**: `crates/policy/tests/policy.rs` textually forbids `.sqrt()` on non-test lines anywhere in `crates/reference/src/` outside `ops.rs`, even on `f64`. Add a thin `pub fn sqrt_f64(a: f64) -> f64` in `crates/reference/src/ops.rs` (already exempt and already uses `f64::sqrt`).
+   - **Policy rule (`reference_math_goes_through_ops`)**: verified in `crates/policy/tests/policy.rs:159-177` — the check forbids only method calls (`.mul_add(`, `.sqrt()`, `.exp()`, `.ln()`, `.powf(`, `.powi(`, `.recip()`, `.round_ties_even()`) outside `ops.rs`, **not** raw `+ - * /` on `f64` (already used by `rope.rs`). Adding `pub fn sqrt_f64(a: f64) -> f64` in `crates/reference/src/ops.rs` satisfies the policy with no allowlist change (if the policy is ever tightened to flag raw `f64` operators, route Jacobi through `ops::{add,sub,mul,div}_f64` or add a documented host-only T0 allowlist entry).
 
 3. **Row-vector transpose convention (`[D_out, D_in]`, matching `Linear`)**
    - For row-vector clouds $X_c \in \mathbb{R}^{N \times D_x}$ and $Y_c \in \mathbb{R}^{N \times D_y}$, minimizing $\|X_c R^\top - Y_c\|_F^2$ forms $M = Y_c^\top X_c \in \mathbb{R}^{D_y \times D_x} = U \Sigma V^\top$ and sets $R = U V^\top \in \mathbb{R}^{D_y \times D_x}$.
@@ -39,13 +39,18 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
    - At $N = 100\text{--}200$ and $D = 4096\text{--}8192$, a naive $D \times D$ scalar SVD is $O(D^3)$ and rotates the $(D - N)$-dimensional uncalibrated null space arbitrarily.
    - Instead, when $N < \min(D_x, D_y)$ (or `rank.is_some()`), reduce via thin Householder QR ($X_c^\top = Q_x R_x$, $Y_c^\top = Q_y R_y$), run one-sided Jacobi SVD on the tiny $r_y \times r_x$ core $M_{\text{core}} = R_y R_x^\top$ ($r_x, r_y \le N$), and lift $U = Q_y U_{\text{core}}$, $V = Q_x V_{\text{core}}$.
    - Store and apply the result in factored form `((x - mu_x) @ V) @ U.t()` ($2 r D$ ops instead of $D^2$), or dense $R \in \mathbb{R}^{D_y \times D_x}$ when full-rank ($N \ge \min(D_x, D_y)$).
+   - **Deterministic selection**: `x @ R.t()` follows the existing static matmul rule (`M <= 4` $\to$ matvec, else tiled); any dense-vs.-factored selection threshold is a fixed constant in source covered by a unit test, never a runtime timing heuristic.
 
 6. **Cross-model tokenizer alignment**
    - Tokenize donor and recipient prompts independently with their own tokenizers and pair at explicit token positions (default: each prompt's last token), never blind index-by-index alignment.
 
-7. **File-size discipline (`docs/FILE_SIZES.md`)**
+7. **File-size discipline (`docs/FILE_SIZES.md`) & `nn.rs` hard byte cap**
    - All new files stay well under the target (600 lines / 25 KB for source; 50 KB for docs).
-   - `crates/rustmlx/src/nn.rs` is near its 1000-line hard cap; keep the hook to ~20–30 lines, and re-check its size before coding (split per `docs/FILE_SIZES.md` item 14 in a separate moves-only commit first if another agent's edits push it too close to the cap).
+   - **`crates/rustmlx/src/nn.rs` is at ~44,782 / 45,000 bytes (~200 bytes remaining)**: move `hidden_states_at`, `forward_tapped`, and the hook body into `crates/rustmlx/src/steer.rs` (`impl LlamaModel` or free functions). `nn.rs` receives **only**:
+     1. the field `pub steer: Option<crate::steer::ResidualSteer>` (initialized `None`),
+     2. a one-line hook call after the attention-arm MLP residual add, and
+     3. a one-line hook call **before** the `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
+     If in-flight edits push `nn.rs` past the cap even with those 3 lines, split `nn.rs` per `docs/FILE_SIZES.md` item 14 in a separate moves-only commit first.
 
 ---
 
@@ -84,14 +89,19 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 
 ### Runtime Inference Contract (also in `docs/FP_CONTRACT_STEER.md`)
 - Single `f64` $\to$ `f32` rounding of fitted parameters (`R` or `(U, V)`, `mu_x`, `mu_y`, `scale`).
-- `map(x)` in `f32`, with single final rounding to activation dtype `dt`:
-  - Dense: $R_{\text{dt}}(\operatorname{add}(\mu_y,\; \operatorname{mul}(s,\; \operatorname{matmul}(\operatorname{sub}(\mathrm{f32}(x), \mu_x), R^\top))))$
-  - Factored: $R_{\text{dt}}(\operatorname{add}(\mu_y,\; \operatorname{mul}(s,\; \operatorname{matmul}(\operatorname{matmul}(\operatorname{sub}(\mathrm{f32}(x), \mu_x), V), U^\top))))$
+- `map(x)` and `inject(x, target, alpha)` rounding rule: **each intermediate op is rounded to `f32`; one final `astype` rounds to the activation dtype `dt`**:
+  - Dense `map(x)`: $R_{\text{dt}}(\operatorname{add}(\mu_y,\; \operatorname{mul}(s,\; \operatorname{matmul}(\operatorname{sub}(\mathrm{f32}(x), \mu_x), R^\top))))$
+  - Factored `map(x)`: $R_{\text{dt}}(\operatorname{add}(\mu_y,\; \operatorname{mul}(s,\; \operatorname{matmul}(\operatorname{matmul}(\operatorname{sub}(\mathrm{f32}(x), \mu_x), V), U^\top))))$
   - `sub`/`add` omitted when `centered = false`; `mul(s, ...)` omitted when `s == 1.0`.
 - `inject(x, target, alpha)`:
-  - **Explicit $\alpha = 0.0$ no-op rule**: when `alpha == 0.0`, `ResidualSteer::apply_to_block` returns `x.clone()` with zero slice/write/graph nodes (exact identity, preserves `-0.0`, clean latency baseline).
+  - **Explicit $\alpha = 0.0$ / `steer: None` no-op rule**: when `steer` is `None` or `alpha == 0.0`, `ResidualSteer::apply_to_block` returns `x.clone()` with zero slice/write/graph nodes (exact identity, preserves `-0.0`, graph and dispatch count identical to unsteered baseline).
   - For $\alpha \neq 0.0$: $R_{\text{dt}}(\operatorname{add}(\mathrm{f32}(x),\; \operatorname{mul}(\operatorname{sub}(\mathrm{f32}(\text{target}), \mathrm{f32}(x)), \alpha)))$.
-- **Invariants**: chunked prefill == one-shot prefill for position-targeted steering; KV caches at layers $\le \ell$ are unaffected when intervening after block $\ell$.
+- **Residual-add + RMSNorm fusion interaction**: when `steer` is `None` (or `alpha == 0.0`), the existing residual-add + next-layer RMSNorm fusion region is completely untouched. When steering is active at layer $\ell$, that fusion region at block $\ell \to \ell+1$ is split; bits remain identical under the contract, and only layer $\ell$ pays the unfused boundary cost.
+- **LoRA / adapter ordering**: adapters (`self.adapter`) are applied inside each transformer block; steering runs on the post-block residual that already includes the LoRA delta.
+- **Plan-cache stability**: build `mu_x`, `mu_y`, and `R` / `(U, V)` once and store them as model constants so structural plan-cache keys stay stable across calls. Note that `PositionTarget::LastInCall` during multi-token decode slices on every step; flag this interaction for the plan-cache work (single-token decode `T == 1` avoids slicing altogether).
+- **Invariants**:
+  - Chunked prefill == one-shot prefill for position-targeted steering — **including exact equality of all hybrid linear-attention recurrent states** on layers $> \ell$ (steering at layer $\ell$ changes the input to every subsequent recurrent state; compare states using the pattern from the linear-attention test suite).
+  - KV caches (and linear-attention states) at layers $\le \ell$ are unaffected when intervening after block $\ell$.
 
 ---
 
@@ -133,11 +143,14 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 - `ResidualSteer { layer: usize, position: PositionTarget, op: SteerOp }`:
   - `apply_to_block(&self, layer: usize, x: &Array, offset: usize) -> Result<Array>`: returns `x.clone()` immediately (zero slice/write/graph nodes) if `layer != self.layer`, `alpha == 0.0`, or no position in `offset..offset + t` matches; slices & writes back only affected positions (`T == 1` has zero slice/copy overhead).
 
-### 4.4 `crates/rustmlx/src/nn.rs` (~20–30 lines)
-- Add `pub steer: Option<crate::steer::ResidualSteer>` on `LlamaModel` (initialized `None`, mirroring `adapter` and `attn_impl`; zero effect when `None`).
-- In `LlamaModel::hidden`, after each block `i` writes its post-MLP residual `x` (both `Mixer::Attention` and `Mixer::Linear` arms), call `if let Some(st) = &self.steer { x = st.apply_to_block(i, &x, offset)?; }`.
-- Add `LlamaModel::hidden_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>>`: cacheless activation collection with early exit at `max(layers)` so remaining layers and `lm_head` are skipped. Document explicitly in both `docs/FP_CONTRACT_STEER.md` and rustdoc that the tapped tensor for block `i` is the **post-block residual immediately after block `i`'s MLP add, before block `i+1`'s pre-norm and before the model's final RMSNorm** (even when `i == num_layers - 1`), matching the exact tensor seen by `ResidualSteer::apply_to_block` during a normal forward pass.
-- Add `LlamaModel::forward_tapped(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, tap_layer: usize) -> Result<(Array, Array)>` (returning `(logits, tapped_residual)` after steering at `tap_layer`, which also powers the two-point `--verify-cpu` check).
+### 4.4 `crates/rustmlx/src/nn.rs` (3-line hook only) + `LlamaModel` helpers in `steer.rs`
+- Keep `crates/rustmlx/src/nn.rs` under its 45,000-byte hard cap (~200 bytes headroom):
+  - Add `pub steer: Option<crate::steer::ResidualSteer>` on `LlamaModel` (initialized `None`, mirroring `adapter` and `attn_impl`).
+  - Add a one-line hook call after the MLP residual add in the `Mixer::Attention` arm.
+  - Add a one-line hook call **before** `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
+- Place `LlamaModel::hidden_states_at`, `LlamaModel::forward_tapped`, and the hook helper body in `crates/rustmlx/src/steer.rs` (as `impl LlamaModel` or free functions):
+  - `LlamaModel::hidden_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>>`: cacheless activation collection with early exit at `max(layers)` so remaining layers and `lm_head` are skipped. Document explicitly in both `docs/FP_CONTRACT_STEER.md` and rustdoc that the tapped tensor for block `i` is the **post-block residual immediately after block `i`'s MLP add, before block `i+1`'s pre-norm and before the model's final RMSNorm** (even when `i == num_layers - 1`), matching the exact tensor seen by `ResidualSteer::apply_to_block` during a normal forward pass.
+  - `LlamaModel::forward_tapped(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, tap_layer: usize) -> Result<(Array, Array)>` (returning `(logits, tapped_residual)` after steering at `tap_layer`, powering the two-point `--verify-cpu` check).
 
 ---
 
@@ -150,13 +163,16 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
   - Safetensors save/load round-trip (bit-identical tensors + full `__metadata__` audit fields).
 - **Runtime T2 tests**:
   - GPU == CPU bit-exact for `ProcrustesMap::apply` (dense & factored), `ResidualSteer` (Mode A & Mode B, `All` & `Absolute(pos)`, `alpha == 0.0` exact no-op) across synthetic dense `f32`/`bf16`, MLX 4-bit, GGUF `Q8_0`, MoE, and Qwen3.5 hybrid models.
+  - **`steer: None` zero-overhead check**: explicit test asserting that `steer: None` (and `alpha == 0.0`) builds zero extra graph nodes and produces the exact same dispatch count as an unsteered model (preserving residual-add + RMSNorm fusion).
+  - **Deterministic dense-vs.-factored selection**: unit test pinning the fixed constant threshold in source.
+  - **LoRA + steering coexistence**: test with both `adapter: Some(...)` and `steer: Some(...)` active, verifying steering observes the post-block residual including the LoRA delta and GPU == CPU bit-exact.
   - Fused == unfused (`EvalOptions { fuse: false }`).
-  - Chunked prefill == one-shot prefill with `Absolute(pos)` crossing chunk boundaries.
-  - Early-exit `hidden_states_at` == full forward at layer $\ell$; KV caches at layers $\le \ell$ unchanged.
+  - Chunked prefill == one-shot prefill with `Absolute(pos)` crossing chunk boundaries — including exact bit-for-bit equality of hybrid linear-attention recurrent states on layers $> \ell$ (following the linear-attention test suite's state-comparison pattern).
+  - Early-exit `hidden_states_at` == full forward at layer $\ell$ (for both attention and linear-attention blocks, and for $\ell = \text{num\_layers} - 1$); KV caches and linear states at layers $\le \ell$ unchanged.
 - **Autodiff**:
   - `value_and_grad` through `apply` + `inject` matches central finite differences (T3) and GPU == CPU bit-exact.
 - **Mutation checks (verified to fail)**:
-  - Transposing $R$ ($R$ vs. $R^\top$), omitting the $\det = +1$ flip on a reflected cloud, dropping $\mu_x$/$\mu_y$ centering, off-by-one layer or token position, rounding intermediate `sub`/`mul` to `bf16` before adding back.
+  - Transposing $R$ ($R$ vs. $R^\top$), omitting the $\det = +1$ flip on a reflected cloud, dropping $\mu_x$/$\mu_y$ centering, off-by-one layer or token position, and mutating **each intermediate `f32` rounding point** (e.g., rounding intermediate `sub`, `matmul`, or `mul` to `bf16` before the final `astype`).
 - **`#[ignore]` real-model test** (`RUSTMLX_STEER_DONOR`, `RUSTMLX_STEER_RECIP`): GPU == CPU bit-identical steered residual & logits + sanity check vs. random-orthogonal control.
 
 ---
@@ -204,7 +220,7 @@ Per-$\alpha$ table (default `--alphas 0.0,0.25,0.5,0.75,1.0`, rows for `fitted R
 - In `cross-model` mode where vocabularies differ, explicitly skip `kl_donor` and donor `topK_overlap` and print `n/a` so columns stay aligned across modes.
 
 ### 6.5 Latency & Two-Point Bit-Exactness
-- **Latency (`--bench-iters N`, default `5`)**: after 1 warmup pass, time unsteered vs. steered single-forward passes and report both wall-clock (`Instant`) and GPU (`rustmlx::alloc::gpu_seconds()`) deltas side-by-side.
+- **Latency (`--bench-iters N`, default `5`)**: after 1 warmup pass, report paired **with-steering vs. without-steering** single-forward timings at the same layer $\ell$ (wall-clock `Instant` and GPU `rustmlx::alloc::gpu_seconds()` side-by-side), capturing both the extra matvec/blend and the split residual-add + RMSNorm fusion boundary at layer $\ell$.
 - **Bit-exactness (`--verify-cpu`)**: opt-in flag that runs the first held-out steered example at a non-trivial $\alpha$ (e.g. `0.5`) on both GPU and CPU and compares `f32::to_bits` on both:
   1. the **steered residual** at layer $\ell$ (immediately after `ProcrustesMap::apply` + blend), and
   2. the **final logits** after `lm_head`.

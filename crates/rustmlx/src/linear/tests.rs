@@ -408,3 +408,24 @@ fn unchunked_hybrid_prefill_is_atomic_under_allocation_failures() {
         }
     }
 }
+
+/// Review finding: `forward` reads the cached f32 taps, while `conv_w` was a public field, so
+/// replacing it kept the old taps silently. The weight is now set only through `set_conv_w`,
+/// which rebuilds the taps: a new weight changes the output, and restoring it restores the bits.
+#[test]
+fn a_conv_weight_change_takes_effect() {
+    let mut m = model(Device::Gpu);
+    let toks = tokens(9, 3);
+    let run = |m: &LlamaModel| m.forward(&toks, &mut KvCache::new(KINDS.len(), KvCacheConfig::default()), false).unwrap().to_bits().unwrap();
+    let base = run(&m);
+    let bits = |ts: &[Array]| ts.iter().map(|t| t.to_bits().unwrap()).collect::<Vec<_>>();
+    let crate::nn::Mixer::Linear(la) = &mut m.layers[0].mixer else { panic!("layer 0 is linear") };
+    let w0 = la.conv_w().clone();
+    la.set_conv_w(w0.try_neg().unwrap()).unwrap();
+    assert_eq!(bits(&la.conv_taps), bits(&crate::linear::conv_taps(&w0.try_neg().unwrap()).unwrap()), "taps rebuilt");
+    assert!(la.set_conv_w(w0.try_slice(1, 0, 1).unwrap()).is_err(), "wrong shape refused");
+    assert_ne!(run(&m), base, "a new conv weight changes the output");
+    let crate::nn::Mixer::Linear(la) = &mut m.layers[0].mixer else { panic!("layer 0 is linear") };
+    la.set_conv_w(w0).unwrap();
+    assert_eq!(run(&m), base);
+}

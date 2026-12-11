@@ -250,10 +250,11 @@ pub struct LinearState {
 pub struct GatedDeltaNet {
     /// in_proj_qkv, in_proj_z, in_proj_b, in_proj_a (stacked when possible).
     pub proj: Projections,
-    /// Depthwise conv weight [C, K] (activation dtype).
-    pub conv_w: Array,
-    /// Its taps widened to f32 once ([`conv_taps`]).
-    pub conv_taps: Vec<Array>,
+    /// Depthwise conv weight [C, K] (activation dtype): [`GatedDeltaNet::conv_w`], set only
+    /// through [`GatedDeltaNet::set_conv_w`], which rebuilds the taps.
+    pub(crate) conv_w: Array,
+    /// Derived: its taps widened to f32 once ([`conv_taps`]); what `forward` reads.
+    pub(crate) conv_taps: Vec<Array>,
     /// `dt_bias` widened to f32 [Hv].
     pub dt_bias: Array,
     /// `A = -exp(f32(A_log))` [Hv], f32, computed at load.
@@ -374,6 +375,23 @@ impl GatedDeltaNet {
         Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, conv_taps, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps })
     }
 
+    /// The depthwise conv weight [C, K].
+    pub fn conv_w(&self) -> &Array {
+        &self.conv_w
+    }
+
+    /// Replace the conv weight ([C, K], any float dtype) and rebuild (and evaluate) its taps.
+    pub fn set_conv_w(&mut self, w: Array) -> Result<()> {
+        let want = [self.cfg.conv_dim(), self.cfg.conv_kernel];
+        if w.shape() != want {
+            return Err(invalid(format!("conv weight {:?}, expected {want:?}", w.shape())));
+        }
+        let taps = conv_taps(&w)?;
+        crate::eval(&taps.iter().collect::<Vec<_>>())?;
+        (self.conv_w, self.conv_taps) = (w, taps);
+        Ok(())
+    }
+
     /// A zero state for `b` sequences: conv window of `dtype`, S in f32.
     pub fn zero_state(&self, b: usize, dtype: Dtype, device: Device) -> Result<LinearState> {
         let cfg = &self.cfg;
@@ -455,6 +473,25 @@ pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKi
     match &config.hybrid {
         Some(h) => h.layer_types.get(i).copied().ok_or_else(|| Error::Format(format!("{} layer_types for {} layers", h.layer_types.len(), config.num_layers))),
         None => Ok(LayerKind::Full),
+    }
+}
+
+/// How `LlamaModel::forward_in` runs: as a call of its own, or as one chunk of a chunked call,
+/// which holds the call's checkpoint (the chunk is not atomic by itself) and passes the call's
+/// end as dynamic NTK RoPE's L.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    Own,
+    Chunk { rope_end: u64 },
+}
+
+impl Call {
+    /// Dynamic NTK's L for `hidden` (`None`: offset + T).
+    pub(crate) fn rope_len(self) -> Option<u64> {
+        match self {
+            Call::Own => None,
+            Call::Chunk { rope_end } => Some(rope_end),
+        }
     }
 }
 

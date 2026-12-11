@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// with the region as its epilogue, or an elementwise grid).
 pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resolved, region: &ReadyRegion) -> Result<()> {
     use crate::fuse::HeadKind;
-    let RegionRun { spec, members, externals, head_inputs } = region;
+    let RegionRun { spec, members, prims, externals, head_inputs } = region;
     let RegionSpec { pso, write, share, head, layout, .. } = &**spec;
     let ins = externals.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
     // a prologue head's row input is computed in the region (no buffer)
@@ -51,7 +51,7 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
                 }
                 enc.set_buffer(1, head_in(1)?.buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
-                matmul::dispatch(enc, &p, pso)?;
+                matmul::dispatch(enc, &p, matmul::generated_max_threads(pso))?; // backstop: planning checked
             }
             Some((j, h)) => {
                 // identical to the plain row-kernel dispatch: one threadgroup per row
@@ -60,12 +60,12 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
                 if !prologue {
                     enc.set_buffer(0, head_in(0)?.buffer(), 0);
                 }
-                enc.set_value(1, u32_of(row, "row length")?);
+                enc.set_value(1, kernels::row_len(row)?);
                 enc.set_value(2, u32_of(if prologue { 0 } else { a.offset() }, "offset")?);
                 match h {
                     HeadKind::Mean => enc.set_value(3, row as f32),
                     HeadKind::RmsNorm => {
-                        let (w, Some(Prim::RmsNorm { eps_bits })) = (&head_inputs[1], members[*j].pending().map(|(p, _)| p)) else {
+                        let (w, Prim::RmsNorm { eps_bits }) = (&head_inputs[1], prims[*j]) else {
                             return Err(Error::Internal("fused RMSNorm head without its weight".into()));
                         };
                         enc.set_buffer(3, head_in(1)?.buffer(), 0);

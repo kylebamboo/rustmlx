@@ -346,6 +346,23 @@ impl GdrParams {
 /// Threads per threadgroup for every dispatch (and the reduction tree's fixed width).
 pub const THREADGROUP: usize = reference::reduce::TG;
 
+/// Elements per RMSNorm loop step and thread (`RX_NORM_U` in norm.metal).
+pub const NORM_UNROLL: usize = 4;
+
+/// Longest row a row kernel (sum/mean/max/argmax, softmax, RMSNorm, LayerNorm; plain or a
+/// fused head) accepts. Row indices are 32-bit: a thread forms `i0 + k * RX_TG` (k <
+/// `RX_NORM_U`) and the next `i0 + RX_TG * RX_NORM_U` from an `i0 < n`, so a longer row
+/// would wrap (reading the wrong elements, or never ending the loop).
+pub const MAX_ROW: usize = u32::MAX as usize - THREADGROUP * NORM_UNROLL;
+
+/// A row length as the row kernels' `uint n`; `Unsupported` beyond [`MAX_ROW`].
+pub fn row_len(row: usize) -> metal::Result<u32> {
+    match u32::try_from(row) {
+        Ok(n) if row <= MAX_ROW => Ok(n),
+        _ => Err(metal::Error::Unsupported(format!("row length {row} beyond {MAX_ROW} (32-bit row indices)"))),
+    }
+}
+
 /// Device + queue + compiled library + pipeline cache.
 pub struct Context {
     pub device: Device,
@@ -636,6 +653,23 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding: a row near 2^32 wrapped the RMSNorm loop's 32-bit indices. The guard's
+    /// bound matches the MSL constants it is derived from, accepts up to it and refuses past it.
+    #[test]
+    fn row_lengths_past_the_32_bit_index_bound_are_refused() {
+        let norm = SOURCES.iter().find(|(n, _)| *n == "norm.metal").map(|(_, s)| *s).unwrap();
+        assert!(norm.contains(&format!("#define RX_NORM_U {NORM_UNROLL}\n")), "norm.metal's RX_NORM_U is not NORM_UNROLL");
+        let reduce = SOURCES.iter().find(|(n, _)| *n == "reduce.metal").map(|(_, s)| *s).unwrap();
+        assert!(reduce.contains(&format!("constexpr uint RX_TG = {THREADGROUP};")), "reduce.metal's RX_TG is not THREADGROUP");
+        // the last index a thread forms from i0 < n stays below 2^32
+        assert!(MAX_ROW - 1 + THREADGROUP * NORM_UNROLL <= u32::MAX as usize);
+        assert_eq!(row_len(1), Ok(1));
+        assert_eq!(row_len(MAX_ROW), Ok(MAX_ROW as u32));
+        for bad in [MAX_ROW + 1, u32::MAX as usize, u32::MAX as usize + 1] {
+            assert!(matches!(row_len(bad), Err(metal::Error::Unsupported(_))), "{bad}");
+        }
+    }
 
     /// The Rust serialisation must match the sizes the MSL compiler assigns.
     #[test]
