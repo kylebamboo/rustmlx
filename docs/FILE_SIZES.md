@@ -336,7 +336,11 @@ Done (`gguf`): `tests/gguf/main.rs` 20 lines / 0.7 KB, `header.rs` 230 / 11.7 KB
   `quantised.rs` (614–784); `#[path = "../support/gguf_writer.rs"]` from `main.rs`.
 Effort: 30 min each.
 
-### 11. `crates/rustmlx/src/gguf.rs` (987 lines, 40 KB): now, if no branch adds an architecture
+### 11. `crates/rustmlx/src/gguf.rs` (987 lines, 40 KB): done
+
+Done: root 473 lines / 15.9 KB (with `parse_header`, which stays in the root), `parse.rs` 231 /
+10.2 KB, `model.rs` 299 / 14.3 KB. `ROADMAP.md`'s "loader mapping in `gguf.rs`" still resolves
+(the module root; the mapping is `gguf/model.rs`), left as is: ROADMAP is at its ceiling.
 
 - root (~430): `GgmlType`, `Value`, `ArrayValue`, `TensorInfo`, `Header`, `parse_header`,
   `Gguf` (the reader), tests.
