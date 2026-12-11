@@ -333,14 +333,14 @@ identifier: bf16 0.94, q8 < 0.001). Groups of 32 instead of 64 do not change thi
 on 2048 tokens), so it is not one outlier dimension per group. Q4 is unusable as is.
 
 Open issues:
-- Decode attention speed (above). Q8 does not pay for itself in speed on this chip.
-- Window-mode multi-row memory (the two dot/probability matrices) grows with W x chunk; a smaller chunk
-  bounds it.
-- Full-mode prefill attention at very long contexts is quadratic (the existing prefill schedule).
-- **Paged attention for multi-sequence serving (plan E): out of scope here.** It needs the `KvPool`
-  design review (shared mutable pool, block tables, copy-on-write prefixes) first.
+- Decode attention speed (above). Q8 does not pay for itself in speed here.
+- Window-mode multi-row memory grows with W x chunk; a smaller chunk bounds it.
+- Compaction (defrag): not needed; capacity shrink planned in [COMPACTION.md](COMPACTION.md).
+- Full-mode prefill attention at very long contexts is quadratic (existing prefill schedule).
+- **Paged attention for multi-sequence serving (plan E): out of scope.** It needs the `KvPool`
+  design review (shared pool, block tables, copy-on-write prefixes) first.
 - **The `qwen4exp` architecture: out of scope.** A local GGUF of it is a hybrid SSM + sparse-attention
-  MoE, which needs its own architecture work (state-space layers have no KV cache in this sense).
+  MoE: its own architecture work (SSM layers have no KV cache).
 
 ## Mixture of experts (v1: frozen experts; done)
 
