@@ -143,6 +143,7 @@ fn stored_kv_and_states_equal_the_estimate() {
             m.forward(&[t], &mut cache, true).unwrap().eval().unwrap();
         }
         let held = (alloc::live_bytes() - live0) as usize;
+        assert_eq!(held, cache.bytes(), "{name}: KvCache::bytes != the buffers the cache holds");
         let states = state_bytes(true);
         assert!(states >= 6 << 20, "the states dominate: {states}");
         for usage in [KvUse::PromptThenDecode, KvUse::MultiTurn] {
@@ -216,4 +217,29 @@ fn chunked_call_state_copies_are_in_the_estimate() {
         }
         assert!(one <= parts + est.checkpoint_bytes, "{name}: chunked call peak {one} above separate calls {parts} + estimated checkpoint {}", est.checkpoint_bytes);
     }
+}
+
+/// Review finding: after an unchunked multi-token forward the new linear states (a copy of the
+/// conv input's last rows, a copy of S) were not inputs of the logits, so `forward(..).eval()`
+/// left them pending, pinning every linear layer's conv input [K-1+T, C] and `[S | y]` buffer
+/// until the next call (GiBs at a 32k prompt on the 9B). `forward` now evaluates them with the
+/// logits: after an unchunked prefill the live bytes are exactly the cache's buffers
+/// (`KvCache::bytes`, page-rounded) plus the logits.
+#[test]
+fn unchunked_prefill_leaves_only_the_cache_and_the_logits() {
+    let _g = serial();
+    let m = model();
+    let prompt = tokens(300, 1);
+    m.forward(&prompt, &mut m.new_cache(), true).unwrap().eval().unwrap(); // warm up
+    let live0 = alloc::live_bytes();
+    let mut cache = m.new_cache();
+    let y = m.forward(&prompt, &mut cache, true).unwrap();
+    y.eval().unwrap();
+    let held = (alloc::live_bytes() - live0) as usize;
+    let logits = (V * 2).div_ceil(PAGE) * PAGE;
+    let states = state_bytes(false);
+    eprintln!("unchunked prefill: held {held} = cache {} + logits {logits} (states {states})", cache.bytes());
+    assert_eq!(held, cache.bytes() + logits, "pending state graphs pinned extra buffers");
+    assert!(cache.bytes() >= states, "the states are in KvCache::bytes");
+    assert!(m.kv_estimate(300, 300, &KvCacheConfig::default(), KvUse::PromptThenDecode).bytes >= cache.bytes());
 }

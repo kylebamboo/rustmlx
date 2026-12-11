@@ -173,22 +173,24 @@ sizes, `rotary_dim`, `attn_output_gate`, `zero_centred_norms`); `KvCache` keeps 
 linear layer (`KvCache::linear_state(i)`). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
 supported.
 
-What is exact and how it is checked (`tests/linear_attention.rs`):
+What is exact and how it is checked (`tests/linear_attention/`):
 - The recurrence is the definition (no chunked/WY prefill, which sums in another order): prefill runs
   it per value column, parallel over (b, h, j), sequential over tokens. GPU == CPU == an independent
   oracle (HF's [Dk, Dv] state layout), random and adversarial inputs (NaN/inf, decays 0/1/underflow,
   beta 0/1, subnormals, 3e38 values), T = 300, Dk 1 .. 256 off the 32-lane grid, Hv = 2·Hk.
 - Chunked calls == one call == single-token decode, for the primitive and the whole model: logits and
   final conv/S states identical whatever the split (`chunk_boundaries_and_decode_equal_one_call`).
-  Decode updates the state buffer in place (`alloc::in_place_states`), bit-identical to the copying path.
+  Every call writes a new state buffer (never in place), so evaluating again after a failed evaluation gives
+  a clean run's bits (`linear::tests::retry_after_a_failed_decode_eval_equals_a_clean_run`, a failure at
+  every allocation of a decode step; an in-place update fails it). Same decode speed as in place (0.8B:
+  38.6 ms/token both).
 - In the KV cache (`kvcache.rs`: `linear_state(i)`, committed with the KV rows): a chunked call that fails
   restores the conv and S states with the length and rows, and a retry equals a fresh run bit for bit
   (`failed_chunked_forward_restores_linear_states`, full and window modes, both streams), also under an
   injected allocation failure at every point of the call, swept, with and without a prefix: states and
   length restored, not poisoned, retry bit-identical
   (`linear::tests::chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures`). A rollback that
-  skips the states fails both. The checkpoint holds the pre-call state arrays, so the call's first chunk
-  cannot update them in place (later chunks do). Window, sinks and q8 modes apply to the attention layers
+  skips the states fails both. The checkpoint holds the pre-call state arrays (never written in place). Window, sinks and q8 modes apply to the attention layers
   only: GPU == CPU and one call == decode in each (`kv_modes_on_hybrid_models`). `kv_estimate` counts KV
   rows for the attention layers only plus the constant-size states (stored, held by a chunked call's
   checkpoint, and one multi-token call's buffers) (`kv_estimate_counts_linear_states`).

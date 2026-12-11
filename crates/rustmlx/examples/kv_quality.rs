@@ -66,7 +66,13 @@ fn main() -> Result<()> {
     let dir = std::path::Path::new(dir.as_str());
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let m = LlamaModel::load(dir, Device::Gpu)?;
-    let dt = m.norm.weight.dtype();
+    // the logits' dtype: the activations', i.e. the embedding's (not the final norm weight's,
+    // which is f32 on Qwen3.5); checked against the first logits below
+    let dt = match m.embed.linear() {
+        rustmlx::nn::Linear::Dense { w, .. } => w.dtype(),
+        rustmlx::nn::Linear::Quantized { scales, .. } => scales.dtype(),
+        rustmlx::nn::Linear::Gguf { .. } => Dtype::F32,
+    };
     let body = std::fs::read_to_string(text).map_err(|e| rustmlx::Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode(&body, false)?;
     let ids = &ids[..ids.len().min(n_tok)];
@@ -78,8 +84,9 @@ fn main() -> Result<()> {
     let mut kl_tail = (0.0f64, 0usize); // positions >= 1024
     let mut worst: Vec<(f64, usize)> = vec![];
     for (c, part) in ids.chunks(chunk).enumerate() {
-        let la = m.forward(part, &mut ca, false)?.to_bits()?;
-        let lb = m.forward(part, &mut cb, false)?.to_bits()?;
+        let (ya, yb) = (m.forward(part, &mut ca, false)?, m.forward(part, &mut cb, false)?);
+        assert_eq!(ya.dtype(), dt, "logits dtype");
+        let (la, lb) = (ya.to_bits()?, yb.to_bits()?);
         let v = la.len() / part.len();
         for i in 0..part.len() {
             let p = c * chunk + i;

@@ -585,7 +585,7 @@ impl LlamaModel {
         let mut layers = vec![];
         for i in 0..config.num_layers {
             let l = format!("{p}layers.{i}");
-            let kind = config.hybrid.as_ref().map_or(LayerKind::Full, |h| h.layer_types[i]);
+            let kind = crate::linear::layer_kind(&config, i)?;
             let mixer = match kind {
                 LayerKind::Linear => {
                     let hy = config.hybrid.as_ref().ok_or_else(|| Error::Internal("linear layer without a hybrid config".into()))?;
@@ -714,7 +714,11 @@ impl LlamaModel {
         }
         let x = self.hidden(tokens, 1, Some(cache))?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
-        self.logits_from_hidden(&x)
+        let y = self.logits_from_hidden(&x)?;
+        if t > 1 && self.config.hybrid.is_some() {
+            crate::linear::eval_with_states(&y, cache)?; // (see there)
+        }
+        Ok(y)
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,

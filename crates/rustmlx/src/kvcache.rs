@@ -246,10 +246,22 @@ impl KvCache {
         self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
     }
 
-    /// Bytes of K and V storage currently reserved, all layers, plus the linear layers' states.
+    /// Bytes of the buffers the cache holds: every layer's K and V stores and the linear layers'
+    /// states, each the page-rounded buffer it lives in (as [`crate::kvcache::estimate`] counts
+    /// them; a decode step's S is a view into that step's `[S | y]` buffer).
     pub fn bytes(&self) -> usize {
-        let kv: usize = self.layers.iter().flatten().map(|(k, v)| (k.size() + v.size()) * k.dtype().size()).sum();
-        kv + self.linear.iter().flatten().map(|s| s.conv.size() * s.conv.dtype().size() + s.s.size() * s.s.dtype().size()).sum::<usize>()
+        // a pending view (a decode step's S) lives in its source's buffer
+        let buffer = |a: &Array| {
+            let mut a = a.clone();
+            loop {
+                match (a.storage(), a.pending()) {
+                    (Some(s), _) => return s.buffer().len(),
+                    (None, Some((Prim::View, ins))) => a = ins[0].clone(),
+                    _ => return crate::alloc::bucket(a.size().saturating_mul(a.dtype().size())),
+                }
+            }
+        };
+        self.arrays().into_iter().map(buffer).sum()
     }
 
     /// Layer `i`'s recurrent state, if it is a linear-attention layer that has seen tokens.
