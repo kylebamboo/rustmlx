@@ -353,8 +353,10 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
     let m = &p.meta[h..h + fmt.meta_per_block()];
     let kb = kk % fmt.block_elems(); // element within the block
     let half = |w: u32| f16_to_f32(w as u16); // exact widening of the low 16 bits
-    let nib = (word >> (4 * e)) & 0xf;
-    let crumb = (word >> (2 * e)) & 3;
+    // Nibble / crumb e of the word, computed only in the arms whose `per_word` keeps the shift
+    // below 32 (Q2_K/Q3_K pack 16 crumbs per word: an eager `4 * e` would reach 60).
+    let nib = || (word >> (4 * e)) & 0xf;
+    let crumb = || (word >> (2 * e)) & 3;
     // the single high bit of a super-block element, from the 8 words at meta[base..]
     let hbit = |base: usize| (m[base + kb / 32] >> (kb % 32)) & 1;
     // every integer below is < 2^8 in magnitude, so each `as f32` is exact
@@ -366,7 +368,7 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
                 *b = byte(&m[1..4], i) as u8;
             }
             let (sc, mn) = scale_min_k4(kb / 32, &s);
-            let q = if fmt == GgufFormat::Q5K { nib | (hbit(4) << 4) } else { nib };
+            let q = if fmt == GgufFormat::Q5K { nib() | (hbit(4) << 4) } else { nib() };
             let d1 = mul(half(m[0]), sc as f32);
             let m1 = mul(half(m[0] >> 16), mn as f32);
             sub(mul(d1, q as f32), m1)
@@ -374,7 +376,7 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         GgufFormat::Q6K => {
             let s = kb / 16;
             let sc = (byte(&m[1..5], s) as u8 as i8) as f32;
-            let q = nib | (((m[5 + s] >> (2 * (kb % 16))) & 3) << 4);
+            let q = nib() | (((m[5 + s] >> (2 * (kb % 16))) & 3) << 4);
             mul(mul(half(m[0]), sc), (q as i32 - 32) as f32) // q - 32 exact in integers and in f32
         }
         GgufFormat::Q3K => {
@@ -383,31 +385,31 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
             let low4 = if i < 8 { sb(i) & 0xf } else { sb(i - 8) >> 4 };
             let high2 = (sb(8 + i % 4) >> (2 * (i / 4))) & 3;
             let s = (low4 | (high2 << 4)) as i32 - 32;
-            let q = crumb as i32 - if hbit(4) == 1 { 0 } else { 4 };
+            let q = crumb() as i32 - if hbit(4) == 1 { 0 } else { 4 };
             mul(mul(half(m[0]), s as f32), q as f32)
         }
         GgufFormat::Q2K => {
             let sc = byte(&m[1..5], kb / 16);
             let dl = mul(half(m[0]), (sc & 0xf) as f32);
             let ml = mul(half(m[0] >> 16), (sc >> 4) as f32);
-            sub(mul(dl, crumb as f32), ml)
+            sub(mul(dl, crumb() as f32), ml)
         }
-        GgufFormat::Q4_0 => mul((nib as i32 - 8) as f32, half(m[0])),
+        GgufFormat::Q4_0 => mul((nib() as i32 - 8) as f32, half(m[0])),
         GgufFormat::Q5_0 => {
-            let q = nib | (((m[1] >> kb) & 1) << 4);
+            let q = nib() | (((m[1] >> kb) & 1) << 4);
             mul((q as i32 - 16) as f32, half(m[0]))
         }
-        GgufFormat::Q4_1 => add(mul(nib as f32, half(m[0])), half(m[0] >> 16)),
+        GgufFormat::Q4_1 => add(mul(nib() as f32, half(m[0])), half(m[0] >> 16)),
         GgufFormat::Q5_1 => {
-            let q = nib | (((m[1] >> kb) & 1) << 4);
+            let q = nib() | (((m[1] >> kb) & 1) << 4);
             add(mul(q as f32, half(m[0])), half(m[0] >> 16))
         }
-        GgufFormat::IQ4NL => mul(half(m[0]), KVALUES_IQ4NL[nib as usize] as f32),
+        GgufFormat::IQ4NL => mul(half(m[0]), KVALUES_IQ4NL[nib() as usize] as f32),
         GgufFormat::IQ4XS => {
             let b = kb / 32;
             let ls = ((m[1] >> (4 * b)) & 0xf) | (((m[0] >> (16 + 2 * b)) & 3) << 4);
             let dl = mul(half(m[0]), (ls as i32 - 32) as f32);
-            mul(dl, KVALUES_IQ4NL[nib as usize] as f32)
+            mul(dl, KVALUES_IQ4NL[nib() as usize] as f32)
         }
     }
 }
