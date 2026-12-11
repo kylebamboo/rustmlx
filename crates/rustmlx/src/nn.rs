@@ -33,6 +33,8 @@ pub struct Config {
     pub tie_word_embeddings: Option<bool>,
     /// MLX affine quantisation, if the checkpoint is quantised.
     pub quantization: Option<Quantization>,
+    /// Mixture of experts (Qwen3-MoE, Qwen2-MoE), if `num_experts` > 0.
+    pub moe: Option<crate::moe::MoeConfig>,
 }
 
 /// MLX `quantization` config: default (group, bits) plus per-module overrides
@@ -121,6 +123,7 @@ impl Config {
             rope_theta,
             tie_word_embeddings: tie,
             quantization,
+            moe: crate::moe::MoeConfig::from_json(t)?,
         })
     }
 }
@@ -455,9 +458,24 @@ impl Mlp {
     }
 }
 
+/// A block's feed-forward layer: the dense MLP, or a sparse mixture of experts.
+pub enum FeedForward {
+    Dense(Mlp),
+    Moe(Box<crate::moe::SparseMoe>),
+}
+
+impl FeedForward {
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        match self {
+            FeedForward::Dense(m) => m.forward(x),
+            FeedForward::Moe(m) => m.forward(x),
+        }
+    }
+}
+
 pub struct Block {
     pub attn: Attention,
-    pub mlp: Mlp,
+    pub mlp: FeedForward,
     pub input_norm: RmsNorm,
     pub post_attn_norm: RmsNorm,
 }
@@ -544,9 +562,12 @@ impl LlamaModel {
                     q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
                     k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
                 },
-                mlp: Mlp {
-                    gate_up: Projections::new(vec![lin(&format!("{l}.mlp.gate_proj"))?, lin(&format!("{l}.mlp.up_proj"))?])?,
-                    down: lin(&format!("{l}.mlp.down_proj"))?,
+                mlp: match &config.moe {
+                    Some(mc) if mc.is_sparse(i) => FeedForward::Moe(Box::new(crate::moe::SparseMoe::load(w, &format!("{l}.mlp"), mc, g)?)),
+                    _ => FeedForward::Dense(Mlp {
+                        gate_up: Projections::new(vec![lin(&format!("{l}.mlp.gate_proj"))?, lin(&format!("{l}.mlp.up_proj"))?])?,
+                        down: lin(&format!("{l}.mlp.down_proj"))?,
+                    }),
                 },
                 input_norm: norm(&format!("{l}.input_layernorm"))?,
                 post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
@@ -682,10 +703,23 @@ impl LlamaModel {
             let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
             x = add(&x, &yo)?;
             let h = layer.post_attn_norm.forward(&x)?;
-            let gu = crate::lora::adapt_all(layer.mlp.gate_up.forward(&h)?, &h, &[lora(M::Gate), lora(M::Up)])?;
-            let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-            let s = Array::try_swiglu(g, u)?;
-            let [yd] = crate::lora::adapt_all(vec![layer.mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
+            let yd = match &layer.mlp {
+                FeedForward::Dense(mlp) => {
+                    let gu = crate::lora::adapt_all(mlp.gate_up.forward(&h)?, &h, &[lora(M::Gate), lora(M::Up)])?;
+                    let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
+                    let s = Array::try_swiglu(g, u)?;
+                    let [yd] = crate::lora::adapt_all(vec![mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
+                    yd
+                }
+                // MoE layers: adapters attach to attention only (v1); `LoraAdapter::new`/`load`
+                // refuse MLP targets on them, so none can be present here
+                FeedForward::Moe(moe) => {
+                    if [M::Gate, M::Up, M::Down].into_iter().any(|m| lora(m).is_some()) {
+                        return Err(Error::Unsupported(format!("LoRA on the experts of MoE layer {i}")));
+                    }
+                    moe.forward(&h)?
+                }
+            };
             x = add(&x, &yd)?;
         }
         if let Some(cache) = cache {

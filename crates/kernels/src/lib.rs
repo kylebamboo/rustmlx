@@ -26,6 +26,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("elementwise.metal", include_str!("msl/elementwise.metal")),
     ("random.metal", include_str!("msl/random.metal")),
     ("sort.metal", include_str!("msl/sort.metal")),
+    ("moe.metal", include_str!("msl/moe.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 
@@ -199,6 +200,37 @@ impl AttnParams {
         b.extend_from_slice(&self.scale.to_ne_bytes());
         b.extend_from_slice(&self.kv_hs.to_ne_bytes());
         b
+    }
+}
+
+/// Gathered (mixture-of-experts) matmul parameters. Mirrors `RxGatherParams` in moe.metal.
+/// x [t, kk, k] by strides; dense W by expert / output-column / contraction strides.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GatherParams {
+    pub x_ts: i64,
+    pub x_js: i64,
+    pub x_cs: i64,
+    pub x_off: i64,
+    pub w_es: i64,
+    pub w_ns: i64,
+    pub w_ks: i64,
+    pub w_off: i64,
+    pub t: u32,
+    pub kk: u32,
+    pub n: u32,
+    pub k: u32,
+    pub e: u32,
+    pub idx_off: u32,
+    pub max_items: u32,
+}
+
+impl GatherParams {
+    pub const MSL_SIZE: usize = 96;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .i64s(&[self.x_ts, self.x_js, self.x_cs, self.x_off, self.w_es, self.w_ns, self.w_ks, self.w_off])
+            .u32s(&[self.t, self.kk, self.n, self.k, self.e, self.idx_off, self.max_items, 0])
+            .0
     }
 }
 
@@ -474,5 +506,8 @@ mod tests {
         ctx.run_elementwise("attn_params_size", &[&y], 1).unwrap();
         assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![AttnParams::MSL_SIZE as u32]);
         assert_eq!(AttnParams::default().to_bytes().len(), AttnParams::MSL_SIZE);
+        ctx.run_elementwise("gather_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![GatherParams::MSL_SIZE as u32]);
+        assert_eq!(GatherParams::default().to_bytes().len(), GatherParams::MSL_SIZE);
     }
 }

@@ -109,30 +109,34 @@ template <typename T, uint BITS, uint GROUP, typename C, bool PF>
 // memory is fixed and K is unbounded. Grid: (ceil(N / 32), rows); 32 * (1 + NP) threads.
 // (Measured on M3 Ultra: 4 producers and 64-element chunks were best among {2,4,8} x {64,128}.)
 #define RX_QMV_NP 4
+#define RX_QMV_CH 64u
+template <typename Bits>
+struct RxQmvSmem {
+    Bits  tile[2][RX_QMV_CH][32];
+    float xs[2][RX_QMV_CH];
+};
+
+// The schedule shared by `qmatvec` and the gathered (mixture-of-experts) `gather_qmatvec`:
+// one output row. The row of x at `a_base` (k stride a_cs) against the weight planes
+// WQ/S/Bz (already offset to the N x K matrix used); outputs C[c_base + col] for the 32
+// columns from n0.
 template <typename T, uint BITS, uint GROUP>
-[[kernel]] void qmatvec(device const typename T::bits* A  [[buffer(0)]],
-                        device const uint*             WQ [[buffer(1)]],
-                        device const typename T::bits* S  [[buffer(2)]],
-                        device const typename T::bits* Bz [[buffer(3)]],
-                        device typename T::bits*       C  [[buffer(4)]],
-                        constant RxMatmulParams&       P  [[buffer(5)]],
-                        uint3 tg  [[threadgroup_position_in_grid]],
-                        uint3 lt  [[thread_position_in_threadgroup]]) {
+static inline void rx_qmatvec_row(device const typename T::bits* A, long a_base, long a_cs,
+                                  device const uint* WQ, device const typename T::bits* S,
+                                  device const typename T::bits* Bz, uint N, uint K,
+                                  device typename T::bits* C, ulong c_base, uint n0, uint tid,
+                                  threadgroup RxQmvSmem<typename T::bits>& sm) {
     typedef typename T::bits Bits;
-    constexpr uint RX_QMV_CH = 64u;
     constexpr uint PER = 32u / BITS, MASK = (1u << BITS) - 1u;
     constexpr uint WPC = RX_QMV_CH / PER;              // packed words per row per chunk
     constexpr uint NPL = 32u * RX_QMV_NP;              // producer lanes
     constexpr uint JPL = (32u * WPC + NPL - 1u) / NPL; // word jobs per producer lane
-    threadgroup Bits  tile[2][RX_QMV_CH][32];
-    threadgroup float xs[2][RX_QMV_CH];
+    threadgroup Bits (&tile)[2][RX_QMV_CH][32] = sm.tile;
+    threadgroup float (&xs)[2][RX_QMV_CH] = sm.xs;
 
-    const uint tid = lt.x;
     const bool consumer = tid < 32u;
     const uint plane = tid - 32u;                       // producer lane (valid if !consumer)
-    const uint n0 = tg.x * 32u, r = tg.y, bz = r / P.m, i = r % P.m;
-    const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
-    const uint K = P.k, wpr = K / PER, gpr = K / GROUP;
+    const uint wpr = K / PER, gpr = K / GROUP;
     const uint nch = (K + RX_QMV_CH - 1u) / RX_QMV_CH;
 
     // producer register sets (two chunks in flight)
@@ -145,13 +149,13 @@ template <typename T, uint BITS, uint GROUP>
         for (uint jj = 0; jj < JPL; ++jj) {                                                 \
             const uint j = plane + jj * NPL, o = j / WPC, w = j % WPC; \
             const uint col = n0 + o, k = (c) * RX_QMV_CH + w * PER;                         \
-            const bool ok = j < 32u * WPC && col < P.n && (c) < nch && k < K;               \
+            const bool ok = j < 32u * WPC && col < N && (c) < nch && k < K;               \
             W[jj]  = ok ? WQ[ulong(col) * wpr + k / PER] : 0u;                              \
             SS[jj] = ok ? T::load(S[ulong(col) * gpr + k / GROUP]) : 0.0f;                  \
             BB[jj] = ok ? T::load(Bz[ulong(col) * gpr + k / GROUP]) : 0.0f;                 \
         }                                                                                   \
         const uint kx = (c) * RX_QMV_CH + plane;                                            \
-        XV = (plane < RX_QMV_CH && (c) < nch && kx < K) ? T::load(A[a_base + long(kx) * P.a_cs]) : 0.0f; \
+        XV = (plane < RX_QMV_CH && (c) < nch && kx < K) ? T::load(A[a_base + long(kx) * a_cs]) : 0.0f; \
     }
 #define RX_QMV_FILL(W, SS, BB, XV, slot)                                                    \
     if (!consumer) {                                                                        \
@@ -209,7 +213,22 @@ template <typename T, uint BITS, uint GROUP>
 #undef RX_QMV_LOAD
 #undef RX_QMV_FILL
 #undef RX_QMV_CONSUME
-    if (consumer && n0 + tid < P.n) C[ulong(r) * P.n + n0 + tid] = T::store(acc);
+    if (consumer && n0 + tid < N) C[c_base + n0 + tid] = T::store(acc);
+}
+
+template <typename T, uint BITS, uint GROUP>
+[[kernel]] void qmatvec(device const typename T::bits* A  [[buffer(0)]],
+                        device const uint*             WQ [[buffer(1)]],
+                        device const typename T::bits* S  [[buffer(2)]],
+                        device const typename T::bits* Bz [[buffer(3)]],
+                        device typename T::bits*       C  [[buffer(4)]],
+                        constant RxMatmulParams&       P  [[buffer(5)]],
+                        uint3 tg  [[threadgroup_position_in_grid]],
+                        uint3 lt  [[thread_position_in_threadgroup]]) {
+    threadgroup RxQmvSmem<typename T::bits> sm;
+    const uint r = tg.y, bz = r / P.m, i = r % P.m;
+    const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
+    rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.a_cs, WQ, S, Bz, P.n, P.k, C, ulong(r) * P.n, tg.x * 32u, lt.x, sm);
 }
 
 #define RX_INST_QMM(TN, T, BITS, GROUP)                                                         \

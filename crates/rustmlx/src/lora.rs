@@ -482,6 +482,7 @@ impl LoraAdapter {
     /// uniform in (-1/sqrt(in), 1/sqrt(in)) from `Key::new(seed).fold_in(layer).fold_in(m)`.
     /// The model's logits are unchanged until B moves. Evaluated on the model's device.
     pub fn new(model: &LlamaModel, config: LoraConfig) -> Result<LoraAdapter> {
+        moe_targets_ok(model, &config)?;
         let c = &model.config;
         config.validate(c.num_layers)?;
         let dev = model.device;
@@ -586,12 +587,14 @@ impl LoraAdapter {
     /// to f32). Unknown or mismatched tensors, missing ones, and unsupported settings are
     /// errors.
     pub fn load(dir: impl AsRef<Path>, model: &LlamaModel) -> Result<LoraAdapter> {
+        let checked = |config: &LoraConfig| moe_targets_ok(model, config);
         let dir = dir.as_ref();
         let cfg_path = dir.join(CONFIG_FILE);
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
         let config = LoraConfig::from_json(&json::parse_bytes(&text)?)?;
         let c = &model.config;
         config.validate(c.num_layers)?;
+        checked(&config)?;
         let st = SafeTensors::open(dir.join(WEIGHTS_FILE), model.device)?;
         let fmt = |m: String| Error::Format(format!("{WEIGHTS_FILE}: {m}"));
         let mut a_b: Vec<[[Option<Array>; 2]; 7]> = (0..c.num_layers).map(|_| Default::default()).collect();
@@ -697,6 +700,19 @@ pub fn loss(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<Array> 
     nll.try_sum(-1)?.try_binary(&Array::scalar(n as f32, dev)?, BinaryOp::Div)
 }
 
+/// LoRA v1 on MoE models adapts attention only: refuse gate/up/down targets on any MoE layer
+/// (the router, the packed experts and a shared expert are not adaptable).
+fn moe_targets_ok(model: &LlamaModel, config: &LoraConfig) -> Result<()> {
+    for (i, b) in model.layers.iter().enumerate() {
+        if matches!(b.mlp, crate::nn::FeedForward::Moe(_)) && [Module::Gate, Module::Up, Module::Down].into_iter().any(|m| config.targets(i, m)) {
+            return Err(Error::Unsupported(format!(
+                "LoRA targets an MLP projection of MoE layer {i}: adapters on MoE models attach to q/k/v/o only"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// What one training step measured (both evaluated with the update).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StepStats {
@@ -765,8 +781,26 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     for b in &model.layers {
         proj(&b.attn.qkv, &mut v);
         lin(&b.attn.o, &mut v);
-        proj(&b.mlp.gate_up, &mut v);
-        lin(&b.mlp.down, &mut v);
+        match &b.mlp {
+            crate::nn::FeedForward::Dense(m) => {
+                proj(&m.gate_up, &mut v);
+                lin(&m.down, &mut v);
+            }
+            crate::nn::FeedForward::Moe(m) => {
+                lin(&m.router, &mut v);
+                for e in [&m.gate, &m.up, &m.down] {
+                    match e {
+                        crate::moe::Experts::Dense { w } => v.push(w.clone()),
+                        crate::moe::Experts::Quantized { wq, scales, biases, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()]),
+                    }
+                }
+                if let Some(sh) = &m.shared {
+                    proj(&sh.mlp.gate_up, &mut v);
+                    lin(&sh.mlp.down, &mut v);
+                    lin(&sh.gate, &mut v);
+                }
+            }
+        }
         v.extend([b.input_norm.weight.clone(), b.post_attn_norm.weight.clone()]);
         v.extend(b.attn.q_norm.iter().chain(&b.attn.k_norm).map(|n| n.weight.clone()));
     }

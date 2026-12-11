@@ -134,12 +134,102 @@ Done (user guide: [LORA.md](LORA.md); arithmetic: FP_CONTRACT "LoRA"):
   names and shapes and reloads to the same logits. On the Q4_K_M copy, 3 steps of `lora_train` on the GPU and with `--cpu` (about 4 min per CPU step) write byte-identical adapter files, with identical losses and gradient norms.
 
 Left:
-- Batches with padding and gradient accumulation; dropout.
+- Batches with padding and gradient accumulation (in progress); dropout.
+- PEFT interop: done. PEFT-written adapters give PEFT's logits within 1e-5 of the row maximum
+  (`tests/peft_interop.rs`; measured 1.6-2.3e-7).
 - Speed: the backward pass dequantises each frozen weight per step (a transposed quantised matmul
   kernel would avoid it), and the tied output head's backward multiplies by the whole vocabulary.
-- An interop measurement against PEFT's forward (the harness in `scripts/` gives a tolerance).
 - Adapters for models whose decoder prefix is not `model.` (e.g. VL checkpoints'
   `model.language_model.`): names are always written as `model.layers...`.
+
+## Mixture of experts (v1: frozen experts; done)
+
+Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustmlx::moe`):
+`Array::try_top_k(k)` (U32 indices, ascending), `Array::try_gather_matmul(idx, w)` and
+`try_gather_qmatmul(idx, wq, scales, biases, group, bits)` over packed experts [E, N, K],
+`moe::route(logits, k, norm, dt) -> (idx, w)`, `moe::combine(w, y)`, `moe::sigmoid`, and the layer
+`SparseMoe` (`router: Linear`, `gate/up/down: Experts`, `top_k`, `norm_topk_prob`,
+`shared: Option<SharedExpert>`, `forward`, `forward_traced`). `Config.moe: Option<MoeConfig>`
+(`num_experts`, `num_experts_per_tok`, `moe_intermediate_size`, `norm_topk_prob`,
+`decoder_sparse_step`, `mlp_only_layers`); `Block.mlp` is now `FeedForward::{Dense(Mlp), Moe(Box<SparseMoe>)}`.
+Checkpoints: the mlx-lm / mlx-vlm layout (`mlp.gate`, `mlp.switch_mlp.{gate,up,down}_proj` packed,
+optional `mlp.shared_expert.*` + `mlp.shared_expert_gate`). HF's per-expert layout
+(`mlp.experts.N.*`) is refused with a clear error (stacking it would be a load-time copy).
+
+Kernels (`moe.metal`): `moe_topk` (one threadgroup per row: rank by counting, no sort);
+`gather_qmatvec` (decode: qmatvec's producer/consumer schedule per (token, slot), reading only
+that row's expert; `qmatvec` now shares the row body); `moe_bucket` (deterministic counting sort
+of rows by expert, one threadgroup, no atomics) + `gather_qmatmul` / `gather_qmatmul_small` /
+`gather_matmul` (prefill: the tiled matmul core per (expert, row block), with a row-gathering A
+loader and an indirect epilogue). A dispatch binds 8 fixed slots whatever E.
+
+Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder: 48 layers,
+128 experts, top-8, moe_intermediate 768, 4-bit group 64):
+- Greedy "What is the capital of France? Answer in one sentence." -> "The capital of France is
+  Paris."; GPU == CPU logits, bit for bit, on a fixed 32-token input through the whole decoder
+  (CPU stream 347 s; `tests/moe_real.rs`, `RUSTMLX_MOE_DIR`). With both a GPU and a CPU model
+  loaded, that test peaks at 39.5 GB (each model holds its own aligned copy of the weights).
+- Decode 41.1 tok/s (median of 50 steps after a 20-token prompt; 24.3 ms/token). A one-token
+  forward is 23 ms of GPU time: dense qmatvec (attention, head) 7.9 ms, gathered matvec 7.4 ms,
+  the rest small ops; both matvecs are chain-latency bound, far from bandwidth.
+- Prefill 665 tok/s at 512 tokens, 740 tok/s at 2048 (wall medians of 3, interleaved). At 512,
+  73% of GPU time is the gathered qmatmul (556 ms for 144 nodes). With 128 experts, 4096 rows
+  average 32 per expert, so 64-row tiles were half empty: 32-row tiles (when an expert averages
+  <= 48 rows) took it from 624 to 556 ms, same bits.
+- Memory: peak footprint 19.85 GB for prefill (512 and 2048) at the default 4 GiB pool cap, 3 GiB
+  and 16 GiB alike, with identical timings: the cap does not thrash. Weights are 18.2 GB resident:
+  the MLX shards have unpadded headers, so each is copied once into aligned memory at load (33 s).
+  Attention-norm training (below) peaks at 20.8 GB.
+- Training: 5 AdamW steps on the 96 q/k RMSNorm weights (every projection is 4-bit and frozen),
+  one short sentence, through all 48 MoE layers: loss 2.516 -> 2.323 -> 2.192 -> 2.049 -> 1.871,
+  gradient norm 0.717, 0.608, 0.583, 0.606, 0.718; about 1.0 s per step.
+
+### LoRA (attention-only) on MoE models: how to attach after the LoRA merge
+- **Adaptable `Linear`s, per block: `attn.qkv` (q, k, v) and `attn.o`, exactly as in dense
+  models.** `Block.attn` is untouched by MoE. q/k/v are stacked into one `Projections::Fused`
+  layer when possible, so an adapter either un-stacks them (`Projections::Separate`) or adds
+  its low-rank output into the stacked output's [q | k | v] column ranges, in that order.
+- **Not adaptable in v1:** everything inside `FeedForward::Moe`. The experts are `Experts` (packed
+  tensors, not `Linear`s, and their VJP is x-only). The router `SparseMoe.router` is a `Linear`, but
+  adapting it changes routing, a piecewise-constant function. Qwen2-MoE's `SharedExpert.mlp` and
+  `shared_expert_gate` are also out (they could later be treated like the dense MLP). PEFT target
+  names: `q_proj, k_proj, v_proj, o_proj` only; exclude `mlp.gate`, `mlp.switch_mlp.*` /
+  `mlp.experts.*`, `shared_expert*`.
+- **Merge points:** code that reads `layer.mlp` as an `Mlp` must match `FeedForward::Dense(m)`
+  (and skip `Moe`); `Config` gained the `moe` field (struct literals need `moe: None`).
+- **Gradient path:** adapter gradients reach attention through the MoE layers via the gathered
+  matmul's x-VJP (dequantised experts, transposed) and through the routing weights (gather_last,
+  renormalisation, softmax, router input). Both are covered here: frozen-expert, finite-difference,
+  hand-built-graph and training tests. The LoRA-specific check (B = 0: dA exactly 0, dB nonzero)
+  belongs to the merge.
+
+### Open issues
+- **Decode speed.** Fuse the routing chain (cast, softmax, top-k, gather, sum, divide, cast: 7
+  small dispatches per layer) and gate+up+SwiGLU into one gathered kernel that reads both planes.
+  The matvec chains themselves are the limit (T2: one chain per output), as for dense models.
+- **Prefill.** One bucketing per layer instead of per projection (it is recomputed 3x). The
+  bucket kernel is a single threadgroup, O(rows x experts / 256) per thread (a few percent at
+  512 tokens). Gate+up fusion.
+- **Backward through quantised experts** dequantises all E experts of a projection (400 MB bf16
+  per projection per layer on the 30B model, transient). A transposed gathered *quantised* kernel
+  (contraction over N, dequantising on the fly) would read only the selected experts.
+- **GGUF MoE (not in scope).** Needs the loader mapping in `gguf.rs`: `blk.N.ffn_gate_inp`
+  (router), `ffn_{gate,up,down}_exps` (3-D block-quantised packed experts, Q4_K/Q6_K/Q8_0 ...),
+  `ffn_*_shexp` plus `ffn_gate_inp_shexp` (shared expert), and the keys `{arch}.expert_count`,
+  `expert_used_count`, `expert_feed_forward_length`, `expert_weights_norm`. It also needs gathered
+  variants of `gguf_qmatvec` / `gguf_qmatmul` (the same expert-row offset trick as here, on the
+  repacked planes) and a check that llama.cpp's routing (softmax, top-k, optional weight
+  normalisation) agrees with the pinned definition.
+- **Router training and the load-balancing loss (out of scope).** The MLX checkpoint's router
+  is 4-bit (frozen). With a dense router, gradients flow through the combine weights (tested
+  by finite differences), never through the selection. HF's auxiliary loss
+  (`router_aux_loss_coef` x `load_balancing_loss_func` over all layers' router logits) is not
+  implemented. It needs per-layer router probabilities (`forward_traced` exposes the routing) and
+  per-expert selection counts (a scatter of `idx`), both expressible with existing ops.
+- **Semantics vs mlx-vlm** (the checkpoint's native runtime): it rounds probabilities to bf16
+  before `argpartition` (more ties, unspecified order) and rounds each weighted product to bf16
+  before summing over k. Ours follows HF's f32 routing and combines in one f32 chain, so greedy
+  outputs may differ from mlx-vlm's at near-ties.
 
 ## Done
 

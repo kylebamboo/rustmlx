@@ -83,6 +83,15 @@ pub(crate) enum Prim {
     GatherLast,
     /// Sequential prefix sum over the last axis of a row-major input.
     Cumsum,
+    /// Mixture of experts: the k largest of each row's last axis (selection order, ties to
+    /// the lower index), as U32 indices in ascending order; input row-major float.
+    TopK { k: u32 },
+    /// Mixture of experts: x [T, s, K] (strided view) @ W[idx]^T; inputs [x, idx U32 [T, s],
+    /// w [E, N, K] (strided view)] -> [T, s, N].
+    GatherMatmul,
+    /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
+    /// scales [E, N, K/G], biases [E, N, K/G]].
+    GatherQMatmul { group: u32, bits: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

@@ -198,7 +198,17 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             vec![Some(gx)]
         }
         Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation => vec![None; inputs.len()],
-        Prim::GatherLast | Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
+        Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
+        Prim::GatherLast => {
+            // each slot's gradient placed at its index, then summed over the slots with the
+            // fixed tree (duplicates accumulate; out-of-range indices place nothing)
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, m) = (x.shape()[x.ndim() - 1], idx.shape()[idx.ndim() - 1]);
+            let placed = Array::try_scatter_along_last(&g.try_reshape(&[g.size()])?, &idx.try_reshape(&[idx.size()])?, n)?;
+            let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
+            vec![Some(gx), None]
+        }
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::vjp(prim, inputs, g)?,
         Prim::Where => {
             let z = c(0.0)?;
             let (cond, a, b) = (&inputs[0], &inputs[1], &inputs[2]);

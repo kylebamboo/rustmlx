@@ -561,7 +561,8 @@ fn key_hash(key: &[u64]) -> u64 {
 
 fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
     let guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let hit = guard.as_ref()?.get(&key_hash(key))?.iter().find(|(k, _)| k.as_slice() == key).map(|(_, v)| v.clone());
+    // (no early return: an absent cache or bucket is a miss and is counted as one)
+    let hit = guard.as_ref().and_then(|m| m.get(&key_hash(key))).and_then(|b| b.iter().find(|(k, _)| k.as_slice() == key)).map(|(_, v)| v.clone());
     let counter = if hit.is_some() { &PLAN_HITS } else { &PLAN_MISSES };
     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     hit
@@ -1431,6 +1432,9 @@ fn encode_gpu(
             enc.set_value(4, u(rows)?);
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
+            dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)
@@ -1844,6 +1848,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let rows = n.checked_div(m).unwrap_or(0);
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
+        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

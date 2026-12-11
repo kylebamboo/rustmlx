@@ -9,7 +9,7 @@ use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::grad::value_and_grad;
 use rustmlx::lora::{self, LoraAdapter, LoraConfig, LoraLayer, LoraTrainer, Module, Targets};
-use rustmlx::nn::{Config, Linear, LlamaModel, Projections, Weights};
+use rustmlx::nn::{Config, FeedForward, Linear, LlamaModel, Projections, Weights};
 use rustmlx::{Array, AttnMask, Device, Error, GgufFormat, GgufWeight, json, optim, quantize, safetensors};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -293,7 +293,8 @@ fn stacked_and_separate_projections_agree_with_adapters() {
         for (i, layer) in sep.layers.iter_mut().enumerate() {
             let l = |n: &str| Linear::load(&w, &format!("model.layers.{i}.{n}"), q.as_ref()).unwrap();
             layer.attn.qkv = Projections::Separate(vec![l("self_attn.q_proj"), l("self_attn.k_proj"), l("self_attn.v_proj")]);
-            layer.mlp.gate_up = Projections::Separate(vec![l("mlp.gate_proj"), l("mlp.up_proj")]);
+            let FeedForward::Dense(mlp) = &mut layer.mlp else { panic!("dense MLP") };
+            mlp.gate_up = Projections::Separate(vec![l("mlp.gate_proj"), l("mlp.up_proj")]);
         }
         for m in [&mut fused, &mut sep] {
             m.adapter = Some(LoraAdapter::new(m, all_modules()).unwrap());
@@ -399,12 +400,13 @@ fn hand_loss(m: &LlamaModel, tokens: &[u32], mask: &[bool]) -> rustmlx::Result<A
         let yo = adapt(o.matmul(&dense_w(&b.attn.o).t()), &o, i, Module::O);
         x = &x + &yo;
         let x2 = x.rms_norm(&b.post_attn_norm.weight, EPS);
-        let Projections::Fused { layer, .. } = &b.mlp.gate_up else { panic!("stacked") };
+        let FeedForward::Dense(mlp) = &b.mlp else { panic!("dense MLP") };
+        let Projections::Fused { layer, .. } = &mlp.gate_up else { panic!("stacked") };
         let gu = x2.matmul(&dense_w(layer).t());
         let g = adapt(gu.slice(-1, 0, f), &x2, i, Module::Gate);
         let u = adapt(gu.slice(-1, f, 2 * f), &x2, i, Module::Up);
         let sw = Array::swiglu(&g, &u);
-        let yd = adapt(sw.matmul(&dense_w(&b.mlp.down).t()), &sw, i, Module::Down);
+        let yd = adapt(sw.matmul(&dense_w(&mlp.down).t()), &sw, i, Module::Down);
         x = &x + &yd;
     }
     let rows: Vec<u32> = (1..tokens.len()).filter(|&i| mask[i]).map(|i| (i - 1) as u32).collect();
