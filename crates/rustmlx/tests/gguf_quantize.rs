@@ -128,8 +128,14 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
         assert_eq!(got, &want, "{tag}");
         // tensors: same order, names and dims; types by the rules; bytes = the encoder's
         assert_eq!(g.tensors().len(), t.len());
-        for ((spec, v), info) in t.iter().zip(g.tensors()) {
-            assert_eq!((&info.name, &info.dims), (&spec.name, &spec.dims));
+        // written in llama-quantize's order: by layer (-1 first), then name
+        let layer = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1);
+        let mut want_order: Vec<&str> = t.iter().map(|(s, _)| s.name.as_str()).collect();
+        want_order.sort_by_key(|n| (layer(n), n.to_string()));
+        assert_eq!(g.tensors().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), want_order);
+        for (spec, v) in &t {
+            let info = g.info(&spec.name).unwrap();
+            assert_eq!(&info.dims, &spec.dims);
             let want_ty = if spec.dims.len() == 1 {
                 GgmlType::F32
             } else {
@@ -346,7 +352,8 @@ fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
         assert_eq!(g.get("quantize.imatrix.entries_count"), Some(&Value::U32(weights.len() as u32)));
         assert_eq!(g.get("quantize.imatrix.chunks_count"), Some(&Value::U32(5)));
         // bytes: the weighted encoder with the entry's weights on every row, the plain one without
-        for ((spec, v), r) in t.iter().zip(&report) {
+        for (spec, v) in &t {
+            let r = report.iter().find(|r| r.name == spec.name).unwrap();
             let info = g.info(&spec.name).unwrap();
             if info.ty == spec.ty {
                 continue;

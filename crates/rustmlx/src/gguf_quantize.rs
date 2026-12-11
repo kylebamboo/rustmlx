@@ -7,8 +7,8 @@
 //! models rustmlx loads; docs/QUANTIZE.md lists the rules implemented and the ones refused. It
 //! copies the metadata (every key with its original type tag), sets `general.file_type` and
 //! `general.quantization_version` (and the `quantize.imatrix.*` keys with an imatrix) as
-//! llama-quantize does, keeps the tensor order and names, and writes with
-//! [`crate::gguf_write::GgufWriter`].
+//! llama-quantize does, and writes the tensors in llama-quantize's order (by layer, then name)
+//! with [`crate::gguf_write::GgufWriter`].
 //!
 //! With an imatrix ([`QuantImatrix`]), each quantised tensor whose name has an entry is encoded
 //! with that entry's per-column weights ([`crate::imatrix::Imatrix::quant_weights`]) on every
@@ -195,6 +195,15 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     }
 }
 
+/// The order in which llama-quantize visits and writes tensors: its `weights_map` order
+/// (`llama-model-loader.h` `weight_name_comparer`), by layer number (`blk.N.`; -1 for other
+/// names), then by name.
+pub fn llama_order(tensors: &[TensorInfo]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..tensors.len()).collect();
+    order.sort_by(|&a, &b| (layer_of(&tensors[a].name), &tensors[a].name).cmp(&(layer_of(&tensors[b].name), &tensors[b].name)));
+    order
+}
+
 /// The output type of every tensor of `g` (in file order), with llama.cpp's rules for `qt`.
 pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
     let tensors = g.tensors();
@@ -222,8 +231,7 @@ pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
     let tied = !tensors.iter().any(|t| category(&t.name) == Category::Output);
     let n_attn_v = tensors.iter().filter(|t| category(&t.name) == Category::AttnV).count();
     // llama-quantize visits tensors sorted by (layer, name): its attn_v/ffn_down counters follow that order
-    let mut order: Vec<usize> = (0..tensors.len()).collect();
-    order.sort_by(|&a, &b| (layer_of(&tensors[a].name), &tensors[a].name).cmp(&(layer_of(&tensors[b].name), &tensors[b].name)));
+    let order = llama_order(tensors);
     let (mut i_attn_v, mut i_ffn_down) = (0usize, 0usize);
     let mut out = vec![GgmlType::F32; tensors.len()];
     for i in order {
@@ -381,7 +389,7 @@ fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) ->
     }
 }
 
-/// Quantise the GGUF at `input` into `output`. Tensors that stay in their type are copied
+/// Quantise the GGUF at `input` into `output`, tensors (and the report) in [`llama_order`]. Tensors that stay in their type are copied
 /// byte for byte. On error, a partly written `output` is removed.
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
     // never truncate the input (it is memory-mapped: a truncated mapping faults on read)
@@ -404,12 +412,15 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
         None => BTreeMap::new(),
     };
     let md = out_metadata(&g.header().metadata, qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
-    let specs: Vec<TensorSpec> = g.tensors().iter().zip(&types).map(|(t, &ty)| TensorSpec { name: t.name.clone(), ty, dims: t.dims.clone() }).collect();
+    // written in llama-quantize's order (sorted by layer, then name), whatever the input's
+    let order = llama_order(g.tensors());
+    let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: g.tensors()[i].name.clone(), ty: types[i], dims: g.tensors()[i].dims.clone() }).collect();
     let file = std::fs::File::create(output).map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
     let run = || -> Result<Vec<TensorReport>> {
         let mut w = GgufWriter::new(std::io::BufWriter::new(file), &md, specs)?;
         let mut report = Vec::with_capacity(types.len());
-        for (t, &ty) in g.tensors().iter().zip(&types) {
+        for &i in &order {
+            let (t, ty) = (&g.tensors()[i], types[i]);
             let raw = g.raw_bytes(&t.name)?;
             let (data, weighted) = if ty == t.ty {
                 (raw, false)
