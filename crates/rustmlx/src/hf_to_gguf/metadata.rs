@@ -9,7 +9,7 @@
 //! `--name` overrides `general.name` only; `general.size_label` falls back to the parameter
 //! count.
 //!
-//! The model card is read with a small YAML subset (docs/QUANTIZE.md, "general.name and
+//! The model card is read with a small YAML subset (docs/QUANTIZE_SAFETENSORS.md, "general.name and
 //! friends"): top-level `key: value` lines with plain, quoted or `[flow]` scalar values (a
 //! plain scalar may continue on indented lines, folded as PyYAML folds it) and block
 //! sequences of scalars, typed as PyYAML's `safe_load` types them. A key the converter

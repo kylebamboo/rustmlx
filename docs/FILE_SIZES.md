@@ -379,7 +379,13 @@ Re-measure first: the KV-cache agent may move `KvCache` out and the hybrid agent
 `SparseMoe`) and `moe/ops.rs` (the `Array` methods, `encode_gpu`, `run_cpu`, `vjp`, 43–387).
 Effort: 45 min + 20 min.
 
-### 15. `docs/QUANTIZE.md` (51 KB): now
+### 15. `docs/QUANTIZE.md` (51 KB): done
+
+Done: `QUANTIZE.md` 25.1 KB, `QUANTIZE_SAFETENSORS.md` 13.9 KB (the section and its measurements),
+`QUANTIZE_MEASUREMENTS.md` 13.2 KB (Measurements, Reproducing). `QUANTIZE.md` keeps a stub heading
+with a link for each moved section, so the `FP_CONTRACT.md` citations ("mutants in
+docs/QUANTIZE.md") resolve unchanged; the safetensors citations in code and `PLAN_NEXT.md` point
+at the new file.
 
 - `QUANTIZE.md` (~25 KB): sources, algorithms, determinism, type rules, Q5, imatrix.
 - `docs/QUANTIZE_SAFETENSORS.md` (~14 KB): "Safetensors input" and its measurements. Cited by

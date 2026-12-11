@@ -2,7 +2,7 @@
 //! llama / qwen2 / qwen3 checkpoints generated here (no committed weights): the converted file
 //! loads with logits bit-identical to loading the directory, its tokenizer encodes as the
 //! directory's, and the metadata, names, types and permutation are llama.cpp's. Ignored: the
-//! comparison with `convert_hf_to_gguf.py` output on a real directory. docs/QUANTIZE.md.
+//! comparison with `convert_hf_to_gguf.py` output on a real directory. docs/QUANTIZE_SAFETENSORS.md.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use reference::rng::Rng;

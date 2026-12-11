@@ -2,7 +2,7 @@
 //! `convert_hf_to_gguf.py` writes it, for dense `LlamaForCausalLM`, `Qwen2ForCausalLM` and
 //! `Qwen3ForCausalLM` checkpoints with a byte-level BPE `tokenizer.json`.
 //!
-//! What is reproduced (docs/QUANTIZE.md, "Safetensors input", has the derivation with
+//! What is reproduced (docs/QUANTIZE_SAFETENSORS.md, "Safetensors input", has the derivation with
 //! `convert_hf_to_gguf.py` / `conversion/*.py` / `gguf-py` line references at llama.cpp
 //! 1579b02):
 //! - **Tensors**: shards in sorted file-name order (the index's file set, else

@@ -312,7 +312,6 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/lora.rs", 1085, 52_082),
     ("docs/FP_CONTRACT.md", 1300, 111_304),
     ("docs/ROADMAP.md", 1046, 79_836),
-    ("docs/QUANTIZE.md", 743, 50_896),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).

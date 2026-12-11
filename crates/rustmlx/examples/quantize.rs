@@ -14,7 +14,7 @@
 //! - `--name NAME` sets `general.name` of a directory input. Otherwise it comes from the model
 //!   card, `_name_or_path` in config.json, or the directory's name *as given* (Python's
 //!   `Path.name`, as the converter does): `--input .` contributes no name, so pass `--name` or
-//!   the directory's real path (docs/QUANTIZE.md, "general.name and friends").
+//!   the directory's real path (docs/QUANTIZE_SAFETENSORS.md, "general.name and friends").
 //! - `--imatrix` takes `llama-imatrix` output (GGUF or the legacy `.dat`) and quantises as
 //!   `llama-quantize --imatrix` does.
 //!
