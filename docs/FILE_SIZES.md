@@ -243,7 +243,11 @@ Private helpers used across the new files (`unary_op`, `reduce_axes`, `axis_last
 `along_axis`, `check_sortable`) become `pub(super)`; `new`, `view` stay in the root and need
 nothing. Hotspot: the `Prim` enum and new op constructors (hybrid attention). Effort: 1 h.
 
-### 4. `crates/rustmlx/tests/lora.rs` (1331 lines, 20k tokens): now
+### 4. `crates/rustmlx/tests/lora.rs` (1331 lines, 20k tokens): done
+
+Done: `tests/lora/main.rs` 232 lines / 9.0 KB, `identity.rs` 82 / 4.5 KB, `loss_grad.rs` 205 /
+10.9 KB, `training.rs` 62 / 3.5 KB, `files.rs` 246 / 15.3 KB, `batching.rs` 369 / 20.4 KB,
+`real.rs` 149 / 8.4 KB. Test names gain their module prefix (`identity::...`).
 
 Becomes a directory test crate, `tests/lora/main.rs`, so the binary stays `lora`
 (`cargo test --test lora` unchanged):
@@ -267,7 +271,9 @@ Public module (`rustmlx::lora::*`), used by `nn.rs` only through `Module`, `Lora
   `StepStats`, `LoraTrainer`, `base_arrays`.
 Effort: 40 min.
 
-### 6. `crates/reference/src/gguf_quant.rs` (1069 lines, 14k tokens): now
+### 6. `crates/reference/src/gguf_quant.rs` (1069 lines, 14k tokens): done
+
+Done: root 462 lines / 19.5 KB, `weighted.rs` 212 / 8.2 KB, `tests.rs` 403 / 18.5 KB.
 
 663 lines of encoders, 406 of unit tests.
 - `gguf_quant/tests.rs` (406): the test module, verbatim (`#[cfg(test)] mod tests;`). The
@@ -277,7 +283,10 @@ Effort: 40 min.
 - root (~460): entry points, Q8_0, Q5_0, Q4_K / Q5_K, Q6_K.
 Effort: 20 min.
 
-### 7. `crates/rustmlx/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): now
+### 7. `crates/rustmlx/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): done
+
+Done: root 260 lines / 12.1 KB, `names.rs` 261 / 9.4 KB, `yaml.rs` 443 / 17.4 KB, `tests.rs`
+140 / 7.3 KB.
 
 - `metadata.rs` (~240): `unsup`, `Meta`, the model-card readers, `name_metadata`.
 - `metadata/names.rs` (~260): Python `str.title` emulation, `size_label`,
@@ -302,7 +311,9 @@ in in-flight files (`eval.rs`, `quant.metal`) stay valid until they are edited a
 Existing dangling citation to fix: `ROADMAP.md, "Quantiser"` (QUANTIZE.md 351, 526;
 PLAN_NEXT.md 66) names a bullet, not a heading. Effort: 45 min.
 
-### 9. `crates/rustmlx/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): now
+### 9. `crates/rustmlx/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): done
+
+Done: root 373 lines / 16.8 KB, `tokenizer.rs` 359 / 19.0 KB, `tensors.rs` 182 / 9.5 KB.
 
 - root (~360): `HfArch`, options, `hparams`, tensor naming, `convert_hf_dir`,
   `lossless_outtype`, tests.
@@ -311,7 +322,12 @@ PLAN_NEXT.md 66) names a bullet, not a heading. Effort: 45 min.
 - `hf_to_gguf/tensors.rs` (~175): `Conversion`, `permute_rows` (651–824).
 Effort: 30 min.
 
-### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): now
+### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): done
+
+Done (`gguf_quant`): `tests/gguf_quant/main.rs` 28 lines / 1.1 KB, `decoder.rs` 236 / 11.0 KB,
+`blocks.rs` 128 / 5.9 KB (with `w32`, `check_def`), `synthetic.rs` 279 / 15.0 KB, `real.rs` 214 / 9.8 KB.
+Done (`gguf`): `tests/gguf/main.rs` 20 lines / 0.7 KB, `header.rs` 230 / 11.7 KB, `models.rs` 373 /
+18.3 KB, `quantised.rs` 225 / 10.5 KB.
 
 - `tests/gguf_quant/main.rs` + `decoder.rs` (the independent decoder, 22–256),
   `blocks.rs` (generators, 257–366), `synthetic.rs` (367–642), `real.rs` (643–852 with
@@ -320,7 +336,11 @@ Effort: 30 min.
   `quantised.rs` (614–784); `#[path = "../support/gguf_writer.rs"]` from `main.rs`.
 Effort: 30 min each.
 
-### 11. `crates/rustmlx/src/gguf.rs` (987 lines, 40 KB): now, if no branch adds an architecture
+### 11. `crates/rustmlx/src/gguf.rs` (987 lines, 40 KB): done
+
+Done: root 473 lines / 15.9 KB (with `parse_header`, which stays in the root), `parse.rs` 231 /
+10.2 KB, `model.rs` 299 / 14.3 KB. `ROADMAP.md`'s "loader mapping in `gguf.rs`" still resolves
+(the module root; the mapping is `gguf/model.rs`), left as is: ROADMAP is at its ceiling.
 
 - root (~430): `GgmlType`, `Value`, `ArrayValue`, `TensorInfo`, `Header`, `parse_header`,
   `Gguf` (the reader), tests.
@@ -329,7 +349,11 @@ Effort: 30 min each.
   `hf_name`, `unpermute_*` (671–962). A new architecture edits this file: wait if one is in
   flight. Effort: 30 min.
 
-### 12. `crates/metal/src/lib.rs` (865 lines, 38 KB): now
+### 12. `crates/metal/src/lib.rs` (865 lines, 38 KB): done
+
+Done: `lib.rs` 290 lines / 12.1 KB (with the unit tests and every `Send`/`Sync` impl, HostMem's
+included), `device.rs` 162 / 7.2 KB, `compile.rs` 94 / 3.6 KB, `buffer.rs` 187 / 8.7 KB,
+`command.rs` 163 / 7.5 KB.
 
 - `lib.rs` (~270): crate docs and the thread-safety audit, `mod`s, `Error`, `Pod`, the
   `handle!` macro and the handle types, every `unsafe impl Send/Sync` (the audit stays next to
@@ -342,7 +366,9 @@ Effort: 30 min each.
 `handle!` is a `macro_rules!`: it must stay above the `mod` lines. `unsafe` stays legal in all
 of `crates/metal/src/` and `objc_msgSend` stays in `objc.rs`. Effort: 45 min.
 
-### 13. `crates/rustmlx/src/tokenizer/mod.rs` (778 lines, 34 KB): now
+### 13. `crates/rustmlx/src/tokenizer/mod.rs` (778 lines, 34 KB): done
+
+Done: `mod.rs` 385 lines / 17.2 KB, `pretokenize.rs` 198 / 7.1 KB, `load.rs` 213 / 10.6 KB.
 
 - `mod.rs` (~330): `Tokenizer`, encode, BPE, decode, tests.
 - `tokenizer/pretokenize.rs` (~250): `Classes`, patterns, `byte_chars`, `in_table`, `split`.
@@ -357,7 +383,13 @@ Re-measure first: the KV-cache agent may move `KvCache` out and the hybrid agent
 `SparseMoe`) and `moe/ops.rs` (the `Array` methods, `encode_gpu`, `run_cpu`, `vjp`, 43–387).
 Effort: 45 min + 20 min.
 
-### 15. `docs/QUANTIZE.md` (51 KB): now
+### 15. `docs/QUANTIZE.md` (51 KB): done
+
+Done: `QUANTIZE.md` 25.1 KB, `QUANTIZE_SAFETENSORS.md` 13.9 KB (the section and its measurements),
+`QUANTIZE_MEASUREMENTS.md` 13.2 KB (Measurements, Reproducing). `QUANTIZE.md` keeps a stub heading
+with a link for each moved section, so the `FP_CONTRACT.md` citations ("mutants in
+docs/QUANTIZE.md") resolve unchanged; the safetensors citations in code and `PLAN_NEXT.md` point
+at the new file.
 
 - `QUANTIZE.md` (~25 KB): sources, algorithms, determinism, type rules, Q5, imatrix.
 - `docs/QUANTIZE_SAFETENSORS.md` (~14 KB): "Safetensors input" and its measurements. Cited by
@@ -398,6 +430,10 @@ prefill (171–458) as `attention_prefill.metal`. Constraints:
 `lora.rs` (5), `hf_to_gguf.rs` (9), `tests/gguf_quant.rs` + `tests/gguf.rs` (10),
 `metal/src/lib.rs` (12), `tokenizer/mod.rs` (13), `QUANTIZE.md` (15), `gguf.rs` (11).
 About 6 h; removes 5 of the 9 ratchet entries.
+
+**Status (2026-12):** all of these are done except `lora.rs` (5), left for after the hybrid
+(linear-attention) branch, which may touch it. The `OVERSIZED` list is now `eval.rs`, `array.rs`,
+`lora.rs`, `FP_CONTRACT.md` and `ROADMAP.md` (`kvcache.rs` left it with the KV agent's split).
 
 **After the in-flight agents merge** (f32-dequant/split-K, hybrid linear attention, KV cache):
 `eval.rs` (1), `array.rs` (3), `FP_CONTRACT.md` (2), `ROADMAP.md` (8), `nn.rs` / `moe.rs`

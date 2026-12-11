@@ -309,13 +309,9 @@ const MAX_LINE_BYTES: usize = 2000;
 const OVERSIZED: &[(&str, usize, usize)] = &[
     ("crates/rustmlx/src/eval.rs", 2318, 117_888),
     ("crates/rustmlx/src/array.rs", 1394, 63_835),
-    ("crates/rustmlx/src/hf_to_gguf/metadata.rs", 1088, 46_137),
     ("crates/rustmlx/src/lora.rs", 1085, 52_082),
-    ("crates/reference/src/gguf_quant.rs", 1069, 47_483),
-    ("crates/rustmlx/tests/lora.rs", 1331, 71_885),
     ("docs/FP_CONTRACT.md", 1300, 111_304),
     ("docs/ROADMAP.md", 1046, 79_836),
-    ("docs/QUANTIZE.md", 743, 50_896),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).
@@ -412,7 +408,7 @@ fn size_scanner_sees_the_workspace() {
     let class = |f: &str| all.iter().find(|(p, _)| rel(p) == f).map(|(_, c)| c.map(|c| c.class));
     assert_eq!(class("crates/rustmlx/src/eval.rs"), Some(Some("source")));
     assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("source")));
-    assert_eq!(class("crates/rustmlx/tests/lora.rs"), Some(Some("test")));
+    assert_eq!(class("crates/rustmlx/tests/lora/main.rs"), Some(Some("test")));
     assert_eq!(class("docs/FP_CONTRACT.md"), Some(Some("doc")));
     assert_eq!(class("README.md"), Some(Some("doc")));
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
