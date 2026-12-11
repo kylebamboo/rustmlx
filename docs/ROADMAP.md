@@ -714,7 +714,85 @@ against 2 / 6 us FMA-chain floors: per 64-element chunk the producer/consumer st
 - The 32x64 prefill configuration up to M = 512 for GGUF (more threadgroups for N = 1024):
   inconclusive (identical runs differed 2x on the shared GPU), not shipped.
 
-**Contract-level options (for the user to decide; not implemented).**
+**Split-K round: quantised matmul contract v2** (docs/FP_CONTRACT.md, "Quantised matmul family";
+the two contract options below, decided and implemented). Every quantised matmul (MLX affine,
+every GGUF format, MoE gathered; decode and prefill) keeps the dequantised weights in f32 and
+sums 256-element K-segment chains (each from +0) with a sequential left fold, one rounding to
+the activation dtype. A documented definition change: logits hashes move (bf16/f16 activations
+through the f32 weights, every model through the segments); GPU == CPU and cached decode ==
+prefill hold as before. Kernels:
+- Matrix-vector (`rx_qmv_row`, shared by `qmatvec`, `gguf_qmatvec`, `gather_qmatvec`): the
+  producer/consumer tile is gone. One lane per (output column, segment): 32 columns per
+  simdgroup, one simdgroup per segment (up to 8; longer K runs in rounds), each lane loading,
+  dequantising and chaining its own segment (4 sub-blocks of 16 loaded ahead); the segment's x
+  is staged once per simdgroup in threadgroup memory (f32, read as float4 broadcasts); simdgroup
+  0 folds the partials in segment order. Staging x was the step that mattered: with x read from
+  device memory per lane the new layout was 1.6x *slower* than the old kernel (per-layer sum
+  274 against 167 us); with it, 87 us.
+- Tiled prefill: `rx_mm_tiles<..., SEG = 256>`: at each segment boundary (every 16th k tile)
+  the 8x4 block's chains are added into a running total and restart at +0 (the left fold), so
+  one extra accumulator per output is live. Tile loaders no longer round the dequantised value.
+  Rejected (same bits, slower): the 32x64 small-tile configuration for every M (Q8_0 pp512 -7%,
+  4B -17% against the shipped kernel); 64x64 tiles on 16x16 threads with 4x4 blocks (the dense
+  block's 32 registers including the total: Q8_0 -12%, 4B -16%).
+
+Measured (M3 Ultra, interleaved A/B, previous build = the GGUF round's code; medians):
+
+| | before | after | |
+|---|---|---|---|
+| `bench_qmatvec` 4B layer shapes, bf16 4-bit g64, per-layer sum | 167 us | 87 us | 1.9x (350 -> 600-700 GB/s) |
+| `bench_gguf` 4096x4096 f32 matvec, Q8_0 / Q4_K / Q6_K / Q4_0 | 55.8 / 54.4 / 61.8 / 51.0 us | 38.5 / 41.7 / 51.1 / 34.9 us | -17% to -38% (all 12 GGUF formats and affine 4/8-bit) |
+| Qwen3-VL-4B 4-bit decode (20-token context) | 64.9 tok/s | 95.2 tok/s | +47% |
+| Qwen3-VL-4B 4-bit prefill 512 (GPU) | 507 ms | 516 ms | -2% |
+| Qwen3-VL-30B-A3B 4-bit decode | 56 tok/s | 71.5 tok/s | +27% |
+| Qwen3-VL-30B-A3B 4-bit prefill 512 (GPU) | 733 ms | 781 ms | -6% |
+| 0.6B Q8_0 tg128 at depth 0 / 2048 / 8192 | 159.8 / 120.3 / 63.3 | 186.2 / 136.2 / 68.5 | +17% / +13% / +8% |
+| 0.6B Q4_K_M tg128 at depth 0 / 2048 / 8192 | 153.4 / 117.4 / 63.6 | 176.5 / 130.6 / 67.5 | +15% / +11% / +6% |
+| 0.6B Q8_0 / Q4_K_M pp512 | 5649 / 5530 | 5330 / 5167 | -6% / -7% |
+
+Prefill pays for the second accumulator (GGUF files have f32 activations, so there is no
+rounding to remove; the 4B's removed bf16 rounding offsets most of it). Long-context decode
+gains less because attention dominates there.
+
+llama.cpp on the same files, same build and command as above (`llama-bench -p 512 -n 128 -r 5
+-d 0,2048,8192 -fa 0,1`, f16 KV), run right after ours on a quieter GPU than the previous table
+(its Q8_0 tg128 was 286 here against 227 there), so compare ratios within this table:
+
+| Qwen3 0.6B, tok/s | ours before | ours after | llama.cpp fa 0 | after / fa 0 | llama.cpp fa 1 | after / fa 1 |
+|---|---|---|---|---|---|---|
+| Q8_0 pp512 | 5649 | 5330 | 11343 | 0.47 | 12842 | 0.42 |
+| Q8_0 tg128 | 159.8 | 186.2 | 286.2 | 0.65 | 310.9 | 0.60 |
+| Q8_0 tg128 at depth 2048 | 120.3 | 136.2 | 205.6 | 0.66 | 282.3 | 0.48 |
+| Q8_0 tg128 at depth 8192 | 63.3 | 68.5 | 117.3 | 0.58 | 215.4 | 0.32 |
+| Q4_K_M pp512 | 5530 | 5167 | 11037 | 0.47 | 12464 | 0.41 |
+| Q4_K_M tg128 | 153.4 | 176.5 | 293.9 | 0.60 | 319.6 | 0.55 |
+| Q4_K_M tg128 at depth 2048 | 117.4 | 130.6 | 206.1 | 0.63 | 288.3 | 0.45 |
+| Q4_K_M tg128 at depth 8192 | 63.6 | 67.5 | 116.4 | 0.58 | 225.8 | 0.30 |
+
+Against llama.cpp's exact attention (fa 0), decode went from 0.52-0.59 of its speed (the
+previous build, same session) to 0.58-0.66; prefill from 0.50 to 0.47. The previous round's
+0.46-0.65 came from a busier session. The decode gap is now about 1.5-1.7x at every depth;
+short-context decode is again bound by the chain of light steps (candidate 5), long context
+by attention (`--attn flash` closes most of that: see below).
+
+Quality (`examples/qmm_quality`, Qwen3-VL-4B 4-bit layers 0, 17 and 35: q_proj, o_proj and
+down_proj on 16 rows of bf16 inputs: embedding rows, their q_proj outputs and their SwiGLU;
+errors against an f64 computation over the exact weights `scale * q + bias`, in units of the
+outputs' RMS). Old = v1 (bf16 weights, one chain), new = v2:
+- the f32 accumulator before the output rounding: mean 6.0e-4 to 1.2e-3 (old) against 3.7e-8 to
+  1.3e-7 (new), max 8.0e-3 to 1.9e-2 against 0.9e-6 to 6.0e-6: the old error was the bf16
+  rounding of each weight, which v2 removes;
+- the stored bf16 outputs: mean 1.17e-3 to 1.68e-3 (old) against 0.92e-3 to 1.12e-3 (new), max
+  equal or lower in every layer (e.g. o_proj 1.56e-2 -> 1.16e-2); v2 is at the floor of rounding
+  the exact value to bf16. 28-39% of the stored outputs change.
+- Greedy decoding, 5 chat prompts x 100 tokens, before against after: 3 identical; 2 diverge
+  late at near-equivalent tokens (char 425 of 442: "O(1)**" vs "O(1)" plus bold; char 86 of 300:
+  "Why are they prime?" vs "Why they are prime:").
+GGUF files with f32 activations change only through the segment fold (a shorter error chain);
+not measured separately.
+
+**Contract-level options** (the first two were decided and are implemented: the split-K round
+above; the third is the opt-in flash attention).
 - *Unrounded dequantised weights in fused kernels.* The contract defines `quantized_matmul` as
   `matmul(x, dequantize(w).T)`, so each w is rounded to the weight dtype before its FMA. Dropping
   that rounding (w in f32) measured 281 -> 238 us per layer (-15%) on the qmatvec ablation. It

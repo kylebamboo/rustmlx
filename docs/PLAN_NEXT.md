@@ -32,7 +32,7 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   engineering rules and checks, moved out of the README). Loading a PEFT adapter is
   `generate --adapter`, so it has no separate example.
 
-## Decided contract changes for quantised matmul (decided, not yet implemented)
+## Decided contract changes for quantised matmul (1 and 2 done; 3 done as an opt-in mode)
 
 Taken to reach the llama.cpp speed target, all still GPU == CPU exact (T2); only the definition of
 the bits moves, with the reference updated in lock-step and FP_CONTRACT written before code:
@@ -50,6 +50,14 @@ the bits moves, with the reference updated in lock-step and FP_CONTRACT written 
    attention, which stays the default and unchanged. In progress.
 
 Order: 3 now; 1 + 2 together after the GGUF kernel-speed work merges (same kernels).
+
+**1 + 2 done** (FP_CONTRACT "Quantised matmul family", v2): f32 dequantised weights, segments of
+S = 256 (`reference::linalg::QSEG`), each chain from +0, a sequential left fold in segment order,
+one rounding to the activation dtype; identical for decode (matrix-vector, one lane per (column,
+segment)) and prefill (tiled, a running total folded at every segment boundary) and for the MoE
+gathered kernels. Measured in ROADMAP "Performance analysis" (split-K round). The x-gradient
+through quantised layers is unchanged (`g @ dequantize(W)`, the stored weights rounded to x's
+dtype): an option for later is the f32 weights there too.
 
 ## Known small issues (from the quantiser work)
 

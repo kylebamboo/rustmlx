@@ -316,8 +316,10 @@ chain with f32 weights.
   tensor), as a dense matmul over N. For f32 activations this is the transpose of the forward's weights
   exactly; for bf16/f16 it uses the weights rounded to T (as before), not the f32 values of rule 1.
 - **Accuracy.** Rule 1 removes one rounding per weight; rule 2 shortens the error-accumulating chain from
-  K to S terms plus a fold of ceil(K/S) terms. Measured against f64 (docs/ROADMAP.md, "Performance
-  analysis"): see the quality comparison there.
+  K to S terms plus a fold of ceil(K/S) terms. Measured against f64 on real Qwen3-VL-4B 4-bit layers
+  (`examples/qmm_quality`; docs/ROADMAP.md, "Performance analysis", split-K round): the f32 accumulator's
+  mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
+  1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
 - Evidence: `rustmlx/tests/quant.rs`, `gguf_quant.rs`, `moe_ops.rs` (GPU == CPU == the unfused graph above
   == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
