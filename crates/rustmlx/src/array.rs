@@ -92,6 +92,15 @@ pub(crate) enum Prim {
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },
+    /// KV cache (docs/FP_CONTRACT.md "KV cache modes"): quantise rows; input x [.., D]
+    /// row-major -> U32 [.., row words].
+    KvQuantize(reference::kvcache::Quant),
+    /// KV cache: the dense rows [B, Hkv, N, D] (node dtype) of a quantised store view
+    /// [B, Hkv, N, row words] (rows contiguous, heads evenly spaced).
+    KvDequantize(reference::kvcache::Quant),
+    /// KV cache attention; inputs [q [B,H,Tq,D] row-major, k store, v store], each store a
+    /// row-major [B, Hkv, rows, D] (dtype) or [B, Hkv, rows, row words] (U32, quantised).
+    KvAttention { scale_bits: u32, offset: u32, layout: reference::kvcache::Layout, quant: Option<reference::kvcache::Quant> },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

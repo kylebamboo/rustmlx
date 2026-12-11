@@ -9,6 +9,7 @@
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
 use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
+pub use crate::kvcache::{KvCache, KvCacheConfig};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -480,36 +481,6 @@ pub struct Block {
     pub post_attn_norm: RmsNorm,
 }
 
-/// Per-layer keys and values of the tokens processed so far. Each layer keeps K and V in
-/// capacity buffers [1, Hkv, cap, head_dim] (positions >= len unused); a step writes its
-/// new rows with `Array::write_slice`, which reuses the buffer in place because the cache
-/// is its only holder, and attention reads a [.., 0..len, ..] view (no copy). Capacity
-/// doubles (from 256) when exhausted.
-pub struct KvCache {
-    layers: Vec<Option<(Array, Array)>>,
-    len: usize,
-}
-
-/// Smallest cache capacity, in tokens.
-const KV_MIN_CAPACITY: usize = 256;
-
-impl KvCache {
-    /// Tokens of storage currently reserved per layer.
-    pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
-    }
-}
-
-impl KvCache {
-    /// Tokens cached.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
 /// Llama-family decoder: Llama, Qwen2 (q/k/v biases), Qwen3 (q/k norms); tied or separate
 /// output projection.
 pub struct LlamaModel {
@@ -596,17 +567,58 @@ impl LlamaModel {
         Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None })
     }
 
+    /// An empty cache in the default (full) mode.
     pub fn new_cache(&self) -> KvCache {
-        KvCache { layers: (0..self.layers.len()).map(|_| None).collect(), len: 0 }
+        KvCache::new(self.layers.len(), KvCacheConfig::default())
+    }
+
+    /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other
+    /// than the default is a different model).
+    pub fn new_cache_with(&self, config: KvCacheConfig) -> Result<KvCache> {
+        config.validate(self.config.head_dim)?;
+        Ok(KvCache::new(self.layers.len(), config))
+    }
+
+    /// KV memory of this model for `context` tokens in mode `config` (activations in `dt`,
+    /// the dtype of the model's norms).
+    pub fn kv_estimate(&self, context: usize, config: &KvCacheConfig) -> crate::kvcache::KvEstimate {
+        let c = &self.config;
+        crate::kvcache::estimate(c.num_layers, c.num_kv_heads, c.head_dim, self.norm.weight.dtype(), context, config)
     }
 
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
     /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
     /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
     /// is applied (docs/FP_CONTRACT.md "LoRA").
+    ///
+    /// When the cache's mode bounds the tokens per call ([`KvCacheConfig::chunk`]), longer
+    /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
+    /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
+    /// prefill).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        let x = self.hidden(tokens, 1, Some(cache))?;
         let t = tokens.len();
+        if let Some(c) = cache.config().chunk()
+            && t > c
+        {
+            let mut rows = vec![];
+            for (n, part) in tokens.chunks(c).enumerate() {
+                let last = (n + 1) * c >= t;
+                if last || !last_only {
+                    let y = self.forward(part, cache, last_only)?;
+                    let mut roots = cache.arrays();
+                    roots.push(&y);
+                    crate::eval(&roots)?;
+                    rows.push(y);
+                } else {
+                    // only the cache is needed from this chunk
+                    self.hidden(part, 1, Some(cache))?;
+                    crate::eval(&cache.arrays())?;
+                }
+            }
+            let refs: Vec<&Array> = rows.iter().collect();
+            return if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) };
+        }
+        let x = self.hidden(tokens, 1, Some(cache))?;
         let x = if last_only { x.try_slice(0, t - 1, t)? } else { x };
         self.logits_from_hidden(&x)
     }
@@ -653,10 +665,10 @@ impl LlamaModel {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
         let offset = match &cache {
-            Some(cache) if cache.layers.len() != self.layers.len() => {
-                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.layers.len(), self.layers.len())));
+            Some(cache) if cache.num_layers() != self.layers.len() => {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.layers.len())));
             }
-            Some(cache) => cache.len,
+            Some(cache) => cache.len(),
             None => 0,
         };
         if let Some(ad) = &self.adapter {
@@ -692,28 +704,8 @@ impl LlamaModel {
             let o = match cache.as_deref() {
                 None => Array::try_attention(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
-                    let need = offset + t;
-                    let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
-                        match buf {
-                            Some(b) if b.shape()[2] >= need => Array::try_write_slice(b, new, 2, offset),
-                            _ => {
-                                // (re)allocate: zeros of the new capacity, old rows, then the new ones
-                                let cap = need.next_power_of_two().max(KV_MIN_CAPACITY);
-                                let zeros = Array::scalar(0.0, dev)?.try_astype(new.dtype())?.try_broadcast_to(&[1, c.num_kv_heads, cap, c.head_dim])?.try_contiguous()?;
-                                let grown = match buf {
-                                    Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset)?, 2, 0)?,
-                                    _ => zeros,
-                                };
-                                Array::try_write_slice(&grown, new, 2, offset)
-                            }
-                        }
-                    };
-                    let (kb, vb) = match &cache.layers[i] {
-                        Some((pk, pv)) => (append(Some(pk), &k)?, append(Some(pv), &v)?),
-                        None => (append(None, &k)?, append(None, &v)?),
-                    };
-                    let o = Array::try_attention(&q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, mask)?;
-                    new_kv.push(Some((kb, vb)));
+                    let (o, kv) = cache.attend(i, &q, &k, &v, scale)?;
+                    new_kv.push(Some(kv));
                     o
                 }
             };
@@ -741,8 +733,7 @@ impl LlamaModel {
             x = add(&x, &yd)?;
         }
         if let Some(cache) = cache {
-            cache.layers = new_kv;
-            cache.len += t;
+            cache.commit(new_kv, t);
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }

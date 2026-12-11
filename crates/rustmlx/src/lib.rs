@@ -22,6 +22,7 @@ pub mod gguf;
 mod gguf_quant;
 pub mod grad;
 pub mod json;
+pub mod kvcache;
 pub mod lora;
 pub mod moe;
 pub mod nn;

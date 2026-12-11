@@ -27,6 +27,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("random.metal", include_str!("msl/random.metal")),
     ("sort.metal", include_str!("msl/sort.metal")),
     ("moe.metal", include_str!("msl/moe.metal")),
+    ("kvcache.metal", include_str!("msl/kvcache.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 
@@ -200,6 +201,47 @@ impl AttnParams {
         b.extend_from_slice(&self.scale.to_ne_bytes());
         b.extend_from_slice(&self.kv_hs.to_ne_bytes());
         b
+    }
+}
+
+/// KV-cache attention parameters. Mirrors `RxKvParams` in kvcache.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct KvParams {
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub d: u32,
+    /// Position of query row 0.
+    pub offset: u32,
+    pub sinks: u32,
+    /// 0: unlimited.
+    pub window: u32,
+    /// 0: position j at row j.
+    pub ring: u32,
+    /// Scratch row stride (most visible keys of a dispatched row).
+    pub tk: u32,
+    /// This dispatch covers query rows `i0 .. i0 + c` of every head.
+    pub i0: u32,
+    pub c: u32,
+    /// Already rounded to the dtype.
+    pub scale: f32,
+    /// Storage elements between KV heads.
+    pub kv_hs: u32,
+    /// Storage elements per position row.
+    pub row_len: u32,
+    /// Quantised: values per group.
+    pub group: u32,
+}
+
+impl KvParams {
+    pub const MSL_SIZE: usize = 64;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[self.b, self.h, self.hkv, self.tq, self.d, self.offset, self.sinks, self.window, self.ring, self.tk, self.i0, self.c])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        Bytes(b).u32s(&[self.kv_hs, self.row_len, self.group]).0
     }
 }
 
@@ -509,5 +551,8 @@ mod tests {
         ctx.run_elementwise("gather_params_size", &[&y], 1).unwrap();
         assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![GatherParams::MSL_SIZE as u32]);
         assert_eq!(GatherParams::default().to_bytes().len(), GatherParams::MSL_SIZE);
+        ctx.run_elementwise("kv_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![KvParams::MSL_SIZE as u32]);
+        assert_eq!(KvParams::default().to_bytes().len(), KvParams::MSL_SIZE);
     }
 }

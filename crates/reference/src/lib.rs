@@ -14,6 +14,7 @@ pub mod elementwise;
 pub mod fp;
 pub mod gguf;
 pub mod index;
+pub mod kvcache;
 pub mod linalg;
 pub mod math;
 pub mod moe;
