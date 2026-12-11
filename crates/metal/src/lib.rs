@@ -590,6 +590,11 @@ impl CommandBuffer {
     /// Commit, block until done, and surface GPU-side errors.
     pub fn commit_and_wait(&self) -> Result<()> {
         self.commit();
+        self.wait()
+    }
+
+    /// Block until a committed command buffer is done, and surface GPU-side errors.
+    pub fn wait(&self) -> Result<()> {
         self.wait_until_completed();
         match self.status() {
             CommandBufferStatus::Completed => Ok(()),
