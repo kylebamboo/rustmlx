@@ -321,7 +321,12 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   conversion is exact): bit-identical dequantised weights. Measured: 0 of 31,457,280 Q8_0 weights
   (Qwen3-Embedding-0.6B Q8_0, 14 tensors), 0 of 23,068,672 Q4_K weights and 0 of 163,697,664 Q6_K weights
   (its `llama-quantize` Q4_K_M copy; 10 and 5 tensors, `token_embd` included) differ from the F32 file that
-  `llama-quantize ... F32` (Homebrew llama.cpp 1.1.1) writes. llama.cpp's Metal
+  `llama-quantize ... F32` (Homebrew llama.cpp 1.1.1) writes. The other types, over every tensor of
+  `llama-quantize --allow-requantize` copies of the same model (Q5_K_M, Q5_K_S, Q3_K_M, Q3_K_L, Q2_K,
+  Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS; counts summed over the files): 0 of 1,022,361,600 Q5_K,
+  704,643,072 Q3_K, 264,241,152 Q2_K, 440,401,920 each of Q4_0, Q4_1, Q5_0 and Q5_1, and 430,964,736
+  each of IQ4_NL and IQ4_XS weights differ (and 0 of the Q4_K and Q6_K tensors those files also hold).
+  llama.cpp's Metal
   dequantisers differ: Q4_K's high-nibble path computes `d / 16` in half precision (inexact for small or
   subnormal d) and its f16 paths round to half. Its Q6_K Metal dequantiser computes `d·sc·q - d·sc·32`
   (q unsigned): for finite d every term and the difference are exact, so its f32 values equal ours, but an
@@ -336,6 +341,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   and IQ4_XS compute our values. Every f16 path then rounds to half. Measured on that Q4_K_M file: greedy 20-token continuations equal `llama-simple`'s for 2 of 3
   prompts; the third differs at its first token, a near-tie (our top two logits differ by 0.006 of 27.4),
   and there `llama-simple` on the F32 copy (the same weights, unquantised activations) gives our tokens.
+  The other types' files (Q5_K_M, Q5_K_S, Q3_K_M, Q3_K_L, Q2_K, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS),
+  same model, 4 prompts each (3 raw ChatML, 1 plain; `generate --raw --add-special`): 43 of 44 greedy
+  20-token continuations equal `llama-simple`'s byte for byte; the other (Q2_K, first prompt) diverges at
+  its 8th token, and there `llama-simple` on that file's F32 copy gives exactly our continuation.
 - Evidence: `rustmlx/tests/gguf_quant.rs`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot; Q6_K scales -128, 127, 0, -1 and q = 0,
@@ -351,6 +360,21 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   the `qh` pairs of t and t^1 swapped and the `ql` nibble/offset roles swapped (reference repack, caught by
   the independent decoder). The other association `d·(sc·(q-32))` passes, as predicted. `tests/gguf.rs`:
   a D = 256 model mixing Q6_K, Q4_K and Q8_0 like a Q4_K_M file equals its dequantised dense twin.
+- Evidence for the other types (same tests, every `GgufFormat`): GPU == CPU == the independent decoder (a
+  literal transcription of each `dequantize_row_*` loop, f64) for dequantize, the matvec and the tiled
+  matmul in f32, f16 and bf16, on random blocks and adversarial ones (every quant, scale and high-bit byte
+  0x00 or 0xff, or a mix of 0x00/0xff/0x0f/0xf0, with the special `d`/`dmin`/`m` values above); a
+  hand-worked block per type (Q4_1's with an add that rounds); the x-gradient; `tests/gguf.rs`: a D = 256
+  Qwen3 and Llama model using all 12 types equals its dequantised dense twin on both streams; the
+  ignored `real_mixed_files` (`RUSTMLX_GGUF_MIX`, quantised=F32 file pairs) for the counts above. Mutants
+  caught (20; each by the decoder test, most also by the matmul and gradient tests): Q5_K high-bit word
+  shift (kernel), fifth bit weighted 8 (reference), high bit of sub-block j^1 (repack); Q3_K hmask sign
+  swapped and `s - 31` (kernel), `high2` shift by 2(i mod 4) (reference); Q2_K scale/min nibbles swapped
+  (kernel), `dl·q + ml` (reference); Q4_0 `q - 7` (kernel), nibble halves swapped (repack); Q4_1 `q·d`
+  rounded to half (kernel), `q·d - m` (reference); Q5_0 fifth-bit byte (kernel), `q - 15` (reference);
+  Q5_1 `q·d - m` (kernel), `(q + m)·d` (reference); IQ4_NL table entry -128 (kernel), `kvalues[15 - q]`
+  (reference); IQ4_XS `scales_h` shift (kernel), `ls - 31` (reference). Equivalent forms pass, as the
+  exact products predict: Q3_K `d·((s-32)·q)`, Q2_K `fma(dl, q, -ml)`, Q4_1 `fma(q, d, m)`.
 
 ## Sign, selection and comparison ops
 These are exact (no rounding), so their semantics are fixed bit for bit:
