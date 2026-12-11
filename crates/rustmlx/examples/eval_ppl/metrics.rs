@@ -253,7 +253,19 @@ impl Kld {
         self.p_diff_values.push(p_diff);
     }
 
+    /// The statistics with the percentiles: sorts copies of every per-token value, so call
+    /// it once, for the final report.
     pub fn summary(&self) -> KldSummary {
+        let mut kld = self.kld_values.clone();
+        let mut pd = self.p_diff_values.clone();
+        kld.sort_by(f32::total_cmp);
+        pd.sort_by(f32::total_cmp);
+        KldSummary { kld_sorted: kld, p_diff_sorted: pd, ..self.progress() }
+    }
+
+    /// The statistics from the running sums alone (O(1); the sorted values are left empty,
+    /// so this is not for [`KldSummary::report`]): the per-chunk progress line.
+    pub fn progress(&self) -> KldSummary {
         let n = self.count;
         let log_ppl = mean_and_uncertainty(self.sum_nll, self.sum_nll2, n);
         let log_ppl_base = mean_and_uncertainty(self.sum_nll_base, self.sum_nll_base2, n);
@@ -264,10 +276,6 @@ impl Kld {
         let mse = mean_and_uncertainty(self.sum_p_diff2, self.sum_p_diff4, n);
         let rms = mse.0.sqrt();
         let top = self.n_same_top as f64 / n as f64;
-        let mut kld = self.kld_values.clone();
-        let mut pd = self.p_diff_values.clone();
-        kld.sort_by(f32::total_cmp);
-        pd.sort_by(f32::total_cmp);
         KldSummary {
             count: n,
             ppl: (ppl, ppl * log_ppl.1),
@@ -276,9 +284,9 @@ impl Kld {
             cor: cov / (log_ppl.1 * log_ppl_base.1),
             ln_ppl_ratio: (log_ppl.0 - log_ppl_base.0, ratio_unc),
             kld: mean_and_uncertainty(self.sum_kld, self.sum_kld2, n),
-            kld_sorted: kld,
+            kld_sorted: vec![],
             p_diff: mean_and_uncertainty(self.sum_p_diff, self.sum_p_diff2, n),
-            p_diff_sorted: pd,
+            p_diff_sorted: vec![],
             rms_p_diff: (rms, 0.5 / rms * mse.1),
             same_top: (top, (top * (1.0 - top) / (n as f64 - 1.0)).sqrt()),
         }

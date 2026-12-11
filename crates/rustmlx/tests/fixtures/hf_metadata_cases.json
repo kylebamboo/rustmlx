@@ -7912,6 +7912,1090 @@
 },
 {
 "dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\n  Qwen/Qwen3-0.6B\ntags:\n  single-tag\nlanguage:\n  en\nlicense:\n  apache-2.0\n---\n",
+"readme_key": "next_line",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B"
+],
+[
+"general.tags",
+"strs",
+[
+"single-tag"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\n  Qwen/Qwen3-0.6B\ntags:\n  single-tag\nlanguage:\n  en\nlicense:\n  apache-2.0\n---\n",
+"readme_key": "next_line",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"apache-2.0"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B"
+],
+[
+"general.tags",
+"strs",
+[
+"single-tag"
+]
+],
+[
+"general.languages",
+"strs",
+[
+"en"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\n  'Qwen/Qwen3-0.6B'\nname:\n  \"Quoted Name\"\n---\n",
+"readme_key": "next_line_quoted",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Quoted Name"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\n  'Qwen/Qwen3-0.6B'\nname:\n  \"Quoted Name\"\n---\n",
+"readme_key": "next_line_quoted",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Quoted Name"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.base_model.0.organization",
+"str",
+"Qwen"
+],
+[
+"general.base_model.0.repo_url",
+"str",
+"https://huggingface.co/Qwen/Qwen3-0.6B"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: Folded\n  Model   Name\ndescription:\n  first line\n\n\n  third  \n    deeper - item [x] &y 'q' | ?z :w a:b\nlicense:\n  mit # trailing\n# comment\ntags:\n  a\n\n  b\nbase_model:\n    org/deep\n  -model-7B\n---\n",
+"readme_key": "folded",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Folded Model   Name"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.description",
+"str",
+"first line\n\nthird deeper - item [x] &y 'q' | ?z :w a:b"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"mit"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Org/Deep Model 7B"
+],
+[
+"general.tags",
+"strs",
+[
+"a\nb"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: Folded\n  Model   Name\ndescription:\n  first line\n\n\n  third  \n    deeper - item [x] &y 'q' | ?z :w a:b\nlicense:\n  mit # trailing\n# comment\ntags:\n  a\n\n  b\nbase_model:\n    org/deep\n  -model-7B\n---\n",
+"readme_key": "folded",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Folded Model   Name"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.description",
+"str",
+"first line\n\nthird deeper - item [x] &y 'q' | ?z :w a:b"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"mit"
+],
+[
+"general.base_model.count",
+"u32",
+1
+],
+[
+"general.base_model.0.name",
+"str",
+"Org/Deep Model 7B"
+],
+[
+"general.tags",
+"strs",
+[
+"a\nb"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nmodel_name:\n  A\n  B # c\n# d\n\nauthor: # c\n  Someone\n---\n",
+"readme_key": "folded_comment_end",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B"
+],
+[
+"general.author",
+"str",
+"Someone"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nmodel_name:\n  A\n  B # c\n# d\n\nauthor: # c\n  Someone\n---\n",
+"readme_key": "folded_comment_end",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"A B"
+],
+[
+"general.author",
+"str",
+"Someone"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: null\n  more\nauthor: ~\n---\n",
+"readme_key": "null_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"null more"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: null\n  more\nauthor: ~\n---\n",
+"readme_key": "null_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"null more"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags:\n  a: b\n  c:\n  - d\n  'e': f\nlicense: mit\n---\n",
+"readme_key": "tags_map",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.license",
+"str",
+"mit"
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags:\n  a: b\n  c:\n  - d\n  'e': f\nlicense: mit\n---\n",
+"readme_key": "tags_map",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.license",
+"str",
+"mit"
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [-a, a:b, 'x?y']\n---\n",
+"readme_key": "flow_ok",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Qwen3 0.6B"
+],
+[
+"general.basename",
+"str",
+"Qwen3"
+],
+[
+"general.size_label",
+"str",
+"0.6B"
+],
+[
+"general.tags",
+"strs",
+[
+"-a",
+"a:b",
+"x?y"
+]
+]
+]
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [-a, a:b, 'x?y']\n---\n",
+"readme_key": "flow_ok",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"keys": [
+[
+"general.name",
+"str",
+"Some Model v2 1.5B Chat"
+],
+[
+"general.organization",
+"str",
+"Org"
+],
+[
+"general.finetune",
+"str",
+"1.5b-Chat"
+],
+[
+"general.basename",
+"str",
+"Some-Model-v2"
+],
+[
+"general.size_label",
+"str",
+"596M"
+],
+[
+"general.tags",
+"strs",
+[
+"-a",
+"a:b",
+"x?y"
+]
+]
+]
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [?a]\n---\n",
+"readme_key": "flow_pair",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "non-string array general.tags: [{'a': None}]"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [?a]\n---\n",
+"readme_key": "flow_pair",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "non-string array general.tags: [{'a': None}]"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname:\n  A # c\n  B\n---\n",
+"readme_key": "err_comment_mid",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 3, column 3:\n      B\n      ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname:\n  A # c\n  B\n---\n",
+"readme_key": "err_comment_mid",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 3, column 3:\n      B\n      ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname:\n  A\n# c\n  B\n---\n",
+"readme_key": "err_comment_line",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 4, column 3:\n      B\n      ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname:\n  A\n# c\n  B\n---\n",
+"readme_key": "err_comment_line",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 4, column 3:\n      B\n      ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nbase_model:\n  a\n  b: c\n---\n",
+"readme_key": "err_colon_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: mapping values are not allowed here\n  in \"<unicode string>\", line 3, column 4:\n      b: c\n       ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nbase_model:\n  a\n  b: c\n---\n",
+"readme_key": "err_colon_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: mapping values are not allowed here\n  in \"<unicode string>\", line 3, column 4:\n      b: c\n       ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags:\n  a\n  b:\n---\n",
+"readme_key": "err_colon_end",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: mapping values are not allowed here\n  in \"<unicode string>\", line 3, column 4:\n      b:\n       ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags:\n  a\n  b:\n---\n",
+"readme_key": "err_colon_end",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: mapping values are not allowed here\n  in \"<unicode string>\", line 3, column 4:\n      b:\n       ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags:\n  a: b\n  c\n---\n",
+"readme_key": "err_map_then_plain",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: while scanning a simple key\n  in \"<unicode string>\", line 3, column 3:\n      c\n      ^\ncould not find expected ':'\n  in \"<unicode string>\", line 4, column 1:\n    \n    ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags:\n  a: b\n  c\n---\n",
+"readme_key": "err_map_then_plain",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: while scanning a simple key\n  in \"<unicode string>\", line 3, column 3:\n      c\n      ^\ncould not find expected ':'\n  in \"<unicode string>\", line 4, column 1:\n    \n    ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname:\n  A\n- b\n---\n",
+"readme_key": "err_col0_after",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '-'\n  in \"<unicode string>\", line 3, column 1:\n    - b\n    ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname:\n  A\n- b\n---\n",
+"readme_key": "err_col0_after",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '-'\n  in \"<unicode string>\", line 3, column 1:\n    - b\n    ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: \"a\"\n  b\n---\n",
+"readme_key": "err_cont_quoted",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name: \"a\"\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 3:\n      b\n      ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: \"a\"\n  b\n---\n",
+"readme_key": "err_cont_quoted",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name: \"a\"\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 3:\n      b\n      ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname:\n  \"a\"\n  b\n---\n",
+"readme_key": "err_next_quoted_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 3, column 3:\n      b\n      ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname:\n  \"a\"\n  b\n---\n",
+"readme_key": "err_next_quoted_cont",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    name:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 3, column 3:\n      b\n      ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: ,x\n---\n",
+"readme_key": "err_comma",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found ','\n  in \"<unicode string>\", line 1, column 7:\n    name: ,x\n          ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: ,x\n---\n",
+"readme_key": "err_comma",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found ','\n  in \"<unicode string>\", line 1, column 7:\n    name: ,x\n          ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nname: ]x\n---\n",
+"readme_key": "err_bracket",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found ']'\n  in \"<unicode string>\", line 1, column 7:\n    name: ]x\n          ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nname: ]x\n---\n",
+"readme_key": "err_bracket",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found ']'\n  in \"<unicode string>\", line 1, column 7:\n    name: ]x\n          ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\nlicense: }x\n---\n",
+"readme_key": "err_brace",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found '}'\n  in \"<unicode string>\", line 1, column 10:\n    license: }x\n             ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\nlicense: }x\n---\n",
+"readme_key": "err_brace",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block node\nexpected the node content, but found '}'\n  in \"<unicode string>\", line 1, column 10:\n    license: }x\n             ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\n\"name\":x\n---\n",
+"readme_key": "err_quoted_key",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: expected '<document start>', but found '<scalar>'\n  in \"<unicode string>\", line 1, column 7:\n    \"name\":x\n          ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\n\"name\":x\n---\n",
+"readme_key": "err_quoted_key",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: expected '<document start>', but found '<scalar>'\n  in \"<unicode string>\", line 1, column 7:\n    \"name\":x\n          ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags:\n  - \"a\":b\n---\n",
+"readme_key": "err_quoted_key_seq",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block collection\n  in \"<unicode string>\", line 2, column 3:\n      - \"a\":b\n      ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 8:\n      - \"a\":b\n           ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags:\n  - \"a\":b\n---\n",
+"readme_key": "err_quoted_key_seq",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block collection\n  in \"<unicode string>\", line 2, column 3:\n      - \"a\":b\n      ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 8:\n      - \"a\":b\n           ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags:\n  'a':b\n---\n",
+"readme_key": "err_quoted_key_map",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    tags:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 6:\n      'a':b\n         ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags:\n  'a':b\n---\n",
+"readme_key": "err_quoted_key_map",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a block mapping\n  in \"<unicode string>\", line 1, column 1:\n    tags:\n    ^\nexpected <block end>, but found '<scalar>'\n  in \"<unicode string>\", line 2, column 6:\n      'a':b\n         ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [a?b]\n---\n",
+"readme_key": "err_flow_q",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a?b]\n          ^\nexpected ',' or ']', but got '?'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a?b]\n            ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [a?b]\n---\n",
+"readme_key": "err_flow_q",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a?b]\n          ^\nexpected ',' or ']', but got '?'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a?b]\n            ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [a[b]]\n---\n",
+"readme_key": "err_flow_br",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a[b]]\n          ^\nexpected ',' or ']', but got '['\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a[b]]\n            ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [a[b]]\n---\n",
+"readme_key": "err_flow_br",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a[b]]\n          ^\nexpected ',' or ']', but got '['\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a[b]]\n            ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [a{b}]\n---\n",
+"readme_key": "err_flow_cb",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a{b}]\n          ^\nexpected ',' or ']', but got '{'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a{b}]\n            ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [a{b}]\n---\n",
+"readme_key": "err_flow_cb",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a{b}]\n          ^\nexpected ',' or ']', but got '{'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a{b}]\n            ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [a}]\n---\n",
+"readme_key": "err_flow_close",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a}]\n          ^\nexpected ',' or ']', but got '}'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a}]\n            ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [a}]\n---\n",
+"readme_key": "err_flow_close",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow sequence\n  in \"<unicode string>\", line 1, column 7:\n    tags: [a}]\n          ^\nexpected ',' or ']', but got '}'\n  in \"<unicode string>\", line 1, column 9:\n    tags: [a}]\n            ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [|a]\n---\n",
+"readme_key": "err_flow_pipe",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: while scanning for the next token\nfound character '|' that cannot start any token\n  in \"<unicode string>\", line 1, column 8:\n    tags: [|a]\n           ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [|a]\n---\n",
+"readme_key": "err_flow_pipe",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ScannerError: while scanning for the next token\nfound character '|' that cannot start any token\n  in \"<unicode string>\", line 1, column 8:\n    tags: [|a]\n           ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [- a]\n---\n",
+"readme_key": "err_flow_dash",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow node\nexpected the node content, but found '-'\n  in \"<unicode string>\", line 1, column 8:\n    tags: [- a]\n           ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [- a]\n---\n",
+"readme_key": "err_flow_dash",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow node\nexpected the node content, but found '-'\n  in \"<unicode string>\", line 1, column 8:\n    tags: [- a]\n           ^"
+},
+{
+"dir": "Qwen3-0.6B",
+"name_or_path": null,
+"readme": "---\ntags: [:a]\n---\n",
+"readme_key": "err_flow_colon",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow node\nexpected the node content, but found ':'\n  in \"<unicode string>\", line 1, column 8:\n    tags: [:a]\n           ^"
+},
+{
+"dir": "synthetic",
+"name_or_path": "Org/Some-Model-v2-1.5B-Chat",
+"readme": "---\ntags: [:a]\n---\n",
+"readme_key": "err_flow_colon",
+"total": 596049920,
+"model_name": null,
+"refuse": false,
+"error": "ParserError: while parsing a flow node\nexpected the node content, but found ':'\n  in \"<unicode string>\", line 1, column 8:\n    tags: [:a]\n           ^"
+},
+{
+"dir": "Qwen3-0.6B",
 "name_or_path": "Qwen/Qwen3-0.6B",
 "readme": "---\nlibrary_name: transformers\nlicense: apache-2.0\nlicense_link: https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE\npipeline_tag: text-generation\nbase_model:\n- Qwen/Qwen3-0.6B-Base\n---\n\n# Qwen3-0.6B\n",
 "readme_key": "qwen",
@@ -8411,6 +9495,106 @@ null
 "12e3",
 "str",
 "12e3"
+],
+[
+",x",
+"error",
+null
+],
+[
+"]x",
+"error",
+null
+],
+[
+"}x",
+"error",
+null
+],
+[
+"{x",
+"error",
+null
+],
+[
+"?x",
+"str",
+"?x"
+],
+[
+":x",
+"str",
+":x"
+],
+[
+"-x",
+"str",
+"-x"
+],
+[
+"a:b",
+"str",
+"a:b"
+],
+[
+"a?b[c]{d}",
+"str",
+"a?b[c]{d}"
+],
+[
+"[a?b]",
+"error",
+null
+],
+[
+"[a[b]]",
+"error",
+null
+],
+[
+"[a{b}]",
+"error",
+null
+],
+[
+"[a}]",
+"error",
+null
+],
+[
+"[|a]",
+"error",
+null
+],
+[
+"[- a]",
+"error",
+null
+],
+[
+"[:a]",
+"error",
+null
+],
+[
+"[,]",
+"error",
+null
+],
+[
+"- x",
+"error",
+null
+],
+[
+"? x",
+"error",
+null
+],
+[
+": x",
+"error",
+null
 ]
 ]
 }

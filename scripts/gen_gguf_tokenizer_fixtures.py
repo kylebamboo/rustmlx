@@ -17,6 +17,9 @@ Three outputs:
 3. If a real GGUF is given, llama-tokenize's ids for the same corpus on it:
    tests/fixtures/gguf_tok_real_cases.json (checked by an ignored test that needs the file).
 
+Each *_cases.json also records the corpus tokenized with `--no-parse-special`
+("no_parse_special"; llama-perplexity's mode): only user-defined tokens are split out.
+
 To keep it fast, a corpus is tokenized in one call with the cases joined by a control
 token: llama.cpp splits special tokens out first and tokenizes each fragment on its own,
 so the joined result splits back into per-case ids exactly (a sample is re-run case by
@@ -79,10 +82,12 @@ def vocab_kvs(tokens, types, merges, extra):
             ("tokenizer.ggml.merges", T_ARR, (T_STR, merges))] + extra
 
 # ---- llama-tokenize ------------------------------------------------------------------
-def tokenize(model, text, add_bos):
+def tokenize(model, text, add_bos, parse_special=True):
     args = [BIN, "-m", model, "--stdin", "--ids", "--no-escape", "--log-disable"]
     if not add_bos:
         args.append("--no-bos")
+    if not parse_special:
+        args.append("--no-parse-special")
     r = subprocess.run(args, input=text.encode("utf-8"), capture_output=True, check=True)
     line = [l for l in r.stdout.decode().splitlines() if l.startswith("[")][-1]
     return json.loads(line)
@@ -210,7 +215,10 @@ def corpus(seed, n):
              "!!!???...", "''''", "' s", "'S'T'RE'VE'M'LL'D", "x" * 100, " " * 20, "\n" * 5, "١٢٣ ²³ ½ Ⅻ ①", "é",
              "café naïve", "café naïve", "a", " ", "Ǆ ǅ ǆ ﬁ", "𝔘𝔫𝔦𝔠𝔬𝔡𝔢", "Ġfoo a b é foo", "a bc a  b",
              "hi!!\n x's", "ab࢏cd ౜x ꟎꟏y Ᲊᲊ \U000105c0", "a" * 1000, "\U0010ffff\U000e0001",
-             "​‍﻿ zero width", "x\ty\u000bz\u000cw", "a\u0000b"] + PROMOTED + [" ".join(PROMOTED)]
+             "​‍﻿ zero width", "x\ty\u000bz\u000cw", "a\u0000b",
+             # control and user-defined tokens of the fixtures and Qwen3, for --no-parse-special
+             "x<|endoftext|>y<|im_start|>a b é Ġfoo<think>z</think><tool_call>{}</tool_call><|im_end|>",
+             "<tool_response><|fim_prefix|></s><|eot_id|><|begin_of_text|>Ġfooa béé"] + PROMOTED + [" ".join(PROMOTED)]
     pools = [" ", " ", "\n", "\t", "\r", "'", "s", "t", "S", "a", "Z", "0", "9", "!", ".", ",", "-", " ", "　",
              "é", "ß", "中", "ж", "ك", "😀", "٣", "²", "ſ", "<|im_start|>", "<|im_end|>", "<", "|", ">", " ", "\u0085",
              "ǅ", "</s>", "Ġfoo", "a b", "́", "Ᲊ"]
@@ -222,10 +230,12 @@ def corpus(seed, n):
                                               random.randint(0xe000, 0xffff), random.randint(0x10000, 0x3ffff)])) for _ in range(random.randint(1, 12))))
     return [t for t in out if "\0" not in t]  # llama-tokenize reads C strings in places
 
-def run_corpus(model, sep, texts, out_name, meta):
+def joined(model, sep, texts, parse_special=True):
+    """Each text's ids, from one llama-tokenize call on the texts joined by `sep` (a token
+    split out in this mode, absent from the texts); a sample is re-run case by case."""
     assert all(sep not in t for t in texts)
-    ids = tokenize(model, sep.join(texts), False)
-    sep_id = tokenize(model, sep, False)
+    ids = tokenize(model, sep.join(texts), False, parse_special)
+    sep_id = tokenize(model, sep, False, parse_special)
     assert len(sep_id) == 1, sep_id
     parts, cur = [], []
     for i in ids:
@@ -238,14 +248,33 @@ def run_corpus(model, sep, texts, out_name, meta):
     assert len(parts) == len(texts), (len(parts), len(texts))
     random.seed(1)
     for k in random.sample(range(len(texts)), min(60, len(texts))):
-        assert tokenize(model, texts[k], False) == parts[k], texts[k]
+        assert tokenize(model, texts[k], False, parse_special) == parts[k], texts[k]
+    return parts
+
+def no_parse_special(model, sep, texts):
+    """llama-tokenize --no-parse-special on each text: joined by `sep` (a user-defined token,
+    still split in this mode) where possible, else one call per text."""
+    out = {}
+    if sep is not None:
+        rest = [t for t in texts if sep not in t]
+        out.update(zip(rest, joined(model, sep, rest, False)))
+    for t in texts:
+        if t not in out:
+            out[t] = tokenize(model, t, False, False)
+    return [{"text": t, "ids": out[t]} for t in texts]
+
+def run_corpus(model, sep, all_texts, out_name, meta, nps_sep):
+    """`cases` and `with_special`: the texts without `sep`; `no_parse_special`: all texts."""
+    texts = [t for t in all_texts if sep not in t]
+    parts = joined(model, sep, texts)
     cases = [{"text": t, "ids": p} for t, p in zip(texts, parts)]
     # llama-tokenize passes add_special = the model's add_bos_token (unless --no-bos), so
     # BOS and EOS are added only for models that add BOS
     add_special = tokenize(model, "a", True) != tokenize(model, "a", False)
     special = [{"text": t, "ids": tokenize(model, t, True)} for t in texts[:8] + [""]]
     with open(os.path.join(FIX, out_name), "w") as f:
-        json.dump({"llama_cpp": meta, "add_special": add_special, "cases": cases, "with_special": special}, f, ensure_ascii=False, indent=0)
+        json.dump({"llama_cpp": meta, "add_special": add_special, "cases": cases, "with_special": special,
+                   "no_parse_special": no_parse_special(model, nps_sep, all_texts)}, f, ensure_ascii=False, indent=0)
     print(f"{out_name}: {len(cases)} cases")
 
 def main():
@@ -254,11 +283,14 @@ def main():
         write_tables(tmp, ver)
     texts = corpus(7, 700)
     q, _, _ = from_hf("qwen", "qwen2", False)
-    run_corpus(q, "<|endoftext|>", [t for t in texts if "<|endoftext|>" not in t], "gguf_tok_qwen2_cases.json", ver)
+    # --no-parse-special separators: user-defined tokens ("Ġfoo" in the Qwen2 fixture,
+    # "<tool_response>" in Qwen3); the Llama-3 fixture has none, so one call per text
+    run_corpus(q, "<|endoftext|>", texts, "gguf_tok_qwen2_cases.json", ver, "Ġfoo")
     l, _, _ = from_hf("llama3", "llama-bpe", True)
-    run_corpus(l, "<|eot_id|>", [t for t in texts if "<|eot_id|>" not in t], "gguf_tok_llama3_cases.json", ver)
+    run_corpus(l, "<|eot_id|>", texts, "gguf_tok_llama3_cases.json", ver, None)
     if len(sys.argv) > 1:
-        run_corpus(sys.argv[1], "<|endoftext|>", [t for t in texts if "<|endoftext|>" not in t], "gguf_tok_real_cases.json", ver)
+        run_corpus(sys.argv[1], "<|endoftext|>", texts, "gguf_tok_real_cases.json", ver,
+                   "<tool_response>")
 
 if __name__ == "__main__":
     main()

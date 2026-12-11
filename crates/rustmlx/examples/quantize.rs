@@ -11,6 +11,10 @@
 //!   converted as `convert_hf_to_gguf.py` does (`rustmlx::hf_to_gguf`). `--type f16|bf16|f32`
 //!   only converts (`--outtype`); a quantised type converts losslessly to a temporary GGUF next
 //!   to the output (F16 or BF16 if every matrix is, else F32) and quantises that.
+//! - `--name NAME` sets `general.name` of a directory input. Otherwise it comes from the model
+//!   card, `_name_or_path` in config.json, or the directory's name *as given* (Python's
+//!   `Path.name`, as the converter does): `--input .` contributes no name, so pass `--name` or
+//!   the directory's real path (docs/QUANTIZE.md, "general.name and friends").
 //! - `--imatrix` takes `llama-imatrix` output (GGUF or the legacy `.dat`) and quantises as
 //!   `llama-quantize --imatrix` does.
 //!
@@ -30,7 +34,10 @@ fn fail(e: impl std::fmt::Display) -> ! {
 fn main() {
     let usage = || -> ! {
         eprintln!(
-            "usage: quantize --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2] [--threads N]"
+            "usage: quantize --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2] [--threads N]\n\
+             --name NAME: general.name for a directory input. Without it the name comes from the model card, \
+             config.json `_name_or_path`, or the directory name as given (as convert_hf_to_gguf.py does: \
+             `--input .` gives none; pass --name or the directory's real path)"
         );
         std::process::exit(2)
     };

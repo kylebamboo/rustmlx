@@ -155,6 +155,15 @@ cargo run --release -p rustmlx --example eval_ppl -- -m MODEL.gguf -f wiki.test.
 - `--logits FILE` scores saved logits (either format; llama's are decoded) instead of running a
   model, so any engine's logits can be scored against any engine's base.
 - `--tokens-from FILE` takes tokens, `n_ctx` and chunks from a saved file in PPL mode.
+- Tokenising `-f` follows llama-perplexity: `Tokenizer::encode_with(text, false, false)`
+  (`parse_special` off: the text of a control token such as `<|endoftext|>` or `<|im_start|>` is
+  plain text, and only user-defined tokens such as Qwen3's `<think>` are split out; checked
+  against `llama-tokenize --no-parse-special`, `tests/gguf_tokenizer.rs`), then BOS by the
+  tokenizer's own rule (`Tokenizer::adds_bos`: `tokenizer.ggml.add_bos_token`, else the
+  pre-tokenizer's default, true for Llama 3). The GGUF tokenizer is built only in this mode; with
+  `--kl-divergence` or `--tokens-from` the tokens come from the file and only the BOS rule
+  (`Tokenizer::gguf_bos`) is read, so a vocabulary we cannot tokenise still works there.
+- `--chunks` must be at least 1 (checked before anything runs, in every mode).
 - The model runs one forward per chunk (`hidden_states`) and projects only the scored rows to logits;
   the output projection is per row, so these are the full forward's bits.
 

@@ -10,11 +10,12 @@
 //! count.
 //!
 //! The model card is read with a small YAML subset (docs/QUANTIZE.md, "general.name and
-//! friends"): top-level `key: value` lines with plain, quoted or `[flow]` scalar values and
-//! block sequences of scalars, typed as PyYAML's `safe_load` types them. A key the converter
+//! friends"): top-level `key: value` lines with plain, quoted or `[flow]` scalar values (a
+//! plain scalar may continue on indented lines, folded as PyYAML folds it) and block
+//! sequences of scalars, typed as PyYAML's `safe_load` types them. A key the converter
 //! reads whose value is outside the subset (block scalars, nested mappings, multi-line
-//! scalars, a non-string where the converter needs a string) is refused rather than guessed;
-//! other keys are skipped unparsed. Character classes are ASCII where Python's are Unicode
+//! quoted or flow scalars, a non-string where the converter needs a string) or that PyYAML
+//! rejects is refused rather than guessed; other keys are skipped unparsed. Character classes are ASCII where Python's are Unicode
 //! (`\d`, `isdecimal`), which only matters for non-ASCII digits in a name.
 
 use crate::gguf::{ArrayValue, Value};
@@ -452,6 +453,29 @@ fn trailing_ok(r: &str) -> bool {
     t.is_empty() || (t.starts_with('#') && t.len() < r.len())
 }
 
+/// Whether `s` (non-empty, no leading space) starts a plain scalar in block context
+/// (PyYAML's `check_plain`): not an indicator, except `-`, `?` and `:` followed by a
+/// non-space.
+fn starts_plain(s: &str) -> bool {
+    let mut cs = s.chars();
+    match cs.next() {
+        None => false,
+        Some('-' | '?' | ':') => cs.next().is_some_and(|n| n != ' '),
+        Some(c) => !"#,[]{}&*!|>'\"%@`".contains(c),
+    }
+}
+
+/// Whether a plain line `t` would be read as a mapping key (`key: ...` or `key:`), comments
+/// aside.
+fn plain_key_like(t: &str) -> bool {
+    let t = match t.find(" #") {
+        Some(i) => &t[..i],
+        None => t,
+    }
+    .trim_end_matches(' ');
+    t.contains(": ") || t.ends_with(':')
+}
+
 /// A one-line value (after `key:` or `- `).
 fn inline(s: &str) -> Yaml {
     let s = s.trim_start_matches(' ');
@@ -464,8 +488,7 @@ fn inline(s: &str) -> Yaml {
         },
         '[' => flow_seq(&s[1..]),
         '#' => Yaml::Null,
-        '{' | '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`' => Yaml::Unsupported(format!("value starting with {c:?}")),
-        '-' | '?' | ':' if s.len() == 1 || s[1..].starts_with(' ') => Yaml::Unsupported(format!("value starting with {c:?}")),
+        _ if !starts_plain(s) => Yaml::Unsupported(format!("value starting with {c:?}")),
         _ => {
             let v = match s.find(" #") {
                 Some(i) => &s[..i],
@@ -494,11 +517,15 @@ fn flow_seq(mut s: &str) -> Yaml {
                 Ok((v, r)) => (Yaml::Str(v), r),
                 Err(e) => return Yaml::Unsupported(e),
             },
-            Some('[' | '{' | '&' | '*' | '!' | '#' | ',') => return Yaml::Unsupported("flow sequence item".into()),
+            // PyYAML's flow context: `-` starts a plain scalar only before a non-space; `?`
+            // and `:` never do; plain scalars stop at `,?[]{}` (`?` starts a pair)
+            Some(c) if !starts_plain(s) || matches!(c, '?' | ':') => {
+                return Yaml::Unsupported("flow sequence item".into());
+            }
             Some(_) => {
                 let n = s.find([',', ']']).unwrap_or(s.len());
                 let v = s[..n].trim_end_matches(' ');
-                if v.contains(": ") || v.contains(" #") || v.ends_with(':') {
+                if v.contains(": ") || v.contains(" #") || v.ends_with(':') || v.contains(['?', '[', '{', '}']) {
                     return Yaml::Unsupported(format!("flow item {v:?}"));
                 }
                 (plain(v), &s[n..])
@@ -523,34 +550,121 @@ fn is_seq_line(t: &str) -> bool {
     t == "-" || t.starts_with("- ")
 }
 
+fn indent(l: &str) -> usize {
+    l.len() - l.trim_start_matches(' ').len()
+}
+
+/// Whether the text `t` (no leading space) starts a mapping entry: a plain `key: ...` /
+/// `key:`, or a quoted key followed by `:`. A quoted key followed by `:` and no space is an
+/// error in PyYAML (block context needs the space).
+fn key_like(t: &str) -> std::result::Result<bool, String> {
+    if t.starts_with(['"', '\'']) {
+        return match quoted(t) {
+            Ok((_, after)) if after.starts_with(':') => {
+                if after.len() == 1 || after[1..].starts_with(' ') {
+                    Ok(true)
+                } else {
+                    Err("a quoted key followed by ':' without a space".into())
+                }
+            }
+            _ => Ok(false),
+        };
+    }
+    Ok(!t.starts_with('[') && plain_key_like(t))
+}
+
+/// A plain scalar that starts with `first` (its text, no leading space) and may continue on
+/// the `rest` lines, read as PyYAML's `scan_plain` does in block context: each line is
+/// trimmed; a single line break between two lines becomes a space, `n > 1` breaks (blank
+/// lines between) become `n - 1` newlines; trailing blank lines are dropped. A comment ends
+/// the scalar. Continuation lines must be indented (a column-0 line ends the scalar, and
+/// what follows is then an error or a new key, both refused here); text after a comment and
+/// `: ` / a trailing `:` (a key spanning lines, an error in PyYAML) are refused.
+fn folded_plain(first: &str, rest: &[&str]) -> Yaml {
+    let mut out = String::new();
+    let mut breaks = 0;
+    let mut ended = false;
+    for (n, l) in std::iter::once(first).chain(rest.iter().copied()).enumerate() {
+        let t = if n == 0 { l } else { &l[indent(l)..] };
+        if n > 0 {
+            if t.is_empty() {
+                breaks += 1;
+                continue;
+            }
+            if t.starts_with('#') {
+                ended = true;
+                continue;
+            }
+            if ended {
+                return Yaml::Unsupported("text after a comment in a multi-line plain scalar".into());
+            }
+            if indent(l) == 0 {
+                return Yaml::Unsupported(format!("line {l:?} after a multi-line plain scalar"));
+            }
+            match breaks {
+                1 => out.push(' '),
+                b => out.extend(std::iter::repeat_n('\n', b - 1)),
+            }
+        }
+        let (body, comment) = match t.find(" #") {
+            Some(j) => (&t[..j], true),
+            None => (t, false),
+        };
+        let body = body.trim_end_matches(' ');
+        if body.contains(": ") || body.ends_with(':') {
+            return Yaml::Unsupported(format!("plain scalar line {body:?} with ': '"));
+        }
+        out.push_str(body);
+        ended = comment;
+        breaks = 1;
+    }
+    plain(&out)
+}
+
 /// A top-level value spanning `inline_part` and the indented `block` lines after it.
 fn block_value(inline_part: &str, block: &[&str]) -> Yaml {
-    let lines: Vec<&str> = block.iter().copied().filter(|l| !is_blank_or_comment(l)).collect();
-    let v = inline(inline_part);
-    if lines.is_empty() {
-        return v;
+    let head = inline_part.trim_start_matches(' ');
+    let Some(k) = block.iter().position(|l| !is_blank_or_comment(l)) else { return inline(head) };
+    if !head.is_empty() && !head.starts_with('#') {
+        // a value on the key's line continued on the next lines: only a plain scalar can be
+        return if starts_plain(head) { folded_plain(head, block) } else { Yaml::Unsupported("a value continued on the next line (multi-line quoted or flow scalar)".into()) };
     }
-    if v != Yaml::Null {
-        return Yaml::Unsupported("a value continued on the next line (multi-line scalar or block scalar)".into());
-    }
-    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
-    let i0 = indent(lines[0]);
-    if !is_seq_line(&lines[0][i0..]) {
-        return Yaml::Map;
-    }
-    let mut items = vec![];
-    for l in &lines {
-        let t = &l[indent(l)..];
-        if indent(l) != i0 || !is_seq_line(t) {
-            return Yaml::Unsupported("a block sequence item spanning lines or nested".into());
+    let i0 = indent(block[k]);
+    let t0 = &block[k][i0..];
+    if is_seq_line(t0) {
+        let mut items = vec![];
+        for l in block.iter().filter(|l| !is_blank_or_comment(l)) {
+            let t = &l[indent(l)..];
+            if indent(l) != i0 || !is_seq_line(t) {
+                return Yaml::Unsupported("a block sequence item spanning lines or nested".into());
+            }
+            let rest = &t[1..];
+            items.push(match key_like(rest.trim_start_matches(' ')) {
+                Ok(true) => Yaml::Map,
+                Ok(false) => inline(rest),
+                Err(e) => Yaml::Unsupported(e),
+            });
         }
-        let rest = &t[1..];
-        let r = rest.trim_start_matches(' ');
-        let plain_key = !r.starts_with(['"', '\'', '[']) && (r.split(" #").next().unwrap_or("").contains(": ") || r.trim_end().ends_with(':'));
-        let quoted_key = r.starts_with(['"', '\'']) && quoted(r).is_ok_and(|(_, after)| after.starts_with(':'));
-        items.push(if plain_key || quoted_key { Yaml::Map } else { inline(rest) });
+        return Yaml::List(items);
     }
-    Yaml::List(items)
+    match key_like(t0) {
+        Err(e) => Yaml::Unsupported(e),
+        Ok(true) => {
+            // a nested mapping: each line at its indentation is a key (or a sequence item of
+            // the key before), deeper lines belong to the values
+            for l in block.iter().filter(|l| !is_blank_or_comment(l)) {
+                let (i, t) = (indent(l), &l[indent(l)..]);
+                if i < i0 || (i == i0 && !is_seq_line(t) && key_like(t) != Ok(true)) {
+                    return Yaml::Unsupported(format!("nested mapping line {l:?}"));
+                }
+            }
+            Yaml::Map
+        }
+        // a scalar on the next line(s)
+        Ok(false) if starts_plain(t0) => folded_plain(t0, &block[k + 1..]),
+        Ok(false) if block[k + 1..].iter().all(|l| is_blank_or_comment(l)) => inline(t0),
+        Ok(false) => Yaml::Unsupported("a multi-line non-plain value (block, quoted or flow scalar)".into()),
+    }
 }
 
 /// The model card's front matter as `Metadata.load_model_card` reads it, in our subset:
@@ -583,7 +697,8 @@ pub(crate) fn parse_front_matter(readme: &str) -> Result<Vec<(String, Yaml)>> {
         }
         let (key, rest) = if l.starts_with(['"', '\'']) {
             match quoted(l) {
-                Ok((k, r)) if r.starts_with(':') => (k, &r[1..]),
+                // block context: the `:` must be followed by a space (or end the line)
+                Ok((k, r)) if r.starts_with(':') && (r.len() == 1 || r[1..].starts_with(' ')) => (k, &r[1..]),
                 _ => return Err(unsup(format!("front matter key in {l:?}"))),
             }
         } else {
@@ -895,6 +1010,11 @@ mod tests {
         assert!(parse_front_matter("no front matter\n---\n").unwrap().is_empty());
         assert!(parse_front_matter("---\n- a\n---\n").unwrap().is_empty());
         assert!(parse_front_matter("---\n  indented: x\n---\n").is_err());
+        // a plain scalar on the next line(s) is a string (folded), not a mapping
+        let f = parse_front_matter("---\nbase_model:\n  Qwen/Qwen3-0.6B\ntags:\n  a\n  b\n\n  c\nx:\n  k: v\n---\n").unwrap();
+        assert_eq!(card_get(&f, "base_model"), Some(&Yaml::Str("Qwen/Qwen3-0.6B".into())));
+        assert_eq!(card_get(&f, "tags"), Some(&Yaml::Str("a b\nc".into())));
+        assert_eq!(card_get(&f, "x"), Some(&Yaml::Map));
     }
 
     /// Every case of `tests/fixtures/hf_metadata_cases.json` (gguf-py's `Metadata.load` and

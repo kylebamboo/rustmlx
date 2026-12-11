@@ -7,7 +7,7 @@
 //!   -m FILE.gguf              the model (or `--logits FILE` to score saved logits instead)
 //!   -f FILE                   corpus text (one trailing newline is dropped, as llama does)
 //!   -c N                      context per chunk (default 512)
-//!   --chunks N                at most N chunks (default: all)
+//!   --chunks N                at most N chunks (default: all; at least 1)
 //!   --cpu                     run on the CPU (default GPU)
 //!   --kl-divergence-base FILE without --kl-divergence: WRITE llama-perplexity's base file
 //!                             (`_logits_`, u16 log-probs), readable by
@@ -23,13 +23,18 @@
 //!   --per-token FILE          KL mode: also write each scored token's KLD and Δp, one
 //!                             `kld<TAB>dp` line per token in order (for paired comparisons)
 //!
-//! The tokens follow llama-perplexity: the whole corpus is tokenised with the vocabulary's
-//! BOS rule but never an EOS (llama asserts `add_eos` is off; pass it
-//! `--override-kv tokenizer.ggml.add_eos_token=bool:false` for files that set it). With
-//! `add_bos`, each chunk's first token is replaced by BOS.
+//! The tokens follow llama-perplexity: the whole corpus is tokenised with `parse_special` off
+//! (the text of a control token such as `<|endoftext|>` is plain text; only user-defined tokens
+//! are split out) and the vocabulary's BOS rule, but never an EOS (llama asserts `add_eos` is
+//! off; pass it `--override-kv tokenizer.ggml.add_eos_token=bool:false` for files that set it).
+//! With `add_bos` (llama.cpp's rule, `Tokenizer::gguf_bos`), each chunk's first token is
+//! replaced by BOS. The GGUF tokenizer is built only to tokenise `-f`: with `--kl-divergence` or
+//! `--tokens-from` the tokens come from a file and only the BOS rule is read.
+
+#![allow(dead_code)] // tests/eval_ppl.rs includes this file and uses part of it
 
 #[path = "metrics.rs"]
-mod metrics;
+pub mod metrics;
 
 use metrics::{Chunks, ExactKld, Format, Header, Kld, Ppl, Rows};
 use rustmlx::gguf::{Gguf, Value};
@@ -43,50 +48,63 @@ use std::time::Instant;
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE]";
 
-#[derive(Default)]
-struct Args {
-    model: Option<String>,
-    corpus: Option<String>,
-    n_ctx: Option<usize>,
-    chunks: Option<usize>,
-    cpu: bool,
-    kl_base: Option<String>,
-    kl: bool,
-    save_logits: Option<String>,
-    logits: Option<String>,
-    tokens_from: Option<String>,
-    per_token: Option<String>,
+#[derive(Default, Debug)]
+pub struct Args {
+    pub model: Option<String>,
+    pub corpus: Option<String>,
+    pub n_ctx: Option<usize>,
+    pub chunks: Option<usize>,
+    pub cpu: bool,
+    pub kl_base: Option<String>,
+    pub kl: bool,
+    pub save_logits: Option<String>,
+    pub logits: Option<String>,
+    pub tokens_from: Option<String>,
+    pub per_token: Option<String>,
 }
 
-fn parse_args() -> Args {
-    let usage = || -> ! {
-        eprintln!("{USAGE}");
-        std::process::exit(2)
-    };
+impl Args {
+    /// Plain PPL mode tokenising `-f` with the model's tokenizer: the only mode that builds it.
+    pub fn tokenizes(&self) -> bool {
+        !self.kl && self.tokens_from.is_none() && self.logits.is_none()
+    }
+}
+
+/// The command line (without the program name), checked for every mode.
+pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Args, String> {
     let mut a = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(f) = it.next() {
-        let mut val = || it.next().unwrap_or_else(|| usage());
-        let num = |s: String| s.parse::<usize>().unwrap_or_else(|_| usage());
+        let mut val = || it.next().ok_or_else(|| format!("{f} needs a value"));
+        let num = |s: String| s.parse::<usize>().map_err(|_| format!("{f}: {s:?} is not a count"));
         match f.as_str() {
-            "-m" | "--model" => a.model = Some(val()),
-            "-f" | "--file" => a.corpus = Some(val()),
-            "-c" | "--ctx-size" => a.n_ctx = Some(num(val())),
-            "--chunks" => a.chunks = Some(num(val())),
+            "-m" | "--model" => a.model = Some(val()?),
+            "-f" | "--file" => a.corpus = Some(val()?),
+            "-c" | "--ctx-size" => a.n_ctx = Some(num(val()?)?),
+            "--chunks" => a.chunks = Some(num(val()?)?),
             "--cpu" => a.cpu = true,
-            "--kl-divergence-base" => a.kl_base = Some(val()),
+            "--kl-divergence-base" => a.kl_base = Some(val()?),
             "--kl-divergence" => a.kl = true,
-            "--save-logits" => a.save_logits = Some(val()),
-            "--logits" => a.logits = Some(val()),
-            "--tokens-from" => a.tokens_from = Some(val()),
-            "--per-token" => a.per_token = Some(val()),
-            _ => usage(),
+            "--save-logits" => a.save_logits = Some(val()?),
+            "--logits" => a.logits = Some(val()?),
+            "--tokens-from" => a.tokens_from = Some(val()?),
+            "--per-token" => a.per_token = Some(val()?),
+            _ => return Err(format!("unknown flag {f}")),
         }
     }
-    if a.model.is_some() == a.logits.is_some() || (a.kl && a.kl_base.is_none()) {
-        usage();
+    if a.model.is_some() == a.logits.is_some() {
+        return Err("give exactly one of -m MODEL.gguf and --logits FILE".into());
     }
-    a
+    if a.kl && a.kl_base.is_none() {
+        return Err("--kl-divergence needs --kl-divergence-base FILE".into());
+    }
+    if a.chunks == Some(0) {
+        return Err("--chunks must be at least 1".into());
+    }
+    if a.tokenizes() && a.corpus.is_none() {
+        return Err("PPL mode needs -f CORPUS (or --tokens-from FILE)".into());
+    }
+    Ok(a)
 }
 
 fn ferr(path: &str) -> impl Fn(String) -> Error + '_ {
@@ -137,30 +155,46 @@ impl Source {
 }
 
 fn main() -> Result<()> {
-    let a = parse_args();
+    let a = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(m) => {
+            eprintln!("eval_ppl: {m}\n{USAGE}");
+            std::process::exit(2)
+        }
+    };
+    run(&a, &mut std::io::stdout().lock())
+}
+
+/// Run `a`: progress on stderr; the results (the PPL line and estimate, or the KL report) on
+/// `out`.
+pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
+    let wio = |e: std::io::Error| Error::Io(format!("output: {e}"));
     let device = if a.cpu { Device::Cpu } else { Device::Gpu };
     let t0 = Instant::now();
 
     // the model side
-    let mut tokenizer: Option<(Tokenizer, Option<u32>)> = None;
+    let mut tokenizer: Option<Tokenizer> = None;
     let mut source = if let Some(m) = &a.model {
         let g = Gguf::open(m, device)?;
         let n_vocab = match g.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
             Some(t) => t.len(),
             None => return Err(Error::Format(format!("{m}: no tokenizer.ggml.tokens"))),
         };
-        let add_bos = g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(false);
-        let bos = match g.get("tokenizer.ggml.bos_token_id").and_then(Value::as_u64) {
-            Some(b) if add_bos => Some(u32::try_from(b).map_err(|_| Error::Format("bos id".into()))?),
-            _ if add_bos => return Err(Error::Format(format!("{m}: add_bos_token without bos_token_id"))),
-            _ => None,
+        // llama.cpp's BOS rule: the tokenizer's own when it is built (only to tokenise -f),
+        // else the same rule read on its own (the vocabulary may be one we cannot tokenise)
+        let bos = if a.tokenizes() {
+            let t = Tokenizer::from_gguf(&g)?;
+            let b = t.adds_bos();
+            tokenizer = Some(t);
+            b
+        } else {
+            Tokenizer::gguf_bos(g.header())?
         };
-        tokenizer = Some((Tokenizer::from_gguf(&g)?, bos));
         let model = g.load_model()?;
         if model.config.vocab_size < n_vocab {
             return Err(Error::Format(format!("{m}: output has {} rows for {n_vocab} tokens", model.config.vocab_size)));
         }
-        eprintln!("loaded {m} in {:.2?} ({:?}, n_vocab {n_vocab}, add_bos {add_bos})", t0.elapsed(), device);
+        eprintln!("loaded {m} in {:.2?} ({:?}, n_vocab {n_vocab}, add_bos {})", t0.elapsed(), device, bos.is_some());
         Source::Model { model: Box::new(model), n_vocab, bos }
     } else {
         let p = a.logits.as_deref().unwrap_or_default();
@@ -189,18 +223,18 @@ fn main() -> Result<()> {
         eprintln!("tokens from {p}: n_ctx {}, {} chunks", h.n_ctx, ch.n_chunk);
         (h.tokens, ch)
     } else {
-        let (Some(f), Some((tok, bos))) = (&a.corpus, &tokenizer) else {
-            eprintln!("PPL mode needs -f CORPUS (or --tokens-from FILE)\n{USAGE}");
-            std::process::exit(2)
+        let (Some(f), Some(tok)) = (&a.corpus, &tokenizer) else {
+            return Err(Error::InvalidArgument(format!("PPL mode needs -f CORPUS (or --tokens-from FILE)\n{USAGE}")));
         };
         let mut text = std::fs::read_to_string(f).map_err(|e| Error::Io(format!("{f}: {e}")))?;
         if text.ends_with('\n') {
             text.pop();
         }
         let t1 = Instant::now();
-        let mut ids = tok.encode(&text, false)?;
-        if let Some(b) = bos {
-            ids.insert(0, *b);
+        // llama-perplexity: common_tokenize(ctx, text, add_special = true, parse_special = false)
+        let mut ids = tok.encode_with(&text, false, false)?;
+        if let Some(b) = tok.adds_bos() {
+            ids.insert(0, b);
         }
         eprintln!("tokenized {} bytes into {} tokens in {:.2?}", text.len(), ids.len(), t1.elapsed());
         let ch = Chunks::new(ids.len(), a.n_ctx.unwrap_or(512), a.chunks).map_err(Error::InvalidArgument)?;
@@ -272,7 +306,8 @@ fn main() -> Result<()> {
             for (j, q) in rows.chunks_exact(n_vocab).enumerate() {
                 kld.add(q, &b[j * words..(j + 1) * words], targets[j] as usize);
             }
-            let s = kld.summary();
+            // from the running sums: sorting every value per chunk would be O(chunks²)
+            let s = kld.progress();
             eprintln!(
                 "{:4}    {:9.4} ± {:9.4}    {:10.5} ± {:10.5}    {:10.5} ± {:10.5}    {:6.3} ± {:6.3} %    {:6.3} ± {:6.3} %",
                 i + 1,
@@ -321,22 +356,23 @@ fn main() -> Result<()> {
     }
     if a.kl {
         if kld.count < 100 {
-            println!("only {} scored tokens: no statistics (llama-perplexity needs 100)", kld.count);
+            writeln!(out, "only {} scored tokens: no statistics (llama-perplexity needs 100)", kld.count).map_err(wio)?;
             return Ok(());
         }
-        print!("{}", kld.summary().report());
+        write!(out, "{}", kld.summary().report()).map_err(wio)?;
         if let Some(e) = &exact {
             let (k, u) = e.kld();
-            println!("\n====== Exact (unquantised f32 base, f64, full vocabulary) ======");
-            println!("Mean    KLD: {k:10.6} ± {u:10.6}");
-            println!("Same top p: {:6.3} %", 100.0 * e.same_top());
+            writeln!(out, "\n====== Exact (unquantised f32 base, f64, full vocabulary) ======").map_err(wio)?;
+            writeln!(out, "Mean    KLD: {k:10.6} ± {u:10.6}").map_err(wio)?;
+            writeln!(out, "Same top p: {:6.3} %", 100.0 * e.same_top()).map_err(wio)?;
         }
     } else {
-        println!("{progress}");
+        writeln!(out, "{progress}").map_err(wio)?;
         match ppl.estimate() {
-            (p, Some(u)) => println!("Final estimate: PPL = {p:.4} +/- {u:.5}"),
-            (p, None) => println!("Final estimate: PPL = {p:.4} (non-positive variance of log(prob))"),
+            (p, Some(u)) => writeln!(out, "Final estimate: PPL = {p:.4} +/- {u:.5}"),
+            (p, None) => writeln!(out, "Final estimate: PPL = {p:.4} (non-positive variance of log(prob))"),
         }
+        .map_err(wio)?;
     }
     eprintln!("{} scored tokens in {:.2?}", if a.kl { kld.count } else { ppl.count }, t2.elapsed());
     Ok(())

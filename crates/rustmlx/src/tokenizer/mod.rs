@@ -71,6 +71,9 @@ enum Pattern {
 struct AddedToken {
     content: String,
     id: u32,
+    /// Split out even without `parse_special` (llama.cpp's user-defined tokens; unused for
+    /// tokenizer.json, where `parse_special = false` is not supported).
+    user_defined: bool,
 }
 
 /// A loaded tokenizer. Immutable; `encode`/`decode` take `&self`.
@@ -107,6 +110,8 @@ pub struct Tokenizer {
     char_bytes: HashMap<char, u8>,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
+    /// GGUF: the BOS id `encode(.., true)` prepends (llama.cpp's `add_bos` rule).
+    bos: Option<u32>,
 }
 
 fn fmt_err(m: impl std::fmt::Display) -> Error {
@@ -410,7 +415,7 @@ impl Tokenizer {
             if special {
                 special_ids.insert(id);
             }
-            added.push(AddedToken { content, id });
+            added.push(AddedToken { content, id, user_defined: false });
         }
         let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
         for (i, t) in added.iter().enumerate() {
@@ -443,7 +448,16 @@ impl Tokenizer {
             char_bytes,
             prefix,
             suffix,
+            bos: None,
         })
+    }
+
+    /// The BOS id that `encode(text, true)` prepends, for a GGUF tokenizer: llama.cpp's
+    /// `llama_vocab_get_add_bos` (the `tokenizer.ggml.add_bos_token` key, else the
+    /// pre-tokenizer's default: true for Llama 3, false for Qwen2) and its BOS id. `None` when
+    /// no BOS is added, and for tokenizer.json (whose post-processor template decides).
+    pub fn adds_bos(&self) -> Option<u32> {
+        self.bos
     }
 
     /// Largest id + 1.
@@ -465,11 +479,24 @@ impl Tokenizer {
 
     /// Token ids of `text`. With `add_special_tokens`, the post-processor's template
     /// (e.g. a BOS token) is applied. Errors (`Unsupported`) on text that NFC could change
-    /// when the tokenizer normalises with NFC.
+    /// when the tokenizer normalises with NFC. Special tokens written in the text are
+    /// recognised (`encode_with(text, add_special_tokens, true)`).
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        self.encode_with(text, add_special_tokens, true)
+    }
+
+    /// [`Tokenizer::encode`] with llama.cpp's `parse_special` switch (`llama_tokenize`).
+    /// With `parse_special` (what `encode` does), every special token written in the text is
+    /// split out as its id. Without it, only user-defined tokens are (llama.cpp's
+    /// `tokenizer_st_partition` skips control and unknown tokens), so text such as
+    /// `<|endoftext|>` is tokenised as plain text, as `llama-perplexity` and
+    /// `llama-tokenize --no-parse-special` do. `parse_special = false` is defined for GGUF
+    /// tokenizers only; a tokenizer.json gives `Error::Unsupported`.
+    pub fn encode_with(&self, text: &str, add_special_tokens: bool, parse_special: bool) -> Result<Vec<u32>> {
         let mut ids = if add_special_tokens { self.prefix.clone() } else { vec![] };
         if let Some(order) = &self.special_order {
-            for frag in self.split_specials(text, order) {
+            let order: Vec<usize> = order.iter().copied().filter(|&k| parse_special || self.added[k].user_defined).collect();
+            for frag in self.split_specials(text, &order) {
                 match frag {
                     Ok(id) => ids.push(id),
                     Err(t) => self.encode_plain(t, &mut ids)?,
@@ -479,6 +506,9 @@ impl Tokenizer {
                 ids.extend_from_slice(&self.suffix);
             }
             return Ok(ids);
+        }
+        if !parse_special {
+            return Err(unsupported("parse_special = false (llama.cpp semantics) needs a GGUF tokenizer"));
         }
         let bytes = text.as_bytes();
         let (mut start, mut i) = (0, 0);
