@@ -2,7 +2,8 @@
 //! 20), then single-token steps (forward + argmax, evaluated), reporting the median step, its
 //! split into graph building and evaluation, GPU time (`alloc::gpu_seconds`), dispatches per
 //! step, and a hash of one more step's logits bits (must not change when work is only
-//! rescheduled). `--profile` adds a per-kernel-class GPU breakdown of one step.
+//! rescheduled). `--profile` adds a per-kernel-class GPU breakdown of one step; `--trace` also
+//! lists that step's dispatches in order (node or fused region, GPU time each).
 //!
 //! `--attn flash` runs the opt-in flash attention (a different numerical definition: its
 //! logits hash differs from the default's).
@@ -30,7 +31,8 @@ fn median(v: &mut [f64]) -> f64 {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let profile = args.iter().any(|a| a == "--profile");
+    let trace = args.iter().any(|a| a == "--trace");
+    let profile = trace || args.iter().any(|a| a == "--profile");
     // --attn VALUE or --attn=VALUE; any other --flag than --profile is an error
     let attn = match args.iter().position(|a| a == "--attn") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
@@ -39,14 +41,14 @@ fn main() -> Result<()> {
             None => rustmlx::AttnImpl::Exact,
         },
     };
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--attn" && !a.starts_with("--attn=")) {
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--attn" && !a.starts_with("--attn=")) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
     }
     let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
     let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
     let Some(dir) = pos.first() else {
-        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--attn exact|flash]");
+        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--attn exact|flash]");
         std::process::exit(2);
     };
     let steps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
@@ -94,6 +96,11 @@ fn main() -> Result<()> {
         m.forward(&[1234], &mut cache, true)?.try_argmax(-1)?.to_bits()?;
         alloc::set_kernel_profile(false);
         let tab = alloc::kernel_profile();
+        if trace {
+            for (i, (detail, t)) in alloc::kernel_trace().iter().enumerate() {
+                println!("    #{i:<5} {:>8.1} us  {detail}", t * 1e6);
+            }
+        }
         let total: f64 = tab.iter().map(|e| e.2).sum();
         println!("  profile ({:.2} ms GPU in per-node command buffers):", total * 1e3);
         for (label, n, t) in tab {

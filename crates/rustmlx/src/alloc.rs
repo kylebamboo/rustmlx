@@ -322,15 +322,21 @@ pub fn gpu_seconds() -> f64 {
 /// node or fused region in its own command buffer (slower, same bits) and attributes its
 /// GPU time to a kernel-class label; see [`kernel_profile`].
 pub fn set_kernel_profile(on: bool) {
-    crate::eval::PROFILE.store(on, Ordering::Relaxed);
+    crate::eval::profile::PROFILE.store(on, Ordering::Relaxed);
 }
 
 /// Take the profile collected so far: (kernel class, dispatching nodes, GPU seconds),
 /// largest time first. Clears the table.
 pub fn kernel_profile() -> Vec<(String, usize, f64)> {
-    let mut tab = std::mem::take(&mut *crate::eval::PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let mut tab = std::mem::take(&mut *crate::eval::profile::PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     tab.sort_by(|a, b| b.2.total_cmp(&a.2));
     tab
+}
+
+/// Take the per-dispatch trace collected so far (profile mode): (node or region detail, GPU
+/// seconds) in dispatch order. Clears it.
+pub fn kernel_trace() -> Vec<(String, f64)> {
+    std::mem::take(&mut *crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// Force the query rows per chunk of the prefill attention schedule (0 restores the

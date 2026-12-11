@@ -303,6 +303,8 @@ RX_INSTANTIATE("matmul_f32", matmul, RxF32)
 RX_INSTANTIATE("matmul_f16", matmul, RxF16)
 RX_INSTANTIATE("matmul_bf16", matmul, RxBF16)
 
+#ifndef RX_GENERATED // library-only: generated (fused) kernels never call these
 kernel void matmul_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) y[0] = uint(sizeof(RxMatmulParams));
 }
+#endif

@@ -35,6 +35,10 @@ use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 pub(crate) mod matmul;
+pub(crate) mod profile;
+mod region;
+use region::run_region;
+use profile::{profile_flush, profile_on};
 
 type Resolved = HashMap<*const Node, Arc<Storage>>;
 
@@ -382,58 +386,6 @@ fn count(d: usize, b: usize) {
 /// (diagnostics: separates GPU time from host overhead and machine noise).
 pub(crate) static GPU_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Per-dispatch GPU profiling (diagnostics): when on, every node or fused region runs in its
-/// own command buffer and its GPU time is attributed to a kernel-class label.
-pub(crate) static PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Profile table: label -> (dispatching nodes, GPU seconds).
-pub(crate) static PROFILE_TABLE: std::sync::Mutex<Vec<(String, usize, f64)>> = std::sync::Mutex::new(Vec::new());
-
-fn profile_on() -> bool {
-    PROFILE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Flush and attribute the batch's GPU time to `label` (profile mode only).
-fn profile_flush(label: &str, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
-    let t0 = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed);
-    flush(batch, resolved)?;
-    let dt = GPU_NANOS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(t0) as f64 * 1e-9;
-    let mut tab = PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match tab.iter_mut().find(|e| e.0 == label) {
-        Some(e) => {
-            e.1 += 1;
-            e.2 += dt;
-        }
-        None => tab.push((label.to_string(), 1, dt)),
-    }
-    Ok(())
-}
-
-/// Kernel-class label of a GPU node (profile mode).
-fn prim_label(prim: Prim, inputs: &[Array]) -> String {
-    match prim {
-        Prim::QMatmul { .. } => {
-            let x = &inputs[0];
-            let rows: usize = x.shape()[..x.ndim().saturating_sub(1)].iter().product();
-            if rows <= QMV_MAX_ROWS {
-                "qmatvec".into()
-            } else if x.shape()[x.ndim() - 2] <= QMM_SMALL_MAX_M {
-                "qmatmul(small)".into()
-            } else {
-                "qmatmul".into()
-            }
-        }
-        Prim::Matmul => matmul::label(inputs),
-        Prim::Attention { .. } => {
-            if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
-        }
-        Prim::Binary(_) | Prim::Unary(_) | Prim::Compare(_) | Prim::Where | Prim::Cast | Prim::Copy => "elementwise".into(),
-        p => {
-            let d = format!("{p:?}");
-            d.split([' ', '(', '{']).next().unwrap_or("?").to_string()
-        }
-    }
-}
-
 /// write_slice evaluations that reused their destination's buffer (diagnostics, tests).
 pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -560,7 +512,8 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                         Some((_, h)) => format!("fused+{h:?}"),
                         None => "fused elementwise".to_string(),
                     };
-                    profile_flush(&label, &mut batch, &mut resolved)?;
+                    let detail = profile::region_detail(&label, &region.members);
+                    profile_flush(&label, detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
@@ -634,9 +587,10 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, roots: &HashSet<*const
                 batch.bytes += if donate { 0 } else { out_bytes } + scratch;
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
+                let detail = profile_on().then(|| profile::node_detail(&profile::prim_label(prim, &inputs), prim, &node));
                 batch.nodes.push(node);
-                if profile_on() {
-                    profile_flush(&prim_label(prim, &inputs), &mut batch, &mut resolved)?;
+                if let Some(detail) = detail {
+                    profile_flush(&profile::prim_label(prim, &inputs), detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;
@@ -869,90 +823,6 @@ pub fn plan_cache_stats() -> (usize, usize, usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let entries = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.values().map(Vec::len).sum());
     (PLAN_HITS.load(Relaxed), PLAN_MISSES.load(Relaxed), entries)
-}
-
-/// One fused region: every member's output from one generated dispatch (the head's kernel
-/// with the region as its epilogue, or an elementwise grid).
-fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved: &mut Resolved, region: &ReadyRegion) -> Result<()> {
-    use crate::fuse::HeadKind;
-    let RegionRun { spec, members, externals, head_inputs } = region;
-    let RegionSpec { pso, write, share, head, layout, .. } = &**spec;
-    let ins = externals.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
-    let head_ins = head_inputs.iter().map(|e| storage_of(e, resolved)).collect::<Result<Vec<_>>>()?;
-    let n = members[0].size();
-    let written: Vec<&Array> = members.iter().zip(write).filter(|(_, w)| **w).map(|(m, _)| m).collect();
-    let outs = written.iter().map(|m| Storage::alloc(m.size() * m.dtype().size()).map(Arc::new)).collect::<Result<Vec<_>>>()?;
-    if batch.open.is_none() {
-        batch.open = Some(OpenBatch::new(ctx)?);
-    }
-    if let Some(open) = &mut batch.open {
-        let reads: Vec<&Storage> = ins.iter().chain(&head_ins).map(|s| &**s).collect();
-        let writes: Vec<&Storage> = outs.iter().map(|s| &**s).collect();
-        open.order(&reads, &writes)?;
-        let enc = &NodeEncoder::new(open.encoder()?);
-        let declared: Vec<&Storage> = reads.iter().chain(&writes).copied().collect();
-        enc.set_pipeline(pso);
-        let hs = head.map_or(0, |(_, h)| h.slots());
-        for (k, st) in ins.iter().enumerate() {
-            enc.set_buffer(hs + k, st.buffer(), 0);
-        }
-        for (j, st) in outs.iter().enumerate() {
-            enc.set_buffer(hs + ins.len() + j, st.buffer(), 0);
-        }
-        enc.set_bytes(hs + ins.len() + outs.len(), layout);
-        let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
-        match head {
-            None => enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP)),
-            Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)) => {
-                // identical to the plain matmul dispatch (the head kind is its schedule)
-                let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
-                enc.set_buffer(0, head_ins[0].buffer(), 0);
-                enc.set_buffer(1, head_ins[1].buffer(), 0);
-                enc.set_bytes(2, &p.to_bytes());
-                matmul::dispatch(enc, &p);
-            }
-            Some((_, h)) => {
-                // identical to the plain row-reduction dispatch: one threadgroup per output
-                let a = &head_inputs[0];
-                let row = a.shape().last().copied().ok_or_else(|| Error::Internal("row op on a 0-d array".into()))?;
-                enc.set_buffer(0, head_ins[0].buffer(), 0);
-                enc.set_value(1, u32_of(row, "row length")?);
-                enc.set_value(2, u32_of(a.offset(), "offset")?);
-                if *h == HeadKind::Mean {
-                    enc.set_value(3, row as f32);
-                }
-                enc.dispatch_threadgroups(MTLSize::x(n), MTLSize::x(THREADGROUP));
-            }
-        }
-        if enc.dispatch_count() != 1 {
-            return Err(Error::Internal("a fused region must be exactly one dispatch".into()));
-        }
-        enc.check_bindings(&declared, &[])?;
-    }
-    batch.dispatches += 1;
-    batch.open_dispatches += 1;
-    count(1, 0);
-    // each written member's buffer; shared alias views take their source's (members are in
-    // evaluation order, so a source is resolved before its views)
-    let mut storage: Vec<Option<Arc<Storage>>> = vec![None; members.len()];
-    let mut outs = outs.into_iter();
-    for (j, m) in members.iter().enumerate() {
-        let st = if write[j] {
-            batch.bytes += m.size() * m.dtype().size();
-            outs.next()
-        } else {
-            share[j].and_then(|src| storage[src].clone())
-        };
-        if let Some(st) = &st {
-            resolved.insert(m.ptr_id(), st.clone());
-            batch.nodes.push(m.clone());
-        }
-        storage[j] = st;
-    }
-    let _ = written;
-    batch.keep_alive.extend(ins);
-    batch.keep_alive.extend(head_ins);
-    Ok(())
 }
 
 fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {

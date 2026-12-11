@@ -19,13 +19,22 @@
 //! hands each stored output (bits, row-major index) to an epilogue visitor that runs the
 //! elementwise members at that index, exactly as the elementwise-only kernel would. The
 //! head's output is written only if needed outside the region, like any member.
+//!
+//! Prologues: a row head (a sum, or RMSNorm) may also take its row input `x` from members
+//! of its region: the head's body reads x element by element from a generated `pro`
+//! function that computes those members (each from stored bits, exactly as above) instead of
+//! from a buffer. The body's accumulation order and roundings are unchanged; it calls `pro`
+//! for each element in its usual order, and the prologue's materialised members are written
+//! in the first pass over the row. RMSNorm's epilogue runs per element (the same index as
+//! its input), so its epilogue members may also read prologue members (recomputed, same bits).
 
 use crate::array::Prim;
 use crate::layout::broadcast_strides;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Result, UnaryOp};
 use kernels::MAX_DIMS;
 use std::collections::HashMap;
-use std::fmt::Write as _;
+
+mod msl;
 
 /// Buffer slots: head inputs (<= 4) + externals + member outputs (at most one per member)
 /// + 1 layout must stay within Metal's 31.
@@ -43,6 +52,8 @@ pub(crate) enum HeadKind {
     Sum,
     Mean,
     Max,
+    /// RMSNorm over the last axis (x, w): an elementwise epilogue per output element.
+    RmsNorm,
 }
 
 impl HeadKind {
@@ -52,7 +63,13 @@ impl HeadKind {
             HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 => 3,
             HeadKind::Mean => 4,
             HeadKind::Sum | HeadKind::Max => 3,
+            HeadKind::RmsNorm => 7,
         }
+    }
+
+    /// Whether the head can read its row input `x` from members of its own region.
+    pub(crate) fn takes_prologue(self) -> bool {
+        matches!(self, HeadKind::Sum | HeadKind::RmsNorm)
     }
 }
 
@@ -84,6 +101,11 @@ pub(crate) fn head_kind(a: &Array) -> Option<HeadKind> {
                 crate::array::ReduceOp::Max => Some(HeadKind::Max),
                 crate::array::ReduceOp::Argmax => None,
             }
+        }
+        Prim::RmsNorm { .. } => {
+            let row = *inputs[0].shape().last()?;
+            let fits = |v: usize| u32::try_from(v).is_ok();
+            (row > 0 && fits(row) && fits(inputs[0].offset()) && fits(inputs[1].offset()) && inputs[1].size() == row).then_some(HeadKind::RmsNorm)
         }
         _ => None,
     }
@@ -147,7 +169,19 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
     for (idx, node) in order.iter().enumerate() {
         let Some(inputs) = &inputs_of[idx] else { continue };
         if heads[idx] {
-            // a head starts its own region; it never joins its inputs' regions
+            // a head starts its own region, or (a row head) joins the region computing its row
+            // input as that region's prologue
+            if head_kind(node).is_some_and(HeadKind::takes_prologue)
+                && let Some(r) = pos.get(&inputs[0].ptr_id()).and_then(|&p| region_of[p])
+            {
+                let mut members = regions[r].clone();
+                members.push(idx);
+                if valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+                    regions[r] = members;
+                    region_of[idx] = Some(r);
+                    continue;
+                }
+            }
             regions.push(vec![idx]);
             region_of[idx] = Some(regions.len() - 1);
             continue;
@@ -176,9 +210,23 @@ pub(crate) fn plan(order: &[Array], users: &[Vec<usize>], keep: &[bool]) -> Plan
                 cands.push(r);
             }
         }
-        let mut members: Vec<usize> = cands.iter().flat_map(|&r| regions[r].iter().copied()).collect();
-        members.push(idx);
-        members.sort_unstable();
+        let with = |rs: &[usize]| {
+            let mut m: Vec<usize> = rs.iter().flat_map(|&r| regions[r].iter().copied()).collect();
+            m.push(idx);
+            m.sort_unstable();
+            m
+        };
+        let mut members = with(&cands);
+        if cands.len() > 1 && !valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
+            // all candidates together do not form a valid region (e.g. two heads): join the
+            // one whose last member is latest that does, leaving the others as they are
+            let mut by_last: Vec<usize> = cands.clone();
+            by_last.sort_by_key(|&r| std::cmp::Reverse(regions[r].last().copied()));
+            if let Some(r) = by_last.into_iter().find(|&r| valid(order, &inputs_of, &heads, &pos, users, keep, &with(&[r]))) {
+                cands = vec![r];
+                members = with(&cands);
+            }
+        }
         if cands.is_empty() || !valid(order, &inputs_of, &heads, &pos, users, keep, &members) {
             regions.push(vec![idx]);
             region_of[idx] = Some(regions.len() - 1);
@@ -232,9 +280,9 @@ fn valid(
     // inputs are bound through its head slots instead
     let mut externals: Vec<(*const crate::array::Node, &[usize])> = vec![];
     for &m in members {
-        for i in inputs_of[m].iter().flatten() {
+        for (n_in, i) in inputs_of[m].iter().flatten().enumerate() {
             if ids.contains(&i.ptr_id()) {
-                if heads[m] {
+                if heads[m] && !(n_in == 0 && head_kind(&order[m]).is_some_and(HeadKind::takes_prologue)) {
                     return false; // a head cannot read a value computed in its own dispatch
                 }
                 continue;
@@ -248,10 +296,59 @@ fn valid(
             }
         }
     }
+    if !prologue_ok(order, inputs_of, heads, members) {
+        return false;
+    }
     // outputs: members kept or consumed outside this member set (exactly what will be written
     // if the region stays as is; growing it can only remove outputs of existing members)
     let outputs = members.iter().filter(|&&m| keep[m] || users[m].iter().any(|u| members.binary_search(u).is_err())).count();
     head_slots.iter().sum::<usize>() + externals.len() + outputs < MAX_SLOTS // + 1 layout
+}
+
+/// The members (positions in `members`) that compute a prologue head's row input: the head's
+/// x and its ancestors within the region. Empty without a prologue.
+fn prologue_of(members: &[Array]) -> Vec<bool> {
+    let mut pro = vec![false; members.len()];
+    let Some((h, x)) = members.iter().enumerate().find_map(|(j, m)| {
+        let (_, ins) = m.pending()?;
+        head_kind(m)?;
+        let x = ins.first()?.ptr_id();
+        Some((j, members.iter().position(|o| o.ptr_id() == x)?))
+    }) else {
+        return pro;
+    };
+    pro[x] = true;
+    for j in (0..h).rev() {
+        if pro[j]
+            && let Some((_, ins)) = members[j].pending()
+        {
+            for i in ins {
+                if let Some(k) = members.iter().position(|o| o.ptr_id() == i.ptr_id()) {
+                    pro[k] = true;
+                }
+            }
+        }
+    }
+    pro
+}
+
+/// A region with a prologue is well formed: every member before the head computes its row
+/// input (no unrelated member would have an index to run at), and only RMSNorm's epilogue
+/// (per input element) may read prologue members.
+fn prologue_ok(order: &[Array], inputs_of: &[Option<Vec<Array>>], heads: &[bool], members: &[usize]) -> bool {
+    let Some(&h) = members.iter().find(|&&m| heads[m]) else { return true };
+    let arrays: Vec<Array> = members.iter().map(|&m| order[m].clone()).collect();
+    let pro = prologue_of(&arrays);
+    if !pro.contains(&true) {
+        return true;
+    }
+    let per_element = head_kind(&order[h]) == Some(HeadKind::RmsNorm);
+    members.iter().zip(&pro).all(|(&m, &p)| {
+        if m < h {
+            return p;
+        }
+        m == h || per_element || inputs_of[m].iter().flatten().all(|i| !arrays.iter().zip(&pro).any(|(a, &q)| q && a.ptr_id() == i.ptr_id()))
+    })
 }
 
 /// One member: its primitive, output dtype and operands (with their dtypes).
@@ -265,7 +362,7 @@ enum Src {
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
-const GENERATOR_VERSION: u8 = 3;
+const GENERATOR_VERSION: u8 = 5;
 
 /// A generated region kernel: its name, `(key, source)` if not cached yet, the externals in
 /// buffer order with the shape class each is indexed in, the class shapes, and the head.
@@ -343,8 +440,11 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     let mut key: Vec<u8> = Vec::with_capacity(16 * (body.len() + externals.len()));
     key.extend([0xd0, GENERATOR_VERSION]);
     key.extend([0xe1, classes.len() as u8]);
-    for (e, &c) in externals.iter().zip(&ext_class) {
-        key.extend([0xe0, dcode(e.dtype()), c as u8]);
+    // externals laid out row-major over their whole class shape are indexed directly
+    // (offset + i): the same element the strided walk finds, without its divisions
+    let contig: Vec<bool> = externals.iter().zip(&ext_class).map(|(e, &c)| e.shape() == classes[c].as_slice() && row_major(e)).collect();
+    for ((e, &c), &rm) in externals.iter().zip(&ext_class).zip(&contig) {
+        key.extend([0xe0, dcode(e.dtype()), c as u8, rm as u8]);
     }
     for (prim, dt, srcs) in &body {
         key.extend(prim_code(*prim));
@@ -361,6 +461,12 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     if let Some((j, h)) = head {
         key.extend([0xc0, j as u8, h as u8]);
     }
+    // a prologue head's row input (the prologue itself follows from the wiring)
+    let pro = prologue_of(members);
+    let pro_x = head.and_then(|(j, _)| members[j].pending()).and_then(|(_, ins)| ins.first().and_then(|x| ids.get(&x.ptr_id()).copied()));
+    if let Some(x) = pro_x {
+        key.extend([0xc1, x as u8]);
+    }
     let name = format!("rx_fused_{:016x}", fnv1a(&key));
     let hs = head.map_or(0, |(_, h)| h.slots());
     if hs + externals.len() + write.iter().filter(|w| **w).count() + 1 > MAX_SLOTS {
@@ -369,129 +475,8 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     if cached(&name, &key)? {
         return Ok(Generated { name, source: None, externals, ext_refs, ext_class, classes, head });
     }
-    let bits = |dt: Dtype| if dt.size() == 2 { "ushort" } else { "uint" };
-    let rx = |dt: Dtype| match dt {
-        Dtype::F32 => "RxF32",
-        Dtype::F16 => "RxF16",
-        Dtype::BF16 => "RxBF16",
-        Dtype::U32 => "RxU32Unsupported",
-    };
-    let ne = externals.len();
-    let hbits = head.map_or("uint", |(j, _)| bits(members[j].dtype()));
-    let mut s = String::new();
-    // the epilogue visitor: computes every member at row-major index `gi`, given the head's
-    // stored bits `xh` (unused without a head), and writes the needed members
-    let _ = writeln!(s, "struct {name}_epi {{");
-    for (k, e) in externals.iter().enumerate() {
-        let _ = writeln!(s, "    device const {}* e{k};", bits(e.dtype()));
-    }
-    for (j, m) in members.iter().enumerate() {
-        if write[j] {
-            let _ = writeln!(s, "    device {}* o{j};", bits(m.dtype()));
-        }
-    }
-    let _ = writeln!(s, "    constant long* L;");
-    let _ = writeln!(s, "    void operator()(ulong gi, {hbits} xh) const thread {{");
-    let _ = writeln!(s, "    const uint i = uint(gi);");
-    // layout: L[0] = n; per class: ndim, shape[MAX_DIMS]; per external: offset, strides
-    let stride = 1 + MAX_DIMS;
-    let ext_base = 1 + classes.len() * stride;
-    for k in 0..ne {
-        let _ = writeln!(s, "    long p{k} = L[{}];", ext_base + k * stride);
-    }
-    for c in 0..classes.len() {
-        let cb = 1 + c * stride;
-        let _ = writeln!(s, "    {{ uint idx = i;");
-        let _ = writeln!(s, "    for (int d = int(L[{cb}]) - 1; d >= 0; --d) {{");
-        let _ = writeln!(s, "        uint c = idx % uint(L[{} + d]); idx /= uint(L[{} + d]);", cb + 1, cb + 1);
-        for k in (0..ne).filter(|&k| ext_class[k] == c) {
-            let _ = writeln!(s, "        p{k} += long(c) * L[{} + d];", ext_base + k * stride + 1);
-        }
-        let _ = writeln!(s, "    }} }}");
-    }
-    for (k, e) in externals.iter().enumerate() {
-        let _ = writeln!(s, "    const {} x{k} = e{k}[p{k}];", bits(e.dtype()));
-    }
-    for (j, (prim, dt, srcs)) in body.iter().enumerate() {
-        let operand = |n: usize| match &srcs[n].0 {
-            Src::Ext(k) => format!("x{k}"),
-            Src::Member(m) => format!("v{m}"),
-        };
-        let load = |n: usize| format!("{}::load({})", rx(srcs[n].1), operand(n));
-        let expr = match prim {
-            _ if head.is_some_and(|(h, _)| h == j) => "xh".to_string(),
-            Prim::Binary(op) => format!("{}::store({}::apply({}, {}))", rx(*dt), binary_struct(*op), load(0), load(1)),
-            Prim::Unary(op) => format!("{}::store({}::apply({}))", rx(*dt), unary_struct(*op), load(0)),
-            Prim::Cast => format!("{}::store({})", rx(*dt), load(0)),
-            Prim::Copy | Prim::View => operand(0),
-            Prim::Compare(op) => format!("({}::apply(rx_flush({}), rx_flush({})) ? 1u : 0u)", compare_struct(*op), load(0), load(1)),
-            Prim::Where => format!("({} != 0u ? {} : {})", operand(0), operand(1), operand(2)),
-            p => return Err(crate::Error::Internal(format!("{p:?} is not fusible"))),
-        };
-        let _ = writeln!(s, "    const {} v{j} = {expr};", bits(*dt));
-        if write[j] {
-            let _ = writeln!(s, "    o{j}[i] = v{j};");
-        }
-    }
-    let _ = writeln!(s, "    }}\n}};");
-    // the kernel: head inputs at slots 0.., then externals, outputs, layout
-    let _ = write!(s, "kernel void {name}(");
-    let hdt = head.map(|(j, _)| (rx(members[j].dtype()), bits(members[j].dtype())));
-    match (head, hdt) {
-        (Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)), Some((_, hb))) => {
-            let _ = write!(s, "device const {hb}* A [[buffer(0)]], device const {hb}* B [[buffer(1)]], constant RxMatmulParams& P [[buffer(2)]], ");
-        }
-        (Some((_, h)), Some((_, hb))) => {
-            let _ = write!(s, "device const {hb}* X [[buffer(0)]], constant uint& RN [[buffer(1)]], constant uint& XOFF [[buffer(2)]], ");
-            if h == HeadKind::Mean {
-                let _ = write!(s, "constant float& NF [[buffer(3)]], ");
-            }
-        }
-        _ => {}
-    }
-    for (k, e) in externals.iter().enumerate() {
-        let _ = write!(s, "device const {}* e{k} [[buffer({})]], ", bits(e.dtype()), hs + k);
-    }
-    let mut slot = hs + ne;
-    let mut init: Vec<String> = (0..ne).map(|k| format!("e{k}")).collect();
-    for (j, m) in members.iter().enumerate() {
-        if write[j] {
-            let _ = write!(s, "device {}* o{j} [[buffer({slot})]], ", bits(m.dtype()));
-            init.push(format!("o{j}"));
-            slot += 1;
-        }
-    }
-    init.push("L".into());
-    let init = init.join(", ");
-    let _ = write!(s, "constant long* L [[buffer({slot})]], ");
-    match (head, hdt) {
-        (None, _) | (_, None) => {
-            let _ = writeln!(s, "uint i [[thread_position_in_grid]]) {{");
-            let _ = writeln!(s, "    if (i >= uint(L[0])) return;");
-            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    epi(i, 0u);\n}}");
-        }
-        (Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4))), Some((t, _))) => {
-            let (smem, body) = match h {
-                HeadKind::Matvec1 => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1>")),
-                HeadKind::Matvec4 => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4>")),
-                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}>")),
-            };
-            let _ = writeln!(s, "uint3 tg [[threadgroup_position_in_grid]], uint3 lt [[thread_position_in_threadgroup]]) {{");
-            let _ = writeln!(s, "    threadgroup {smem} sm;");
-            let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    {body}(A, B, P, tg, lt, sm, epi);\n}}");
-        }
-        (Some((_, h)), Some((t, _))) => {
-            let _ = writeln!(s, "RX_ROW_ATTRS) {{");
-            let _ = writeln!(s, "    threadgroup float partial[RX_TG / RX_SIMD];\n    {name}_epi epi{{{init}}};");
-            let call = match h {
-                HeadKind::Sum => format!("rx_sum_rows_body<{t}>(X, RN, XOFF, row, t, lane, sg, partial, epi)"),
-                HeadKind::Max => format!("rx_max_rows_body<{t}>(X, RN, XOFF, row, t, lane, sg, partial, epi)"),
-                HeadKind::Mean => format!("rx_mean_rows_body<{t}>(X, RN, XOFF, NF, row, t, lane, sg, partial, epi)"),
-                HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 => String::new(),
-            };
-            let _ = writeln!(s, "    {call};\n}}");
-        }
-    }
+    let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, contig: &contig, head, pro: &pro, pro_x };
+    let s = msl::source(&region)?;
     Ok(Generated { name, source: Some((key, s)), externals, ext_refs, ext_class, classes, head })
 }
 

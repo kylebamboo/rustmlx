@@ -192,8 +192,9 @@ configuration on the thin shapes. The 2x2 small tiles are 2.4–2.7x faster.
 
 ## Epilogue fusion coverage
 
-**Today** (`fuse.rs`): a region may have one head, a dense `Matmul` or a sum/mean/max row reduction,
-plus same-shape elementwise members computed from the head's stored bits. A probe on a dense base
+**Today** (`fuse.rs`): a region may have one head, a dense `Matmul`, a sum/mean/max row reduction or
+RMSNorm, plus same-shape elementwise members computed from the head's stored bits; a sum or RMSNorm
+head may also compute its row input in a prologue (next section). A probe on a dense base
 with LoRA (x [2048, 2560] bf16, W [9728, 2560], r = 16) and a residual add measured this:
 - the forward is 3 `fused+Matmul` dispatches (base, h, u);
 - the LoRA tail `R_dt(sub(f32(base), mul(u, s)))` and the residual add ride in u's epilogue;
@@ -206,7 +207,8 @@ So **the LoRA delta add, bias adds and residual adds on dense layers are already
   matmul.
 - SwiGLU needs g and u, which are different output columns.
 - The slice and transpose copies around attention.
-- RMSNorm is a row reduction across tiles.
+- RMSNorm inside a matmul epilogue (a row spans many tiles; see below). The residual add + RMSNorm
+  (fusion 6) is done as the norm's prologue, or rides in the matmul epilogue before the norm.
 
 Prefill dispatches for the 4B 4-bit model (`bench_prefill --profile`): 1158 dispatches at 512 tokens
 (32 per layer).
@@ -246,6 +248,56 @@ Total: about 12 of 32 dispatches per layer, and about 3–3.5% of prefill at 204
 - computing SwiGLU from unrounded f32 chain values instead of the stored g/u bits;
 - an RMSNorm inside a matmul epilogue. A row spans 40 column tiles, so the reduction would need a
   cross-threadgroup order that differs from the norm's tree.
+
+## Decode elementwise and norm fusion (Qwen3.5 hybrid)
+
+`bench_decode --trace` lists one token's dispatches in order (node or fused region, its members, GPU
+time in its own command buffer, so a few us of overhead each). Before, a linear-attention layer was
+about 33 dispatches (4 matvecs) and a full-attention layer about 30 (3 attention stages):
+
+| Step (per layer) | Before | Why it was not fused | After |
+|---|---|---|---|
+| input / post-attention norm: `R_bf16(rms_norm(f32(x), 1 + w))` | cast, RmsNorm, cast (3) | RmsNorm could not head a region | 1 (`fused+RmsNorm`: prologue cast, epilogue cast) |
+| residual add after the down projection | own region | its inputs were in two matmul regions (two heads), so it joined neither | in the down matvec's epilogue |
+| conv weight taps `f32(w[:, j])` | 4 copy + cast regions | recomputed per token from the weight | 0: widened once at load (exact) |
+| L2 norms of q, k: `x * rsqrt(sum(x * x) + eps)` | [cast, mul], sum, [mul] (3 each) | a head could not read its own region | [cast, mul, sum, eps, rsqrt] + [mul] (2 each) |
+| gated RMSNorm: `R(silu(z) * (w * R(rms_norm(R_bf16(y)))))` | cast, RmsNorm, [cast, mul], [mul, cast] (4) | as above | 1, or 2 when the SiLU region is planned later |
+| q/k-norm (full attention) | [copy, cast], RmsNorm, [cast] (3 each) | as above | 1 each; RoPE stays separate |
+
+Dispatches / barriers per token: 9B 1054 / 702 to 660 / 450; 0.8B 797 / 531 to 493 / 338; 4B 4-bit
+(Qwen3) 655 / 537 to 583 / 464 (the residual add joins the norm as a prologue; q/k-norm absorbs its
+view). The RMSNorm body also issues 4 elements' loads before their in-order arithmetic (a 4096-wide
+row went from about 18 to 10-11 us); per-thread order and the tree are unchanged. Interleaved A/B,
+5 rounds each, medians: 9B 26.5 to 27.4 tok/s (GPU 33.2 to 31.8 ms), 0.8B 85.7 to 90.9, 4B 95.2 to
+95.8; logits hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
+
+Every region is fused == unfused by construction (same body, same roundings), checked by
+`tests/fusion_rows.rs` (fused == unfused == CPU on NaN, ±inf, subnormals, ±0, 3e38 and 1e-19 values,
+rows of 1 to 4096 around the 32/256 boundaries, exact dispatch counts). Mutants, all killed:
+
+| Mutant | Killed by |
+|---|---|
+| residual sum not rounded to bf16 before the norm (prologue cast reads the unrounded add) | `residual_add_rms_norm` |
+| RMSNorm sum of squares reversed within a thread's unrolled batch | `long_rows_keep_the_tree` |
+| RMSNorm output as `(x * w) * r` | `rms_norm_*`, `long_rows_*` |
+| sum prologue: a thread's elements summed in reverse | `long_rows_keep_the_tree` |
+| prologue members not stored | `residual_add_rms_norm`, `sum_prologue_member_written` |
+| every external indexed as contiguous (the new direct-index path) | `tests/fusion.rs` random graphs |
+| conv taps applied in reverse order | `tests/linear_attention` |
+| no single-candidate fallback; no prologue join | dispatch-count assertions |
+
+**Left** (per token on the 9B after this round: about 2.9 ms of non-matvec GPU time):
+- argmax over the 248k vocabulary is one threadgroup, 0.41 ms. Max/argmax combines are commutative
+  and associative (FP_CONTRACT "Reductions"), so a multi-threadgroup argmax gives the same index.
+- SwiGLU (32 dispatches) needs the gate/up interleave and a pair epilogue in the matvec (fusion 2), or
+  a SwiGLU prologue in the down matvec's x staging: matvec kernel work.
+- The L2 norms' broadcast product `x * r` (2 dispatches per linear layer) needs a third phase in the
+  row kernel (per-row members broadcast through threadgroup memory).
+- RoPE after q/k-norm needs each element's rotation partner; a fused norm + RoPE kernel would recompute
+  the partner's normed value (same bits). About 2 dispatches per full-attention layer.
+- The conv window copy and concat (2 per linear layer) are off the critical path; reading the window
+  in place changes when the next window's inputs are released (a pending state pins the projection
+  output), which the memory estimate measures exactly.
 
 ## What limits each shape
 
