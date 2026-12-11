@@ -11,7 +11,7 @@ type Hook = Box<dyn FnOnce(&[Option<RegionRun>])>;
 /// One test here at a time: they clear the plan and kernel caches, mark kernels failed and
 /// count cache hits.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -155,14 +155,14 @@ fn matvec_prologue_over_the_pipeline_limit_is_replanned() {
 
 /// The planned regions of one eval on this thread: (kernel name, member positions, head) each,
 /// and the eval's dispatches.
-type Region = (String, Vec<usize>, Option<(usize, HeadKind)>);
+type Region = ((String, Vec<u8>), Vec<usize>, Option<(usize, HeadKind)>);
 type Planned = (Vec<Region>, usize);
 fn planned(y: &Array) -> Planned {
     let got: Rc<RefCell<Vec<Region>>> = Rc::default();
     let g = got.clone();
     BEFORE_DISPATCH.with(|h| {
         *h.borrow_mut() = Some(Box::new(move |regions: &[Option<RegionRun>]| {
-            g.borrow_mut().extend(regions.iter().flatten().map(|r| (r.spec.name.clone(), r.spec.members.clone(), r.spec.head)));
+            g.borrow_mut().extend(regions.iter().flatten().map(|r| ((r.spec.name.clone(), r.spec.key.clone()), r.spec.members.clone(), r.spec.head)));
         }))
     });
     let d = dispatches(|| eval(&[y]).unwrap());
@@ -207,21 +207,20 @@ fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
 /// each plan, with the bits checked against `want`.
 fn fresh_hit_fresh(build: &dyn Fn() -> Array, want: &[u32]) -> Vec<Planned> {
     let mut plans = vec![];
-    let mut emptied = 0;
+    // the generation of the fresh plan: while it holds, that plan is still cached
+    let mut token = 0;
     for fresh in [true, false, true] {
         if fresh {
-            clear_plan_cache();
+            token = clear_plan_cache();
         }
         let y = build();
         let s0 = plan::plan_cache_thread_stats();
         plans.push(planned(&y));
         let s1 = plan::plan_cache_thread_stats();
         assert_eq!(y.to_bits().unwrap(), want);
-        let now = plan::PLAN_EMPTIED.load(std::sync::atomic::Ordering::Relaxed);
-        if !fresh && now == emptied {
+        if !fresh && plan::plan_generation() == token {
             assert!(s1.0 - s0.0 >= 1, "the second plan comes from the cache: {s0:?} {s1:?} {plans:?}");
         }
-        emptied = now;
         if cfg!(debug_assertions) {
             assert_eq!(s1.2 - s0.2, s1.0 - s0.0, "a hit verified against a fresh plan");
         }
@@ -312,9 +311,9 @@ fn rows_past_the_index_bound_head_no_region() {
 
 /// Mark kernel `name` failed, as `compile_generated` marks one that cannot be built: dropped
 /// from the generated-kernel cache first (a stored kernel is never marked).
-fn mark_failed(name: String) {
+fn mark_failed((name, key): (String, Vec<u8>)) {
     let ctx = crate::context().unwrap();
     ctx.clear_generated();
-    ctx.mark_generated_failed([name.clone()]);
-    assert!(ctx.generated_failed(&name));
+    ctx.mark_generated_failed([(name.clone(), key.clone())], "marked by a test");
+    assert!(ctx.generated_failed(&name, &key));
 }
