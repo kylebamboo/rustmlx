@@ -451,24 +451,32 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let mut used: Vec<usize> = ex.iter().map(|&e| e as usize).filter(|&e| e < e_count).collect();
             used.sort_unstable();
             used.dedup();
-            let raw = |j: usize| -> Result<Vec<u32>> {
-                let a = &inputs[j];
-                let b = bits_of(&ins[j], a)?;
-                Ok(b[a.offset()..a.offset() + a.size()].to_vec())
-            };
             let slabs: Vec<Vec<f32>> = match prim {
                 Prim::GatherGgufMatmul(fmt) => {
-                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes
-                    let planes = reference::gguf::Planes { qs: raw(2)?, meta: raw(3)? };
-                    par_map(used.len(), |u| (0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, used[u] * n + i / k, i % k)).collect())?
+                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes: read only
+                    // the used experts' rows (decode uses k of E), never the whole planes
+                    let rows = |j: usize, e: usize| {
+                        let (a, w) = (&inputs[j], inputs[j].shape()[2]);
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                    };
+                    let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
+                        let planes = reference::gguf::Planes { qs: rows(2, used[u])?, meta: rows(3, used[u])? };
+                        Ok((0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, i / k, i % k)).collect())
+                    })?;
+                    per.into_iter().collect::<Result<_>>()?
                 }
                 Prim::GatherQMatmul { group, bits } => {
-                    let (wq, sc, bi) = (raw(2)?, raw(3)?, raw(4)?);
+                    // only the used experts' rows of the planes, as for GGUF experts
+                    let rows = |j: usize, e: usize| {
+                        let (a, w) = (&inputs[j], inputs[j].shape()[2]);
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                    };
                     let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
-                    par_map(used.len(), |u| {
-                        let e = used[u];
-                        (0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e * n + i / k, i % k)).collect()
-                    })?
+                    let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
+                        let (wq, sc, bi) = (rows(2, used[u])?, rows(3, used[u])?, rows(4, used[u])?);
+                        Ok((0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, i / k, i % k)).collect())
+                    })?;
+                    per.into_iter().collect::<Result<_>>()?
                 }
                 _ => {
                     let w = &inputs[2];
