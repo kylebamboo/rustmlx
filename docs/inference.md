@@ -85,7 +85,7 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
 | GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see ROADMAP, "Performance analysis" (split-K round) |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 71 tok/s decode (56 before the split-K quantised matmuls), about 650 tok/s prefill at 512 tokens |
 | Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
-| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill slower than the default. Details: ROADMAP, "Flash attention (opt-in)" |
+| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k, then faster (Qwen3-8B Q4_K_M, chunk 2048: 64k 1.8x, 128k 2.8x the default, measured before the last f32 tuning). Details: ROADMAP, "Flash attention (opt-in)" |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine
 (`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one

@@ -498,3 +498,88 @@ fn key_counts_past_the_index_bound_are_refused() {
         }
     }
 }
+
+/// Long rows through the tiled prefill schedule (16 rows per threadgroup, 64-key score chunks;
+/// 128 threads for f32 with D <= 128, else 256): many segments and threadgroups, row chunks that wrap
+/// across query heads of a GQA group, windows that start and end inside segments, rows past
+/// the last threadgroup's end, and NaN / inf / -inf inputs. GPU == CPU == oracle.
+#[test]
+fn long_rows_tiled_prefill() {
+    let cases = [
+        c(1, 8, 2, 70, 1100, 128, causal(1030, 0)),  // G 4: 280 rows per group, chunks wrap heads
+        c(1, 4, 1, 45, 700, 256, causal(655, 300)),  // D 256 (16-row tiles), window over segments
+        c(1, 4, 4, 40, 600, 96, NONE),               // MHA, no mask, D not a power of two
+        c(1, 8, 2, 33, 520, 128, causal(487, 130)),  // window starting inside a block
+        c(2, 6, 3, 37, 450, 64, causal(413, 0)),     // batch 2, G 2, 74 rows per group
+        c(1, 4, 2, 50, 333, 70, causal(283, 33)),    // D % 4 != 0: scalar K tail, partial dim quad
+        c(1, 4, 2, 40, 300, 130, causal(260, 70)),   // 16-row tiles with D % 4 != 0
+    ];
+    for (n, cs) in cases.iter().enumerate() {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            let seed = 1300 + n as u64;
+            check(cs, &random(cs, seed, 2.0), dt, 1.0 / (cs.d as f32).sqrt());
+            let mut x = random(cs, seed, 2.0);
+            let mut r = Rng::new(seed ^ 99);
+            for buf in [&mut x.q, &mut x.k, &mut x.v] {
+                let len = buf.len();
+                for (val, count) in [(f32::NAN, 1), (f32::INFINITY, 2), (f32::NEG_INFINITY, 2)] {
+                    for _ in 0..count {
+                        buf[(r.next_u32() as usize) % len] = val;
+                    }
+                }
+            }
+            check(cs, &x, dt, 0.25);
+            // a whole segment of -inf scores (k = -inf on dim 0, q > 0) and a ramp of scores
+            // that moves the running max at every block
+            let mut x = random(cs, seed, 0.1);
+            x.q.iter_mut().for_each(|e| *e = e.abs() + 0.5);
+            for (e, kv) in x.k.iter_mut().enumerate() {
+                let j = (e / cs.d) % cs.tk;
+                *kv = if (128..256).contains(&j) && e % cs.d == 0 { f32::NEG_INFINITY } else { *kv + 0.002 * j as f32 };
+            }
+            check(cs, &x, dt, 1.0);
+        }
+    }
+}
+
+/// Decode rows (Tq = 1, the segment-split schedule plus the combine) equal the matching rows
+/// of a long tiled prefill, at positions on and around block, segment and row-tile edges.
+#[test]
+fn decode_rows_equal_long_prefill_rows() {
+    let (h, hkv, n, d) = (8usize, 2usize, 700usize, 128usize);
+    let full = c(1, h, hkv, n, n, d, causal(0, 0));
+    let x = random(&full, 31, 2.0);
+    let pre = check(&full, &x, Dtype::BF16, 0.125);
+    for p in [31usize, 32, 63, 64, 255, 256, 511, 600, 699] {
+        let one = c(1, h, hkv, 1, p + 1, d, causal(p as u32, 0));
+        let mut xs = Data { q: vec![], k: vec![], v: vec![] };
+        for hh in 0..h {
+            xs.q.extend_from_slice(&x.q[(hh * n + p) * d..(hh * n + p + 1) * d]);
+        }
+        for hk in 0..hkv {
+            xs.k.extend_from_slice(&x.k[hk * n * d..(hk * n + p + 1) * d]);
+            xs.v.extend_from_slice(&x.v[hk * n * d..(hk * n + p + 1) * d]);
+        }
+        let dec = check(&one, &xs, Dtype::BF16, 0.125);
+        for hh in 0..h {
+            assert_eq!(dec[hh * d..(hh + 1) * d], pre[(hh * n + p) * d..(hh * n + p + 1) * d], "p {p} head {hh}");
+        }
+    }
+}
+
+/// Tile and vector-width boundaries of the prefill schedule (16-row tiles, 4-dim value quads,
+/// 8-wide K batches, 64-key chunks): D at and around multiples of 4 and 8, row counts per GQA
+/// group just below, at and above a tile, and Tk at and around chunk edges.
+#[test]
+fn tile_and_vector_boundaries() {
+    for (n, &d) in [4usize, 8, 12, 20, 36].iter().enumerate() {
+        for (tq, g) in [(5usize, 3usize), (8, 2), (17, 1), (11, 3), (33, 1)] {
+            for tk in [tq, 63 + tq, 64 + tq, 129 + tq] {
+                let cs = c(1, g * 2, 2, tq, tk, d, causal((tk - tq) as u32, 0));
+                for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                    check(&cs, &random(&cs, 1700 + n as u64 + tk as u64, 2.0), dt, 0.5);
+                }
+            }
+        }
+    }
+}

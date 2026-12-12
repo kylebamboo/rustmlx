@@ -241,10 +241,10 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   the chains of 2.8 for dims t (and t + 128) of all rows. Partials (m, l, o) are written as exact f32; a
   combine kernel (one thread per row and dimension) runs steps 3 and 4. With a single segment the decode
   kernel applies steps 3–4 itself.
-- **Prefill** (Tq > 4): one threadgroup per (b, kv head, 8 rows), the same segment body, then step 3 in
-  registers after each segment. A threadgroup stops at the first segment past its rows' last position (and
-  starts at the first segment that a sliding window lets any of its rows see): those segments have m = −inf
-  for every row, so step 3 would skip them.
+- **Prefill** (Tq > 4): one threadgroup of 256 threads (128 for f32, D ≤ 128) per (b, kv head, 16
+  rows). A thread runs 4 or 8 score chains (4 rows × 1 or 2 keys) and 8 or 16 value chains (2 or 4
+  rows × 4 dims) over 64-key segment chunks, step 3 in registers. Segments no row of the threadgroup sees (m = −inf for every
+  row: step 3 skips them) are not run.
 - Autodiff through flash attention is refused (`Error::Unsupported`) in v1: training uses default attention.
 - Evidence: `rustmlx/tests/flash_attention.rs`. GPU == CPU on random and adversarial inputs (−inf masks, NaN
   and inf in q/k/v, scores up to 1e30, Tk = 1 and Tk off the 32/128 grid, GQA/MQA, sliding windows, cache

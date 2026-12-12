@@ -544,3 +544,42 @@ keeps `matvec1`). Same chains, same bits.
 
 On bf16 (`bench_matvec`, chained, N = 128 to 512, K = 2048) both take 21 to 24 us: the 2048-long
 dependent FMA chain itself is then the floor, so the gain is confined to f32's shorter tiles.
+
+## Flash attention prefill (opt-in `--attn flash`; same definition, same bits)
+
+The opt-in flash attention (FP_CONTRACT.md, "Flash attention (opt-in)") was tuned for long chunked
+prefills (Tq 2048 against 8k-128k cached keys) without touching its pinned blocks, segments, combine
+order or exp. Every variant below gave the same output bits (hashes of each timed shape, plus the
+flash tests); GPU times are per call, H 32 / Hkv 8 / D 128, M3 Ultra, minimum of 2-3 interleaved runs.
+
+- **Before:** one 128-thread threadgroup per 8 query rows; each FMA of the score and value chains
+  paid one threadgroup read (q or p), and each K/V element fed 8 rows. One call (bf16, Tq 2048):
+  9.2 ms at depth 0, 278 ms at 32k, 563 ms at 64k, 1137 ms at 128k (~4 TFLOP/s).
+- **Now** (`flash_prefill_r16_t{NT}`): 16 rows per threadgroup, segments in 64-key chunks; a score
+  thread runs 4 rows' chains for its key (one K element feeds 4 chains), a value thread 2 or 4 rows
+  x 4 dims (one V element feeds 2-4 chains, one p read feeds 4). bf16: 7.3 / 226 / 453 / 914 ms
+  (-20%, ~5 TFLOP/s). f32 (the GGUF cache): 128 threads, 267 vs 291 ms at 32k and 564 vs 598 at 64k
+  (-6 to -8%); with 256 threads f32 was 17% *slower* than before, hence the dtype rule. Model
+  level (Qwen3-8B Q4_K_M, f32 cache, profiled attention per 2048-token call): 4.73 -> 4.34 s at 14k,
+  11.46 -> 10.42 s at 31k, 15.48 -> 14.20 s at 47k.
+- **Sweep** (rows x threads x key chunk; bf16 at depth 64k, f32 at 32k): 32 rows (4 x 4 outputs per
+  thread) -14% slower than 16; 8 rows, 64 threads, 32- or 128-key chunks, 8 or 16 rows per score
+  thread: slower. K/V vector loads: vec4 same as scalar, vec2 15-35% slower. A
+  `max_total_threads_per_threadgroup` bound: no change (every variant reported 1024 threads, so no
+  register-pressure signal).
+- **Ablations** (wrong bits, timing only; bf16 64k, 437 ms): no score FMAs 459, no K loads 453, no
+  value FMAs 328, no V loads 351, no exp 428, no softmax 376. No phase dominates. A
+  simdgroup-independent schedule (each simdgroup owns 4 rows and runs all three phases with no
+  threadgroup barriers, the score staying in its key's lane through the softmax) tied the tiled one
+  (453 vs 456-462 ms), so barriers and phase serialisation are not the limit either.
+- **A trap:** q / p tiles declared `float4` and written per component by different threads
+  (`qs[r][d / 4][d % 4] = x`) lose updates: the component store compiles to a 16-byte
+  read-modify-write. Reads through a `float4` view are fine; whole-`float4` writes are fine.
+  `tile_and_vector_boundaries` catches that variant.
+- **Gap to llama.cpp** (`-fa 1`, same file, LONG_CONTEXT_BENCH.md): whole-prompt prefill 128k 226
+  tok/s vs ours 73 (measured with the 256-thread f32 tile, before the dtype rule). llama.cpp's
+  flash kernel runs both products on `simdgroup_matrix` f16 tiles with f16 K/V; ours runs in-order
+  f32 FMA chains on an f32 cache (twice the bytes) at ~4-5 TFLOP/s. The dense matmul study above
+  puts the MMA share at about 2x; f32 vs f16 K/V traffic is most of the rest. Neither is reachable
+  inside T2 without a contract change (FP_CONTRACT.md: no `simdgroup_matrix`; a bf16 KV cache for
+  GGUF models would be a new, separately pinned cache mode).

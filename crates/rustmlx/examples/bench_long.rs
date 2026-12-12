@@ -2,8 +2,8 @@
 //! in chunks, then decode `steps` tokens; reports prefill time, the median decode step, the GPU
 //! time per token in attention (a profiled step), KV bytes and peak live bytes.
 //!
-//! cargo run --release -p rustmlx --example bench_long -- <model-dir> <context> [steps]
-//!     [--window N] [--sinks S] [--quant q8|q4] [--chunk N]
+//! cargo run --release -p rustmlx --example bench_long -- <model-dir|file.gguf> <context> [steps]
+//!     [--window N] [--sinks S] [--quant q8|q4] [--chunk N] [--attn exact|flash]
 //!
 //! The prompt is synthetic token ids: the speed of a step does not depend on the token values.
 
@@ -15,11 +15,12 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--chunk N]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--chunk N] [--attn exact|flash]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
     let mut pos = vec![];
+    let mut attn_impl = rustmlx::AttnImpl::Exact;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -27,6 +28,7 @@ fn main() -> Result<()> {
             "--window" => kv.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--attn" => attn_impl = val().parse().unwrap_or_else(|_| usage()),
             "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
             _ => pos.push(a.clone()),
         }
@@ -36,7 +38,12 @@ fn main() -> Result<()> {
     if kv.prefill_chunk.is_none() {
         kv.prefill_chunk = Some(2048);
     }
-    let m = LlamaModel::load(dir, Device::Gpu)?;
+    let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
+        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model()?
+    } else {
+        LlamaModel::load(dir, Device::Gpu)?
+    };
+    m.attn_impl = attn_impl;
     let weights = alloc::live_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
     rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
@@ -72,7 +79,7 @@ fn main() -> Result<()> {
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;
     println!(
-        "ctx {ctx} {}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token) | peak live {:.2} GB",
+        "ctx {ctx} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token) | peak live {:.2} GB",
         mode(&kv),
         prefill,
         ctx as f64 / prefill,

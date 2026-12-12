@@ -356,6 +356,15 @@ pub const THREADGROUP: usize = reference::reduce::TG;
 /// Elements per RMSNorm loop step and thread (`RX_NORM_U` in norm.metal).
 pub const NORM_UNROLL: usize = 4;
 
+/// Threads per flash-attention prefill threadgroup (`RX_FT_NT` in flash_attention.metal).
+pub const FLASH_PREFILL_THREADS: usize = 256;
+/// The same for f32 with head dim <= 128 (`RX_FT_NT_F32`).
+pub const FLASH_PREFILL_THREADS_F32: usize = 128;
+/// Query rows per flash-attention prefill threadgroup (`RX_FT_R`).
+pub const FLASH_PREFILL_ROWS: usize = 16;
+// pipeline creation guarantees THREADGROUP threads (`Context::pipeline`)
+const _: () = assert!(FLASH_PREFILL_THREADS <= THREADGROUP && FLASH_PREFILL_THREADS_F32 <= THREADGROUP);
+
 /// Longest row a row kernel (sum/mean/max/argmax, softmax, RMSNorm, LayerNorm; plain or a
 /// fused head) accepts. Row indices are 32-bit: a thread forms `i0 + k * RX_TG` (k <
 /// `RX_NORM_U`) and the next `i0 + RX_TG * RX_NORM_U` from an `i0 < n`, so a longer row
@@ -593,6 +602,17 @@ mod tests {
         assert!(norm.contains(&format!("#define RX_NORM_U {NORM_UNROLL}\n")), "norm.metal's RX_NORM_U is not NORM_UNROLL");
         let reduce = SOURCES.iter().find(|(n, _)| *n == "reduce.metal").map(|(_, s)| *s).unwrap();
         assert!(reduce.contains(&format!("constexpr uint RX_TG = {THREADGROUP};")), "reduce.metal's RX_TG is not THREADGROUP");
+        let flash = SOURCES.iter().find(|(n, _)| *n == "flash_attention.metal").map(|(_, s)| *s).unwrap();
+        // the flash prefill tile: the defines the host constants mirror, and every instantiation
+        // (named from the same defines, so the host's names match)
+        for (def, v) in [("RX_FT_NT", FLASH_PREFILL_THREADS), ("RX_FT_NT_F32", FLASH_PREFILL_THREADS_F32), ("RX_FT_R", FLASH_PREFILL_ROWS)] {
+            assert!(flash.contains(&format!("#define {def} {v}\n")) || flash.contains(&format!("#define {def} {v} ")), "flash_attention.metal's {def} is not {v}");
+        }
+        for inst in ["RX_INST_FLASH(f32, RxF32, RX_FT_NT_F32)", "RX_INST_FLASH(f16, RxF16, RX_FT_NT)", "RX_INST_FLASH(bf16, RxBF16, RX_FT_NT)"] {
+            assert!(flash.contains(inst), "missing {inst}");
+        }
+        assert!(flash.contains(r#""flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, 1, NT1)"#), "d1 prefill names");
+        assert!(flash.contains(r#""flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, 2, RX_FT_NT)"#), "d2 prefill names");
         // the last index a thread forms from i0 < n stays below 2^32
         assert!(MAX_ROW - 1 + THREADGROUP * NORM_UNROLL <= u32::MAX as usize);
         assert_eq!(row_len(1), Ok(1));

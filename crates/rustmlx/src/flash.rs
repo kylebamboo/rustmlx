@@ -10,7 +10,7 @@
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask, Prim, invalid};
 use crate::layout::{Win, extent, kv_head_stride, span, strided_offset};
-use crate::{Error, Result};
+use crate::{Dtype, Error, Result};
 use kernels::{AttnParams, FlashParams};
 use kernels::metal::MTLSize;
 use reference::flash_attention::SEGMENT;
@@ -49,8 +49,17 @@ impl std::str::FromStr for AttnImpl {
 /// Query rows per head up to which the decode schedule (one threadgroup per segment, then a
 /// combine) runs; above, the prefill schedule (one threadgroup per row chunk). Same bits.
 const DECODE_MAX_TQ: usize = 4;
-/// Rows per prefill threadgroup (`flash_prefill_r8_*`).
-const PREFILL_ROWS: usize = 8;
+/// Prefill threadgroup: 16 rows and 256 threads (`kernels::FLASH_PREFILL_THREADS`), or 128
+/// (`kernels::FLASH_PREFILL_THREADS_F32`) for f32 with D <= 128; both checked against the MSL.
+/// The measured best tiles per dtype (flash_attention.metal and ROADMAP, "Flash attention
+/// (opt-in)": M3 Ultra, Tq 2048 at depth 0 to 64k); any tile gives the same bits.
+const PREFILL_ROWS: usize = kernels::FLASH_PREFILL_ROWS;
+fn prefill_threads(dt: Dtype, d: usize) -> usize {
+    if dt == Dtype::F32 && d <= 128 { kernels::FLASH_PREFILL_THREADS_F32 } else { kernels::FLASH_PREFILL_THREADS }
+}
+fn prefill_kernel(dt: Dtype, d: usize) -> String {
+    format!("flash_prefill_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, d), d.div_ceil(128).max(1), dt.name())
+}
 
 /// Kernel name for `rows` rows per threadgroup (an instantiated R) and head dim `d`
 /// (DC = ceil(D / 128) dims per thread).
@@ -131,10 +140,15 @@ pub(crate) fn encode_gpu(
     // decode: the smallest instantiated R covering the GQA group's rows (up to 8)
     let dr = [1usize, 2, 4, 8].into_iter().find(|&r| r >= group_rows).unwrap_or(8);
     if tq > DECODE_MAX_TQ {
-        enc.set_pipeline(&*ctx.pipeline(&variant("prefill", PREFILL_ROWS, d, name))?);
+        let (pname, r, nt) = (prefill_kernel(dt, d), PREFILL_ROWS, prefill_threads(dt, d));
+        let pipe = ctx.pipeline(&pname)?;
+        if nt > pipe.max_total_threads_per_threadgroup() {
+            return Err(Error::Unsupported(format!("{pname}: {nt} threads per threadgroup, pipeline max {}", pipe.max_total_threads_per_threadgroup())));
+        }
+        enc.set_pipeline(&pipe);
         bind(enc);
         enc.set_bytes(5, &FlashParams { nseg: nseg32, mode: 1 }.to_bytes());
-        enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(PREFILL_ROWS), kv_groups, 1), tg);
+        enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(r), kv_groups, 1), MTLSize::x(nt));
         return Ok(1);
     }
     if nseg == 1 {
@@ -200,4 +214,23 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
         y.extend(o.into_iter().map(|x| dt.store(x)));
     }
     Ok(y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prefill tile rule (16 rows; 128 threads for f32 with D <= 128, else 256) and the
+    /// kernel names it selects; any tile gives the same bits (tests/flash_attention.rs).
+    #[test]
+    fn prefill_tile_rule() {
+        let names = |dt: Dtype| -> Vec<String> { [1, 64, 128, 129, 256].iter().map(|&d| prefill_kernel(dt, d)).collect() };
+        assert_eq!(names(Dtype::F32), ["flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t256_d2_f32", "flash_prefill_r16_t256_d2_f32"]);
+        for (dt, n) in [(Dtype::BF16, "bf16"), (Dtype::F16, "f16")] {
+            let want: Vec<String> = ["d1", "d1", "d1", "d2", "d2"].iter().map(|dc| format!("flash_prefill_r16_t256_{dc}_{n}")).collect();
+            assert_eq!(names(dt), want);
+        }
+        assert_eq!((PREFILL_ROWS, kernels::FLASH_PREFILL_THREADS, kernels::FLASH_PREFILL_THREADS_F32), (16, 256, 128));
+        assert_eq!(DECODE_MAX_TQ, 4);
+    }
 }

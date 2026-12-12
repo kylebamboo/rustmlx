@@ -937,9 +937,10 @@ above; the third is the opt-in flash attention).
 in key order, so decode can split long contexts over segments without leaving the contract
 (GPU == CPU, deterministic, cached decode == prefill). Default attention is unchanged.
 - Kernel (`bench_flash`, one call, H 32 / Hkv 8 / D 128 bf16, Tq 1, GPU us min): exact vs flash
-  26 / 28 (Tk 64), 46 / 40 (512), 113 / 46 (2048), 390 / 105 (8192). Prefill is slower than exact
-  (Tq = Tk = 512: 790 / 990; 2048: 6100 / 9200): one threadgroup per 8 rows re-reads K/V, where
-  the exact prefill uses the 64x64 tiled matmul.
+  26 / 28 (Tk 64), 46 / 40 (512), 113 / 46 (2048), 390 / 105 (8192). Prefill: a register-tiled
+  schedule (same bits), 20% faster in bf16 and 6-8% in f32 than the first 8-row one; Qwen3-8B
+  Q4_K_M at 128k (YaRN, chunk 2048) 73 tok/s vs 26 exact, needle found, measured on an interim
+  f32 tile slower than the final one (MATMUL_TUNING.md, "Flash").
 - What mattered (all same bits): 128 threads with one key and one dim per thread (256 threads
   loaded every K row and V element twice); K/V loads batched ahead of the chains; full blocks run
   every row's chain without predicates (skipped rows restored after), which with the per-FMA
@@ -970,7 +971,7 @@ in key order, so decode can split long contexts over segments without leaving th
   mean 1.7e-11. In bf16 the gap is bf16-sized: default attention rounds p to bf16 before P·V
   (the unfused graph's rounding) and flash keeps p in f32, so neither is the "reference" for the
   other; which is closer to an f32 forward was not measured.
-- Open: prefill speed (a tiled flash prefill on the matmul core), autodiff (refused in v1),
+- Open: prefill speed vs llama.cpp fa 1 (3.1x at 128k), autodiff (refused in v1),
   Tq <= 4 decode with very short contexts is at par, not faster (one segment, few threadgroups).
 
 **Dense matrix-vector round** (`matvec.metal`; no contract change). Before it, dense matmuls with
