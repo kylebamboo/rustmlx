@@ -61,7 +61,7 @@ impl GgufWeight {
     pub fn from_blocks(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
         let (&k, lead) = shape.split_last().ok_or_else(|| invalid("GGUF weight: empty shape".into()))?;
         let n = lead.iter().try_fold(1usize, |a, &x| a.checked_mul(x)).ok_or_else(|| invalid(format!("GGUF weight: shape {shape:?} overflows")))?;
-        let p = reference::gguf::repack(format, raw, n, k).map_err(invalid)?;
+        let p = repack_rows(format, raw, n, k)?;
         let qs = Array::from_indices(&p.qs, &[n, k / format.per_word()], device)?;
         let mrow = format.meta_per_row(k);
         let meta = match format.meta_dtype() {
@@ -132,6 +132,29 @@ impl GgufWeight {
         let (qs, meta) = (self.qs.try_take_rows(indices)?, self.meta.try_take_rows(indices)?);
         Ok(GgufWeight { format: self.format, shape: vec![indices.size(), self.cols()], qs, meta })
     }
+}
+
+/// `reference::gguf::repack` of `n` rows, in chunks of rows on a few threads for large tensors
+/// (packed experts are hundreds of MB): the planes are row-wise, so the chunks' planes
+/// concatenated are exactly the whole tensor's.
+fn repack_rows(format: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<reference::gguf::Planes> {
+    const CHUNK_BYTES: usize = 8 << 20;
+    let len = format.raw_len(n, k).map_err(invalid)?;
+    if raw.len() != len || n == 0 || len <= CHUNK_BYTES {
+        return reference::gguf::repack(format, raw, n, k).map_err(invalid);
+    }
+    let (row, rows) = (len / n, (CHUNK_BYTES / (len / n)).max(1));
+    let parts = crate::moe::par_map(n.div_ceil(rows), |c| {
+        let (lo, hi) = (c * rows, ((c + 1) * rows).min(n));
+        reference::gguf::repack(format, &raw[lo * row..hi * row], hi - lo, k)
+    })?;
+    let mut all = reference::gguf::Planes { qs: Vec::with_capacity(n * k / format.per_word()), meta: Vec::with_capacity(n * format.meta_per_row(k)) };
+    for p in parts {
+        let p = p.map_err(invalid)?;
+        all.qs.extend(p.qs);
+        all.meta.extend(p.meta);
+    }
+    Ok(all)
 }
 
 impl Array {

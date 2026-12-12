@@ -31,6 +31,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("random.metal", include_str!("msl/random.metal")),
     ("sort.metal", include_str!("msl/sort.metal")),
     ("moe.metal", include_str!("msl/moe.metal")),
+    ("gguf_moe.metal", include_str!("msl/gguf_moe.metal")),
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
@@ -391,7 +392,7 @@ pub const FOLD_MUTANTS: u32 = 6;
 /// MoE) and what they build on, plus the elementwise casts and copies of their inputs. Less
 /// than the whole library, so the six mutant libraries compile faster.
 const FOLD_MUTANT_SOURCES: &[&str] =
-    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal"];
+    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal", "gguf_moe.metal"];
 
 impl Context {
     pub fn new() -> Result<Self> {

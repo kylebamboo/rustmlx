@@ -126,7 +126,12 @@ Rates over live cells (a cell is live when the mutant has a form on that schedul
 | MLX affine `quantized_matmul` | 11 | 11 | 100% | 1 (M1 prefill) |
 | GGUF `gguf_matmul` (Q8_0, Q4_K, Q6_K) | 33 | 33 | 100% | 3 (M1 prefill) |
 | MoE `gather_qmatmul` | 11 | 11 | 100% | 1 (M1 prefill) |
-| All | 55 | 55 | 100% | 5 |
+| GGUF MoE `gather_gguf_matmul` (Q8_0 experts) | 11 | 11 | 100% | 1 (M1 prefill) |
+| All | 66 | 66 | 100% | 6 |
+
+The GGUF MoE column (`GgufMoe`, the same cases as MoE over Q8_0 experts [3, 40, K], K = 1024, 800,
+2560): decode M1 5/5 (6), M2 5/5 (6), M3 5/5 (6), M4 5/5 (6), M5 3/3 (6), M6 2/2 (6); prefill M1 —,
+M2 6/6 (7), M3 7/7 (7), M4 6/6 (7), M5 3/3 (7), M6 7/7 (7).
 
 Adding a consumer path means adding its rows to `MATRIX`. `matrix_covers_the_family_and_every_cell`
 checks that every (mutant, consumer) has exactly one row, and that every op or kernel name in the
@@ -163,6 +168,29 @@ These need more than a fold define. They are covered elsewhere:
   `fma`/`add`, measured by `fp_probe::ftz_tininess_is_detected_before_rounding` and
   `arithmetic_matches_reference_ops`, and by fpcheck. The software bit-flushes (max, argmax, top-k
   comparisons) are covered by those ops' own suites.
+
+## GGUF MoE and Qwen3.5 GGUF loading (hand-applied mutants)
+
+Applied one at a time to the source (a script swaps one string, runs `cargo test --release
+--test gguf_moe`, restores the file). Every one fails at least the named test:
+
+| Mutant | Caught by |
+|---|---|
+| `gather_gguf_qmatvec`: expert stride `e * (N - 1)` | `ops::gathered_gguf_matmul_equals_per_row_gguf_matmul` |
+| `gather_gguf_qmatvec`: expert offset `e * N + 1` | the same |
+| `gather_gguf_qmatmul`: expert stride `e * (N - 1)` | the same |
+| `gather_gguf_qmatmul`: no expert offset | the same |
+| CPU stream: expert row stride `N - 1` | the ops tests and `moe_models::*` |
+| `ffn_gate_exps` / `ffn_up_exps` planes swapped | `moe_models::qwen3moe_gguf_equals_safetensors`, `qwen2moe_*`, `quantised_experts_*` |
+| `ffn_gate_shexp` mapped to the shared up projection | `moe_models::qwen2moe_gguf_with_shared_expert_equals_safetensors` |
+| qwen3moe renormalisation default off | `moe_models::qwen3moe_gguf_equals_safetensors` |
+| `ssm_a` read as `A_log` (-exp applied again) | `hybrid_models::qwen35_bf16_gguf_equals_safetensors`, `qwen35_q8_0_*` |
+| conv taps reversed | the same |
+| conv v channels not un-tiled | the same |
+| value-head un-tiling inverted (needs Hv/Hk > 2: with 2 the order is its own inverse) | the same |
+| zero-centred norms: + 1 applied again | the same |
+| norms rounded to the activation dtype | `hybrid_models::qwen35_bf16_gguf_equals_safetensors` |
+| a block-quantised `ssm_out`'s input not tiled | `hybrid_models::qwen35_q8_0_gguf_gpu_equals_cpu_and_tracks_the_checkpoint` |
 
 ## Two-stage argmax (hand-applied mutants)
 

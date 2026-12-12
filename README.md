@@ -34,7 +34,7 @@ println!("{}", tok.decode(&out, true)?);
 | Architectures | Llama, Qwen2, Qwen3 (dense); Qwen3-MoE and Qwen2-MoE (frozen experts); Qwen3.5 hybrid linear attention (Gated DeltaNet + gated attention, dense; [details](docs/LINEAR_ATTENTION.md)) |
 | MLX safetensors | dense f32/f16/bf16, MLX affine 4/8-bit |
 | RoPE | split-half and partial; scaling `linear`, `dynamic` (NTK), `llama3` and `yarn` from `config.json` |
-| GGUF | F32/F16/BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0/1, Q4_0/1, IQ4_NL, IQ4_XS (standard `_K_M`/`_K_S`/legacy files); other types are refused with a clear error. A quantiser writes Q8_0/Q4_K/Q6_K/Q4_K_M byte-identical to `llama-quantize` |
+| GGUF | Llama, Qwen2/3, Qwen3-MoE and Qwen2-MoE (block-quantised experts), Qwen3.5 (`qwen35`); F32/F16/BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0/1, Q4_0/1, IQ4_NL, IQ4_XS (standard `_K_M`/`_K_S`/legacy files); other types are refused with a clear error. A quantiser writes Q8_0/Q4_K/Q6_K/Q4_K_M byte-identical to `llama-quantize` |
 | Generation | greedy and seeded sampling (temperature, top-k, top-p), identical on GPU and CPU |
 | Long context | sliding-window KV cache with attention sinks, 8-bit KV cache, chunked prefill: opt-in modes, each its own exact model ([inference.md](docs/inference.md#long-context)) |
 | Training | LoRA/QLoRA on frozen dense or quantised weights, batching, gradient accumulation; PEFT/Unsloth adapter files |

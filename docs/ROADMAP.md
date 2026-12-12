@@ -413,13 +413,9 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 - **Backward through quantised experts** dequantises all E experts of a projection (400 MB bf16
   per projection per layer on the 30B model, transient). A transposed gathered *quantised* kernel
   (contraction over N, dequantising on the fly) would read only the selected experts.
-- **GGUF MoE (not in scope).** Needs the loader mapping in `gguf.rs`: `blk.N.ffn_gate_inp`
-  (router), `ffn_{gate,up,down}_exps` (3-D block-quantised packed experts, Q4_K/Q6_K/Q8_0 ...),
-  `ffn_*_shexp` plus `ffn_gate_inp_shexp` (shared expert), and the keys `{arch}.expert_count`,
-  `expert_used_count`, `expert_feed_forward_length`, `expert_weights_norm`. It also needs gathered
-  variants of `gguf_qmatvec` / `gguf_qmatmul` (the same expert-row offset trick as here, on the
-  repacked planes) and a check that llama.cpp's routing (softmax, top-k, optional weight
-  normalisation) agrees with the pinned definition.
+- **GGUF MoE: done** (`qwen3moe`, `qwen2moe`; `gather_gguf_matmul`). Mapping, routing against
+  llama.cpp and Qwen3-30B-A3B Q4_K_M results: docs/moe.md "GGUF files". Open: a fused routing chain
+  and gate+up kernel for GGUF experts too; `qwen35moe` (Qwen3.5-MoE) files.
 - **Router training and the load-balancing loss (out of scope).** The MLX checkpoint's router
   is 4-bit (frozen). With a dense router, gradients flow through the combine weights (tested
   by finite differences), never through the selection. HF's auxiliary loss

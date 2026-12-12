@@ -16,6 +16,7 @@ use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
 use crate::layout::{Win, span};
 use crate::nn::{Linear, Mlp, Quantization, Weights};
+use crate::GgufWeight;
 use crate::{BinaryOp, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use kernels::{GatherParams, MatmulParams, THREADGROUP};
@@ -101,6 +102,23 @@ impl Array {
         let ins = vec![self.clone(), idx.try_contiguous()?, wq.try_contiguous()?, scales.try_contiguous()?, biases.try_contiguous()?];
         Array::op(Prim::GatherQMatmul { group: group as u32, bits }, self.dtype(), vec![t, s, n], self.device(), ins)
     }
+
+    /// Gathered matmul over GGUF block-quantised packed experts: `w` of shape [E, N, K] (an
+    /// `ffn_*_exps` tensor, K the quantised axis). `y[t, j] = gguf_matmul(x[t, j], expert
+    /// idx[t, j])`, bit for bit (the quantised matmul family; see [`Array::try_gather_matmul`]).
+    pub fn try_gather_gguf_matmul(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
+        let &[e, n, k] = w.shape() else {
+            return Err(invalid(format!("gather_gguf_matmul: experts of shape {:?} must be [E, N, K]", w.shape())));
+        };
+        if w.device() != self.device() || e.checked_mul(n).is_none_or(|r| u32::try_from(r).is_err()) {
+            return Err(invalid(format!("gather_gguf_matmul: x on {:?}, experts {:?} on {:?} (E * N must be below 2^32)", self.device(), w.shape(), w.device())));
+        }
+        let (t, s) = self.gather_checks(idx, e, k, "gather_gguf_matmul")?;
+        let (qs, meta) = w.planes();
+        let r3 = |a: &Array| a.try_contiguous()?.try_reshape(&[e, n, a.shape()[1]]);
+        let ins = vec![self.clone(), idx.try_contiguous()?, r3(qs)?, r3(meta)?];
+        Array::op(Prim::GatherGgufMatmul(w.format()), self.dtype(), vec![t, s, n], self.device(), ins)
+    }
 }
 
 /// (E, N, K) of MLX-format packed experts, validated.
@@ -185,12 +203,30 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
             Ok(1)
         }
-        Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
+        Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
             let (e, k) = (inputs[2].shape()[0], x.shape()[2]);
             let mut p = gather_params(x, idx, e, n, k)?;
             let rows = x.shape()[0] * x.shape()[1];
+            // GGUF experts: the planes in buffers 1 and 2 (offsets in their own elements)
+            let planes = |enc: &crate::eval::NodeEncoder| {
+                for j in 2..4 {
+                    enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+                }
+            };
+            if let Prim::GatherGgufMatmul(fmt) = prim
+                && rows <= GATHER_QMV_MAX_ROWS
+            {
+                enc.set_pipeline(&*ctx.pipeline(&format!("gather_gguf_qmatvec_{}_{}", fmt.name(), dt.name()))?);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                planes(enc);
+                enc.set_buffer(4, out.buffer(), 0);
+                enc.set_bytes(5, &p.to_bytes());
+                enc.set_buffer(6, ins[1].buffer(), 0);
+                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(crate::eval::qmv_threads(k)));
+                return Ok(1);
+            }
             if let Prim::GatherQMatmul { group, bits } = prim
                 && rows <= GATHER_QMV_MAX_ROWS
             {
@@ -208,7 +244,7 @@ pub(crate) fn encode_gpu(
             // bucket the rows by expert (deterministic counting sort), then one tile per
             // (expert, up to TILE_M rows) and TILE_N columns
             // few rows per expert (prefill of a many-expert layer: T * k / E): 32-row tiles
-            let small = matches!(prim, Prim::GatherQMatmul { .. }) && rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
+            let small = !matches!(prim, Prim::GatherMatmul) && rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
             let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
             let max_items = rows.div_ceil(bm) + e + 1;
             if max_items > 65535 {
@@ -230,6 +266,11 @@ pub(crate) fn encode_gpu(
                     for j in 2..5 {
                         enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                     }
+                }
+                Prim::GatherGgufMatmul(fmt) => {
+                    let kind = if small { "gather_gguf_qmatmul_small" } else { "gather_gguf_qmatmul" };
+                    enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
+                    planes(enc);
                 }
                 _ => {
                     let w = &inputs[2];
@@ -297,7 +338,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 })
                 .collect())
         }
-        Prim::GatherMatmul | Prim::GatherQMatmul { .. } => {
+        Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?);
             let (t, s, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
@@ -314,13 +355,18 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let mut used: Vec<usize> = ex.iter().map(|&e| e as usize).filter(|&e| e < e_count).collect();
             used.sort_unstable();
             used.dedup();
+            let raw = |j: usize| -> Result<Vec<u32>> {
+                let a = &inputs[j];
+                let b = bits_of(&ins[j], a)?;
+                Ok(b[a.offset()..a.offset() + a.size()].to_vec())
+            };
             let slabs: Vec<Vec<f32>> = match prim {
+                Prim::GatherGgufMatmul(fmt) => {
+                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes
+                    let planes = reference::gguf::Planes { qs: raw(2)?, meta: raw(3)? };
+                    par_map(used.len(), |u| (0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, used[u] * n + i / k, i % k)).collect())?
+                }
                 Prim::GatherQMatmul { group, bits } => {
-                    let raw = |j: usize| -> Result<Vec<u32>> {
-                        let a = &inputs[j];
-                        let b = bits_of(&ins[j], a)?;
-                        Ok(b[a.offset()..a.offset() + a.size()].to_vec())
-                    };
                     let (wq, sc, bi) = (raw(2)?, raw(3)?, raw(4)?);
                     let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
                     par_map(used.len(), |u| {
@@ -344,7 +390,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 }
             };
             let nan = odt.canonical_nan().unwrap_or(0);
-            let quantised = matches!(prim, Prim::GatherQMatmul { .. });
+            let quantised = !matches!(prim, Prim::GatherMatmul);
             let rows: Vec<Vec<u32>> = par_map(t * s, |r| {
                 let e = ex[r] as usize;
                 match used.binary_search(&e) {
@@ -385,6 +431,15 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array) -> Result<Vec<Option<
             let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
             Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None, None])
         }
+        Prim::GatherGgufMatmul(fmt) => {
+            // the stored dequantised experts in g's dtype (as gguf_matmul's VJP), transposed
+            let (qs, meta) = (&inputs[2], &inputs[3]);
+            let (e, n, k) = (qs.shape()[0], qs.shape()[1], qs.shape()[2] * fmt.per_word());
+            let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
+            let w = Array::op(Prim::GgufDequantize(fmt), g.dtype(), vec![e * n, k], g.device(), vec![flat(qs)?, flat(meta)?])?;
+            let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
+            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None])
+        }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
     }
 }
@@ -424,16 +479,24 @@ pub fn sigmoid(z: &Array, dt: Dtype) -> Result<Array> {
 
 // ---- the layer -----------------------------------------------------------------------------
 
-/// One projection of every expert, packed: dense [E, N, K], or MLX-quantised.
+/// One projection of every expert, packed: dense [E, N, K], MLX-quantised, or GGUF
+/// block-quantised (an `ffn_*_exps` tensor).
 pub enum Experts {
     Dense { w: Array },
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32 },
+    Gguf { w: GgufWeight },
 }
 
 impl Experts {
     /// `{name}.weight` [E, N, K] (+ `.scales` / `.biases` if quantised; group and bits from
     /// the config's quantisation for `name`).
     pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Experts> {
+        if let Some(g) = w.gguf(&format!("{name}.weight")) {
+            if g.shape().len() != 3 {
+                return Err(Error::Format(format!("{name}: GGUF packed experts of shape {:?}", g.shape())));
+            }
+            return Ok(Experts::Gguf { w: g.clone() });
+        }
         let weight = w.get(&format!("{name}.weight"))?;
         if !w.contains(&format!("{name}.scales")) {
             if weight.ndim() != 3 {
@@ -448,11 +511,24 @@ impl Experts {
         Ok(Experts::Quantized { wq: weight, scales, biases, group, bits })
     }
 
+    /// The arrays holding the experts (weights, or quantised planes).
+    pub fn arrays(&self) -> Vec<Array> {
+        match self {
+            Experts::Dense { w } => vec![w.clone()],
+            Experts::Quantized { wq, scales, biases, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
+            Experts::Gguf { w } => {
+                let (qs, meta) = w.planes();
+                vec![qs.clone(), meta.clone()]
+            }
+        }
+    }
+
     /// Experts E.
     pub fn num_experts(&self) -> usize {
         match self {
             Experts::Dense { w } => w.shape()[0],
             Experts::Quantized { wq, .. } => wq.shape()[0],
+            Experts::Gguf { w } => w.shape()[0],
         }
     }
 
@@ -461,6 +537,7 @@ impl Experts {
         match self {
             Experts::Dense { w } => (w.shape()[1], w.shape()[2]),
             Experts::Quantized { wq, scales, group, .. } => (wq.shape()[1], scales.shape()[2] * group),
+            Experts::Gguf { w } => (w.shape()[1], w.shape()[2]),
         }
     }
 
@@ -469,6 +546,7 @@ impl Experts {
         match self {
             Experts::Dense { w } => x.try_gather_matmul(idx, w),
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
+            Experts::Gguf { w } => x.try_gather_gguf_matmul(idx, w),
         }
     }
 }

@@ -19,7 +19,8 @@
 //! other ggml type is available as raw blocks ([`Gguf::raw_bytes`], [`Gguf::raw_words`]).
 //!
 //! Model loading ([`Gguf::load_model`]) supports the `llama`, `qwen2` and `qwen3`
-//! architectures with F32/F16/BF16 weights. llama.cpp's converter permutes the Q and K
+//! architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`) and the Qwen3.5 hybrid
+//! `qwen35` (`gguf/hybrid.rs`), with float or block-quantised weights. llama.cpp's converter permutes the Q and K
 //! projection rows of `llama` checkpoints so that its interleaved ("normal") RoPE equals
 //! the Hugging Face split-half rotation; `qwen2`/`qwen3` use llama.cpp's NeoX RoPE (split
 //! half) and are stored unpermuted. The loader undoes the `llama` permutation (an exact
@@ -33,10 +34,12 @@ use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod hybrid;
 mod model;
+mod moe;
 mod parse;
 
-pub use model::{Arch, ModelConfig, RopeScaling, hf_name, unpermute_rows};
+pub use model::{Arch, ModelConfig, RopeScaling, hf_name, hf_name_for, unpermute_rows};
 use parse::parse;
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).

@@ -265,6 +265,10 @@ pub struct GatedDeltaNet {
     pub out: Linear,
     pub cfg: LinearAttnConfig,
     pub eps: f32,
+    /// `Some(Hk)`: `out`'s input columns are in llama.cpp's tiled value-head order (a
+    /// block-quantised GGUF `ssm_out`, whose columns cannot be moved), so the heads are put in
+    /// that order before it (a bit copy). `None`: Hugging Face order.
+    pub out_tiled: Option<usize>,
 }
 
 /// `x / (1 + exp(-x))` on an f32 array (each op rounded once).
@@ -333,7 +337,7 @@ fn conv_of_rows(rows: &[Array], taps: &[Array], dt: Dtype) -> Result<Array> {
 
 impl GatedDeltaNet {
     /// `{prefix}.in_proj_{qkv,z,b,a}`, `conv1d.weight` ([C, 1, K] or [C, K, 1]), `dt_bias`,
-    /// `A_log`, `norm.weight`, `out_proj`.
+    /// `A_log` (or `A` = -exp(A_log) as GGUF files store it), `norm.weight`, `out_proj`.
     pub fn load(w: &Weights, prefix: &str, cfg: &LinearAttnConfig, eps: f32, quant: Option<&Quantization>) -> Result<GatedDeltaNet> {
         let lin = |n: &str| Linear::load(w, &format!("{prefix}.{n}"), quant);
         let (c, hv, dv) = (cfg.conv_dim(), cfg.num_v_heads, cfg.v_head_dim);
@@ -365,14 +369,17 @@ impl GatedDeltaNet {
             Linear::Gguf { .. } => Dtype::F32,
         };
         let dt_bias = vec_of("dt_bias", hv)?.try_astype(Dtype::F32)?;
-        let neg_a = vec_of("A_log", hv)?.try_astype(Dtype::F32)?.try_exp()?.try_neg()?;
+        let neg_a = match w.contains(&format!("{prefix}.A")) {
+            true => vec_of("A", hv)?.try_astype(Dtype::F32)?,
+            false => vec_of("A_log", hv)?.try_astype(Dtype::F32)?.try_exp()?.try_neg()?,
+        };
         let ones = Array::scalar(1.0, norm_w.device())?.try_astype(dt)?.try_broadcast_to(&[dv])?.try_contiguous()?;
         let conv_w = cw.try_reshape(&[c, k])?.try_contiguous()?;
         let conv_taps = conv_taps(&conv_w)?;
         let mut held = vec![&dt_bias, &neg_a, &ones, &conv_w];
         held.extend(&conv_taps);
         crate::eval(&held)?;
-        Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, conv_taps, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps })
+        Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, conv_taps, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps, out_tiled: None })
     }
 
     /// The depthwise conv weight [C, K].
@@ -451,7 +458,11 @@ impl GatedDeltaNet {
             n.try_binary(&self.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
         };
         let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
-        let g = m.try_binary(&silu_f32(&zf)?, BinaryOp::Mul)?.try_astype(dt)?;
+        let mut g = m.try_binary(&silu_f32(&zf)?, BinaryOp::Mul)?.try_astype(dt)?;
+        if let Some(hk) = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
+            // grouped head g * R + r -> tiled position r * Hk + g
+            g = g.try_reshape(&[b, t, hk, hv / hk, dv])?.try_transpose(&[0, 1, 3, 2, 4])?.try_contiguous()?;
+        }
         let out = self.out.forward(&g.try_reshape(&[b, t, nv])?)?;
         Ok((out, LinearState { conv: conv_next, s: s1 }))
     }
