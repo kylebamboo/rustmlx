@@ -77,14 +77,20 @@ pub fn fusion_cache_stats() -> Result<kernels::GeneratedStats> {
     Ok(context()?.generated_stats())
 }
 
-/// The last error building a generated (fused) kernel, if any (diagnostics: its regions run
-/// per node; an environmental failure is retried by the next eval).
+/// The first error building generated (fused) kernels since the last `clear_kernel_cache`, if
+/// any (diagnostics; `kernels::generated` has the rules). A kernel that fails on its own while
+/// the compiler works is marked `Failed` for good (its regions run per node; the mark persists
+/// across `clear_kernel_cache`). A compiler (environment) failure marks nothing: regions run
+/// per node until it recovers, retried every `kernels::ENV_RETRY_EVALS` fused evals and on
+/// `clear_kernel_cache`.
 pub fn fusion_last_error() -> Result<Option<String>> {
     Ok(context()?.generated_last_error())
 }
 
-/// Drop every generated (fused) kernel; later evals recompile what they need. The cache is
-/// context-global and otherwise unbounded (patterns are few in practice).
+/// Drop every generated (fused) kernel, every cached plan, the compiler's unhealthy state and the
+/// last error; later evals recompile what they need. Kernels marked `Failed` stay so (they
+/// follow from the source). The cache is context-global and otherwise unbounded (patterns are
+/// few in practice).
 pub fn clear_kernel_cache() -> Result<()> {
     context()?.clear_generated();
     eval::clear_plan_cache();
