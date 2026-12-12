@@ -64,11 +64,24 @@ pub fn set_query_chunk_rows(rows: usize) {
 
 static FLASH_EVERY_SEGMENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Make flash attention over a KV cache run every key segment instead of only those holding a
-/// key some query row sees (docs/FP_CONTRACT_FLASH_KV.md). A schedule knob for tests: the
-/// skipped segments change nothing, so results are identical either way.
-pub fn set_flash_every_segment(on: bool) {
-    FLASH_EVERY_SEGMENT.store(on, std::sync::atomic::Ordering::Relaxed);
+/// While the returned guard lives, flash attention over a KV cache runs every key segment
+/// instead of only those holding a key some query row sees (docs/FP_CONTRACT_FLASH_KV.md); the
+/// guard's drop restores the default. A process-wide schedule knob for tests: the skipped
+/// segments change nothing, so results are identical either way.
+#[doc(hidden)]
+pub fn flash_every_segment_for_tests() -> FlashEverySegment {
+    FLASH_EVERY_SEGMENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    FlashEverySegment(())
+}
+
+/// Guard of [`flash_every_segment_for_tests`].
+#[doc(hidden)]
+pub struct FlashEverySegment(());
+
+impl Drop for FlashEverySegment {
+    fn drop(&mut self) {
+        FLASH_EVERY_SEGMENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn flash_every_segment() -> bool {

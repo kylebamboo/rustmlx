@@ -402,13 +402,22 @@ fn flash_cache_modes_have_no_prefill_temporaries() {
         let many = peak_of(|| m.forward(&tokens(64, 9), &mut cache, true).unwrap().eval().unwrap());
         assert_eq!(cache.capacity(), rows, "no growth during the measured calls");
         eprintln!("{cfg:?}: one {one} two {two} many {many}, estimate scratch {}", est.attention_scratch_bytes);
-        // one row: the decode partials of the 3 layers (alive together: below the flush), as
-        // estimated, plus the call's other activations (< 1 MiB); two rows: twice the partials;
-        // 64 rows (the prefill schedule, no partials): the layers' activations only (tensors of
-        // 64 rows x 8192 bf16, 1 MiB each, alive until the flush: about 37 MiB), never a
-        // layer's dense K and V (2 x 64 heads x 8192 rows x 256 B = 268 MB in q8 mode) or the
-        // gathered key range (151 MB in window mode) that exact attention's estimate counts
-        assert!(one >= est.attention_scratch_bytes && one <= est.attention_scratch_bytes + (1 << 20), "{cfg:?}: one {one}, estimated {}", est.attention_scratch_bytes);
-        assert!(two <= 2 * one + (1 << 20) && many <= 48 << 20 && many < exact.transient_bytes / 4, "{cfg:?}: one {one}, two {two}, 64 rows {many}");
+        // one row at position 8100: the decode partials (m, l, o[128]) of 64 heads over the
+        // dispatched segments, per layer, the 3 layers' alive together (below the flush): 64
+        // segments (q8, every segment up to the row) or 34 (window: 1 sink segment, then 31 ..
+        // 63, `flash::kv_segments`), plus the call's other activations (< 1 MiB). The estimate
+        // bounds the count (window: 35, from S and W alone).
+        let segments = if cfg.window.is_some() { 34 } else { 64 };
+        let partials = 3 * (64 * segments * 130 * 4usize).div_ceil(PAGE) * PAGE;
+        assert!(one >= partials && one <= partials + (1 << 20), "{cfg:?}: one {one}, partials {partials}");
+        assert!(est.attention_scratch_bytes >= partials, "{cfg:?}: estimated {}", est.attention_scratch_bytes);
+        // two rows: twice the partials. 64 rows (the prefill schedule, no partials): the
+        // estimate's prefill temporaries (none) plus the layers' activations (tensors of 64 rows
+        // x 8192 bf16, 1 MiB each, alive until the flush: about 37 MiB), never a layer's dense K
+        // and V (2 x 64 heads x 8192 rows x 256 B = 268 MB in q8 mode) or the gathered key range
+        // (151 MB in window mode), which exact attention's estimate counts
+        const ACTIVATIONS: usize = 48 << 20;
+        assert!(two <= 2 * one + (1 << 20), "{cfg:?}: one {one}, two {two}");
+        assert!(many <= est.transient_bytes + ACTIVATIONS && ACTIVATIONS < exact.transient_bytes / 4, "{cfg:?}: 64 rows {many}, exact transient {}", exact.transient_bytes);
     }
 }

@@ -347,15 +347,16 @@ fn long_ring_wrap_every_decode_step() {
     }
 }
 
-/// The segment rule: running every key segment (`set_flash_every_segment`) instead of only
-/// those holding a key some row sees gives the same bits, decode and prefill, window and 8-bit.
+/// The segment rule: running every key segment (`flash_every_segment_for_tests`) instead of
+/// only those holding a key some row sees gives the same bits. Window mode: decode (the sink
+/// and window segments) and prefill. 8-bit full cache: prefill tiles whose rows end before the
+/// call's last segment (decode over a full cache sees every segment up to its row: nothing to
+/// skip).
 #[test]
 fn skipping_segments_equals_running_every_segment() {
     let run = |every: bool, f: &dyn Fn() -> Vec<u32>| {
-        rustmlx::kvcache::set_flash_every_segment(every);
-        let out = f();
-        rustmlx::kvcache::set_flash_every_segment(false);
-        out
+        let _guard = every.then(rustmlx::kvcache::flash_every_segment_for_tests);
+        f()
     };
     for (l, p0, tq) in [(lay(5, 37, 53), 700, 1), (lay(5, 37, 53), 700, 4), (lay(5, 37, 53), 700, 17), (lay(133, 129, 170), 2000, 2), (lay(133, 129, 170), 2000, 40)] {
         let c = Case { h: 8, hkv: 2, d: 64, lay: l, dt: Dtype::BF16 };
@@ -364,11 +365,14 @@ fn skipping_segments_equals_running_every_segment() {
         assert_eq!(run(true, &f), run(false, &f), "{l:?} p0 {p0} tq {tq}");
         assert_eq!(run(false, &f), oracle(&c, &x, p0, tq, Mutant::None));
     }
+    // 16-row prefill tiles: rows 0..15 of a call at offset 0 see only segment 0 of 3
     let c = Case { h: 4, hkv: 2, d: 128, lay: KvLayout::FULL, dt: Dtype::BF16 };
-    for tq in [1, 17] {
-        let x = fill_q8(&c, 64, 1000, tq, 4, |_, _, _| {});
-        let f = || q8_flash(&c, 64, &x, 1000, tq, Device::Gpu);
-        assert_eq!(run(true, &f), run(false, &f), "q8 tq {tq}");
+    for (p0, tq) in [(0, 300), (100, 200)] {
+        let x = fill_q8(&c, 64, p0, tq, 4, |_, _, _| {});
+        let f = || q8_flash(&c, 64, &x, p0, tq, Device::Gpu);
+        let skipped = run(false, &f);
+        assert_eq!(run(true, &f), skipped, "q8 p0 {p0} tq {tq}");
+        assert_eq!(skipped, q8_oracle(&c, 64, &x, p0, tq, Deq::Exact, Mutant::None));
     }
 }
 
@@ -460,9 +464,10 @@ fn oracle_mutants_are_detected() {
     // the flash tile mutants, in window mode: sinks and window over several segments
     let tiles = [Mutant::ReverseBlocks, Mutant::Block(16), Mutant::Block(64), Mutant::Segment(256), Mutant::RescaleAfterChain, Mutant::UnfusedRescale];
     let tile_cases = tiles.iter().flat_map(|&mu| [(mu, lay(133, 129, 170), 2000), (mu, lay(5, 300, 320), 1000)]);
-    // each mutant must change the bits of some row of its cases (decode and prefill calls)
-    let mut detected: std::collections::HashMap<String, bool> = Default::default();
+    // each mutant must change the bits of each of its cases (in the case's one-row or 17-row call)
+    let mut missed = vec![];
     for (mu, l, p0) in cases.into_iter().chain(tile_cases) {
+        let mut hit = false;
         for tq in [1, 17] {
             let c = Case { h: 4, hkv: 2, d: 64, lay: l, dt: Dtype::F32 };
             let mut x = fill(&c, p0, tq, 1.5, 21);
@@ -473,10 +478,12 @@ fn oracle_mutants_are_detected() {
             }
             let got = flash_kv(&c, &x, p0, tq, Device::Gpu);
             assert_eq!(got, oracle(&c, &x, p0, tq, Mutant::None), "{mu:?}: the unmutated oracle");
-            *detected.entry(format!("{mu:?}")).or_default() |= got != oracle(&c, &x, p0, tq, mu);
+            hit |= got != oracle(&c, &x, p0, tq, mu);
+        }
+        if !hit {
+            missed.push(format!("{mu:?} on {l:?} p0 {p0}"));
         }
     }
-    let missed: Vec<&String> = detected.iter().filter(|e| !e.1).map(|e| e.0).collect();
     assert!(missed.is_empty(), "not detected: {missed:?}");
 }
 
@@ -646,20 +653,22 @@ fn flash_q8_visible_keys_poison_and_mutants() {
     });
     let got = q8_flash(&c, 64, &x, 100, 4, Device::Gpu);
     assert!(got[..2 * 4 * c.d].iter().all(|&b| Dtype::BF16.load(b).is_nan()) && got[2 * 4 * c.d..].iter().all(|&b| Dtype::BF16.load(b).is_finite()));
-    // the flash tile mutants over the 8-bit cache (f32 rows; decode and prefill calls over
-    // many segments): each changes the bits of some row
+    // the flash tile mutants over the 8-bit cache (f32 rows): each changes the bits of each call
+    // (decode of 1 and 4 rows, prefill of 17 rows, over many segments)
     let c32 = Case { dt: Dtype::F32, ..c };
     let tiles = [Mutant::ReverseBlocks, Mutant::Block(16), Mutant::Block(64), Mutant::Segment(256), Mutant::RescaleAfterChain, Mutant::UnfusedRescale];
-    let mut detected = [false; 6];
+    let mut missed = vec![];
     for (p0, tq) in [(1000, 1), (1000, 17), (700, 4)] {
         let x = fill_q8(&c32, 64, p0, tq, 9, |_, _, _| {});
         let got = q8_flash(&c32, 64, &x, p0, tq, Device::Gpu);
         assert_eq!(got, q8_oracle(&c32, 64, &x, p0, tq, Deq::Exact, Mutant::None));
-        for (hit, &mu) in detected.iter_mut().zip(&tiles) {
-            *hit |= got != q8_oracle(&c32, 64, &x, p0, tq, Deq::Exact, mu);
+        for &mu in &tiles {
+            if got == q8_oracle(&c32, 64, &x, p0, tq, Deq::Exact, mu) {
+                missed.push(format!("{mu:?} on p0 {p0} tq {tq}"));
+            }
         }
     }
-    assert!(detected.iter().all(|&h| h), "q8 tile mutants detected: {:?}", tiles.iter().zip(detected).collect::<Vec<_>>());
+    assert!(missed.is_empty(), "q8 tile mutants not detected: {missed:?}");
     // dequantisation mutants (bf16 and f32 rows, group 64)
     for dt in [Dtype::BF16, Dtype::F32] {
         let c = Case { dt, ..c };
@@ -695,7 +704,9 @@ fn model_in_flash_cache_modes() {
     let g = tiny_model(Device::Gpu);
     let cpu = tiny_model(Device::Cpu);
     let q8 = |chunk| KvCacheConfig { quant: Some(KvQuant { bits: 8, group: 32 }), prefill_chunk: chunk, ..Default::default() };
-    for (cfg, n) in [(w(8, 2, 4), 40), (w(1, 1, 3), 20), (w(40, 3, 16), 300), (w(129, 33, 64), 300), (q8(None), 300), (q8(Some(16)), 140)] {
+    // every config runs more tokens (160 or 300) than the largest split (128), so each split is
+    // a real multi-call prefill
+    for (cfg, n) in [(w(8, 2, 4), 160), (w(1, 1, 3), 160), (w(40, 3, 16), 300), (w(129, 33, 64), 300), (q8(None), 300), (q8(Some(16)), 160)] {
         let one = run(&g, cfg, n, None);
         assert!(one.iter().all(|&b| Dtype::BF16.load(b).is_finite()), "{cfg:?}");
         assert_eq!(run(&cpu, cfg, n, Some(7)), one, "{cfg:?}: GPU != CPU");
@@ -706,7 +717,10 @@ fn model_in_flash_cache_modes() {
     let full = run(&g, KvCacheConfig::default(), 200, None);
     assert_eq!(run(&g, w(200, 0, 64), 200, None), full, "a covering window != the full cache");
     assert_eq!(run(&g, w(150, 60, 64), 200, Some(1)), full, "covering sinks + window != the full cache");
-    for (bad, why) in [(KvCacheConfig { window: Some(8), ..q8(Some(4)) }, "window"), (KvCacheConfig { quant: Some(KvQuant { bits: 4, group: 32 }), prefill_chunk: Some(4), ..Default::default() }, "8-bit")] {
+    // refused: window + 8-bit; 4-bit unchunked (one row, the decode and the prefill schedules)
+    // and chunked (a 9-token call in chunks of 4)
+    let q4 = |chunk| KvCacheConfig { quant: Some(KvQuant { bits: 4, group: 32 }), prefill_chunk: chunk, ..Default::default() };
+    for (bad, why) in [(KvCacheConfig { window: Some(8), ..q8(Some(4)) }, "window"), (q4(None), "8-bit"), (q4(Some(4)), "8-bit")] {
         for n in [1, 4, 9] {
             let err = g.forward(&toks[..n], &mut g.new_cache_with(bad).unwrap(), true).unwrap_err();
             assert!(format!("{err}").contains("flash") && format!("{err}").contains(why), "{err}");

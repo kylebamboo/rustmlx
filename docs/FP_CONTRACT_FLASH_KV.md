@@ -40,7 +40,9 @@ on the full cache. Memory (KV estimate peak vs measured live peak above the weig
 
 Flash has no prefill temporaries (estimate `transient` 0). The measured window and q8 peaks include the
 prompt's activations (512-row chunks; the unchunked 32k q8 prompt, whose MLP tensors are about 1.6 GB
-each), which the KV estimate does not model, as for exact attention today. Needles (`long_context
+each), which the KV estimate does not model, as for exact attention today. The two q8 peaks are
+identical to the byte, so that peak is set outside attention, by the prompt's MLP activations, not
+by exact's dequantised K/V (about 0.27 GB per layer, not alive at that moment). Needles (`long_context
 needle`, wikitext-2): 32k flash + q8, depth 0.1: found; 32k flash + window, depth 0.95 (inside the
 window): found; depth 0.1 (outside the 4096-key window): missed, as the window mode defines; 128k flash
 + window (YaRN 4), depth 0.97: found.
@@ -252,34 +254,43 @@ Tests: `rustmlx/tests/flash_kv.rs` unless named otherwise.
   at groups 32 and 64.
 - Decode rows == prefill rows at the same positions (both modes); 2500 single-row steps on a ring of 53
   rows (S 5, W 37), every step against the oracle (GPU every step, CPU every fifth).
-- Model level (a tiny Qwen3): GPU == CPU and one call == calls of 1, 5, 7, 32, 33, 128 tokens, each with
-  its configured chunk C, for window 8 + 2 sinks (C 4), 1 + 1 (C 3), 40 + 3 (C 16), 129 + 33 (C 64), and
-  the 8-bit full cache (unchunked and C 16); a covering window == the full cache.
+- Model level (a tiny Qwen3): GPU == CPU and one call == calls of 1, 5, 7, 32, 33, 128 tokens (every
+  prompt longer than the largest split), each with its configured chunk C: window 8 + 2 sinks (C 4) and
+  1 + 1 (C 3) on 160 tokens, 40 + 3 (C 16) and 129 + 33 (C 64) on 300, the 8-bit full cache unchunked on
+  300 and with C 16 on 160; a covering window == the full cache.
 - Non-finite data: inf/NaN in gap keys of processed blocks never reach a row, and a later token's NaN
   value (or poisoned group) reaches only the rows that see it, in both schedules; a visible NaN key makes
   its rows NaN; scores up to about 1e30 stay finite.
 - Segment selection: decode's rule (`flash::kv_segments`) == the segments holding a visible key (unit
-  test); skipping == running every segment (`kvcache::set_flash_every_segment`, decode and prefill,
-  window and 8-bit); the reference's sink-and-window walk == every segment (`reference::kvcache`).
-- Refusals: 4-bit (one row, a multi-row call, a chunked call) and window + quantised, at model level.
+  test); skipping == running every segment (`kvcache::flash_every_segment_for_tests`): window decode
+  and prefill, and 8-bit prefill tiles whose rows end before the call's last segment (8-bit decode sees
+  every segment up to its row: nothing to skip); the reference's sink-and-window walk == every segment
+  (`reference::kvcache`).
+- Refusals, at model level, for calls of 1, 4 and 9 tokens: 4-bit unchunked (decode and prefill
+  schedules) and chunked (chunks of 4), and window + quantised.
 - Memory (`kv_memory.rs`): the estimate's formula for both modes; measured, a call builds one
   `KvAttention` node per layer and no `KvDequantize`, `KvSoftmaxDots`, `KvPvFix`, `Attention`,
-  `FlashAttention` or `Concat` node; a 64-row call's peak is its activations only (no dense or
-  gathered K/V); a one-row call's peak is the estimated decode partials plus under 1 MiB.
+  `FlashAttention` or `Concat` node; a 64-row call's peak is within the estimate's prefill
+  temporaries (none) plus a 48 MiB activation allowance (no dense or gathered K/V); a one-row call's
+  peak is its decode partials over the dispatched segments (64 for q8, 34 for the window at position
+  8100; the estimate bounds them) plus under 1 MiB.
 
-**Oracle mutants** (each detected, `oracle_mutants_are_detected`, `flash_q8_visible_keys_poison_and_mutants`):
+**Oracle mutants** (each detected on every case listed for it, `oracle_mutants_are_detected`,
+`flash_q8_visible_keys_poison_and_mutants`; a window case counts as detected when its 1-row or its
+17-row call changes):
 
 | Mutant | Detected on |
 |---|---|
 | blocks over the logical visible sequence | S = 0 ring; S 5 with a gap |
 | a block straddling the gap split into two | S 5, W 30, p 40 (block 0: sinks, gap and window) |
 | a sink dropped (`j < S − 1`); an extra sink (`j ≤ S`) | S 5, W 37, ring |
-| window edge `p − j ≤ W`; `p − j < W − 1` | S 0 and S 5 rings |
+| window edge `p − j ≤ W` | S 0 ring |
+| window edge `p − j < W − 1` | S 0 and S 5 rings |
 | window segments combined before the sink segments | S 133, W 129 |
 | chain steps for gap keys of processed blocks | inf in a gap key's v |
 | trailing keys of the call chained (exact-Q8 style) | NaN in the call's last token's v |
 | ring map without the sink offset (`j mod R`) | S 5 ring |
-| blocks and segments reversed; block 16 / 64; segment 256; rescale after the chain; `l·α + σ` rounded twice | both modes, decode and prefill calls |
+| blocks and segments reversed; block 16 / 64; segment 256; rescale after the chain; `l·α + σ` rounded twice | window: S 133, W 129 (p 2000) and S 5, W 300 (p 1000); q8 (f32): each of the 1-, 4- and 17-row calls |
 | Q8 scale/bias swapped; group index of 32-value groups for G 64 | bf16 and f32 rows |
 | dequantise as `s·q + b`: f32 rows (for f16/bf16 it equals the fma: a 16-bit scale times an 8-bit code is exact in f32, an equivalent mutant) | f32 rows |
 | no dtype rounding of the dequantised value (16-bit rows; the identity in f32) | bf16 rows |
