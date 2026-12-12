@@ -504,10 +504,11 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                 batch.bytes += if donate { 0 } else { out_bytes } + scratch;
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
-                let detail = profile_on().then(|| profile::node_detail(&profile::prim_label(prim, &inputs), prim, &node));
+                let label = profile_on().then(|| profile::prim_label(ctx, prim, &inputs));
+                let detail = label.as_ref().map(|l| profile::node_detail(l, prim, &node));
                 batch.nodes.push(node);
-                if let Some(detail) = detail {
-                    profile_flush(&profile::prim_label(prim, &inputs), detail, &mut batch, &mut resolved)?;
+                if let (Some(label), Some(detail)) = (label, detail) {
+                    profile_flush(&label, detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush(&mut batch, &mut resolved)?;

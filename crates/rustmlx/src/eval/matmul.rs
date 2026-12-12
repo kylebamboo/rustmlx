@@ -43,7 +43,11 @@ pub(crate) fn narrow(p: &MatmulParams) -> bool {
 pub(crate) fn plain_pipeline(ctx: &kernels::Context, p: &MatmulParams, dt: &str) -> Result<(std::sync::Arc<ComputePipeline>, bool)> {
     let chosen = plain_choice(ctx, p, dt)?;
     #[cfg(test)]
-    BOUND.with(|b| b.borrow_mut().push(if chosen.1 { "matvec1n" } else { kernel(p) }));
+    BOUND.with(|b| {
+        if let Some(v) = b.borrow_mut().as_mut() {
+            v.push(if chosen.1 { "matvec1n" } else { kernel(p) });
+        }
+    });
     Ok(chosen)
 }
 
@@ -65,8 +69,9 @@ fn plain_choice(ctx: &kernels::Context, p: &MatmulParams, dt: &str) -> Result<(s
 thread_local! {
     /// Test override: a lower reported limit for `matvec1n`'s pipeline on this thread.
     pub(crate) static NARROW_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// Test record: the kernel of each plain dense matmul [`plain_pipeline`] chose on this thread.
-    pub(crate) static BOUND: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test record, while a test holds `Some`: the kernel of each plain dense matmul
+    /// [`plain_pipeline`] chose on this thread (nothing is recorded otherwise).
+    pub(crate) static BOUND: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`dispatch`] for a plain node, with the `matvec1n` grid when `narrow_kernel` (from
@@ -147,11 +152,12 @@ pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) 
 }
 
 /// Kernel-class label of a plain dense matmul node (profile mode): the kernel
-/// [`plain_pipeline`] binds, so a `matvec1n` fallback shows as `matvec1`.
-pub(crate) fn label(inputs: &[crate::Array]) -> String {
+/// [`plain_pipeline`] binds on the eval's `ctx` (cached pipelines), so a `matvec1n` fallback
+/// shows as `matvec1`.
+pub(crate) fn label(ctx: &kernels::Context, inputs: &[crate::Array]) -> String {
     let Ok(p) = super::matmul_params(&inputs[0], &inputs[1]) else { return "matmul".into() };
-    let narrow = crate::context().and_then(|ctx| Ok(plain_choice(ctx, &p, inputs[0].dtype().name())?.1));
-    if narrow.unwrap_or(false) { "matvec1n".into() } else { kernel(&p).into() }
+    let narrow = plain_choice(ctx, &p, inputs[0].dtype().name()).is_ok_and(|(_, n)| n);
+    if narrow { "matvec1n".into() } else { kernel(&p).into() }
 }
 
 #[cfg(test)]
@@ -207,14 +213,20 @@ mod tests {
         assert!(plain_pipeline(ctx, &p, "f32")?.1, "without a limit: matvec1n");
         // the kernel each GPU run binds (the bits are equal either way, so record it)
         let bound = |limit: Option<usize>| -> crate::Result<(Vec<u32>, Vec<&'static str>)> {
-            BOUND.with(|b| b.borrow_mut().clear());
+            BOUND.with(|b| *b.borrow_mut() = Some(vec![]));
             NARROW_LIMIT.with(|l| l.set(limit));
             let got = run(Device::Gpu);
             NARROW_LIMIT.with(|l| l.set(None));
-            Ok((got?, BOUND.with(|b| std::mem::take(&mut *b.borrow_mut()))))
+            Ok((got?, BOUND.with(|b| b.borrow_mut().take()).unwrap_or_default()))
         };
         assert_eq!(bound(Some(MatmulParams::MV_THREADS - 1))?, (want.clone(), vec!["matvec1"]), "below the limit: matvec1, same bits");
         assert_eq!(bound(None)?, (want, vec!["matvec1n"]), "without the limit: matvec1n again");
+        // the profile label follows the same decision on the eval's context
+        let ins = [Array::from_slice(&xv, &[1, k], Device::Gpu)?, Array::from_slice(&wv, &[n, k], Device::Gpu)?.t()];
+        NARROW_LIMIT.with(|l| l.set(Some(MatmulParams::MV_THREADS - 1)));
+        let limited = label(ctx, &ins);
+        NARROW_LIMIT.with(|l| l.set(None));
+        assert_eq!((limited.as_str(), label(ctx, &ins).as_str()), ("matvec1", "matvec1n"));
         Ok(())
     }
 }

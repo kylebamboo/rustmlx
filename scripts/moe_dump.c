@@ -38,7 +38,9 @@ static void close_or_die(FILE *f, const char *path) {
 static int layer_of(const char *n, const char *p) {
     size_t l = strlen(p);
     if (strncmp(n, p, l) || n[l] != '-') return -1;
-    return atoi(n + l + 1);
+    char *end;
+    long v = strtol(n + l + 1, &end, 10);
+    return end == n + l + 1 || *end != 0 || v < 0 || v > 1000000 ? -1 : (int)v;
 }
 static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     (void)ud;
@@ -49,7 +51,9 @@ static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     else if ((L = layer_of(n, "ffn_moe_topk")) >= 0) which = 2;
     if (strchr(n, ' ')) which = -1;
     if (ask) return which >= 0;
-    if (which < 0 || L >= NL) return true;
+    if (which < 0) return true;
+    if (L >= NL) die("layer beyond the dumped count in", n);
+    if (t->ne[0] != (which == 2 ? K : E)) die("unexpected row width (experts or top-k) in", n);
     int T = (int)t->ne[1];
     if (T != CTX) { fprintf(stderr, "tensor %s ne1=%lld ne0=%lld\n", n, (long long)t->ne[1], (long long)t->ne[0]); exit(1); }
     struct ggml_tensor *src = t;
@@ -74,8 +78,10 @@ int main(int argc, char **argv) {
     const char *usage = "usage: moe_dump model corpus nchunks outdir (nchunks >= 1)\n";
     if (argc < 5) { fputs(usage, stderr); return 2; }
     const char *model = argv[1], *corpus = argv[2], *out = argv[4];
-    int nch = atoi(argv[3]);
-    if (nch < 1) { fputs(usage, stderr); return 2; }
+    char *nch_end;
+    long nch_l = strtol(argv[3], &nch_end, 10);
+    if (nch_end == argv[3] || *nch_end != 0 || nch_l < 1 || nch_l > 1000000) { fputs(usage, stderr); return 2; }
+    int nch = (int)nch_l;
     llama_backend_init();
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
@@ -106,7 +112,7 @@ int main(int argc, char **argv) {
     if (!ctx) die("cannot create a context for", model);
     int nv = llama_vocab_n_tokens(v);
     char path[1024];
-    snprintf(path, sizeof path, "%s/tokens.bin", out);
+    if (snprintf(path, sizeof path, "%s/tokens.bin", out) >= (int)sizeof path) die("path too long:", out);
     f = open_or_die(path, "wb");
     for (int c = 0; c < nch; c++) {
         if (llama_vocab_get_add_bos(v)) toks[c * CTX] = llama_vocab_bos(v);
@@ -122,14 +128,14 @@ int main(int argc, char **argv) {
         if (llama_decode(ctx, b)) die("decode failed", NULL);
         for (int w = 0; w < 3; w++)
             for (int L = 0; L < NL; L++)
-                if (seen[w][L] != 1) fprintf(stderr, "seen[%d][%d]=%d\n", w, L, seen[w][L]);
-        snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c);
+                if (seen[w][L] != 1) die("a routing tensor was not captured exactly once (stale arrays)", NULL);
+        if (snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c) >= (int)sizeof path) die("path too long:", out);
         f = open_or_die(path, "wb");
         write_or_die(rl, 4, NL * CTX * E, f, path);
         write_or_die(pr, 4, NL * CTX * E, f, path);
         write_or_die(tk, 4, NL * CTX * K, f, path);
         close_or_die(f, path);
-        snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c);
+        if (snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c) >= (int)sizeof path) die("path too long:", out);
         f = open_or_die(path, "wb");
         for (int i = CTX / 2; i < CTX - 1; i++) write_or_die(llama_get_logits_ith(ctx, i), 4, (size_t)nv, f, path);
         close_or_die(f, path);
