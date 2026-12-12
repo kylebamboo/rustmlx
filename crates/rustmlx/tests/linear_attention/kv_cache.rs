@@ -87,7 +87,7 @@ pub(crate) fn kv_estimate_counts_linear_states() {
     let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
     let states = 6 * (page((KC - 1) * C * 2) + page(HV * DV * DK * 4 + HV * DV * 4));
     assert_eq!(cache.bytes(), est.bytes, "stored bytes != estimate");
-    let dims = rustmlx::kvcache::KvDims { layers: 2, heads: H, kv_heads: HKV, head_dim: HD, dt: Dtype::BF16, device: rustmlx::Device::Gpu };
+    let dims = rustmlx::kvcache::KvDims { layers: 2, heads: H, kv_heads: HKV, head_dim: HD, dt: Dtype::BF16, device: rustmlx::Device::Gpu, attn: rustmlx::AttnImpl::Exact };
     let attn_only = rustmlx::kvcache::estimate(&dims, 20, 20, &Default::default(), rustmlx::kvcache::KvUse::PromptThenDecode);
     assert_eq!(est.bytes, attn_only.bytes + states);
     assert!(est.peak_bytes >= est.bytes + attn_only.growth_bytes);

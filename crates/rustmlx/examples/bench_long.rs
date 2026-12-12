@@ -38,6 +38,7 @@ fn main() -> Result<()> {
     if kv.prefill_chunk.is_none() {
         kv.prefill_chunk = Some(2048);
     }
+    // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
         rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model()?
     } else {
@@ -48,13 +49,46 @@ fn main() -> Result<()> {
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
     rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
     let mut cache = m.new_cache_with(kv)?;
-    let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
+    let vocab = m.config.vocab_size.max(1) as u32;
+    let prompt: Vec<u32> = (0..ctx as u32).map(|i| (1000 + (i.wrapping_mul(7919)) % 50000) % vocab).collect();
     alloc::reset_peak();
     // BENCH_PROFILE=1: GPU time per kernel class during the prefill (slower, same bits)
     let profile_prefill = std::env::var_os("BENCH_PROFILE").is_some();
     alloc::set_kernel_profile(profile_prefill);
     let t = Instant::now();
-    let mut tok = m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
+    // BENCH_PER_CHUNK=1: one forward call per chunk (the same rows as the chunked call), each
+    // chunk's wall time and (with BENCH_PROFILE) its GPU time in attention and in the rest
+    let mut tok = if std::env::var_os("BENCH_PER_CHUNK").is_some() {
+        let c = kv.prefill_chunk.unwrap_or(ctx).max(1);
+        let mut last = 0;
+        let mut total: Vec<(String, usize, f64)> = vec![];
+        for (i, chunk) in prompt.chunks(c).enumerate() {
+            let t0 = Instant::now();
+            last = m.forward(chunk, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
+            let wall = t0.elapsed().as_secs_f64();
+            let tab = if profile_prefill { alloc::kernel_profile() } else { vec![] };
+            for (k, n, secs) in &tab {
+                match total.iter_mut().find(|e| &e.0 == k) {
+                    Some(e) => {
+                        e.1 += n;
+                        e.2 += secs;
+                    }
+                    None => total.push((k.clone(), *n, *secs)),
+                }
+            }
+            let attn: f64 = tab.iter().filter(|(k, _, _)| k.contains("ttention") || k.starts_with("Kv")).map(|e| e.2).sum();
+            let all: f64 = tab.iter().map(|e| e.2).sum();
+            let top: Vec<String> = tab.iter().take(4).map(|(k, _, s)| format!("{k} {s:.2}")).collect();
+            println!("  chunk {i:>3} (keys {:>6}): wall {wall:.2} s; gpu attention {attn:.2} s, other {:.2} s [{}]", i * c + chunk.len(), all - attn, top.join(", "));
+        }
+        total.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (k, n, secs) in total.iter().take(8) {
+            println!("  prefill {k}: {n} nodes, {secs:.2} s");
+        }
+        last
+    } else {
+        m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0]
+    };
     let prefill = t.elapsed().as_secs_f64();
     let prefill_peak = alloc::peak_bytes() - weights;
     if profile_prefill {

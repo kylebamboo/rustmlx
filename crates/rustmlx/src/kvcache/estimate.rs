@@ -24,8 +24,12 @@ pub struct KvDims {
     pub head_dim: usize,
     /// Activation dtype.
     pub dt: Dtype,
-    /// The model's device: the CPU stream keeps a chunked call's rollback state differently.
+    /// The model's device: the CPU stream keeps a chunked call's rollback state differently
+    /// (and allocates no GPU attention scratch).
     pub device: Device,
+    /// The attention implementation (`LlamaModel::attn_impl`): flash attention allocates no
+    /// score scratch.
+    pub attn: crate::AttnImpl,
 }
 
 /// How a cache is used after its first call: whether [`estimate`] must allow for the
@@ -74,8 +78,19 @@ pub struct KvEstimate {
     /// at eval's next batch flush (256 MiB of outputs) after its attention, so the next
     /// layers' overlap them: `ceil(256 MiB / per layer) + 1` layers, at most every layer.
     pub transient_bytes: usize,
-    /// `bytes + growth_bytes + checkpoint_bytes + transient_bytes`: what [`check_memory`]
-    /// counts.
+    /// Full and quantised-full modes: the attention nodes' own buffers. Exact attention on the
+    /// GPU: the score scratch of its schedule (`eval/attention.rs`; per node a bounded block,
+    /// `s` at a call's query rows and key count). A node's scratch counts towards eval's batch
+    /// flush (256 MiB) and is released by it: equal nodes (one evaluation) leave
+    /// `min(ceil(256 MiB / s), layers) · s` alive, any nodes of at most `s` at most
+    /// `s + min(256 MiB, (layers - 1) · s)`. Flash attention on the GPU (unquantised; flash
+    /// with a quantised cache is refused, so it is counted as exact, conservatively): its split decode's segment partials, likewise.
+    /// The CPU stream: one node's copies of q, k, v (stored bits and f32) and its output rows,
+    /// K and V over the stores' capacity. 0 for window mode (its blocks are in
+    /// `transient_bytes`). `check_memory` reports this as "attention buffers".
+    pub attention_scratch_bytes: usize,
+    /// `bytes + growth_bytes + checkpoint_bytes + transient_bytes + attention_scratch_bytes`:
+    /// what [`check_memory`] counts.
     pub peak_bytes: usize,
 }
 
@@ -143,8 +158,70 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     };
     let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
     let transient_bytes = per_layer.saturating_mul(layers);
-    let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(checkpoint_bytes).saturating_add(transient_bytes);
-    KvEstimate { bytes_per_token, rows, bytes, growth_bytes, checkpoint_bytes, transient_bytes, peak_bytes }
+    let attention_scratch_bytes = if cfg.max_rows().is_some() {
+        0 // window mode: the multi-row schedule's blocks are in transient_bytes
+    } else {
+        attention_scratch(m, prompt, context, c, rows, cfg.quant.is_some(), usage)
+    };
+    let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(checkpoint_bytes).saturating_add(transient_bytes).saturating_add(attention_scratch_bytes);
+    KvEstimate { bytes_per_token, rows, bytes, growth_bytes, checkpoint_bytes, transient_bytes, attention_scratch_bytes, peak_bytes }
+}
+
+/// [`KvEstimate::attention_scratch_bytes`] in full and quantised-full modes; `c` is the chunk,
+/// `capacity` the stores' rows at `context`, `quant` whether the cache is quantised.
+#[allow(clippy::too_many_arguments)]
+fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capacity: usize, quant: bool, usage: KvUse) -> usize {
+    let (step, prompt) = (c.max(1), prompt.max(1));
+    // the decode steps' (one row) or the later calls' (up to a chunk) query rows
+    let later_rows = if usage == KvUse::PromptThenDecode { 1 } else { c.min(context).max(1) };
+    if m.device == Device::Cpu {
+        // the CPU stream, one node at a time (exact and flash alike): q's rows and the output
+        // rows (f32 / u32), K and V gathered to f32, and the stored bits it gathers them from (a
+        // u32 per element, plus a u16 copy for 16-bit dtypes) over a store's whole span: up to
+        // every KV head's `capacity` rows (a head-strided view of the store; a quantised cache's
+        // decode dequantises every stored row). Conservatively at `capacity` keys throughout.
+        let bits = 4 + if m.dt.size() < 4 { 2 } else { 0 };
+        let kv = m.kv_heads.saturating_mul(capacity).saturating_mul(m.head_dim);
+        let q = m.heads.saturating_mul(step.min(prompt).max(later_rows)).saturating_mul(m.head_dim);
+        return q.saturating_mul(2 * 4 + bits).saturating_add(kv.saturating_mul(2 * 4 + bits));
+    }
+    // A node's scratch counts towards eval's batch flush, which releases it: the nodes before
+    // the last one since a flush hold less than EVAL_FLUSH_BYTES. Within one evaluation every
+    // attention node has the same shapes, so `alive_eq(s)` nodes of `s` bytes (at most one per
+    // layer) are alive. That is not monotonic in `s`: below EVAL_FLUSH_BYTES it is at most
+    // `alive_any(s)`, sound for any sizes <= s and nondecreasing.
+    let alive_eq = |s: usize| if s == 0 { 0 } else { EVAL_FLUSH_BYTES.div_ceil(s).min(m.layers).saturating_mul(s) };
+    let alive_any = |s: usize| s.saturating_add(EVAL_FLUSH_BYTES.min(m.layers.saturating_sub(1).saturating_mul(s)));
+    if m.attn == crate::AttnImpl::Flash && !quant {
+        // flash attention (refused with a quantised cache, which is counted as exact): only
+        // its split decode (at most 4 rows over more than one segment of keys) allocates, the
+        // segment partials (m, l, o[D]) in f32 (flash.rs): a prompt of at most 4 rows or a
+        // chunked prompt's short last chunk, then decode steps or later calls
+        let partials = |tq: usize, tk: usize| {
+            let segments = tk.div_ceil(reference::flash_attention::SEGMENT);
+            if tq == 0 || tq > 4 || segments <= 1 { 0 } else { crate::alloc::bucket(m.heads.saturating_mul(tq).saturating_mul(segments).saturating_mul((m.head_dim + 2) * 4)) }
+        };
+        let prompt_calls = partials(prompt.min(step), prompt).max(partials(prompt % step, prompt));
+        return alive_any(prompt_calls.max(partials(later_rows.min(4), context)));
+    }
+    // Exact attention: the prompt counts its largest chunk exactly, the full chunks whose
+    // scratch is below the flush by `alive_any` of the largest of them (the scratch grows with
+    // the chunk's keys), and its last partial chunk exactly; decode steps and later calls
+    // (many key counts) by `alive_any` of their largest.
+    let max_buffer = crate::context().map_or(usize::MAX, |ctx| ctx.max_buffer_length);
+    let bound = |tq: usize, tk: usize| crate::eval::attention_scratch_bound(m.heads, tq.max(1), tk.max(1), m.dt.size(), max_buffer);
+    // full chunks j = 0 .. n: `step` rows over (j + 1) · step keys; then `rest` rows
+    let (n, rest) = (prompt / step, prompt % step);
+    let full = |j: usize| bound(step, (j + 1).saturating_mul(step));
+    let (mut lo, mut hi) = (0, n); // the full chunks below the flush: 0 .. lo
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if full(mid) < EVAL_FLUSH_BYTES { lo = mid + 1 } else { hi = mid }
+    }
+    let below = if lo > 0 { alive_any(full(lo - 1)) } else { 0 };
+    let largest = if n > 0 { alive_eq(full(n - 1)) } else { 0 };
+    let partial = if rest > 0 { alive_eq(bound(rest, prompt)) } else { 0 };
+    below.max(largest).max(partial).max(alive_any(bound(later_rows, context)))
 }
 
 /// Fraction of Metal's recommended working set that weights plus KV may use.
@@ -164,13 +241,14 @@ pub fn check_memory(weight_bytes: usize, kv: &KvEstimate) -> Result<u64> {
     if want > limit {
         let gb = |b: u64| b as f64 / 1e9;
         return Err(Error::Unsupported(format!(
-            "weights {:.1} GB + KV cache {:.1} GB at peak ({:.1} GB stored, {:.1} GB while growing, {:.1} GB rollback copies, {:.1} GB prefill temporaries; {} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",
+            "weights {:.1} GB + KV cache {:.1} GB at peak ({:.1} GB stored, {:.1} GB while growing, {:.1} GB rollback copies, {:.1} GB prefill temporaries, {:.1} GB attention buffers; {} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",
             gb(weight_bytes as u64),
             gb(kv.peak_bytes as u64),
             gb(kv.bytes as u64),
             gb(kv.growth_bytes as u64),
             gb(kv.checkpoint_bytes as u64),
             gb(kv.transient_bytes as u64),
+            gb(kv.attention_scratch_bytes as u64),
             kv.rows,
             kv.bytes_per_token,
             WORKING_SET_FRACTION * 100.0,

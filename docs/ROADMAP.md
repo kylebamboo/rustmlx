@@ -301,11 +301,12 @@ Findings:
   (keys staged in threadgroup memory, shared by the GQA heads) was slower and dropped. Faster decode
   attention needs a different, contract-level P·V order (e.g. split-K with a pinned combine), which is a
   new definition, not a schedule.
-- **Full-mode prefill at 128k is slow (40 tok/s, 54 min).** The existing prefill attention schedule sizes
-  its score scratch at 128 MB, which at 128k keys is 16 query rows per pass; every P·V output is one
-  sequential chain over all keys, so each pass has few, very long chains. A scratch that grows with the
-  key count (more rows per pass), or the window mode (249 tok/s at 128k), avoids it. That schedule lives
-  in eval.rs / attention.metal and is left to the performance work.
+- **Full-mode prefill at 128k was slow (40 tok/s, 54 min)**: a 128 MB score scratch gave 8-16 query rows
+  per pass at 128k keys, so P·V ran on 16 threadgroups. Passes now hold at least 256 rows
+  (eval/attention.rs; the scratch is in the estimate): Qwen3-8B Q4_K_M at 128k, chunks of 2048, 5175 s
+  (25 tok/s) → 1315 s (100 tok/s); attention per 1k cached keys per call flat at 0.19-0.21 s (was
+  0.28 → 1.56 s). Same bits. Follow-up: wall exceeds GPU time by ~15% at 128k (each >256 MiB scratch forces
+  a flush, and is a fresh 4 GiB buffer); keep one scratch resident across nodes and chunks (in the estimate).
 - Window prefill used per-row kernels at first (265 tok/s at 8k); the matmul schedule brought it to the
   full model's speed (560-710 tok/s at 8k). Its transient memory is two [H, chunk, S + W + chunk] matrices
   (about 2 x 1.1 GB for W = 32k, chunk 512).
@@ -939,8 +940,8 @@ in key order, so decode can split long contexts over segments without leaving th
 - Kernel (`bench_flash`, one call, H 32 / Hkv 8 / D 128 bf16, Tq 1, GPU us min): exact vs flash
   26 / 28 (Tk 64), 46 / 40 (512), 113 / 46 (2048), 390 / 105 (8192). Prefill: a register-tiled
   schedule (same bits), 20% faster in bf16 and 6-8% in f32 than the first 8-row one; Qwen3-8B
-  Q4_K_M at 128k (YaRN, chunk 2048) 73 tok/s vs 26 exact, needle found, measured on an interim
-  f32 tile slower than the final one (MATMUL_TUNING.md, "Flash").
+  Q4_K_M at 128k (YaRN, chunk 2048) 73 tok/s (needle found; interim f32 tile slower than the final
+  one) vs 26 for exact before its prefill fix, ~100 after it (MATMUL_TUNING.md, "Flash").
 - What mattered (all same bits): 128 threads with one key and one dim per thread (256 threads
   loaded every K row and V element twice); K/V loads batched ahead of the chains; full blocks run
   every row's chain without predicates (skipped rows restored after), which with the per-FMA

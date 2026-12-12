@@ -379,6 +379,13 @@ pub fn set_attention_chunk_rows(rows: usize) {
     crate::eval::ATTN_CHUNK_ROWS.store(rows, Ordering::Relaxed);
 }
 
+/// Force the P·V tile of the prefill attention schedule: 0 the rule, 1 the 64x64 tile, 2 the
+/// 32x64 one. Tests: it changes the schedule only, never a bit.
+#[doc(hidden)]
+pub fn set_attention_pv_tile(tile: usize) {
+    crate::eval::PV_TILE_FORCE.store(tile, Ordering::Relaxed);
+}
+
 /// `InvalidArgument` if `bytes` exceeds the device's largest buffer (checked before any
 /// Metal call, which would otherwise return nil).
 pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {

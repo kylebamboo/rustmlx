@@ -35,6 +35,8 @@ use reference::elementwise::{BinaryOp, UnaryOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 mod argmax;
+mod attention;
+pub(crate) use attention::{ATTN_CHUNK_ROWS, PV_TILE_FORCE, scratch_bound as attention_scratch_bound};
 mod argsort;
 pub(crate) mod matmul;
 pub(crate) mod profile;
@@ -575,13 +577,6 @@ const ATTN_DECODE_MAX_TQ: usize = 4;
 /// threadgroup per query row. Bit-identical; this only picks the faster schedule.
 const ATTN_PREFILL_MIN_TK: usize = 1;
 
-/// Query rows per prefill-attention chunk when nonzero (tests: forces several chunks);
-/// 0 = sized by ATTN_PREFILL_SCRATCH. Only the schedule changes, never a bit.
-pub(crate) static ATTN_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Scratch bytes per prefill-attention chunk ([B, H, chunk, Tk] scores): sets the chunk.
-const ATTN_PREFILL_SCRATCH: usize = 128 << 20;
-
 /// Segment slots (simdgroups) per quantised matrix-vector threadgroup, at most (RX_QMV_SG_MAX).
 const QMV_SG_MAX: usize = 8;
 
@@ -1086,77 +1081,7 @@ fn encode_gpu(
             scratch.push(sc);
         }
         Prim::Attention { scale_bits, mask } if inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK => {
-            // prefill schedule: per chunk of query rows, scores (tiled matmul) -> softmax ->
-            // P @ V (tiled matmul) through a [B, H, chunk, Tk] scratch buffer (bit-identical
-            // to the fused kernel; see attention.metal)
-            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-            let dt = node.dtype().name();
-            let (heads, tq, tk, g) = (p.b as usize * p.h as usize, p.tq as usize, p.tk as usize, (p.h / p.hkv) as usize);
-            let row_bytes = heads.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
-            let forced = ATTN_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-            let tc = if forced > 0 { forced } else { ATTN_PREFILL_SCRATCH / row_bytes.max(1) }.clamp(1, tq);
-            let sc = Arc::new(Storage::alloc(row_bytes * tc)?);
-            // causal-skip predicate: per-group maxima, then the flag (see attention.metal)
-            let part_bytes = AttnParams::BOUND_GROUPS * 3 * 4;
-            let bound = Arc::new(Storage::alloc(part_bytes + 4)?);
-            let (qb, kb, vb) = (inputs[0].offset() * node.dtype().size(), inputs[1].offset() * node.dtype().size(), inputs[2].offset() * node.dtype().size());
-            let pbytes = p.to_bytes();
-            // Q, K, V bindings at 4-element-aligned offsets: the tiled stages may read vectors
-            let aligned = (0..3).fold(0u32, |a, k| a | (u32::from(inputs[k].offset().is_multiple_of(4)) << k));
-            let (scores, softmax, pv) = (ctx.pipeline(&format!("attn_scores_mm_{dt}"))?, ctx.pipeline(&format!("attn_softmax_mm_{dt}"))?, ctx.pipeline(&format!("attn_pv_mm_{dt}"))?);
-            let kv_groups = p.b as usize * p.hkv as usize;
-            dispatches = 0;
-            if p.masked != 0 {
-                enc.set_pipeline(&*ctx.pipeline(&format!("attn_bound_part_{dt}"))?);
-                enc.set_buffer(0, ins[0].buffer(), qb);
-                enc.set_buffer(1, ins[1].buffer(), kb);
-                enc.set_buffer(2, ins[2].buffer(), vb);
-                enc.set_buffer(3, bound.buffer(), 0);
-                enc.set_bytes(4, &pbytes);
-                enc.dispatch_threadgroups(MTLSize::x(AttnParams::BOUND_GROUPS), MTLSize::x(THREADGROUP));
-                enc.set_pipeline(&*ctx.pipeline("attn_bound_final")?);
-                enc.set_buffer(0, bound.buffer(), 0);
-                enc.set_buffer(1, bound.buffer(), part_bytes);
-                enc.set_bytes(2, &pbytes);
-                // scores stay finite below this (f16 overflows at 65504; see attention.metal)
-                enc.set_value(3, if node.dtype() == Dtype::F16 { 16384.0f32 } else { 1e37f32 });
-                enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
-                dispatches += 2;
-            }
-            for i0 in (0..tq).step_by(tc) {
-                let c = tc.min(tq - i0);
-                let (i0u, cu) = (i0 as u32, c as u32); // < tq, which fits u32 (attn_params)
-                enc.set_pipeline(&scores);
-                enc.set_buffer(0, ins[0].buffer(), qb);
-                enc.set_buffer(1, ins[1].buffer(), kb);
-                enc.set_buffer(2, sc.buffer(), 0);
-                enc.set_bytes(3, &pbytes);
-                enc.set_value(4, i0u);
-                enc.set_value(5, cu);
-                enc.set_buffer(6, bound.buffer(), part_bytes); // read only when masked
-                enc.set_value(7, aligned);
-                enc.dispatch_threadgroups(MTLSize::new(tk.div_ceil(MatmulParams::TILE_N), (g * c).div_ceil(MatmulParams::TILE_M), kv_groups), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
-                enc.set_pipeline(&softmax);
-                enc.set_buffer(0, sc.buffer(), 0);
-                enc.set_bytes(1, &pbytes);
-                enc.set_value(2, i0u);
-                enc.set_value(3, cu);
-                enc.set_buffer(4, bound.buffer(), part_bytes);
-                enc.dispatch_threadgroups(MTLSize::x(heads * c), MTLSize::x(THREADGROUP));
-                enc.set_pipeline(&pv);
-                enc.set_buffer(0, sc.buffer(), 0);
-                enc.set_buffer(1, ins[2].buffer(), vb);
-                enc.set_buffer(2, out.buffer(), 0);
-                enc.set_bytes(3, &pbytes);
-                enc.set_value(4, i0u);
-                enc.set_value(5, cu);
-                enc.set_buffer(6, bound.buffer(), part_bytes);
-                enc.set_value(7, aligned);
-                enc.dispatch_threadgroups(MTLSize::new((p.d as usize).div_ceil(MatmulParams::TILE_N), (g * c).div_ceil(MatmulParams::TILE_M), kv_groups), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
-                dispatches += 3;
-            }
-            scratch.push(sc);
-            scratch.push(bound);
+            dispatches = attention::encode_prefill((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;

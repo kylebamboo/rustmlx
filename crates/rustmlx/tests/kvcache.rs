@@ -620,7 +620,7 @@ fn configs_estimates_and_bad_inputs() {
         assert!(m.new_cache_with(bad).is_err(), "{bad:?}");
     }
     // Qwen3-VL-4B (36 layers, 8 KV heads, head_dim 128, bf16) and the 30B MoE (48, 4, 128)
-    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu }, n, n, cfg, KvUse::PromptThenDecode);
+    let e = |layers, kv_heads, cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&KvDims { layers, heads: 32, kv_heads, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact }, n, n, cfg, KvUse::PromptThenDecode);
     let full = KvCacheConfig::default();
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
     assert_eq!(e(36, 8, &full, 1).bytes_per_token, 147_456);
@@ -844,13 +844,17 @@ fn window_prefill_blocks_are_bit_identical_to_one_block() {
 #[test]
 fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     let _g = serial();
-    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
+    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact };
     let e = |cfg: &KvCacheConfig, n| rustmlx::kvcache::estimate(&m4, 1, n, cfg, KvUse::PromptThenDecode);
     let (full, tok) = (KvCacheConfig::default(), 147_456usize);
     for (n, rows, from) in [(1, 256, 0), (256, 256, 0), (257, 512, 256), (513, 1024, 512)] {
         let est = e(&full, n);
         assert_eq!((est.rows, est.bytes, est.growth_bytes), (rows, tok * rows, tok * from), "context {n}");
-        assert_eq!((est.transient_bytes, est.peak_bytes), (0, tok * (rows + from)), "context {n}");
+        // decode steps' attention scratch: one [32 heads, n keys] bf16 row per layer (a 16 KiB
+        // page), all alive
+        let scratch = 36 * (32 * n * 2).div_ceil(16 << 10) * (16 << 10);
+        assert_eq!((est.transient_bytes, est.attention_scratch_bytes), (0, scratch), "context {n}");
+        assert_eq!(est.peak_bytes, tok * (rows + from) + scratch, "context {n}");
     }
     // window 32k + 4 sinks, chunk 512: capped at 33284 rows, grown from 32768 (new stores of
     // 65 MiB: four old stores of 64 MiB alive until a flush)
@@ -860,6 +864,7 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     // the gathered key range of a layer (dense K + V) plus a scores and a probabilities block,
     // 404 MB: two layers' overlap before eval's flush
     assert_eq!(est.transient_bytes, 2 * (2 * 8 * 33_283 * 128 * 2 + 2 * 63 * 32 * 33_283 * 2));
+    assert_eq!(est.attention_scratch_bytes, 0, "window mode: its blocks are transient_bytes");
     assert_eq!(est.peak_bytes, est.bytes + est.growth_bytes + est.checkpoint_bytes + est.transient_bytes);
     // q8 full: one layer's rows dequantised for a multi-row call
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
@@ -883,9 +888,10 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
     assert_eq!((cache.len(), cache.capacity(), old), (1024, 1024, est.growth_bytes));
     let kv_peak = step_peak(&mut cache) - activations + old;
     assert_eq!(cache.capacity(), 2048);
-    // slack: the zero scalar and its cast that pad each grown store (page-rounded, 2 x 4 stores)
-    let page = 16 << 10;
-    assert!(kv_peak >= est.peak_bytes && kv_peak <= est.peak_bytes + 8 * page, "measured KV peak {kv_peak}, estimated {} (stored {})", est.peak_bytes, est.bytes);
+    // slack: the zero scalar and its cast that pad each grown store (page-rounded, 2 x 4 stores).
+    // The attention scratch is in both steps' activations (subtracted), so not in kv_peak.
+    let (page, kv_est) = (16 << 10, est.peak_bytes - est.attention_scratch_bytes);
+    assert!(kv_peak >= kv_est && kv_peak <= kv_est + 8 * page, "measured KV peak {kv_peak}, estimated {} (stored {})", est.peak_bytes, est.bytes);
     std::fs::remove_dir_all(&dir).ok();
 }
 

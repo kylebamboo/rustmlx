@@ -135,11 +135,24 @@ fn attention_argument_errors() {
 /// only changes the schedule, but each test wants its own chunking exercised).
 static CHUNK_KNOB: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn with_chunk_rows(rows: usize, f: impl FnOnce()) {
+/// Restores the default schedule knobs when dropped (also when a check panics).
+struct KnobReset;
+impl Drop for KnobReset {
+    fn drop(&mut self) {
+        rustmlx::alloc::set_attention_pv_tile(0);
+        rustmlx::alloc::set_attention_chunk_rows(0);
+    }
+}
+
+/// Run `f` with `rows` query rows per pass, under the P·V tile rule and then each P·V tile.
+fn with_chunk_rows(rows: usize, f: impl Fn()) {
     let _g = CHUNK_KNOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reset = KnobReset;
     rustmlx::alloc::set_attention_chunk_rows(rows);
-    f();
-    rustmlx::alloc::set_attention_chunk_rows(0);
+    for tile in 0..=2 {
+        rustmlx::alloc::set_attention_pv_tile(tile);
+        f();
+    }
 }
 
 /// More than 4 query rows use the chunked prefill schedule (tiled scores and P @ V around
@@ -167,6 +180,20 @@ fn prefill_schedule_equals_unfused_across_chunks() {
             }
         });
     }
+}
+
+/// One call whose passes take different P·V tiles under the rule: 64 query heads over 16 KV
+/// heads (G = 4), 260 rows in passes of 256: the full pass has 1024 rows per KV head (16 x 1 x
+/// 16 = 256 groups of 64x64 tiles: the big tile), the last pass 16 rows (16 groups: the 32x64
+/// tile). D = 4 keeps the reference cheap. Same bits as the graph, both streams.
+#[test]
+fn prefill_passes_with_different_pv_tiles() {
+    let cs = Case { b: 1, h: 64, hkv: 16, tq: 260, tk: 260, d: 4, mask: AttnMask::Causal { offset: 0, window: 0 } };
+    with_chunk_rows(256, || {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            run(&cs, dt, 991);
+        }
+    });
 }
 
 /// The causal skip is taken only when every masked score is provably -inf. Non-finite or
@@ -203,7 +230,22 @@ fn prefill_causal_skip_falls_back_on_nonfinite_or_huge_inputs() {
 /// column 1 only negative ones (stays -0).
 #[test]
 fn prefill_causal_skip_keeps_negative_zero_semantics() {
-    let cs = Case { b: 1, h: 1, hkv: 1, tq: 8, tk: 8, d: 2, mask: AttnMask::Causal { offset: 0, window: 0 } };
+    negative_zero_case(8, 5, &[1, 2]);
+}
+
+/// As above with 40 query rows in one pass: a 32-row P·V tile (rows 0..31) stops its chains at
+/// key 32, below the 64-row tile's stop (key 40) that the softmax sizes its writes by; the
+/// positive v sits between the two (key 35), so only the patch's scan past the 32-row tile's
+/// stop turns query 1's -0 into +0.
+#[test]
+fn prefill_causal_skip_negative_zero_past_a_32_row_tile() {
+    negative_zero_case(40, 35, &[0]);
+}
+
+/// `n` queries over `n` keys; query 1 sees keys 0 and 1 (equal scores) whose v cancel to -0;
+/// column 0 has v > 0 at masked key `positive`, column 1 only negative ones.
+fn negative_zero_case(n: usize, positive: usize, chunks: &[usize]) {
+    let cs = Case { b: 1, h: 1, hkv: 1, tq: n, tk: n, d: 2, mask: AttnMask::Causal { offset: 0, window: 0 } };
     let q = vec![0.5f32; cs.tq * cs.d];
     let mut k = vec![0.25f32; cs.tk * cs.d];
     for j in 2..cs.tk {
@@ -215,8 +257,8 @@ fn prefill_causal_skip_keeps_negative_zero_semantics() {
     v[1] = v0;
     v[2] = v1;
     v[3] = v1;
-    v[5 * cs.d] = 1.0; // column 0: a masked key (for query 1) with v > 0
-    for chunk in [1, 2] {
+    v[positive * cs.d] = 1.0; // column 0: a masked key (for query 1) with v > 0
+    for &chunk in chunks {
         with_chunk_rows(chunk, || {
             for dt in [Dtype::F32, Dtype::BF16] {
                 run_with(&cs, dt, &q, &k, &v);
@@ -225,7 +267,8 @@ fn prefill_causal_skip_keeps_negative_zero_semantics() {
     }
     // the case is live: query 1, column 1 really is -0 and column 0 +0
     let mk = |x: &[f32], s: &[usize]| Array::from_slice(x, s, Device::Gpu).unwrap();
-    let o = Array::attention(&mk(&q, &[1, 1, 8, 2]), &mk(&k, &[1, 1, 8, 2]), &mk(&v, &[1, 1, 8, 2]), 1.0 / 2f32.sqrt(), cs.mask).to_vec().unwrap();
+    let shape = [1, 1, n, 2];
+    let o = Array::attention(&mk(&q, &shape), &mk(&k, &shape), &mk(&v, &shape), 1.0 / 2f32.sqrt(), cs.mask).to_vec().unwrap();
     assert_eq!((o[2].to_bits(), o[3].to_bits()), (0, 0x8000_0000), "query 1: {:?}", &o[2..4]);
 }
 

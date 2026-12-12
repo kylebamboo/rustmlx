@@ -85,7 +85,7 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
 | GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see ROADMAP, "Performance analysis" (split-K round) |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 71 tok/s decode (56 before the split-K quantised matmuls), about 650 tok/s prefill at 512 tokens |
 | Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
-| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k, then faster (Qwen3-8B Q4_K_M, chunk 2048: 64k 1.8x, 128k 2.8x the default, measured before the last f32 tuning). Details: ROADMAP, "Flash attention (opt-in)" |
+| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k; at 128k (Qwen3-8B Q4_K_M, chunk 2048) flash measured 73 tok/s on an interim f32 tile, while the default exact path now runs about 100 tok/s since its prefill fix, so exact is the faster prefill there. Details: ROADMAP, "Flash attention (opt-in)" |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine
 (`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one
@@ -164,7 +164,21 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   and V at the context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered
   dense, and its scores and probabilities run in blocks of at most 128 MiB each (one query row when a row
   is larger). A layer's temporaries live until eval's next flush after its attention, so
-  `ceil(256 MiB / per layer) + 1` layers' are counted (two for the 4B in q8 at 100k), at most every layer.
+  `ceil(256 MiB / per layer) + 1` layers' are counted (two for the 4B in q8 at 100k), at most every layer;
+- the attention scratch (full and q8-full modes): exact multi-row attention on the GPU runs its query rows
+  in passes of at least 256 rows (fewer when the call has fewer, or when one buffer of the device's
+  `maxBufferLength` holds fewer), with a [query heads, rows, keys] score block per pass:
+  `max(512 MiB, 256 x heads x keys x dtype bytes)`, from the shapes and that fixed limit only. (`--attn
+  flash`, which refuses a quantised cache, allocates only its split decode's segment partials, about 17 MB per layer
+  at 128k for the 8B; the CPU stream one node's copies of q, k, v and its output, K and V over the stores'
+  capacity.) With 32 query heads the score block
+  is 32 KiB per cached key in f32 (GGUF models run in f32) or 16 KiB in bf16: for a 2048-token chunk at
+  32k / 64k / 128k keys, 1.1 / 2.1 / 4.3 GB in f32 (0.5 / 1.1 / 2.1 GB in bf16), about 11% of the 8B's or
+  the 4B's KV cache. Blocks count towards eval's 256 MiB flush, so one past 256 MiB is alone; smaller ones
+  are counted as alive together until the flush (per prompt chunk, at most one per layer). A
+  refused context names them ("attention buffers") in the error. Example: Qwen3-8B Q4_K_M (f32 KV),
+  130k-token prompt in chunks of 2048: KV peak 43.3 GB (38.7 stored, 0.4 growth, 4.3 scratch; the weights,
+  10.1 GB, come on top), measured 43.1 GB above the weights.
 
 A chunked call is atomic: if a chunk fails (an out-of-range token id, or an out-of-memory during a chunk's
 evaluation), the cache keeps its state from before the call, and a retry gives the same logits as a fresh
@@ -205,9 +219,10 @@ for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
   the limit. (`q4` is an experiment: perplexity 6.5 → 48.7.)
 - **A window** keeps decode speed and memory constant however long the context; keys outside it are
   forgotten (window 1024 + 4 sinks: mean KL 0.15 nats, perplexity 6.48 → 7.14 on a 4k-token text).
-- **Chunked prefill** bounds activation memory; it never changes the result. Very long full-mode
-  prompts are slow to prefill (128k tokens: about 40 tok/s); window mode prefills 128k at about
-  250 tok/s.
+- **Chunked prefill** bounds activation memory; it never changes the result. Full-mode prefill slows
+  with the context, since each chunk attends to every cached key (Qwen3-8B Q4_K_M, chunks of 2048:
+  280 tok/s to 32k, 100 tok/s to 128k; the 4B table above predates this and measured 40 tok/s at
+  128k); window mode prefills the 4B at 128k at about 250 tok/s.
 
 ## Troubleshooting
 

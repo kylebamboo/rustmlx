@@ -92,13 +92,18 @@ fn peak_of(f: impl FnOnce()) -> usize {
 #[test]
 fn growth_overlap_is_what_eval_keeps_alive() {
     let _g = serial();
-    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
+    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact };
     let (full, tok) = (KvCacheConfig::default(), 147_456usize);
     let store = |kv_heads: usize, rows: usize| kv_heads * rows * 256;
+    let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
+    // the prompt's attention: passes of 256 query rows of [32 heads, prompt keys] bf16 scores
+    // (1.1 GB, one alive: past eval's 256 MiB flush), above 36 decode rows of 70k keys (162 MB)
+    let scratch = |prompt: usize| page(256 * 32 * prompt * 2) + page(1); // + the causal-skip flags
     let est = estimate(&m4, 70_000, 70_256, &full, KvUse::PromptThenDecode);
-    assert_eq!((est.rows, est.growth_bytes, est.transient_bytes, est.peak_bytes), (98_304, 0, 0, tok * 98_304));
+    assert_eq!((est.rows, est.growth_bytes, est.transient_bytes, est.attention_scratch_bytes), (98_304, 0, 0, scratch(70_000)));
+    assert_eq!(est.peak_bytes, tok * 98_304 + scratch(70_000));
     let est = estimate(&m4, 65_000, 70_000, &full, KvUse::PromptThenDecode); // decode crosses 65536 rows
-    assert_eq!((est.growth_bytes, est.peak_bytes), (2 * store(8, 65_536), tok * 98_304 + 2 * store(8, 65_536)));
+    assert_eq!((est.growth_bytes, est.peak_bytes), (2 * store(8, 65_536), tok * 98_304 + 2 * store(8, 65_536) + scratch(65_000)));
     // no growth after the first allocation; small stores: every layer's old buffers together
     assert_eq!(estimate(&m4, 1000, 1024, &full, KvUse::PromptThenDecode).growth_bytes, 0);
     assert_eq!(estimate(&m4, 1, 300, &full, KvUse::PromptThenDecode).growth_bytes, tok * 256);
@@ -119,7 +124,9 @@ fn growth_overlap_is_what_eval_keeps_alive() {
     assert_eq!(est.growth_bytes, 2 * store(64, 4096), "two old stores, not {}", 4 * store(64, 4096));
     // the baseline step's activations are partly released early by the growth step's flushes
     // (measured 670.4 MB for an estimate of 671.1 MB; every layer's old stores would be 805 MB)
-    assert!(kv_peak.abs_diff(est.peak_bytes) <= 1 << 20, "measured KV peak {kv_peak}, estimated {} (stored {})", est.peak_bytes, est.bytes);
+    // (the attention scratch is in both steps' activations, so not in kv_peak)
+    let kv_est = est.peak_bytes - est.attention_scratch_bytes;
+    assert!(kv_peak.abs_diff(kv_est) <= 1 << 20, "measured KV peak {kv_peak}, estimated {kv_est} (stored {})", est.bytes);
 }
 
 /// Review findings: a chunked call on a window cache saves the still-visible ring rows its
@@ -183,7 +190,7 @@ fn chunked_window_call_copies_are_in_the_estimate() {
 #[test]
 fn prefill_temporaries_of_two_layers_overlap() {
     let _g = serial();
-    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
+    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact };
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), prefill_chunk: Some(512), ..Default::default() };
     let dense = |kv_heads: usize, n: usize| 2 * kv_heads * n * 256;
     assert_eq!(estimate(&m4, 100_000, 100_000, &q8, KvUse::PromptThenDecode).transient_bytes, 2 * dense(8, 100_000));
@@ -259,4 +266,91 @@ fn cpu_window_call_holds_its_starting_stores_exactly() {
             assert!(grown > 0 && held == 2 * 2 * 256 * 16 * 256, "{name}: grew from 256 rows");
         }
     }
+}
+
+/// Review findings on the attention scratch in the estimate:
+/// - flash attention and the CPU stream allocate no score scratch, so it is not counted for them
+///   (the 8B at 128k with flash was charged 4.3 GB and could be refused); what they do allocate
+///   is: flash's split decode its segment partials (flash with a quantised cache is refused, and
+///   counted as exact, conservatively), the CPU stream one node's copies of q, k, v (bits and f32) and its output;
+/// - nodes alive together, `min(ceil(256 MiB / s), layers) · s`, is not monotonic in the scratch
+///   `s`, so counting it only at the largest chunk undercounted: bf16, 32 heads, chunks of 512,
+///   a 12000-token prompt (about 105 MiB low). Every chunk is now covered: exactly, or below the
+///   flush by `s + min(256 MiB, 35 s)` of the largest such chunk (sound, at most one flush more).
+#[test]
+fn attention_scratch_counts_only_exact_gpu_attention_and_every_chunk() {
+    let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact };
+    let full = KvCacheConfig::default();
+    let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
+    let flush = 256usize << 20;
+    let exact = estimate(&m4, 131_072, 131_088, &full, KvUse::PromptThenDecode);
+    // 256 rows of [32 heads, 131072 keys] bf16 scores and the flags page, one alive
+    assert_eq!(exact.attention_scratch_bytes, page(256 * 32 * 131_072 * 2) + page(1));
+    // flash: the decode steps' partials, 1025 segments of 130 f32 per head (17 MB), alive until
+    // the flush (prefill allocates none)
+    let flash = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 131_072, 131_088, &full, KvUse::PromptThenDecode);
+    assert_eq!(flash.attention_scratch_bytes, page(32 * 1025 * 130 * 4) + flush);
+    // CPU: the unchunked prompt's node: q and the output rows in f32 plus q's stored bits (u32
+    // and u16: 6 bytes), K and V in f32 plus a store's bits, over the 163840-row capacity
+    let cpu = estimate(&KvDims { device: Device::Cpu, ..m4 }, 131_072, 131_088, &full, KvUse::PromptThenDecode);
+    assert_eq!(cpu.attention_scratch_bytes, (32 * 131_072 + 8 * 163_840) * 128 * (2 * 4 + 6));
+    for e in [&flash, &cpu] {
+        assert_eq!(e.peak_bytes - e.attention_scratch_bytes, exact.peak_bytes - exact.attention_scratch_bytes);
+    }
+    // flash with q8 full is refused at run time; the estimate counts it as exact (conservative):
+    // a 128k prompt in chunks of 2048 counts its 2.1 GB score block with flash too
+    let q8c = KvCacheConfig { quant: Some(KvQuant::Q8), prefill_chunk: Some(2048), ..full };
+    let q8_flash = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 131_072, 131_088, &q8c, KvUse::PromptThenDecode);
+    assert_eq!(q8_flash.attention_scratch_bytes, page(256 * 32 * 131_072 * 2) + page(1));
+    assert_eq!(q8_flash, estimate(&m4, 131_072, 131_088, &q8c, KvUse::PromptThenDecode));
+    // flash with a chunked prompt: the 3-row last chunk of 1027 tokens (chunks of 512) runs
+    // the split decode over 9 segments; small, so every layer's is alive
+    let c512 = KvCacheConfig { prefill_chunk: Some(512), ..full };
+    let e = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 1027, 1043, &c512, KvUse::PromptThenDecode);
+    assert_eq!(e.attention_scratch_bytes, 36 * page(32 * 3 * 9 * 130 * 4));
+
+    // chunks of 512 rows: every chunk's nodes are equal, rows = the chunk (within the budget)
+    let chunked = KvCacheConfig { prefill_chunk: Some(512), ..full };
+    let alive = |s: usize| flush.div_ceil(s).min(36) * s;
+    let per_chunk = (0..12_000).step_by(512).map(|p0: usize| {
+        let tq = 512.min(12_000 - p0);
+        alive(page(tq * 32 * (p0 + tq) * 2) + page(1))
+    });
+    let want = per_chunk.max().unwrap();
+    let last_only = alive(page(512 * 32 * 12_000 * 2) + page(1));
+    assert!(want > last_only + (100 << 20), "the case is live: {want} vs {last_only}");
+    let e = estimate(&m4, 12_000, 12_000, &chunked, KvUse::PromptThenDecode);
+    assert!(e.attention_scratch_bytes >= want && e.attention_scratch_bytes <= want + flush, "{} vs {want}", e.attention_scratch_bytes);
+    // here: the full chunks below the flush end at 7680 keys (251.7 MB), counted as 251.7 MB + 256 MiB
+    let s = page(512 * 32 * 7680 * 2) + page(1);
+    assert_eq!(e.attention_scratch_bytes, s + flush);
+}
+
+/// Measured, for one node: the buffers one exact attention node allocates are the estimate's
+/// bound. The last full chunk of 300 rows of a 32700-token prompt (chunks of 300; 8 heads,
+/// f32) attends over 32700 keys: 300 rows of [8 heads, 32700 keys] scores, 314 MB, and the
+/// causal-skip flags; past eval's 256 MiB flush, so one node's are alive. The evaluation's peak
+/// beyond the inputs is those plus the output. (The count of nodes alive together is the
+/// flush rule's, tested above by its formula.)
+#[test]
+fn attention_scratch_is_measured() {
+    let _g = serial();
+    let (h, d, tq, tk) = (8usize, 8usize, 300usize, 32_700usize);
+    let dims = KvDims { layers: 1, heads: h, kv_heads: h, head_dim: d, dt: Dtype::F32, device: Device::Gpu, attn: rustmlx::AttnImpl::Exact };
+    let cfg = KvCacheConfig { prefill_chunk: Some(tq), ..Default::default() };
+    let est = estimate(&dims, tk, tk, &cfg, KvUse::PromptThenDecode).attention_scratch_bytes;
+    let page = |b: usize| b.div_ceil(16 << 10) * (16 << 10);
+    assert_eq!(est, page(tq * h * tk * 4) + page(256 * 3 * 4 + 4));
+    let mut r = Rng::new(5);
+    let mut data = |n: usize| -> Vec<f32> { (0..n).map(|_| r.uniform(-1.0, 1.0)).collect() };
+    let q = Array::from_slice(&data(h * tq * d), &[1, h, tq, d], Device::Gpu).unwrap();
+    let k = Array::from_slice(&data(h * tk * d), &[1, h, tk, d], Device::Gpu).unwrap();
+    let v = Array::from_slice(&data(h * tk * d), &[1, h, tk, d], Device::Gpu).unwrap();
+    for x in [&q, &k, &v] {
+        x.eval().unwrap();
+    }
+    let mask = rustmlx::AttnMask::Causal { offset: (tk - tq) as u32, window: 0 };
+    let o = Array::attention(&q, &k, &v, 1.0 / (d as f32).sqrt(), mask);
+    let peak = peak_of(|| o.eval().unwrap());
+    assert_eq!(peak, est + page(tq * h * d * 4), "estimated {est}");
 }

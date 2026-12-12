@@ -179,7 +179,11 @@ template <typename T>
 //   order, same tree).
 // - Stage 3: O = P V: each output is the chain over keys j = 0..Tk-1 from +0 of
 //   fma(p_j, v_jd, acc), stored once, as in the fused kernel.
-// Grid (ceil(N / BN), ceil(G * tc / BM), B * Hkv) of RxMmBig threadgroups; N = Tk (stage 1) or D.
+// Grid (ceil(N / BN), ceil(G * tc / BM), B * Hkv); N = Tk (stage 1) or D. Stage 1 runs RxMmBig
+// tiles; stage 3 the tile `pv_tile` picks (eval/attention.rs: RxMmBig, or RxMmSmall when the
+// big tile leaves few threadgroups), whose rows nest in RxMmBig's 64-row tiles (stage 2 writes
+// p up to the last key of the 64-row tile holding the row). Neither choice nor the query rows
+// per chunk (`pass_rows`) changes a chain: every output is the same chain in key order.
 //
 // Causal skip. Keys after a query's position (j > pos) are masked. When the per-call
 // predicate `safe` holds (attn_bound_*: Q, K, V finite, and D * max|q| * max|k| and that
@@ -419,7 +423,7 @@ struct RxAttnOutEpi {
     }
 };
 
-template <typename T>
+template <typename T, typename C>
 [[kernel]] void attn_pv_mm(device const typename T::bits* S [[buffer(0)]],
                            device const typename T::bits* V [[buffer(1)]],
                            device typename T::bits*       O [[buffer(2)]],
@@ -430,7 +434,9 @@ template <typename T>
                            constant uint&           aligned [[buffer(7)]],
                            uint3 tg [[threadgroup_position_in_grid]],
                            uint3 lt [[thread_position_in_threadgroup]]) {
-    typedef RxMmBig C;
+    // stage 2 writes p up to the kend of the RxMmBig row tile holding the row: a P·V tile must
+    // nest in it, so that its own kend is never past that one
+    static_assert(RxMmBig::BM % C::BM == 0, "P.V tile rows must nest in the 64-row tile");
     threadgroup RxMmSmem<C> sm;
     const uint G = P.h / P.hkv, bz = tg.z, b = bz / P.hkv, hk = bz % P.hkv;
     const uint rows = G * tc, row0 = tg.y * C::BM, col0 = tg.x * C::BN;
@@ -451,7 +457,8 @@ template <typename T>
     RX_INSTANTIATE("attn_scores_mm_" #TN, attn_scores_mm, T) \
     RX_INSTANTIATE("attn_softmax_mm_" #TN, attn_softmax_mm, T) \
     RX_INSTANTIATE("attn_bound_part_" #TN, attn_bound_part, T) \
-    RX_INSTANTIATE("attn_pv_mm_" #TN, attn_pv_mm, T)
+    RX_INSTANTIATE("attn_pv_mm_" #TN, attn_pv_mm, T, RxMmBig) \
+    RX_INSTANTIATE("attn_pv_mm_small_" #TN, attn_pv_mm, T, RxMmSmall)
 RX_INST_ATTN_DECODE(f32, RxF32)
 RX_INST_ATTN_DECODE(f16, RxF16)
 RX_INST_ATTN_DECODE(bf16, RxBF16)

@@ -30,7 +30,7 @@ fn rows_before_growth_follows_the_growth_steps() {
 /// one query row's scores exceed the scratch (the block is that one row).
 #[test]
 fn window_estimate_counts_the_real_score_block() {
-    let m = KvDims { layers: 2, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu };
+    let m = KvDims { layers: 2, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: crate::AttnImpl::Exact };
     let dense = |keys: usize| 2 * 8 * keys * 128 * 2;
     let win = |w| KvCacheConfig { window: Some(w), ..Default::default() };
     const U: KvUse = KvUse::PromptThenDecode; // (every case: two layers of temporaries alive)

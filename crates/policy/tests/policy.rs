@@ -432,7 +432,8 @@ const MAX_LINE_BYTES: usize = 2000;
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
     // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
-    ("crates/rustmlx/src/eval.rs", 1807, 93_091),
+    // the prefill attention schedule moved to eval/attention.rs
+    ("crates/rustmlx/src/eval.rs", 1731, 87_767),
     // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE);
     // +446 B: Prim::RouteTopK, RouteWeights, GatherGgufSwiGlu (fused MoE decode nodes)
     ("crates/rustmlx/src/array.rs", 1406, 64_616),
