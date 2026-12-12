@@ -89,8 +89,8 @@ pub fn fusion_last_error() -> Result<Option<String>> {
 
 /// Drop every generated (fused) kernel, every cached plan, the compiler's unhealthy state and the
 /// last error; later evals recompile what they need. Kernels marked `Failed` stay so (they
-/// follow from the source). The cache is context-global and otherwise unbounded (patterns are
-/// few in practice).
+/// follow from the source). Kernels belong to the process context and are otherwise unbounded
+/// (patterns are few in practice); plans are keyed by (context, epoch) and bounded.
 pub fn clear_kernel_cache() -> Result<()> {
     context()?.clear_generated();
     eval::clear_plan_cache();

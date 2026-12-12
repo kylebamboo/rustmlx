@@ -125,7 +125,8 @@ pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::orde
     // computed before planning, while no temporary handles inflate the reference counts
     let mut live = liveness(order, pos, roots);
     // kernels, failures and health are the context's: plans are per (context, epoch)
-    live.key.extend([ctx.id(), ctx.generated_epoch()]);
+    let owner = (ctx.id(), ctx.generated_epoch());
+    live.key.extend([owner.0, owner.1]);
     timeline::mark("liveness");
     let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let cached = plan_cache_get(&live.key);
@@ -139,9 +140,10 @@ pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::orde
         None => {
             let (specs, transient) = plan_regions(ctx, order, pos, &live);
             // cache only a plan of the whole graph as it was keyed: no node evaluated
-            // concurrently during planning (that would shrink or break regions just once)
-            if !transient && order.iter().all(|a| !a.is_evaluated()) {
-                plan_cache_put(live.key, Arc::new(specs.clone()), generation);
+            // concurrently during planning (that would shrink or break regions just once), and
+            // the context's epoch unchanged (a plan of a later state never under this key)
+            if !transient && order.iter().all(|a| !a.is_evaluated()) && ctx.generated_epoch() == owner.1 {
+                plan_cache_put(live.key, Arc::new(specs.clone()), generation, Some(owner));
             }
             specs
         }
@@ -387,13 +389,15 @@ fn region_layout(members: &[Array], g: &crate::fuse::Generated) -> crate::Result
     crate::fuse::layout(members[0].size(), &g.classes, &g.externals, &g.ext_class)
 }
 
-/// Structural plan cache: full key -> region specs. Context-global like the kernel cache,
-/// bounded (cleared when full), and dropped by `clear_kernel_cache`.
+/// Structural plan cache: full key -> region specs, keyed per `kernels::Context` and its epoch
+/// (the key's last two words), bounded (cleared when full), and dropped by `clear_kernel_cache`.
+/// Plans that can never hit again (their context dropped, or an older epoch of theirs) are
+/// evicted by the next put, so they never fill the cache and push out live plans.
 pub(super) type PlanSpecs = Arc<Vec<Option<Arc<RegionSpec>>>>;
-/// Hash of the full key -> (full key, specs) entries with that hash.
-type PlanMap = HashMap<u64, Vec<(Vec<u64>, PlanSpecs)>>;
+/// Hash of the full key -> (full key, specs, owner: (context id, epoch)) entries with that hash.
+type PlanMap = HashMap<u64, Vec<(Vec<u64>, PlanSpecs, Option<(u64, u64)>)>>;
 pub(super) static PLAN_CACHE: std::sync::Mutex<Option<PlanMap>> = std::sync::Mutex::new(None);
-const PLAN_CACHE_MAX: usize = 64;
+pub(super) const PLAN_CACHE_MAX: usize = 64;
 /// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
 /// a growing KV length) never hit, so their keys must not accumulate.
 pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
@@ -411,7 +415,7 @@ fn key_hash(key: &[u64]) -> u64 {
 pub(super) fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
     let guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // (no early return: an absent cache or bucket is a miss and is counted as one)
-    let hit = guard.as_ref().and_then(|m| m.get(&key_hash(key))).and_then(|b| b.iter().find(|(k, _)| k.as_slice() == key)).map(|(_, v)| v.clone());
+    let hit = guard.as_ref().and_then(|m| m.get(&key_hash(key))).and_then(|b| b.iter().find(|(k, ..)| k.as_slice() == key)).map(|(_, v, _)| v.clone());
     let counter = if hit.is_some() { &PLAN_HITS } else { &PLAN_MISSES };
     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (h, m) = (usize::from(hit.is_some()), usize::from(hit.is_none()));
@@ -419,7 +423,7 @@ pub(super) fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
     hit
 }
 
-pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
+pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64, owner: Option<(u64, u64)>) {
     if key.len() > PLAN_CACHE_MAX_WORDS / 4 {
         return; // too large to be worth keeping
     }
@@ -428,14 +432,20 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
         return; // cleared since this plan was built
     }
     let map = guard.get_or_insert_with(HashMap::new);
-    let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
+    // dead plans: of a dropped context, or of an older epoch of this plan's context
+    let dead = |o: &Option<(u64, u64)>| o.is_some_and(|(id, epoch)| !kernels::context_alive(id) || owner.is_some_and(|(i, e)| i == id && e != epoch));
+    for bucket in map.values_mut() {
+        bucket.retain(|(_, _, o)| !dead(o));
+    }
+    map.retain(|_, b| !b.is_empty());
+    let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, ..)| (n + 1, w + k.len()));
     if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
         map.clear();
         PLAN_FULL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     let bucket = map.entry(key_hash(&key)).or_default();
-    if !bucket.iter().any(|(k, _)| *k == key) {
-        bucket.push((key, specs));
+    if !bucket.iter().any(|(k, ..)| *k == key) {
+        bucket.push((key, specs, owner));
     }
 }
 
