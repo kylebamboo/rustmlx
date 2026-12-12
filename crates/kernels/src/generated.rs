@@ -93,11 +93,13 @@ pub(crate) struct Generated {
     hook: Option<BuildHook>,
     /// every library compile fails (`set_generated_fault`: tests inject a compiler failure)
     fault: bool,
+    /// bumped whenever what planning reads of this context may change (`generated_epoch`)
+    epoch: u64,
 }
 
 impl Default for Generated {
     fn default() -> Self {
-        Generated { entries: HashMap::new(), env: Environment::Healthy, last_error: None, clears: 0, base: None, libraries: 0, hook: None, fault: false }
+        Generated { entries: HashMap::new(), env: Environment::Healthy, last_error: None, clears: 0, base: None, libraries: 0, hook: None, fault: false, epoch: 0 }
     }
 }
 
@@ -211,12 +213,15 @@ impl Context {
         for (n, k) in kernels {
             g.insert(&n, &k, CacheEntry::Failed { cause: format!("{n}: {cause}") });
         }
+        g.epoch += 1;
     }
 
     /// Drop every `Failed` mark (tests only: marks otherwise persist, rule 1).
     #[doc(hidden)]
     pub fn reset_generated_failures(&self) {
-        self.generated_state().entries.retain(|_, (_, e)| matches!(e, CacheEntry::Ready(_)));
+        let mut g = self.generated_state();
+        g.entries.retain(|_, (_, e)| matches!(e, CacheEntry::Ready(_)));
+        g.epoch += 1;
     }
 
     /// The cause of the first failure since the last `clear_generated` (rule 6), if any.
@@ -234,10 +239,12 @@ impl Context {
     /// inject an environmental failure with a base that does not build); `None` restores it.
     #[doc(hidden)]
     pub fn set_generated_base(&self, base: Option<String>) {
-        self.generated_state().base = base.map(|b| {
+        let mut g = self.generated_state();
+        g.base = base.map(|b| {
             let h = fnv(&b);
             (b, h)
         });
+        g.epoch += 1;
     }
 
     /// Make every generated library compile fail (tests: a compiler failure without a change of
@@ -253,15 +260,25 @@ impl Context {
         self.generated_state().hook = hook;
     }
 
+    /// This context's identity (unique in the process): plans are cached per context.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Bumped whenever what planning reads of this context may change: its environment's
+    /// health (either way), a clear, the base source, a test mark or reset. Plans are cached
+    /// per (context, epoch), so a change by any route replans.
+    pub fn generated_epoch(&self) -> u64 {
+        self.generated_state().epoch
+    }
+
     /// Count one fused evaluation (rule 3). While the environment is unhealthy, every
     /// [`ENV_RETRY_EVALS`]-th call tries one base-library compile; returns true when that makes
     /// it healthy again (fusion resumes: plans made meanwhile ran per node).
     pub fn generated_tick(&self) -> bool {
         let (base, of, clears) = {
             let mut g = self.generated_state();
-            let (base, of) = g.base();
-            let base = base.to_string();
-            let clears = g.clears;
+            let of = g.base().1;
             match &mut g.env {
                 Environment::Unhealthy { of: o, evals, .. } if *o == of => {
                     *evals += 1;
@@ -272,12 +289,14 @@ impl Context {
                 }
                 _ => return false,
             }
-            (base, of, clears)
+            // (the base source is copied only for a retry)
+            (g.base().0.to_string(), of, g.clears)
         };
         let healthy = CompileOptions::bit_exact().is_ok_and(|o| self.library(&[], &base, &o).is_ok());
         let mut g = self.generated_state();
         if healthy && g.clears == clears && g.unhealthy_for(of) {
             g.env = Environment::Healthy;
+            g.epoch += 1;
             return true;
         }
         false
@@ -375,6 +394,7 @@ impl Context {
         let mut g = self.generated_state();
         if g.clears == at.clears {
             g.env = Environment::Unhealthy { of: at.of, cause: cause.clone(), evals: 0 };
+            g.epoch += 1;
             g.note(cause.clone());
         }
         Error::Internal(format!("generated kernels: environment unhealthy ({cause})"))
@@ -418,6 +438,7 @@ impl Context {
             g.env = Environment::Healthy;
             g.last_error = None;
             g.clears += 1;
+            g.epoch += 1;
             let (ready, failed) = std::mem::take(&mut g.entries).into_iter().partition(|(_, (_, e))| matches!(e, CacheEntry::Ready(_)));
             g.entries = failed;
             ready.into_iter().collect()
