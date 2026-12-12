@@ -65,7 +65,7 @@ pub(super) fn region_detail(label: &str, members: &[Array], prims: &[Prim]) -> O
 }
 
 /// Kernel-class label of a GPU node (profile mode).
-pub(super) fn prim_label(prim: Prim, inputs: &[Array]) -> String {
+pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, inputs: &[Array]) -> String {
     match prim {
         Prim::QMatmul { .. } => {
             let x = &inputs[0];
@@ -78,7 +78,7 @@ pub(super) fn prim_label(prim: Prim, inputs: &[Array]) -> String {
                 "qmatmul".into()
             }
         }
-        Prim::Matmul => super::matmul::label(inputs),
+        Prim::Matmul => super::matmul::label(ctx, inputs),
         Prim::Attention { .. } => {
             if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
         }
