@@ -375,6 +375,66 @@ fn plans_are_per_context_and_replanned_when_its_health_changes() {
     assert_eq!(run(None, true), fused);
 }
 
+/// The cached plans owned by context `id`: their epochs.
+fn plans_of(id: u64) -> Vec<u64> {
+    let guard = plan::PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(vec![], |m| m.values().flatten().filter_map(|(_, _, o)| o.filter(|(i, _)| *i == id).map(|(_, e)| e)).collect())
+}
+
+/// Review fix: plans that can never hit again (a context's older epochs, a dropped context's)
+/// are evicted by the next put, so short-lived contexts and epoch changes never fill the cache
+/// and empty it under the process context's live plans.
+#[test]
+fn dead_plans_never_push_out_live_ones() {
+    let _g = serial();
+    let dev = Device::Gpu;
+    let (x, y) = (leaf(22, &[2, 11], 0.3, dev), leaf(22, &[2, 11], 1.3, dev));
+    // a structure of its own: exp(x + y) * y
+    let build = || x.try_binary(&y, BinaryOp::Add).unwrap().try_exp().unwrap().try_binary(&y, BinaryOp::Mul).unwrap();
+    let run = |ctx: Option<&kernels::Context>| {
+        let z = build();
+        eval_in(ctx, &[&z], EvalOptions { fuse: true }).unwrap();
+    };
+    let start = plan::plan_epoch();
+    run(None); // the process context's plan
+    let b = kernels::Context::new().unwrap();
+    for _ in 0..2 * plan::PLAN_CACHE_MAX {
+        b.set_generated_base(None); // a new epoch of b
+        run(Some(&b));
+        assert!(plans_of(b.id()).len() <= 1, "b's older epochs are evicted");
+    }
+    let c_id = {
+        let c = kernels::Context::new().unwrap();
+        run(Some(&c));
+        c.id()
+    };
+    b.set_generated_base(None);
+    run(Some(&b)); // a put after c dropped
+    assert!(plans_of(c_id).is_empty(), "a dropped context's plans are evicted");
+    if plan::plan_epoch() == start {
+        let s0 = plan::plan_cache_thread_stats();
+        run(None);
+        assert_eq!(plan::plan_cache_thread_stats().0 - s0.0, 1, "the process context's plan survived");
+    }
+}
+
+/// Review fix: a plan made while the context's epoch changed (here bumped by a hook mid-plan) is
+/// not stored under the epoch read before planning, where another thread could hit it.
+#[test]
+fn a_plan_is_not_stored_under_an_epoch_that_changed_during_planning() {
+    let _g = serial();
+    let dev = Device::Gpu;
+    let b = std::sync::Arc::new(kernels::Context::new().unwrap());
+    let (x, y) = (leaf(18, &[3, 6], 0.4, dev), leaf(18, &[3, 6], 1.4, dev));
+    let z = x.try_binary(&y, BinaryOp::Sub).unwrap().try_abs().unwrap().try_binary(&y, BinaryOp::Add).unwrap();
+    let before = b.generated_epoch();
+    let hooked = b.clone();
+    BEFORE_COMPILE.with(|h| *h.borrow_mut() = Some(Box::new(move || hooked.set_generated_base(None))));
+    eval_in(Some(&b), &[&z], EvalOptions { fuse: true }).unwrap();
+    assert_ne!(b.generated_epoch(), before, "the hook ran");
+    assert!(!plans_of(b.id()).contains(&before), "stored under the epoch read before planning");
+}
+
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
 /// (the plain dispatch refuses it through the same `kernels::row_len`); one at the bound does.
 /// Broadcast views: nothing is allocated.

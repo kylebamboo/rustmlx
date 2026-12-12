@@ -265,9 +265,14 @@ impl Context {
         self.id
     }
 
-    /// Bumped whenever what planning reads of this context may change: its environment's
-    /// health (either way), a clear, the base source, a test mark or reset. Plans are cached
-    /// per (context, epoch), so a change by any route replans.
+    /// This context's epoch: plans are cached per (context, epoch) (rustmlx's plan cache), so a
+    /// change of what planning reads of the context makes them miss. Bumped by exactly: the
+    /// environment turning unhealthy (a failing compile) or healthy (a recovery in
+    /// `generated_tick`), `clear_generated` (drops ready kernels, health and error),
+    /// `set_generated_base` (another generator source), and the test-only
+    /// `mark_generated_failed` / `reset_generated_failures`. An isolated `Failed` mark found by
+    /// a compile does not bump it: it is permanent and follows from the source, so the plan made
+    /// in that eval already reflects it and no earlier plan can hold that (never ready) kernel.
     pub fn generated_epoch(&self) -> u64 {
         self.generated_state().epoch
     }
