@@ -337,6 +337,44 @@ fn an_unhealthy_environment_recovers_after_env_retry_evals() {
     assert_eq!(ctx.generated_environment(), kernels::Environment::Healthy);
 }
 
+/// Review fix: plans are per `kernels::Context` (their kernels, failures and health are). With
+/// one context unhealthy, the same graph runs per node there and fused on the process context,
+/// in either order, each from its own cached plan (verified in debug builds); and the unhealthy
+/// context fuses again after any route back to health: a clear, or a new base source.
+#[test]
+fn plans_are_per_context_and_replanned_when_its_health_changes() {
+    let _g = serial();
+    let b = kernels::Context::new().unwrap();
+    let dev = Device::Gpu;
+    let (x, y) = (leaf(30, &[5, 6], 0.75, dev), leaf(30, &[5, 6], 1.75, dev));
+    // a structure of its own: (x - y) * x, then min(., y)
+    let build = || x.try_binary(&y, BinaryOp::Sub).unwrap().try_binary(&x, BinaryOp::Mul).unwrap().try_binary(&y, BinaryOp::Minimum).unwrap();
+    let run = |ctx: Option<&kernels::Context>, fuse: bool| {
+        let z = build();
+        let d = dispatches(|| eval_in(ctx, &[&z], EvalOptions { fuse }).unwrap());
+        (z.to_bits().unwrap(), d)
+    };
+    let (want, unfused) = run(None, false);
+    assert_eq!(unfused, 3);
+    let (fused, per_node) = ((want.clone(), 1), (want.clone(), unfused));
+    b.set_generated_fault(true); // b's compiler fails
+    for round in 0..2 {
+        assert_eq!(run(Some(&b), true), per_node, "round {round}: b runs per node");
+        assert_eq!(run(None, true), fused, "round {round}: the process context fuses (never b's plan)");
+    }
+    b.set_generated_fault(false);
+    assert_eq!(run(Some(&b), true), per_node, "still unhealthy until a route back");
+    b.clear_generated(); // route: a clear
+    assert_eq!(run(Some(&b), true), fused, "after a clear");
+    b.clear_generated();
+    b.set_generated_base(Some("this is not metal {".into()));
+    assert_eq!(run(Some(&b), true), per_node, "a broken base source");
+    assert_eq!(run(None, true), fused);
+    b.set_generated_base(None); // route: the base source changes back
+    assert_eq!(run(Some(&b), true), fused, "after the base source changed");
+    assert_eq!(run(None, true), fused);
+}
+
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
 /// (the plain dispatch refuses it through the same `kernels::row_len`); one at the bound does.
 /// Broadcast views: nothing is allocated.

@@ -381,6 +381,8 @@ pub struct Context {
     /// The fold mutant this library was built with: 0 (the definition) except in a
     /// [`Context::new_fold_mutant`] context.
     fold_mutant: u32,
+    /// unique per context (`Context::id`)
+    id: u64,
 }
 
 /// Fold mutants of the quantised matmul family (`RX_MUTANT` 1..=FOLD_MUTANTS in matmul.metal
@@ -436,6 +438,10 @@ impl Context {
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
             generated_misses: std::sync::atomic::AtomicUsize::new(0),
             fold_mutant,
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         })
     }
 

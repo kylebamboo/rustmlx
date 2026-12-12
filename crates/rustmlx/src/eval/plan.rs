@@ -17,6 +17,11 @@
 //! are in the layout bytes and head parameters, bound at dispatch), and a pipeline is chosen
 //! by the generated kernel's structural name, so nothing per step is compiled in.
 //!
+//! The key ends with the `kernels::Context`'s identity and epoch: its kernels, isolated failures
+//! and environment's health are per context, and the epoch changes with any of them (a
+//! recovery, a clear, a new base source), so a context never gets another's plan, nor its own
+//! from before such a change.
+//!
 //! Debug builds verify every hit: they plan afresh and require the identical plan.
 
 use super::{matmul, timeline};
@@ -114,13 +119,13 @@ type Bound = (Vec<Option<usize>>, Vec<Option<RegionRun>>);
 /// failure, a member evaluated concurrently) runs per node. All new kernels of an eval
 /// compile together (one library).
 pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, roots: &HashSet<*const Node>) -> Result<Bound> {
-    // an unhealthy kernel environment is retried every ENV_RETRY_EVALS fused evals; once it
-    // recovers, plans that ran regions per node meanwhile are dropped
-    if ctx.generated_tick() {
-        clear_plan_cache();
-    }
+    // an unhealthy kernel environment is retried every ENV_RETRY_EVALS fused evals (a recovery
+    // bumps the context's epoch: the plans made meanwhile are not hit again)
+    ctx.generated_tick();
     // computed before planning, while no temporary handles inflate the reference counts
-    let live = liveness(order, pos, roots);
+    let mut live = liveness(order, pos, roots);
+    // kernels, failures and health are the context's: plans are per (context, epoch)
+    live.key.extend([ctx.id(), ctx.generated_epoch()]);
     timeline::mark("liveness");
     let generation = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let cached = plan_cache_get(&live.key);
