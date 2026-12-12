@@ -19,6 +19,22 @@
 static float rl[NL][CTX][E], pr[NL][CTX][E];
 static int tk[NL][CTX][K];
 static int seen[3][NL];
+static void die(const char *what, const char *arg) {
+    fprintf(stderr, "moe_dump: %s %s\n", what, arg ? arg : "");
+    exit(1);
+}
+static FILE *open_or_die(const char *path, const char *mode) {
+    FILE *f = fopen(path, mode);
+    if (!f) die("cannot open", path);
+    return f;
+}
+static void write_or_die(const void *p, size_t size, size_t n, FILE *f, const char *path) {
+    if (!p) die("no data to write to", path);
+    if (fwrite(p, size, n, f) != n) die("short write to", path);
+}
+static void close_or_die(FILE *f, const char *path) {
+    if (fclose(f) != 0) die("cannot close", path);
+}
 static int layer_of(const char *n, const char *p) {
     size_t l = strlen(p);
     if (strncmp(n, p, l) || n[l] != '-') return -1;
@@ -41,6 +57,7 @@ static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     if (t->view_src) { src = t->view_src; off = t->view_offs; }
     size_t nb = ggml_nbytes(src);
     char *buf = malloc(nb);
+    if (!buf) die("out of memory copying", n);
     ggml_backend_tensor_get(src, buf, 0, nb);
     for (int r = 0; r < T; r++)
         for (int c = 0; c < t->ne[0]; c++) {
@@ -53,19 +70,12 @@ static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     seen[which][L]++;
     return true;
 }
-static void die(const char *what, const char *arg) {
-    fprintf(stderr, "moe_dump: %s %s\n", what, arg ? arg : "");
-    exit(1);
-}
-static FILE *open_or_die(const char *path, const char *mode) {
-    FILE *f = fopen(path, mode);
-    if (!f) die("cannot open", path);
-    return f;
-}
 int main(int argc, char **argv) {
-    if (argc < 5) { fprintf(stderr, "usage: moe_dump model corpus nchunks outdir\n"); return 2; }
+    const char *usage = "usage: moe_dump model corpus nchunks outdir (nchunks >= 1)\n";
+    if (argc < 5) { fputs(usage, stderr); return 2; }
     const char *model = argv[1], *corpus = argv[2], *out = argv[4];
     int nch = atoi(argv[3]);
+    if (nch < 1) { fputs(usage, stderr); return 2; }
     llama_backend_init();
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
@@ -73,18 +83,19 @@ int main(int argc, char **argv) {
     if (!m) die("cannot load the model", model);
     const struct llama_vocab *v = llama_model_get_vocab(m);
     FILE *f = open_or_die(corpus, "rb");
-    fseek(f, 0, SEEK_END);
+    // a regular file only: a pipe cannot seek, and the size must fit llama_tokenize's int
+    if (fseek(f, 0, SEEK_END) != 0) die("cannot seek (not a regular file?)", corpus);
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *txt = malloc(sz + 1);
-    if (!txt || fread(txt, 1, sz, f) != (size_t)sz) die("cannot read", corpus);
+    if (sz < 0 || sz > 0x7fffffffL - 16 || fseek(f, 0, SEEK_SET) != 0) die("cannot size (or larger than 2 GB)", corpus);
+    char *txt = malloc((size_t)sz + 1);
+    if (!txt || fread(txt, 1, (size_t)sz, f) != (size_t)sz) die("cannot read", corpus);
     fclose(f);
     if (sz > 0 && txt[sz - 1] == '\n') sz--;
     txt[sz] = 0;
-    int cap = sz + 16;
+    int cap = (int)sz + 16;
     llama_token *toks = malloc((size_t)cap * sizeof(llama_token));
     if (!toks) die("out of memory", NULL);
-    int nt = llama_tokenize(v, txt, sz, toks, cap, true, false);
+    int nt = llama_tokenize(v, txt, (int)sz, toks, cap, true, false);
     if (nt < 0) die("tokenization failed (or overflowed the buffer)", corpus);
     if (nch > nt / CTX) nch = nt / CTX; // whole chunks only, as llama-perplexity
     if (nch < 1) die("fewer tokens than one chunk in", corpus);
@@ -99,29 +110,29 @@ int main(int argc, char **argv) {
     f = open_or_die(path, "wb");
     for (int c = 0; c < nch; c++) {
         if (llama_vocab_get_add_bos(v)) toks[c * CTX] = llama_vocab_bos(v);
-        fwrite(toks + c * CTX, 4, CTX, f);
+        write_or_die(toks + c * CTX, 4, CTX, f, path);
     }
-    fclose(f);
+    close_or_die(f, path);
     struct llama_batch b = llama_batch_init(CTX, 0, 1);
     for (int c = 0; c < nch; c++) {
         llama_memory_clear(llama_get_memory(ctx), true);
         memset(seen, 0, sizeof seen);
         b.n_tokens = CTX;
         for (int i = 0; i < CTX; i++) { b.token[i] = toks[c * CTX + i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
-        if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
+        if (llama_decode(ctx, b)) die("decode failed", NULL);
         for (int w = 0; w < 3; w++)
             for (int L = 0; L < NL; L++)
                 if (seen[w][L] != 1) fprintf(stderr, "seen[%d][%d]=%d\n", w, L, seen[w][L]);
         snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c);
         f = open_or_die(path, "wb");
-        fwrite(rl, 4, NL * CTX * E, f);
-        fwrite(pr, 4, NL * CTX * E, f);
-        fwrite(tk, 4, NL * CTX * K, f);
-        fclose(f);
+        write_or_die(rl, 4, NL * CTX * E, f, path);
+        write_or_die(pr, 4, NL * CTX * E, f, path);
+        write_or_die(tk, 4, NL * CTX * K, f, path);
+        close_or_die(f, path);
         snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c);
         f = open_or_die(path, "wb");
-        for (int i = CTX / 2; i < CTX - 1; i++) fwrite(llama_get_logits_ith(ctx, i), 4, nv, f);
-        fclose(f);
+        for (int i = CTX / 2; i < CTX - 1; i++) write_or_die(llama_get_logits_ith(ctx, i), 4, (size_t)nv, f, path);
+        close_or_die(f, path);
         fprintf(stderr, "chunk %d done\n", c);
     }
     return 0;
