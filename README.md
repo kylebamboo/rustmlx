@@ -38,6 +38,60 @@ println!("{}", tok.decode(&out, true)?);
 | Generation | greedy and seeded sampling (temperature, top-k, top-p), identical on GPU and CPU |
 | Long context | sliding-window KV cache with attention sinks, 8-bit KV cache, chunked prefill: opt-in modes, each its own exact model ([inference.md](docs/inference.md#long-context)) |
 | Training | LoRA/QLoRA on frozen dense or quantised weights, batching, gradient accumulation; PEFT/Unsloth adapter files |
+| Steering | Frozen orthogonal Procrustes residual-stream steering (dense or factored, opt-in hook, zero cost when `steer: None`; [contract](docs/FP_CONTRACT_STEER.md), [results](docs/STEER_RESULTS.md)) |
+
+## Residual-stream steering
+
+Fit an orthogonal Procrustes map between two layers or two frozen models (no weight updates, bit-exact GPU == CPU, sub-millisecond GPU overhead), save it as safetensors, and inject mapped donor residuals into a recipient's post-block residual stream (available via `examples/steer_poc` and the `LlamaModel::steer` Rust API; not a flag on `generate`):
+
+```sh
+# Pick layers at ~85-90% depth (e.g. 20/22 for 24L, 30/32 for 36L, 42/44 for 48L).
+# 1. Identity ceiling at one layer (same model, R = I)
+cargo run --release -p rustmlx --example steer_poc -- --mode identity --model <model> --layer 32
+
+# 2. Cross-layer alignment (same model, different depths; add --verify-cpu for GPU == CPU check)
+cargo run --release -p rustmlx --example steer_poc -- --mode cross-layer --model <model> --donor-layer 30 --recip-layer 32 --verify-cpu
+
+# 3. Cross-model alignment (different widths/quantisations, sequential load; --calib for 1,000+ prompts)
+cargo run --release -p rustmlx --example steer_poc -- --mode cross-model --donor <donor> --recip <recip> --donor-layer 32 --recip-layer 32 --calib prompts.txt --save-map map.safetensors
+```
+
+```rust
+use rustmlx::steer::{PositionTarget, ProcrustesConfig, ProcrustesMap, ResidualSteer, ScaleMode, SteerOp};
+
+// Collect post-block residuals at the last prompt token via `model.hidden_states_at(&ids, &[layer])?`
+// and stack into `x_calib [N, D_in]` / `y_calib [N, D_out]`. Use `ScaleMode::NormRatio` across
+// layers or models whose residual norms differ (ProcrustesConfig::default() uses ScaleMode::None).
+let cfg = ProcrustesConfig { scale: ScaleMode::NormRatio, ..Default::default() };
+let (map, _fit) = ProcrustesMap::fit_arrays(&x_calib, &y_calib, &cfg)?;
+map.save("map.safetensors")?; // reload later with ProcrustesMap::load("map.safetensors", Device::Gpu)?
+
+let target = map.apply(&x_donor)?;
+recip.steer = Some(ResidualSteer::new(
+    recip_layer,
+    PositionTarget::Absolute(ids.len() - 1),
+    SteerOp::BlendTarget { target, alpha: 0.75 },
+)?);
+let logits = recip.forward(&ids, &mut recip.new_cache(), true)?;
+recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when None
+```
+
+**What to expect (24 held-out factual swap prompts, controls at 0%):**
+- **Same-family dense → dense** (`Qwen3-VL-4B → 8B`): moves the preferred answer from median rank ~195 into the **top 5** (rank 4) and makes it the top-1 choice **29%** of the time at ~1,800 calibration prompts (up from **4%** at 160 prompts); random and mismatched controls stay at 0%.
+- **Cross-architecture (MoE → dense)** (`30B-A3B → 4B/8B`): moves the preferred answer into the **top 30** (rank ~27) and wins top-1 on **8%–13%** of prompts; gains are smaller than same-family runs because the models are built differently (keep and add prompts, or switch to LoRA directly on the target model).
+- **Same-model identity ceiling** (`30B-A3B @ L44`): the preferred answer wins on **22 of 24** prompts (91.7%).
+- **Calibration size matters**: start small with the built-in 160 stems to verify setup, then expand past ~1,000 prompts for $D = 2560\text{--}4096$ so held-out captured variance clears `>= 0.80` (saved maps are reusable either way).
+
+**When to use it:**
+- A donor's late-layer residual (~83%–92% depth) carries stronger next-token signal than the recipient (e.g. larger model, different quantisation, or a checkpoint that knows a fact).
+- You can calibrate on enough diverse prompts/tokens for held-out captured variance to clear `>= 0.80` (hundreds to ~1,000+ examples at $D = 2560\text{--}4096$; the 160-prompt starter file is enough for $D = 1024$ but under-covers larger widths).
+- You only need intervention at one layer and one position (or a small range) and want zero overhead when off.
+- For cross-family / cross-vocab pairs, directional rank improvement (without reliable argmax flips) is sufficient.
+
+**When not to use it:**
+- Peak single-model decode throughput is the only goal (`steer: None` is zero-cost, while active steering splits one residual-add + RMSNorm fusion boundary at prefill).
+- Calibration cannot clear `>= 0.80` held-out captured variance (maps move target rank without reliable top-1 flips).
+- The intervention must survive weight updates or act across multi-layer circuits (v1 is a single frozen linear hook).
 
 ## Guides
 
@@ -46,6 +100,7 @@ println!("{}", tok.decode(&out, true)?);
 - [LoRA / QLoRA](docs/lora.md): training and loading adapters, choosing r and alpha
 - [Unsloth and PEFT adapters](docs/unsloth.md): moving adapters between rustmlx and PEFT/Unsloth
 - [Mixture of experts](docs/moe.md): MoE models, memory, attention-only LoRA
+- [Residual-stream steering](docs/STEER_RESULTS.md): Procrustes alignment PoC results, scaling curves, latency, and [contract](docs/FP_CONTRACT_STEER.md)
 - [Output quality vs llama.cpp](docs/EVAL.md): perplexity and KL divergence, measured with llama-perplexity's own method
 - [The bit-exact contract](docs/contract.md): what "identical bits" means and how it is enforced
 - [Developing rustmlx](docs/developing.md): crate layout, engineering rules, checks

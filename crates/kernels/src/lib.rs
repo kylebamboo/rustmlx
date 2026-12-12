@@ -370,6 +370,24 @@ pub fn row_len(row: usize) -> metal::Result<u32> {
     }
 }
 
+/// The ids of the contexts alive now (`Context::id`; removed when a context drops).
+fn live_contexts() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u64>> {
+    static LIVE: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the context with this id (`Context::id`) is still alive: state cached per context
+/// (rustmlx's plans) can be dropped once it is not.
+pub fn context_alive(id: u64) -> bool {
+    live_contexts().contains(&id)
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        live_contexts().remove(&self.id);
+    }
+}
+
 /// Device + queue + compiled library + pipeline cache.
 pub struct Context {
     pub device: Device,
@@ -385,6 +403,8 @@ pub struct Context {
     /// The fold mutant this library was built with: 0 (the definition) except in a
     /// [`Context::new_fold_mutant`] context.
     fold_mutant: u32,
+    /// unique per context (`Context::id`)
+    id: u64,
 }
 
 /// Fold mutants of the quantised matmul family (`RX_MUTANT` 1..=FOLD_MUTANTS in matmul.metal
@@ -440,6 +460,12 @@ impl Context {
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
             generated_misses: std::sync::atomic::AtomicUsize::new(0),
             fold_mutant,
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                live_contexts().insert(id);
+                id
+            },
         })
     }
 

@@ -199,6 +199,7 @@ Applied one at a time to the source (a script swaps one string, runs `cargo test
 | the input tiled on every linear layer once any `ssm_out` is block-quantised (a file-wide flag) | `hybrid_models::qwen35_mixed_quantised_and_float_ssm_out` |
 | `rope.dimension_count` through the factor `rd / hd` (refuses hd 112 / rd 58, hd 120 / rd 62) | `hybrid_models::qwen35_rope_dimension_count_is_used_as_stored` |
 | an odd `rope.dimension_count` accepted | the same |
+| `rope.dimension_count` rounded down to a multiple of 4 (58 -> 56) | `hybrid_models::qwen35_odd_half_rotary_forward_equals_safetensors` |
 
 ## Two-stage argmax (hand-applied mutants)
 
