@@ -972,6 +972,7 @@ in key order, so decode can split long contexts over segments without leaving th
   mean 1.7e-11. In bf16 the gap is bf16-sized: default attention rounds p to bf16 before P·V
   (the unfused graph's rounding) and flash keeps p in f32, so neither is the "reference" for the
   other; which is closer to an f32 forward was not measured.
+- With a window or q8 cache (FP_CONTRACT_FLASH_KV.md): 8B decode 1.35x (window) / 2.7x (q8, 32k) exact's.
 - Open: prefill speed vs llama.cpp fa 1 (3.1x at 128k), autodiff (refused in v1),
   Tq <= 4 decode with very short contexts is at par, not faster (one segment, few threadgroups).
 

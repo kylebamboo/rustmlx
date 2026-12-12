@@ -10,6 +10,7 @@
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask, Prim, invalid};
 use crate::layout::{Win, extent, kv_head_stride, span, strided_offset};
+use crate::kvcache::{KvLayout, KvQuant};
 use crate::{Dtype, Error, Result};
 use kernels::{AttnParams, FlashParams};
 use kernels::metal::MTLSize;
@@ -57,8 +58,9 @@ const PREFILL_ROWS: usize = kernels::FLASH_PREFILL_ROWS;
 fn prefill_threads(dt: Dtype, d: usize) -> usize {
     if dt == Dtype::F32 && d <= 128 { kernels::FLASH_PREFILL_THREADS_F32 } else { kernels::FLASH_PREFILL_THREADS }
 }
-fn prefill_kernel(dt: Dtype, d: usize) -> String {
-    format!("flash_prefill_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, d), d.div_ceil(128).max(1), dt.name())
+/// `q`: "" (dtype K/V rows) or "_q8" (packed 8-bit rows of a quantised KV cache).
+fn prefill_kernel(q: &str, dt: Dtype, d: usize) -> String {
+    format!("flash_prefill{q}_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, d), d.div_ceil(128).max(1), dt.name())
 }
 
 /// Kernel name for `rows` rows per threadgroup (an instantiated R) and head dim `d`
@@ -114,8 +116,52 @@ fn rows_u32(p: &AttnParams) -> Result<u32> {
 /// GPU stream of `Prim::FlashAttention`. Returns the number of dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
+    ce: (&kernels::Context, &crate::eval::NodeEncoder),
+    p: &AttnParams,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
+    encode_with(ce, p, None, node, inputs, ins, out, scratch)
+}
+
+/// The flash + KV cache combinations implemented (docs/FP_CONTRACT_FLASH_KV.md): the full or
+/// window (+ sinks) cache unquantised, the full cache 8-bit quantised.
+pub(crate) fn kv_supported(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
+    match quant {
+        Some(q) if q.bits != 8 => Err(Error::Unsupported(format!("flash attention needs an 8-bit KV cache; {}-bit is an experiment (docs/FP_CONTRACT_FLASH_KV.md)", q.bits))),
+        Some(_) if windowed => Err(Error::Unsupported(
+            "flash attention over a quantised window cache is not implemented (docs/FP_CONTRACT_FLASH_KV.md, \"The triple\"): use the default attention, or flash with an unquantised window or a full quantised cache".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// K/V of a KV-cache call: the stores' layout and quantisation.
+type KvStores = (KvLayout, Option<KvQuant>);
+
+/// Decode's dispatched segments of a KV-cache call over positions `offset .. offset + tq`
+/// (docs/FP_CONTRACT_FLASH_KV.md): the sink segments, then from the first row's window start
+/// to the last row's position. Every other segment has m = -inf for every row (step 3 skips
+/// it). Returns (nsk, wseg, nseg): dispatched segment x is x (x < nsk) or wseg + x - nsk.
+pub(crate) fn kv_segments(offset: usize, tq: usize, lay: KvLayout) -> (usize, usize, usize) {
+    let (pmin, pmax) = (offset, offset + tq - 1);
+    let hi = pmax / SEGMENT + 1;
+    let w = lay.window as usize;
+    let lo = if w != 0 && pmin + 1 > w { ((pmin + 1 - w) / SEGMENT).min(hi) } else { 0 };
+    let nsk = lo.min((lay.sinks as usize).min(pmax + 1).div_ceil(SEGMENT));
+    (nsk, lo, nsk + hi - lo)
+}
+
+/// The flash kernels over `p` (inputs q, k, v; `kv`: K/V are KV-cache stores with this layout
+/// and quantisation, positions `0 .. p.tk`). Returns the number of dispatches.
+#[allow(clippy::too_many_arguments)]
+fn encode_with(
     (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
     p: &AttnParams,
+    kv: Option<KvStores>,
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -125,13 +171,25 @@ pub(crate) fn encode_gpu(
     let dt = node.dtype();
     let name = dt.name();
     let (tq, tk, d) = (p.tq as usize, p.tk as usize, p.d as usize);
-    let nseg = tk.div_ceil(SEGMENT);
-    let nseg32 = u32::try_from(nseg).map_err(|_| Error::Unsupported("attention keys beyond 2^32".into()))?;
+    let u = |x: usize| u32::try_from(x).map_err(|_| Error::Unsupported("attention keys beyond 2^32".into()));
+    let (lay, quant) = kv.unwrap_or((KvLayout::FULL, None));
+    let every = kv.is_some() && crate::kvcache::flash_every_segment();
+    let (nsk, wseg, nseg) = match kv {
+        Some((l, _)) if tq <= DECODE_MAX_TQ && !every => kv_segments(p.offset as usize, tq, l),
+        _ => (0, 0, tk.div_ceil(SEGMENT)),
+    };
+    let (q8, row_len, group) = match quant {
+        Some(qz) => ("_q8", qz.row_words(d, dt), qz.group),
+        None => ("", d, 0),
+    };
+    let fparams = |nseg: usize, mode: u32| -> Result<Vec<u8>> {
+        Ok(FlashParams { nseg: u(nseg)?, mode, sinks: lay.sinks, ring: lay.ring, nsk: u(nsk)?, wseg: u(wseg)?, row_len: u(row_len)?, group }.to_bytes())
+    };
     let group_rows = (p.h / p.hkv) as usize * tq;
     let kv_groups = p.b as usize * p.hkv as usize;
     let bind = |enc: &crate::eval::NodeEncoder| {
         for k in 0..3 {
-            enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * dt.size());
+            enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * inputs[k].dtype().size());
         }
         enc.set_buffer(3, out.buffer(), 0);
         enc.set_bytes(4, &p.to_bytes());
@@ -140,21 +198,21 @@ pub(crate) fn encode_gpu(
     // decode: the smallest instantiated R covering the GQA group's rows (up to 8)
     let dr = [1usize, 2, 4, 8].into_iter().find(|&r| r >= group_rows).unwrap_or(8);
     if tq > DECODE_MAX_TQ {
-        let (pname, r, nt) = (prefill_kernel(dt, d), PREFILL_ROWS, prefill_threads(dt, d));
+        let (pname, r, nt) = (prefill_kernel(q8, dt, d), PREFILL_ROWS, prefill_threads(dt, d));
         let pipe = ctx.pipeline(&pname)?;
         if nt > pipe.max_total_threads_per_threadgroup() {
             return Err(Error::Unsupported(format!("{pname}: {nt} threads per threadgroup, pipeline max {}", pipe.max_total_threads_per_threadgroup())));
         }
         enc.set_pipeline(&pipe);
         bind(enc);
-        enc.set_bytes(5, &FlashParams { nseg: nseg32, mode: 1 }.to_bytes());
+        enc.set_bytes(5, &fparams(nseg, if every { 2 } else { 1 })?);
         enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(r), kv_groups, 1), MTLSize::x(nt));
         return Ok(1);
     }
     if nseg == 1 {
-        enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);
+        enc.set_pipeline(&*ctx.pipeline(&variant(&format!("decode{q8}"), dr, d, name))?);
         bind(enc);
-        enc.set_bytes(5, &FlashParams { nseg: 1, mode: 1 }.to_bytes());
+        enc.set_bytes(5, &fparams(1, 1)?);
         enc.set_buffer(6, out.buffer(), 0); // unused in mode 1
         enc.dispatch_threadgroups(MTLSize::new(1, group_rows.div_ceil(dr), kv_groups), tg);
         return Ok(1);
@@ -163,10 +221,10 @@ pub(crate) fn encode_gpu(
     let rows = rows_u32(p)? as usize;
     let bytes = rows.checked_mul(nseg.max(1)).and_then(|x| x.checked_mul((d + 2) * 4)).ok_or_else(|| Error::Unsupported("flash attention scratch size".into()))?;
     let part = Arc::new(Storage::alloc(bytes)?);
-    let fp = FlashParams { nseg: nseg32, mode: 0 }.to_bytes();
+    let fp = fparams(nseg, 0)?;
     let mut dispatches = 0;
     if nseg > 0 {
-        enc.set_pipeline(&*ctx.pipeline(&variant("decode", dr, d, name))?);
+        enc.set_pipeline(&*ctx.pipeline(&variant(&format!("decode{q8}"), dr, d, name))?);
         bind(enc);
         enc.set_bytes(5, &fp);
         enc.set_buffer(6, part.buffer(), 0);
@@ -183,6 +241,38 @@ pub(crate) fn encode_gpu(
     enc.dispatch_threads(MTLSize::new(d, rows, 1), MTLSize::new(width, 1, 1));
     scratch.push(part);
     Ok(dispatches + 1)
+}
+
+/// GPU stream of a flash `Prim::KvAttention` (docs/FP_CONTRACT_FLASH_KV.md): inputs q and the
+/// K, V stores, position j at row `layout.row(j)`. Returns the number of dispatches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_kv_gpu(
+    ce: (&kernels::Context, &crate::eval::NodeEncoder),
+    (scale_bits, offset, layout, quant): (u32, u32, KvLayout, Option<KvQuant>),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
+    let (q, k, dt) = (&inputs[0], &inputs[1], node.dtype());
+    let (qs, ks) = (q.shape(), k.shape());
+    let u = |x: usize| u32::try_from(x).map_err(|_| Error::Unsupported("flash KV attention dims beyond 2^32-1".into()));
+    let kv_hs = kv_head_stride(ks, k.strides()).ok_or_else(|| Error::Internal("KV store is not head-strided".into()))?;
+    let p = AttnParams {
+        b: u(qs[0])?,
+        h: u(qs[1])?,
+        hkv: u(ks[1])?,
+        tq: u(qs[2])?,
+        tk: u(offset as usize + qs[2])?,
+        d: u(qs[3])?,
+        offset,
+        window: layout.window,
+        masked: 1,
+        scale: dt.load(dt.store(f32::from_bits(scale_bits))),
+        kv_hs: u(kv_hs)?,
+    };
+    encode_with(ce, &p, Some((layout, quant)), node, inputs, ins, out, scratch)
 }
 
 fn bits_of(st: &Storage, a: &Array) -> Result<Win<u32>> {
@@ -220,11 +310,29 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
 mod tests {
     use super::*;
 
+    /// The decode segment rule of the KV cache modes: the dispatched segments are exactly the
+    /// segments holding a key some row of the call sees (each once, ascending); the others are
+    /// those step 3 skips for every row.
+    #[test]
+    fn kv_decode_segments_are_the_visible_ones() {
+        for (s, w) in [(0u32, 0u32), (0, 1), (0, 37), (5, 37), (133, 129), (128, 128), (300, 40), (1, 1), (127, 300)] {
+            let lay = KvLayout { sinks: s, window: w, ring: 0 };
+            for offset in [0usize, 1, 40, 127, 128, 255, 300, 433, 1000, 4097] {
+                for tq in 1..=DECODE_MAX_TQ {
+                    let (nsk, wseg, nseg) = kv_segments(offset, tq, lay);
+                    let got: Vec<usize> = (0..nseg).map(|x| if x < nsk { x } else { wseg + x - nsk }).collect();
+                    let want: Vec<usize> = (0..(offset + tq).div_ceil(SEGMENT)).filter(|&g| (offset..offset + tq).any(|p| (g * SEGMENT..(g + 1) * SEGMENT).any(|j| lay.is_visible(p, j)))).collect();
+                    assert_eq!(got, want, "S {s} W {w} offset {offset} tq {tq}");
+                }
+            }
+        }
+    }
+
     /// The prefill tile rule (16 rows; 128 threads for f32 with D <= 128, else 256) and the
     /// kernel names it selects; any tile gives the same bits (tests/flash_attention.rs).
     #[test]
     fn prefill_tile_rule() {
-        let names = |dt: Dtype| -> Vec<String> { [1, 64, 128, 129, 256].iter().map(|&d| prefill_kernel(dt, d)).collect() };
+        let names = |dt: Dtype| -> Vec<String> { [1, 64, 128, 129, 256].iter().map(|&d| prefill_kernel("", dt, d)).collect() };
         assert_eq!(names(Dtype::F32), ["flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t256_d2_f32", "flash_prefill_r16_t256_d2_f32"]);
         for (dt, n) in [(Dtype::BF16, "bf16"), (Dtype::F16, "f16")] {
             let want: Vec<String> = ["d1", "d1", "d1", "d2", "d2"].iter().map(|dc| format!("flash_prefill_r16_t256_{dc}_{n}")).collect();

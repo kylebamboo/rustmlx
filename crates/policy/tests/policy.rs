@@ -442,7 +442,8 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
     // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections;
     // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
-    ("docs/FP_CONTRACT.md", 1317, 113_346),
+    // +397 B: stubs linking FP_CONTRACT_FLASH_KV.md (flash over the window and quantised caches)
+    ("docs/FP_CONTRACT.md", 1321, 113_743),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     ("docs/ROADMAP.md", 1095, 83_807),
 ];

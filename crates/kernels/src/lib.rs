@@ -319,16 +319,29 @@ impl GatherParams {
 /// flash_attention.metal.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FlashParams {
-    /// Key segments: ceil(tk / SEGMENT).
+    /// Decode: segment partials per row (the dispatched segments). Prefill: ceil(tk / SEGMENT).
     pub nseg: u32,
-    /// 0: write segment partials (decode, nseg > 1); 1: final output.
+    /// 0: write segment partials (decode, nseg > 1); 1: final output; 2: prefill running every
+    /// segment (a test knob, same bits).
     pub mode: u32,
+    /// KV cache (docs/FP_CONTRACT_FLASH_KV.md): attention sinks S (0 without a cache).
+    pub sinks: u32,
+    /// KV cache: ring rows R (0: position j at row j).
+    pub ring: u32,
+    /// Decode: dispatched segment x is segment x when x < nsk, else `wseg + x - nsk` (the sink
+    /// segments, then the window's); 0, 0 dispatch every segment.
+    pub nsk: u32,
+    pub wseg: u32,
+    /// K/V storage elements per key row: D, or a packed quantised row's u32 words.
+    pub row_len: u32,
+    /// Packed 8-bit rows: values per group (0 otherwise).
+    pub group: u32,
 }
 
 impl FlashParams {
-    pub const MSL_SIZE: usize = 8;
+    pub const MSL_SIZE: usize = 32;
     pub fn to_bytes(&self) -> Vec<u8> {
-        Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.nseg, self.mode]).0
+        Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.nseg, self.mode, self.sinks, self.ring, self.nsk, self.wseg, self.row_len, self.group]).0
     }
 }
 
@@ -611,8 +624,10 @@ mod tests {
         for inst in ["RX_INST_FLASH(f32, RxF32, RX_FT_NT_F32)", "RX_INST_FLASH(f16, RxF16, RX_FT_NT)", "RX_INST_FLASH(bf16, RxBF16, RX_FT_NT)"] {
             assert!(flash.contains(inst), "missing {inst}");
         }
-        assert!(flash.contains(r#""flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, 1, NT1)"#), "d1 prefill names");
-        assert!(flash.contains(r#""flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, 2, RX_FT_NT)"#), "d2 prefill names");
+        // dense ("") and packed 8-bit ("_q8") K/V readers, both named from the same defines
+        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, 1, NT1)"#), "d1 prefill names");
+        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, 2, RX_FT_NT)"#), "d2 prefill names");
+        assert!(flash.contains(r#"RX_INST_FLASH_KS(TN, "", T, RxFlDense<T>, NT1)"#) && flash.contains(r#"RX_INST_FLASH_KS(TN, "_q8", T, RxFlQ8<T>, NT1)"#), "K/V readers");
         // the last index a thread forms from i0 < n stays below 2^32
         assert!(MAX_ROW - 1 + THREADGROUP * NORM_UNROLL <= u32::MAX as usize);
         assert_eq!(row_len(1), Ok(1));
@@ -669,9 +684,9 @@ mod tests {
     #[test]
     fn flash_and_gdr_params_match_msl_layout() {
         let ctx = Context::new().unwrap();
-        let f = FlashParams { nseg: 11, mode: 22 };
+        let f = FlashParams { nseg: 11, mode: 22, sinks: 33, ring: 44, nsk: 55, wseg: 66, row_len: 77, group: 88 };
         assert_eq!(f.to_bytes().len(), FlashParams::MSL_SIZE);
-        assert_eq!(echo(&ctx, "flash_params_layout", &f.to_bytes(), 2), vec![FlashParams::MSL_SIZE as u32, 11, 22]);
+        assert_eq!(echo(&ctx, "flash_params_layout", &f.to_bytes(), 8), vec![FlashParams::MSL_SIZE as u32, 11, 22, 33, 44, 55, 66, 77, 88]);
         let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
         assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);

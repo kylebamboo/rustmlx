@@ -70,7 +70,8 @@ pub struct KvEstimate {
     /// buffers are these (kept for the call, not freed at a flush). 0 in full mode (rows
     /// below the length are never rewritten) and with [`KvUse::PromptThenDecode`].
     pub checkpoint_bytes: usize,
-    /// Temporaries of the multi-row (prefill) KV attention beyond the stores. Per layer: full
+    /// Temporaries of the multi-row (prefill) KV attention beyond the stores: exact attention
+    /// only (flash reads the stores, packed rows included: 0). Per layer: full
     /// quantised mode dequantises every cached row of the layer to dense K and V; window mode
     /// gathers the call's key range (at most `S + W + chunk - 1` rows, dequantised when
     /// quantised) and runs the scores and probabilities in blocks (two blocks of at most
@@ -83,11 +84,15 @@ pub struct KvEstimate {
     /// `s` at a call's query rows and key count). A node's scratch counts towards eval's batch
     /// flush (256 MiB) and is released by it: equal nodes (one evaluation) leave
     /// `min(ceil(256 MiB / s), layers) · s` alive, any nodes of at most `s` at most
-    /// `s + min(256 MiB, (layers - 1) · s)`. Flash attention on the GPU (unquantised; flash
-    /// with a quantised cache is refused, so it is counted as exact, conservatively): its split decode's segment partials, likewise.
+    /// `s + min(256 MiB, (layers - 1) · s)`. Flash attention on the GPU (where it runs:
+    /// docs/FP_CONTRACT_FLASH_KV.md; a refused combination is counted as exact,
+    /// conservatively): its split decode's segment partials, likewise; it has no dense or
+    /// gathered temporaries (one node reads the stores, packed rows included).
     /// The CPU stream: one node's copies of q, k, v (stored bits and f32) and its output rows,
-    /// K and V over the stores' capacity. 0 for window mode (its blocks are in
-    /// `transient_bytes`). `check_memory` reports this as "attention buffers".
+    /// K and V over the stores' capacity. 0 for exact window mode (its blocks are in
+    /// `transient_bytes`); flash window mode counts its decode partials over the sink and
+    /// window segments, or the CPU stream's copies. `check_memory` reports this as "attention
+    /// buffers".
     pub attention_scratch_bytes: usize,
     /// `bytes + growth_bytes + checkpoint_bytes + transient_bytes + attention_scratch_bytes`:
     /// what [`check_memory`] counts.
@@ -144,8 +149,11 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     };
     // dense K + V rows of one layer
     let dense = |n: usize| 2usize.saturating_mul(m.kv_heads).saturating_mul(n).saturating_mul(m.head_dim * m.dt.size());
+    // flash where it runs (crate::flash::kv_supported): one node reading the stores
+    let flash = m.attn == crate::AttnImpl::Flash && crate::flash::kv_supported(cfg.window.is_some(), cfg.quant).is_ok();
     let per_layer = match (cfg.max_rows(), cfg.quant) {
         (None, None) => 0, // attention reads the stores directly
+        _ if flash => 0,   // flash reads the stores (packed rows included) directly
         (None, Some(_)) => dense(context),
         (Some(mr), quant) => {
             let keys = context.min(mr - 1);
@@ -158,19 +166,21 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     };
     let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
     let transient_bytes = per_layer.saturating_mul(layers);
-    let attention_scratch_bytes = if cfg.max_rows().is_some() {
-        0 // window mode: the multi-row schedule's blocks are in transient_bytes
+    let attention_scratch_bytes = if cfg.max_rows().is_some() && !flash {
+        0 // exact window mode: the multi-row schedule's blocks are in transient_bytes
     } else {
-        attention_scratch(m, prompt, context, c, rows, cfg.quant.is_some(), usage)
+        let win = cfg.window.map(|w| (cfg.sinks, w));
+        attention_scratch(m, prompt, context, c, rows, flash, usage, win)
     };
     let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(checkpoint_bytes).saturating_add(transient_bytes).saturating_add(attention_scratch_bytes);
     KvEstimate { bytes_per_token, rows, bytes, growth_bytes, checkpoint_bytes, transient_bytes, attention_scratch_bytes, peak_bytes }
 }
 
-/// [`KvEstimate::attention_scratch_bytes`] in full and quantised-full modes; `c` is the chunk,
-/// `capacity` the stores' rows at `context`, `quant` whether the cache is quantised.
+/// [`KvEstimate::attention_scratch_bytes`] in full and quantised-full modes and flash window
+/// mode; `c` is the chunk, `capacity` the stores' rows at `context`, `flash` whether flash
+/// attention runs, `win` the (sinks, window) of window mode.
 #[allow(clippy::too_many_arguments)]
-fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capacity: usize, quant: bool, usage: KvUse) -> usize {
+fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capacity: usize, flash: bool, usage: KvUse, win: Option<(usize, usize)>) -> usize {
     let (step, prompt) = (c.max(1), prompt.max(1));
     // the decode steps' (one row) or the later calls' (up to a chunk) query rows
     let later_rows = if usage == KvUse::PromptThenDecode { 1 } else { c.min(context).max(1) };
@@ -192,13 +202,16 @@ fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capaci
     // `alive_any(s)`, sound for any sizes <= s and nondecreasing.
     let alive_eq = |s: usize| if s == 0 { 0 } else { EVAL_FLUSH_BYTES.div_ceil(s).min(m.layers).saturating_mul(s) };
     let alive_any = |s: usize| s.saturating_add(EVAL_FLUSH_BYTES.min(m.layers.saturating_sub(1).saturating_mul(s)));
-    if m.attn == crate::AttnImpl::Flash && !quant {
-        // flash attention (refused with a quantised cache, which is counted as exact): only
-        // its split decode (at most 4 rows over more than one segment of keys) allocates, the
-        // segment partials (m, l, o[D]) in f32 (flash.rs): a prompt of at most 4 rows or a
-        // chunked prompt's short last chunk, then decode steps or later calls
+    if flash {
+        // flash attention (a refused combination is counted as exact): only its split decode
+        // (at most 4 rows over more than one segment of keys) allocates, the segment partials
+        // (m, l, o[D]) in f32 (flash.rs): a prompt of at most 4 rows or a chunked prompt's
+        // short last chunk, then decode steps or later calls
         let partials = |tq: usize, tk: usize| {
-            let segments = tk.div_ceil(reference::flash_attention::SEGMENT);
+            let seg = reference::flash_attention::SEGMENT;
+            // window mode dispatches only the sink and window segments (flash::kv_segments): at
+            // most ceil(S / 128) and the segments of W + tq - 1 positions, one more if unaligned
+            let segments = tk.div_ceil(seg).min(win.map_or(usize::MAX, |(s, w)| s.div_ceil(seg) + (w + tq).div_ceil(seg) + 1));
             if tq == 0 || tq > 4 || segments <= 1 { 0 } else { crate::alloc::bucket(m.heads.saturating_mul(tq).saturating_mul(segments).saturating_mul((m.head_dim + 2) * 4)) }
         };
         let prompt_calls = partials(prompt.min(step), prompt).max(partials(prompt % step, prompt));

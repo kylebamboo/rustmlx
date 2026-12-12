@@ -202,6 +202,21 @@ pub fn attention_row<'a>(spec: &Spec, q: &[f32], k: impl Fn(usize) -> &'a [f32],
     attention_row_from_dots(spec, dot, v, p)
 }
 
+/// Flash attention of one query row at position `p` over the cache (docs/FP_CONTRACT_FLASH_KV.md):
+/// `flash_attention`'s definition with blocks and segments over key positions `0 ..= p` and key
+/// j visible iff it is in V(p); `k(j)` / `v(j)` are read for visible positions only (for a
+/// quantised cache, the dequantised rows). Returns f32 outputs to be stored with `spec.dt.store`.
+/// Only the segments holding a visible key are run (the sink segments, then the window's):
+/// the others are skipped by the definition's step 3, so the bits are the same.
+pub fn flash_row<'a>(spec: &Spec, q: &[f32], k: impl Fn(usize) -> &'a [f32], v: impl Fn(usize) -> &'a [f32], p: usize) -> Vec<f32> {
+    use crate::flash_attention::SEGMENT;
+    let lay = spec.layout;
+    let vis = lay.visible(p);
+    let nsk = vis.s_vis.div_ceil(SEGMENT);
+    let win = if vis.n > vis.s_vis { (vis.w0 / SEGMENT).max(nsk)..p / SEGMENT + 1 } else { 0..0 };
+    crate::flash_attention::flash_row_segments(spec.dt, spec.scale_t, true, p + 1, (0..nsk).chain(win), q, k, v, |j| lay.is_visible(p, j))
+}
+
 /// [`attention_row`] given each visible key's rounded dot product `R(dot_chain_d(q, k_j))`
 /// (e.g. from a matmul, which computes exactly that chain): the rest of the definition.
 pub fn attention_row_from_dots<'a>(spec: &Spec, dot: impl Fn(usize) -> f32, v: impl Fn(usize) -> &'a [f32], p: usize) -> Vec<f32> {
@@ -285,6 +300,26 @@ mod tests {
                 let a = tree(&slotted(&pos, &e), 0.0, add);
                 let b = tree(&full, 0.0, add);
                 assert_eq!(a.to_bits(), b.to_bits(), "S {s} W {w} p {p}");
+            }
+        }
+    }
+
+    /// `flash_row` runs only the sink and window segments: the same bits as the definition over
+    /// every segment of positions `0 ..= p`.
+    #[test]
+    fn flash_row_skips_only_invisible_segments() {
+        let mut r = Rng::new(4);
+        let d = 8;
+        let keys: Vec<Vec<f32>> = (0..1200).map(|_| (0..d).map(|_| r.uniform(-2.0, 2.0)).collect()).collect();
+        let vals: Vec<Vec<f32>> = (0..1200).map(|_| (0..d).map(|_| r.uniform(-2.0, 2.0)).collect()).collect();
+        let q: Vec<f32> = (0..d).map(|_| r.uniform(-2.0, 2.0)).collect();
+        for (s, w) in [(0u32, 0u32), (0, 37), (5, 37), (133, 129), (128, 128), (300, 40), (1, 1)] {
+            let layout = Layout { sinks: s, window: w, ring: 0 };
+            let spec = Spec { d, scale_t: 0.3, layout, dt: Dtype::BF16 };
+            for p in [0usize, 4, 127, 128, 300, 433, 1000, 1199] {
+                let all = crate::flash_attention::flash_row_by(spec.dt, spec.scale_t, true, p + 1, &q, |j| &keys[j], |j| &vals[j], |j| layout.is_visible(p, j));
+                let got = flash_row(&spec, &q, |j| &keys[j], |j| &vals[j], p);
+                assert_eq!(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), all.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "S {s} W {w} p {p}");
             }
         }
     }

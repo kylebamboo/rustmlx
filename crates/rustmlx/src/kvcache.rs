@@ -62,6 +62,19 @@ pub fn set_query_chunk_rows(rows: usize) {
     QUERY_CHUNK_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
+static FLASH_EVERY_SEGMENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make flash attention over a KV cache run every key segment instead of only those holding a
+/// key some query row sees (docs/FP_CONTRACT_FLASH_KV.md). A schedule knob for tests: the
+/// skipped segments change nothing, so results are identical either way.
+pub fn set_flash_every_segment(on: bool) {
+    FLASH_EVERY_SEGMENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn flash_every_segment() -> bool {
+    FLASH_EVERY_SEGMENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Parse a KV storage name as the `generate` CLI takes it: `none` (keys and values stored in
 /// the model's activation dtype), `q8`, or `q4` (an experiment). Dtype names (`bf16`, `f16`,
 /// ...) are refused: the unquantised cache always stores the activation dtype, so naming one
@@ -297,10 +310,8 @@ impl KvCache {
         if self.poisoned {
             return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
         }
-        if attn != crate::AttnImpl::Exact && (cfg.window.is_some() || cfg.quant.is_some()) {
-            return Err(Error::Unsupported(format!(
-                "flash attention runs on the full bf16 cache only; the KV cache mode {cfg:?} defines its own (exact) attention: use the default attention"
-            )));
+        if attn == crate::AttnImpl::Flash {
+            crate::flash::kv_supported(cfg.window.is_some(), cfg.quant)?;
         }
         let (offset, t) = (self.len, k.shape()[2]);
         let need = offset + t;
@@ -365,12 +376,16 @@ impl KvCache {
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
             (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: 0 })?,
+            // flash over the 8-bit cache: one node reading the packed rows, any T
+            (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
             (None, Some(qz)) if t > 1 => {
                 // multi-row calls: attention over the dequantised rows (FP_CONTRACT)
                 let dk = Array::try_kv_dequantize(&kb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
                 let dv = Array::try_kv_dequantize(&vb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
                 Array::try_attention(q, &dk, &dv, scale, AttnMask::Causal { offset: off32, window: 0 })?
             }
+            // flash over the window (+ sinks) cache: one node, any T (docs/FP_CONTRACT_FLASH_KV.md)
+            (Some(_), None) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, None, attn)?,
             (Some(_), quant) if t > 1 => {
                 // multi-row calls: the call's key range (sinks, then the first row's window start
                 // to the last position) gathered dense (only those rows dequantised), the dot
@@ -460,7 +475,19 @@ impl Array {
     /// `quant`), position j read from row `layout.row(j)`; each query sees its visible set in
     /// logical order (docs/FP_CONTRACT.md "KV cache modes").
     pub fn try_kv_attention(q: &Array, k: &Array, v: &Array, scale: f32, offset: u32, layout: KvLayout, quant: Option<KvQuant>) -> Result<Array> {
+        Array::try_kv_attention_with(q, k, v, scale, offset, layout, quant, crate::AttnImpl::Exact)
+    }
+
+    /// [`Array::try_kv_attention`] with the attention definition `attn`: `Flash` is flash
+    /// attention over the cache (docs/FP_CONTRACT_FLASH_KV.md: unquantised stores with any
+    /// layout, or 8-bit stores without a window).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_kv_attention_with(q: &Array, k: &Array, v: &Array, scale: f32, offset: u32, layout: KvLayout, quant: Option<KvQuant>, attn: crate::AttnImpl) -> Result<Array> {
         q.require_float("kv_attention")?;
+        let flash = attn == crate::AttnImpl::Flash;
+        if flash {
+            crate::flash::kv_supported(layout.window != 0, quant)?;
+        }
         let (qs, ks) = (q.shape(), k.shape());
         let shapes = q.ndim() == 4 && k.ndim() == 4 && ks == v.shape() && qs[0] == ks[0] && ks[1] > 0 && qs[1] % ks[1] == 0 && qs[3] <= 256 && qs[3] > 0;
         if !shapes || q.device() != k.device() || q.device() != v.device() || k.dtype() != v.dtype() || !scale.is_finite() {
@@ -495,7 +522,7 @@ impl Array {
         u32_of(ks[0] * ks[1] * ks[2] * ks[3], "kv store elements")?;
         u32_of(qs[0] * qs[1] * tq, "attention rows")?;
         let ins = vec![q.try_contiguous()?, k.try_contiguous()?, v.try_contiguous()?];
-        Array::op(Prim::KvAttention { scale_bits: scale.to_bits(), offset, layout, quant }, q.dtype(), qs.to_vec(), q.device(), ins)
+        Array::op(Prim::KvAttention { scale_bits: scale.to_bits(), offset, layout, quant, flash }, q.dtype(), qs.to_vec(), q.device(), ins)
     }
 
     /// [`Array::try_kv_attention`] from precomputed rounded dot products (the multi-row
@@ -614,7 +641,8 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threads(MTLSize::new(d, s[2], s[0] * s[1]), MTLSize::new(d.min(THREADGROUP), 1, 1));
             Ok(1)
         }
-        Prim::KvAttention { scale_bits, offset, layout, quant } => {
+        Prim::KvAttention { scale_bits, offset, layout, quant, flash: true } => crate::flash::encode_kv_gpu((ctx, enc), (scale_bits, offset, layout, quant), node, inputs, ins, out, scratch),
+        Prim::KvAttention { scale_bits, offset, layout, quant, .. } => {
             let (q, k) = (&inputs[0], &inputs[1]);
             let qs = q.shape().to_vec();
             let d = qs[3];
@@ -748,7 +776,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             })?;
             Ok(out.into_iter().flatten().collect())
         }
-        Prim::KvAttention { scale_bits, offset, layout, quant } => {
+        Prim::KvAttention { scale_bits, offset, layout, quant, flash } => {
             let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
             let qs = q.shape();
             let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
@@ -778,7 +806,9 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 let hd = bb * hkv + hh / (h / hkv);
                 let (kr, vr) = (&kh[hd], &vh[hd]);
                 let at = |j: usize| layout.row(j) * d;
-                let o = reference::kvcache::attention_row(&spec, &qv[row * d..(row + 1) * d], |j| &kr[at(j)..at(j) + d], |j| &vr[at(j)..at(j) + d], offset as usize + i);
+                let (qr, kj, vj) = (&qv[row * d..(row + 1) * d], |j| &kr[at(j)..at(j) + d], |j| &vr[at(j)..at(j) + d]);
+                let row = if flash { reference::kvcache::flash_row } else { reference::kvcache::attention_row };
+                let o = row(&spec, qr, kj, vj, offset as usize + i);
                 o.into_iter().map(|x| odt.store(x)).collect::<Vec<u32>>()
             })?;
             Ok(out.into_iter().flatten().collect())

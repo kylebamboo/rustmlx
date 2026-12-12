@@ -51,32 +51,35 @@ impl Partial {
 /// Scores of query row `i` against all keys: the visible-key rounding sequence of default
 /// attention, flushed; masked keys are -inf (excluded, never computed).
 pub fn scores(spec: &AttnSpec, q: &[f32], k: &[f32], i: usize) -> Vec<f32> {
-    let AttnSpec { tk, d, scale_t, mask, dt } = *spec;
-    let r = |x: f32| dt.load(dt.store(x));
-    (0..tk)
-        .map(|j| match mask.visible(i, j) {
-            Some(false) => f32::NEG_INFINITY,
-            vis => {
-                let s = r(mul(r(dot_chain(d, |dd| q[dd], |dd| k[j * d + dd])), scale_t));
-                flush(if vis.is_some() { r(add(s, 0.0)) } else { s })
-            }
-        })
-        .collect()
+    let d = spec.d;
+    let masked = !matches!(spec.mask, crate::attention::Mask::None);
+    scores_by(spec.dt, spec.scale_t, masked, 0..spec.tk, q, |j| &k[j * d..(j + 1) * d], |j| spec.mask.visible(i, j) != Some(false))
 }
 
-/// The partial of segment `seg` (keys `seg * SEGMENT ..`), from the row's scores and `v` [tk, d].
-/// `visible(j)`: key j is visible to the row (its chain steps of step 2.8 run only for those).
-pub fn segment_partial(s: &[f32], v: &[f32], d: usize, seg: usize, visible: impl Fn(usize) -> bool) -> Partial {
-    let tk = s.len();
-    let mut st = Partial::empty(d);
-    let first = seg * (SEGMENT / BLOCK);
-    for blk in first..first + SEGMENT / BLOCK {
-        let j0 = blk * BLOCK;
-        if j0 >= tk {
-            break;
+/// Scores of one query row against the keys at positions `keys`, with key j's row given by
+/// `k(j)` and its visibility by `visible(j)`; `masked`: the `R(. + 0)` of a masked mode.
+pub fn scores_by<'a>(dt: crate::dtype::Dtype, scale_t: f32, masked: bool, keys: std::ops::Range<usize>, q: &[f32], k: impl Fn(usize) -> &'a [f32], visible: impl Fn(usize) -> bool) -> Vec<f32> {
+    let r = |x: f32| dt.load(dt.store(x));
+    keys.map(|j| {
+        if !visible(j) {
+            return f32::NEG_INFINITY;
         }
-        let j1 = (j0 + BLOCK).min(tk);
-        let lane = |t: usize, pad: f32, f: &dyn Fn(f32) -> f32| if j0 + t < tk { f(s[j0 + t]) } else { pad };
+        let kj = k(j);
+        let s = r(mul(r(dot_chain(q.len(), |dd| q[dd], |dd| kj[dd])), scale_t));
+        flush(if masked { r(add(s, 0.0)) } else { s })
+    })
+    .collect()
+}
+
+/// The partial of one segment from the scores `s` of its keys `j0 .. j0 + s.len()` (j0 a
+/// multiple of SEGMENT, at most SEGMENT keys: the last segment is partial) and the value rows
+/// `v(j)` of D values. `visible(j)`: key j is visible to the row (its chain steps of step 2.8
+/// run only for those).
+pub fn segment_partial<'a>(s: &[f32], j0: usize, v: impl Fn(usize) -> &'a [f32], d: usize, visible: impl Fn(usize) -> bool) -> Partial {
+    let mut st = Partial::empty(d);
+    for b0 in (0..s.len()).step_by(BLOCK) {
+        let n = (s.len() - b0).min(BLOCK);
+        let lane = |t: usize, pad: f32, f: &dyn Fn(f32) -> f32| if t < n { f(s[b0 + t]) } else { pad };
         let mb = butterfly(std::array::from_fn(|t| lane(t, f32::NEG_INFINITY, &|x| x)), max_combine);
         if mb == f32::NEG_INFINITY {
             continue;
@@ -85,10 +88,11 @@ pub fn segment_partial(s: &[f32], v: &[f32], d: usize, seg: usize, visible: impl
         let alpha = exp_f32(sub(st.m, m_new));
         let p: [f32; BLOCK] = std::array::from_fn(|t| lane(t, 0.0, &|x| exp_f32(sub(x, m_new))));
         st.l = fma(st.l, alpha, butterfly(p, add));
+        let vis: Vec<usize> = (0..n).filter(|&t| visible(j0 + b0 + t)).collect();
         for (dd, o) in st.o.iter_mut().enumerate() {
             let mut c = mul(*o, alpha);
-            for j in (j0..j1).filter(|&j| visible(j)) {
-                c = fma(p[j - j0], v[j * d + dd], c);
+            for &t in &vis {
+                c = fma(p[t], v(j0 + b0 + t)[dd], c);
             }
             *o = c;
         }
@@ -116,10 +120,48 @@ pub fn merge(st: &mut Partial, p: &Partial) {
 /// Query row `i`. `k`, `v` are row-major [tk, d] (already loaded). Returns f32 outputs to be
 /// stored with `spec.dt.store`.
 pub fn flash_attention_row(spec: &AttnSpec, q: &[f32], k: &[f32], v: &[f32], i: usize) -> Vec<f32> {
-    let s = scores(spec, q, k, i);
-    let mut st = Partial::empty(spec.d);
-    for seg in 0..spec.tk.div_ceil(SEGMENT) {
-        merge(&mut st, &segment_partial(&s, v, spec.d, seg, |j| spec.mask.visible(i, j) != Some(false)));
+    let d = spec.d;
+    let masked = !matches!(spec.mask, crate::attention::Mask::None);
+    flash_row_by(spec.dt, spec.scale_t, masked, spec.tk, q, |j| &k[j * d..(j + 1) * d], |j| &v[j * d..(j + 1) * d], |j| spec.mask.visible(i, j) != Some(false))
+}
+
+/// One query row over key positions `0 .. tk` (blocks and segments over positions): key j's
+/// rows `k(j)`, `v(j)`, read only when `visible(j)`. The general form of the definition: the
+/// KV cache modes pass their visible set (docs/FP_CONTRACT_FLASH_KV.md).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_row_by<'a>(
+    dt: crate::dtype::Dtype,
+    scale_t: f32,
+    masked: bool,
+    tk: usize,
+    q: &[f32],
+    k: impl Fn(usize) -> &'a [f32],
+    v: impl Fn(usize) -> &'a [f32],
+    visible: impl Fn(usize) -> bool + Copy,
+) -> Vec<f32> {
+    flash_row_segments(dt, scale_t, masked, tk, 0..tk.div_ceil(SEGMENT), q, k, v, visible)
+}
+
+/// [`flash_row_by`] over the segments `segs` (ascending) only: equal to it when every other
+/// segment holds no visible key (step 3 skips those), in time and memory of the segments run.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_row_segments<'a>(
+    dt: crate::dtype::Dtype,
+    scale_t: f32,
+    masked: bool,
+    tk: usize,
+    segs: impl IntoIterator<Item = usize>,
+    q: &[f32],
+    k: impl Fn(usize) -> &'a [f32],
+    v: impl Fn(usize) -> &'a [f32],
+    visible: impl Fn(usize) -> bool + Copy,
+) -> Vec<f32> {
+    let d = q.len();
+    let mut st = Partial::empty(d);
+    for seg in segs {
+        let j0 = seg * SEGMENT;
+        let s = scores_by(dt, scale_t, masked, j0..(j0 + SEGMENT).min(tk), q, &k, visible);
+        merge(&mut st, &segment_partial(&s, j0, &v, d, visible));
     }
     st.o.iter().map(|&o| div(o, st.l)).collect()
 }

@@ -633,12 +633,16 @@ fn configs_estimates_and_bad_inputs() {
     // a context that cannot fit is refused
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &full, 1 << 30)).is_err());
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &win, 1 << 30)).is_ok());
-    // flash attention: refused with a window or a quantised cache, allowed (chunked) on the full cache
+    // flash attention (docs/FP_CONTRACT_FLASH_KV.md): refused with a 4-bit or a quantised window
+    // cache, allowed (chunked) on the full, the window and the 8-bit full cache (tests/flash_kv.rs)
     let mut mf = LlamaModel::load(&dir, Device::Gpu).unwrap();
     mf.attn_impl = rustmlx::AttnImpl::Flash;
-    for cfg in [KvCacheConfig { window: Some(8), ..Default::default() }, KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() }] {
+    for cfg in [KvCacheConfig { quant: Some(KvQuant::Q4), ..Default::default() }, KvCacheConfig { window: Some(8), quant: Some(KvQuant::Q8), ..Default::default() }] {
         let err = mf.forward(&tokens(4, 1), &mut mf.new_cache_with(cfg).unwrap(), true).unwrap_err();
         assert!(format!("{err}").contains("flash"), "{err}");
+    }
+    for cfg in [KvCacheConfig { window: Some(8), ..Default::default() }, KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() }] {
+        assert_eq!(mf.forward(&tokens(10, 1), &mut mf.new_cache_with(cfg).unwrap(), true).unwrap().shape(), &[1, V]);
     }
     let chunked = KvCacheConfig { prefill_chunk: Some(3), ..Default::default() };
     assert_eq!(mf.forward(&tokens(10, 1), &mut mf.new_cache_with(chunked).unwrap(), true).unwrap().shape(), &[1, V]);

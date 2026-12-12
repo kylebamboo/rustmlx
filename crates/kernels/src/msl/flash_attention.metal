@@ -55,38 +55,99 @@ static inline float rx_fl_simd_sum(float v) {
     return v;
 }
 
-// The visible keys of a row at query position `pos`: [x, y) (a contiguous range).
-static inline uint2 rx_fl_vis_range(constant RxAttnParams& P, uint pos) {
-    if (P.masked == 0) return uint2(0u, P.tk);
-    const uint lo = (P.window != 0 && pos + 1u > P.window) ? pos + 1u - P.window : 0u;
-    return uint2(lo, min(pos + 1u, P.tk));
-}
-
 // Per-dispatch constants beyond RxAttnParams. Mirrors `kernels::FlashParams` (layout checked by
 // flash_params_layout below).
 struct RxFlashParams {
-    uint nseg;   // ceil(Tk / RX_FL_S)
-    uint mode;   // 0: write segment partials (decode, nseg > 1); 1: final output
+    uint nseg;   // decode: partials per row (dispatched segments); prefill: ceil(Tk / RX_FL_S)
+    uint mode;   // 0: write segment partials (decode, nseg > 1); 1: final output; 2: prefill
+                 // running every segment (a test knob: the skipped segments change nothing)
+    uint sinks;  // KV cache (docs/FP_CONTRACT_FLASH_KV.md): sinks S, ring rows R (0: none)
+    uint ring;
+    uint nsk;    // decode: dispatched segment x is x (x < nsk) or wseg + x - nsk
+    uint wseg;
+    uint row_len;  // K/V storage elements per key row (D; packed rows: their u32 words)
+    uint group;    // packed rows: values per group
+};
+
+// The visible keys of a row at query position `pos`: j < v.x (the sinks), or v.y <= j < v.z
+// (the causal / sliding-window run). Blocks and segments stay over key positions.
+static inline uint3 rx_fl_vis_range(constant RxAttnParams& P, constant RxFlashParams& F, uint pos) {
+    if (P.masked == 0) return uint3(0u, 0u, P.tk);
+    const uint hi = min(pos + 1u, P.tk);
+    const uint lo = (P.window != 0 && pos + 1u > P.window) ? pos + 1u - P.window : 0u;
+    return uint3(min(F.sinks, hi), lo, hi);
+}
+static inline bool rx_fl_vis(uint3 v, uint j) { return j < v.x || (j >= v.y && j < v.z); }
+// every key of [a, b) (b > a) is visible
+static inline bool rx_fl_covers(uint3 v, uint a, uint b) { return b <= v.x || (v.y <= a && b <= v.z); }
+// storage row of key position j: sinks at their own rows, then a ring of F.ring rows
+static inline uint rx_fl_row(constant RxFlashParams& F, uint j) {
+    return (F.ring == 0u || j < F.sinks) ? j : F.sinks + (j - F.sinks) % F.ring;
+}
+
+// K/V row readers (KS): value dd of a key row, `at`, or N consecutive values from d0, `run` (d0 a
+// multiple of N; N divides the group). RxFlDense: D dtype values. RxFlQ8: a packed 8-bit row of
+// the quantised cache (docs/FP_CONTRACT_FLASH_KV.md "Flash + quantised"): D / 4 value words, then
+// per group (s | b << 16) for 16-bit dtypes or (s, b) for f32; value k = R(fma(s, q_k, b)),
+// exactly reference::kvcache::dequant_at.
+template <typename T>
+struct RxFlDense {
+    typedef typename T::bits elem;
+    static float at(device const elem* row, uint dd, constant RxAttnParams& P, constant RxFlashParams& F) { return T::load(row[dd]); }
+    template <uint N>
+    static void run(device const elem* row, uint d0, thread float* x, constant RxAttnParams& P, constant RxFlashParams& F) {
+        _Pragma("unroll") for (uint u = 0; u < N; ++u) x[u] = T::load(row[d0 + u]);
+    }
+};
+
+template <typename T>
+struct RxFlQ8 {
+    typedef uint elem;
+    static void param(device const uint* row, uint vw, uint g, thread float& s, thread float& b) {
+        if (sizeof(typename T::bits) == 4) {
+            s = T::load(typename T::bits(row[vw + 2u * g]));
+            b = T::load(typename T::bits(row[vw + 2u * g + 1u]));
+        } else {
+            const uint w = row[vw + g];
+            s = T::load(typename T::bits(w & 0xffffu));
+            b = T::load(typename T::bits(w >> 16));
+        }
+    }
+    static float at(device const uint* row, uint dd, constant RxAttnParams& P, constant RxFlashParams& F) {
+        float s, b;
+        param(row, P.d / 4u, dd / F.group, s, b);
+        return rx_round<T>(fma(s, float((row[dd / 4u] >> (8u * (dd % 4u))) & 255u), b));
+    }
+    template <uint N>
+    static void run(device const uint* row, uint d0, thread float* x, constant RxAttnParams& P, constant RxFlashParams& F) {
+        float s, b;
+        param(row, P.d / 4u, d0 / F.group, s, b);
+        _Pragma("unroll") for (uint w = 0; w < N / 4u; ++w) {
+            const uint word = row[d0 / 4u + w];
+            _Pragma("unroll") for (uint u = 0; u < 4u; ++u) x[4u * w + u] = rx_round<T>(fma(s, float((word >> (8u * u)) & 255u), b));
+        }
+    }
 };
 
 // R rows per threadgroup; DC = ceil(D / 128) output dims per thread (dims t and t + 128).
 // Thread t owns key js + t of every segment (scores of all R rows: one K row read feeds R
 // dot chains) and dims t + 128 c (all R rows: one V read feeds R value chains).
-template <typename T, uint R, uint DC>
-static void rx_fl_body(device const typename T::bits* Q, device const typename T::bits* K,
-                       device const typename T::bits* V, device typename T::bits* O, device float* part,
+template <typename T, typename KS, uint R, uint DC>
+static void rx_fl_body(device const typename T::bits* Q, device const typename KS::elem* K,
+                       device const typename KS::elem* V, device typename T::bits* O, device float* part,
                        constant RxAttnParams& P, constant RxFlashParams& F,
-                       uint seg_lo, uint seg_hi, uint chunk, uint bz, uint t,
+                       uint seg_lo, uint seg_hi, uint pslot, uint chunk, uint bz, uint t,
                        threadgroup float (*qs)[256], threadgroup float (*ps)[RX_FL_S],
-                       threadgroup float (*al)[RX_FL_NB], threadgroup float* mg) {
+                       threadgroup float (*al)[RX_FL_NB], threadgroup float* mg, threadgroup uint* rw) {
     // mg per row: [0] merge a, [1] merge c, [2] merge skip (0/1), [3] L, [4] segment m, [5] segment l
     constexpr uint KR = (R + RX_FL_SG - 1) / RX_FL_SG; // rows per simdgroup (rows sg + 4k)
     constexpr uint KU = R <= 4 ? 16u : 8u;             // K elements per load batch
     const uint lane = t % RX_SIMD, sg = t / RX_SIMD;   // 1-D threadgroup, 32-wide simdgroups
     const uint G = P.h / P.hkv, rows = G * P.tq, b = bz / P.hkv, hk = bz % P.hkv;
     const uint r0 = chunk * R, nr = min(R, rows - r0), D = P.d;
-    device const typename T::bits* kb = K + ulong(bz) * P.kv_hs;
-    device const typename T::bits* vb = V + ulong(bz) * P.kv_hs;
+    device const typename KS::elem* kb = K + ulong(bz) * P.kv_hs;
+    device const typename KS::elem* vb = V + ulong(bz) * P.kv_hs;
+    const uint RL = F.row_len;
     // global output row of chunk row r
     #define RX_FL_GROW(r) ((ulong(b) * P.h + hk * G + (r0 + (r)) / P.tq) * P.tq + (r0 + (r)) % P.tq)
     #define RX_FL_POS(r) (P.offset + (r0 + (r)) % P.tq)
@@ -99,10 +160,10 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
         Lr[k] = 0.0f;
         if (lane == 0 && sg + RX_FL_SG * k < R) mg[(sg + RX_FL_SG * k) * 6 + 3] = 0.0f;
     }
-    uint2 vis_r[R];  // visible key range of each row
+    uint3 vis_r[R];  // visible keys of each row
     float Og[R][DC];
     _Pragma("unroll") for (uint r = 0; r < R; ++r) {
-        vis_r[r] = rx_fl_vis_range(P, RX_FL_POS(r));
+        vis_r[r] = rx_fl_vis_range(P, F, RX_FL_POS(r));
         _Pragma("unroll") for (uint c = 0; c < DC; ++c) Og[r][c] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -116,22 +177,24 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
             bool vis[R];
             bool any = false;
             _Pragma("unroll") for (uint r = 0; r < R; ++r) {
-                vis[r] = r < nr && j >= vis_r[r].x && j < vis_r[r].y;
+                vis[r] = r < nr && rx_fl_vis(vis_r[r], j);
                 any = any || vis[r];
                 acc[r] = 0.0f;
             }
+            const uint jr = rx_fl_row(F, min(j, P.tk - 1u));  // a key past Tk is never visible
+            rw[t] = jr;
             if (any) {
-                device const typename T::bits* kr = kb + ulong(j) * D;
+                device const typename KS::elem* kr = kb + ulong(jr) * RL;
                 const uint dfull = D - D % KU;
                 for (uint d0 = 0; d0 < dfull; d0 += KU) {
                     float kv[KU];
-                    _Pragma("unroll") for (uint u = 0; u < KU; ++u) kv[u] = T::load(kr[d0 + u]);
+                    KS::template run<KU>(kr, d0, kv, P, F);
                     _Pragma("unroll") for (uint u = 0; u < KU; ++u) {
                         _Pragma("unroll") for (uint r = 0; r < R; ++r) acc[r] = fma(qs[r][d0 + u], kv[u], acc[r]);
                     }
                 }
                 for (uint dd = dfull; dd < D; ++dd) {
-                    const float kv = T::load(kr[dd]);
+                    const float kv = KS::at(kr, dd, P, F);
                     _Pragma("unroll") for (uint r = 0; r < R; ++r) acc[r] = fma(qs[r][dd], kv, acc[r]);
                 }
             }
@@ -196,7 +259,6 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
             if (dd >= D) break;
             float Os[R];
             _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = 0.0f;
-            device const typename T::bits* vc = vb + dd;
             for (uint blk = 0; blk < RX_FL_NB && blk * RX_FL_B < nk; ++blk) {
                 const uint jb = js + blk * RX_FL_B, je = min(nk - blk * RX_FL_B, RX_FL_B);
                 // Skipped rows (and rows past nr) run the unconditional chains on don't-care
@@ -204,15 +266,21 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
                 bool live[R];
                 float keep[R];
                 bool full = true;  // every live row sees every key of the block
+                bool anyl = false;
                 _Pragma("unroll") for (uint r = 0; r < R; ++r) {
                     live[r] = r < nr && as_type<uint>(al[r][blk]) != RX_FL_SKIP;
+                    anyl = anyl || live[r];
                     keep[r] = Os[r];
                     Os[r] = Os[r] * al[r][blk];
-                    full = full && (!live[r] || (vis_r[r].x <= jb && vis_r[r].y >= jb + je));
+                    full = full && (!live[r] || rx_fl_covers(vis_r[r], jb, jb + je));
+                }
+                if (!anyl) {  // no row sees the block (e.g. a gap block): its V is never read
+                    _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = keep[r];
+                    continue;
                 }
                 for (uint h0 = 0; h0 < je; h0 += 16u) {
                     float vv[16];
-                    _Pragma("unroll") for (uint u = 0; u < 16u; ++u) vv[u] = h0 + u < je ? T::load(vc[ulong(jb + h0 + u) * D]) : 0.0f;
+                    _Pragma("unroll") for (uint u = 0; u < 16u; ++u) vv[u] = h0 + u < je ? KS::at(vb + ulong(rw[blk * RX_FL_B + h0 + u]) * RL, dd, P, F) : 0.0f;
                     if (full && h0 + 16u <= je) {
                         _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
                             _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = fma(ps[r][blk * RX_FL_B + h0 + u], vv[u], Os[r]);
@@ -221,7 +289,7 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
                         _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
                             const uint j = jb + h0 + u;
                             _Pragma("unroll") for (uint r = 0; r < R; ++r)
-                                if (h0 + u < je && j >= vis_r[r].x && j < vis_r[r].y) Os[r] = fma(ps[r][blk * RX_FL_B + h0 + u], vv[u], Os[r]);
+                                if (h0 + u < je && rx_fl_vis(vis_r[r], j)) Os[r] = fma(ps[r][blk * RX_FL_B + h0 + u], vv[u], Os[r]);
                         }
                     }
                 }
@@ -230,7 +298,7 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
             _Pragma("unroll") for (uint r = 0; r < R; ++r) {
                 if (r >= nr) continue;
                 if (F.mode == 0) {
-                    device float* pp = part + (RX_FL_GROW(r) * F.nseg + seg) * (D + 2);
+                    device float* pp = part + (RX_FL_GROW(r) * F.nseg + pslot) * (D + 2);
                     if (dd == 0) {
                         pp[0] = mg[r * 6 + 4];
                         pp[1] = mg[r * 6 + 5];
@@ -258,14 +326,17 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename T
     threadgroup float qs[R][256];               \
     threadgroup float ps[R][RX_FL_S];           \
     threadgroup float al[R][RX_FL_NB];          \
-    threadgroup float mg[R * 6];
+    threadgroup float mg[R * 6];                \
+    threadgroup uint rw[RX_FL_S];
 
 // Decode: grid (nseg, ceil(G * Tq / R), B * Hkv) threadgroups of RX_FL_NT. Threadgroup x
-// computes segment x; mode 0 writes its partial, mode 1 (nseg == 1) the final rows.
-template <typename T, uint R, uint DC>
+// computes segment x (x < nsk) or wseg + x - nsk (a KV cache's sink segments, then its window's:
+// the others are skipped by step 3 for every row); mode 0 writes its partial to slot x, mode 1
+// (nseg == 1) the final rows.
+template <typename T, typename KS, uint R, uint DC>
 [[kernel]] void flash_decode(device const typename T::bits* Q [[buffer(0)]],
-                             device const typename T::bits* K [[buffer(1)]],
-                             device const typename T::bits* V [[buffer(2)]],
+                             device const typename KS::elem* K [[buffer(1)]],
+                             device const typename KS::elem* V [[buffer(2)]],
                              device typename T::bits*       O [[buffer(3)]],
                              constant RxAttnParams&         P [[buffer(4)]],
                              constant RxFlashParams&        F [[buffer(5)]],
@@ -273,7 +344,8 @@ template <typename T, uint R, uint DC>
                              uint3 tg [[threadgroup_position_in_grid]],
                              uint3 lt [[thread_position_in_threadgroup]]) {
     RX_FL_TG_MEM(R)
-    rx_fl_body<T, R, DC>(Q, K, V, O, part, P, F, tg.x, tg.x + 1, tg.y, tg.z, lt.x, qs, ps, al, mg);
+    const uint seg = tg.x < F.nsk ? tg.x : F.wseg + (tg.x - F.nsk);
+    rx_fl_body<T, KS, R, DC>(Q, K, V, O, part, P, F, seg, seg + 1, tg.x, tg.y, tg.z, lt.x, qs, ps, al, mg, rw);
 }
 
 // Step 3 and 4 over decode partials: one thread per (dim, output row); grid (D, B * H * Tq).
@@ -341,14 +413,15 @@ template <typename T>
     threadgroup float qs[R][DP]; \
     threadgroup float ps[R][KC]; \
     threadgroup float al[R][RX_FL_NB]; \
-    threadgroup float mg[R * 6];
+    threadgroup float mg[R * 6];     \
+    threadgroup uint rw[KC];
 
-template <typename T, uint R, uint DC, uint NT, uint KC>
-static void rx_ft_body(device const typename T::bits* Q, device const typename T::bits* K,
-                       device const typename T::bits* V, device typename T::bits* O,
+template <typename T, typename KS, uint R, uint DC, uint NT, uint KC>
+static void rx_ft_body(device const typename T::bits* Q, device const typename KS::elem* K,
+                       device const typename KS::elem* V, device typename T::bits* O,
                        constant RxAttnParams& P, constant RxFlashParams& F, uint2 tg, uint2 lt,
                        threadgroup float (*qs)[128u * DC], threadgroup float (*ps)[KC],
-                       threadgroup float (*al)[RX_FL_NB], threadgroup float* mg) {
+                       threadgroup float (*al)[RX_FL_NB], threadgroup float* mg, threadgroup uint* rw) {
     constexpr uint DP = 128u * DC;                  // padded head dim
     constexpr uint QR = 4u;                         // rows per score thread
     constexpr uint SK = R * KC / (QR * NT);         // keys per score thread
@@ -366,18 +439,21 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
     const uint t = lt.x, lane = t % RX_SIMD, sg = t / RX_SIMD;
     const uint G = P.h / P.hkv, rows = G * P.tq, bz = tg.y, b = bz / P.hkv, hk = bz % P.hkv;
     const uint r0 = tg.x * R, nr = min(R, rows - r0), D = P.d, TK = P.tk;
-    device const typename T::bits* kb = K + ulong(bz) * P.kv_hs;
-    device const typename T::bits* vb = V + ulong(bz) * P.kv_hs;
+    device const typename KS::elem* kb = K + ulong(bz) * P.kv_hs;
+    device const typename KS::elem* vb = V + ulong(bz) * P.kv_hs;
+    const uint RL = F.row_len;
     #define RX_FT_GROW(r) ((ulong(b) * P.h + hk * G + (r0 + (r)) / P.tq) * P.tq + (r0 + (r)) % P.tq)
     #define RX_FT_POS(r) (P.offset + (r0 + (r)) % P.tq)
 
-    uint lo = 0, hi = F.nseg;
-    if (P.masked != 0) {
+    // segments run: [0, nsk) (a KV cache's sinks), then [lo, hi); nsk <= lo <= hi
+    uint lo = 0, hi = F.nseg, nsk = 0;
+    if (P.masked != 0 && F.mode != 2u) {
         const uint r1 = r0 + nr - 1u;
         const bool wrap = r0 / P.tq != r1 / P.tq;
         const uint pmin = P.offset + (wrap ? 0u : r0 % P.tq), pmax = P.offset + (wrap ? P.tq - 1u : r1 % P.tq);
         hi = min(hi, pmax / RX_FL_S + 1u);
         if (P.window != 0 && pmin + 1u > P.window) lo = min(hi, (pmin + 1u - P.window) / RX_FL_S);
+        nsk = min(lo, (min(F.sinks, pmax + 1u) + RX_FL_S - 1u) / RX_FL_S);
     }
 
     for (uint e = t; e < R * DP; e += NT) {
@@ -392,20 +468,20 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
     }
     // score thread (qy, kx): rows 4 qy + i; value thread (ry, dx): rows PR ry + i, dims 4 dx + c
     const uint kx = t % KH, qy = t / KH, dx = t % DX, ry = t / DX, d0 = 4u * dx;
-    uint2 qvis[QR], pvis[PR];
+    uint3 qvis[QR], pvis[PR];
     bool prow[PR];
     float Og[PR][4], Os[PR][4];
     _Pragma("unroll") for (uint i = 0; i < QR; ++i)
-        qvis[i] = QR * qy + i < nr ? rx_fl_vis_range(P, RX_FT_POS(QR * qy + i)) : uint2(0u, 0u);
+        qvis[i] = QR * qy + i < nr ? rx_fl_vis_range(P, F, RX_FT_POS(QR * qy + i)) : uint3(0u);
     _Pragma("unroll") for (uint i = 0; i < PR; ++i) {
         prow[i] = PR * ry + i < nr;
-        pvis[i] = prow[i] ? rx_fl_vis_range(P, RX_FT_POS(PR * ry + i)) : uint2(0u, 0u);
+        pvis[i] = prow[i] ? rx_fl_vis_range(P, F, RX_FT_POS(PR * ry + i)) : uint3(0u);
         _Pragma("unroll") for (uint c = 0; c < 4; ++c) Og[i][c] = 0.0f;
     }
     const bool dact = d0 < D;  // this value thread owns at least one dim
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint seg = lo; seg < hi; ++seg) {
+    for (uint seg = nsk > 0u ? 0u : lo; seg < hi; seg = seg + 1u == nsk ? lo : seg + 1u) {
         const uint js = seg * RX_FL_S;
         const uint nch = min(NCH, (TK - js + KC - 1u) / KC);  // chunks holding keys < Tk
         _Pragma("unroll") for (uint k = 0; k < KR; ++k) {
@@ -416,18 +492,19 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
             _Pragma("unroll") for (uint c = 0; c < 4; ++c) Os[i][c] = 0.0f;
         for (uint ch = 0; ch < nch; ++ch) {
             const uint jc = js + ch * KC;
+            for (uint e = t; e < KC; e += NT) rw[e] = rx_fl_row(F, min(jc + e, TK - 1u));
             // 1. scores (masked or past Tk: -inf, not computed)
             {
                 bool vk[QR][SK];
                 bool any = false;
                 float ac[QR][SK];
-                device const typename T::bits* kr[SK];
+                device const typename KS::elem* kr[SK];
                 _Pragma("unroll") for (uint h = 0; h < SK; ++h) {
                     const uint j = jc + kx + KH * h;
                     // a key past Tk is never visible; its row is clamped in range and discarded
-                    kr[h] = kb + ulong(min(j, TK - 1u)) * D;
+                    kr[h] = kb + ulong(rx_fl_row(F, min(j, TK - 1u))) * RL;
                     _Pragma("unroll") for (uint i = 0; i < QR; ++i) {
-                        vk[i][h] = j >= qvis[i].x && j < qvis[i].y;
+                        vk[i][h] = rx_fl_vis(qvis[i], j);
                         any = any || vk[i][h];
                         ac[i][h] = 0.0f;
                     }
@@ -437,7 +514,7 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
                     for (uint dq = 0; dq < dfull; dq += QU) {
                         float x[SK][QU];
                         _Pragma("unroll") for (uint h = 0; h < SK; ++h)
-                            _Pragma("unroll") for (uint u = 0; u < QU; ++u) x[h][u] = T::load(kr[h][dq + u]);
+                            KS::template run<QU>(kr[h], dq, x[h], P, F);
                         _Pragma("unroll") for (uint u = 0; u < QU; ++u) {
                             _Pragma("unroll") for (uint i = 0; i < QR; ++i) {
                                 const float q = qs[QR * qy + i][dq + u];
@@ -447,7 +524,7 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
                     }
                     for (uint dd = dfull; dd < D; ++dd) {
                         float x[SK];
-                        _Pragma("unroll") for (uint h = 0; h < SK; ++h) x[h] = T::load(kr[h][dd]);
+                        _Pragma("unroll") for (uint h = 0; h < SK; ++h) x[h] = KS::at(kr[h], dd, P, F);
                         _Pragma("unroll") for (uint i = 0; i < QR; ++i)
                             _Pragma("unroll") for (uint h = 0; h < SK; ++h) ac[i][h] = fma(qs[QR * qy + i][dd], x[h], ac[i][h]);
                     }
@@ -512,19 +589,22 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
                 const uint je = min(TK - jb, RX_FL_B);
                 bool live[PR];
                 bool full = je == RX_FL_B;  // every live row sees every key of the block
+                bool anyl = false;
                 _Pragma("unroll") for (uint i = 0; i < PR; ++i) {
                     const float a = al[PR * ry + i][blk];
                     live[i] = prow[i] && as_type<uint>(a) != RX_FL_SKIP;
-                    full = full && (!live[i] || (pvis[i].x <= jb && pvis[i].y >= jb + je));
+                    anyl = anyl || live[i];
+                    full = full && (!live[i] || rx_fl_covers(pvis[i], jb, jb + je));
                     _Pragma("unroll") for (uint c = 0; c < 4; ++c) Os[i][c] = live[i] ? Os[i][c] * a : Os[i][c];
                 }
-                device const typename T::bits* vc = vb + ulong(jb) * D + d0;
+                if (!anyl) continue;  // none of this thread's rows sees the block: no V read
+                threadgroup const uint* rb = rw + bb * RX_FL_B;  // storage rows of the block's keys
                 const uint dn = min(D - d0, 4u);
                 if (full && dn == 4u) {
                     for (uint h0 = 0; h0 < RX_FL_B; h0 += 4u) {
                         float vv[4][4], pp[PR][4];
                         _Pragma("unroll") for (uint u = 0; u < 4; ++u)
-                            _Pragma("unroll") for (uint c = 0; c < 4; ++c) vv[u][c] = T::load(vc[ulong(h0 + u) * D + c]);
+                            KS::template run<4>(vb + ulong(rb[h0 + u]) * RL, d0, vv[u], P, F);
                         _Pragma("unroll") for (uint i = 0; i < PR; ++i) {
                             _Pragma("unroll") for (uint u = 0; u < 4; ++u) pp[i][u] = ps[PR * ry + i][bb * RX_FL_B + h0 + u];
                         }
@@ -538,9 +618,9 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
                     for (uint u = 0; u < je; ++u) {
                         const uint j = jb + u;
                         float vv[4];
-                        _Pragma("unroll") for (uint c = 0; c < 4; ++c) vv[c] = c < dn ? T::load(vc[ulong(u) * D + c]) : 0.0f;
+                        _Pragma("unroll") for (uint c = 0; c < 4; ++c) vv[c] = c < dn ? KS::at(vb + ulong(rb[u]) * RL, d0 + c, P, F) : 0.0f;
                         _Pragma("unroll") for (uint i = 0; i < PR; ++i) {
-                            if (!live[i] || j < pvis[i].x || j >= pvis[i].y) continue;
+                            if (!live[i] || !rx_fl_vis(pvis[i], j)) continue;
                             const float p = ps[PR * ry + i][bb * RX_FL_B + u];
                             _Pragma("unroll") for (uint c = 0; c < 4; ++c) Os[i][c] = fma(p, vv[c], Os[i][c]);
                         }
@@ -570,37 +650,40 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename T
 
 #define RX_FT_ARGS                                              \
     device const typename T::bits* Q [[buffer(0)]],             \
-    device const typename T::bits* K [[buffer(1)]],             \
-    device const typename T::bits* V [[buffer(2)]],             \
+    device const typename KS::elem* K [[buffer(1)]],            \
+    device const typename KS::elem* V [[buffer(2)]],            \
     device typename T::bits*       O [[buffer(3)]],             \
     constant RxAttnParams&         P [[buffer(4)]],             \
     constant RxFlashParams&        F [[buffer(5)]],             \
     uint2 tg [[threadgroup_position_in_grid]],                  \
     uint2 lt [[thread_position_in_threadgroup]]
 
-template <typename T, uint DC, uint NT>
+template <typename T, typename KS, uint DC, uint NT>
 [[kernel]] void flash_prefill(RX_FT_ARGS) {
     RX_FT_TG_MEM(RX_FT_R, 128u * DC, RX_FT_KC)
-    rx_ft_body<T, RX_FT_R, DC, NT, RX_FT_KC>(Q, K, V, O, P, F, tg, lt, qs, ps, al, mg);
+    rx_ft_body<T, KS, RX_FT_R, DC, NT, RX_FT_KC>(Q, K, V, O, P, F, tg, lt, qs, ps, al, mg, rw);
 }
 
-// Names: flash_decode_r{R}_d{DC}_{dt} (the host picks R; any R gives the same bits) and
-// flash_prefill_r16_t{128,256}_d{1,2}_{dt}; DC = ceil(D / 128).
+// Names: flash_decode{,_q8}_r{R}_d{DC}_{dt} (the host picks R; any R gives the same bits) and
+// flash_prefill{,_q8}_r16_t{128,256}_d{1,2}_{dt}; DC = ceil(D / 128); _q8: packed 8-bit K/V rows.
 #define RX_FT_STR2(x) #x
 #define RX_FT_STR(x) RX_FT_STR2(x)  // the expanded value: RX_FT_STR(RX_FT_R) is "16"
-#define RX_INST_FLASH_RD(TN, T, R, DC) \
-    RX_INSTANTIATE("flash_decode_r" #R "_d" #DC "_" #TN, flash_decode, T, R, DC)
-#define RX_INST_FLASH(TN, T, NT1)                                                       \
-    RX_INST_FLASH_RD(TN, T, 1, 1)                                                    \
-    RX_INST_FLASH_RD(TN, T, 1, 2)                                                    \
-    RX_INST_FLASH_RD(TN, T, 2, 1)                                                    \
-    RX_INST_FLASH_RD(TN, T, 2, 2)                                                    \
-    RX_INST_FLASH_RD(TN, T, 4, 1)                                                    \
-    RX_INST_FLASH_RD(TN, T, 4, 2)                                                    \
-    RX_INST_FLASH_RD(TN, T, 8, 1)                                                    \
-    RX_INST_FLASH_RD(TN, T, 8, 2)                                                    \
-    RX_INSTANTIATE("flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, 1, NT1) \
-    RX_INSTANTIATE("flash_prefill_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, 2, RX_FT_NT) \
+#define RX_INST_FLASH_RD(TN, Q, T, KS, R, DC) \
+    RX_INSTANTIATE("flash_decode" Q "_r" #R "_d" #DC "_" #TN, flash_decode, T, KS, R, DC)
+#define RX_INST_FLASH_KS(TN, Q, T, KS, NT1)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 1, 1)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 1, 2)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 2, 1)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 2, 2)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 4, 1)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 4, 2)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 8, 1)                                                     \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 8, 2)                                                     \
+    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, 1, NT1) \
+    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, 2, RX_FT_NT)
+#define RX_INST_FLASH(TN, T, NT1)                         \
+    RX_INST_FLASH_KS(TN, "", T, RxFlDense<T>, NT1)        \
+    RX_INST_FLASH_KS(TN, "_q8", T, RxFlQ8<T>, NT1)        \
     RX_INSTANTIATE("flash_combine_" #TN, flash_combine, T)
 RX_INST_FLASH(f32, RxF32, RX_FT_NT_F32)
 RX_INST_FLASH(f16, RxF16, RX_FT_NT)
@@ -610,5 +693,9 @@ RX_INST_FLASH(bf16, RxBF16, RX_FT_NT)
 // FlashParams::to_bytes against the compiler's layout.
 kernel void flash_params_layout(constant RxFlashParams& P [[buffer(0)]], device uint* y [[buffer(1)]],
                                 uint i [[thread_position_in_grid]]) {
-    if (i == 0) { y[0] = uint(sizeof(RxFlashParams)); y[1] = P.nseg; y[2] = P.mode; }
+    if (i == 0) {
+        y[0] = uint(sizeof(RxFlashParams));
+        y[1] = P.nseg; y[2] = P.mode; y[3] = P.sinks; y[4] = P.ring; y[5] = P.nsk; y[6] = P.wseg;
+        y[7] = P.row_len; y[8] = P.group;
+    }
 }

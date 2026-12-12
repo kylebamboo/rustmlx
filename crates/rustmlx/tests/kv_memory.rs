@@ -271,8 +271,8 @@ fn cpu_window_call_holds_its_starting_stores_exactly() {
 /// Review findings on the attention scratch in the estimate:
 /// - flash attention and the CPU stream allocate no score scratch, so it is not counted for them
 ///   (the 8B at 128k with flash was charged 4.3 GB and could be refused); what they do allocate
-///   is: flash's split decode its segment partials (flash with a quantised cache is refused, and
-///   counted as exact, conservatively), the CPU stream one node's copies of q, k, v (bits and f32) and its output;
+///   is: flash's split decode its segment partials (a cache mode flash refuses is counted as
+///   exact, conservatively), the CPU stream one node's copies of q, k, v (bits and f32) and its output;
 /// - nodes alive together, `min(ceil(256 MiB / s), layers) · s`, is not monotonic in the scratch
 ///   `s`, so counting it only at the largest chunk undercounted: bf16, 32 heads, chunks of 512,
 ///   a 12000-token prompt (about 105 MiB low). Every chunk is now covered: exactly, or below the
@@ -297,17 +297,33 @@ fn attention_scratch_counts_only_exact_gpu_attention_and_every_chunk() {
     for e in [&flash, &cpu] {
         assert_eq!(e.peak_bytes - e.attention_scratch_bytes, exact.peak_bytes - exact.attention_scratch_bytes);
     }
-    // flash with q8 full is refused at run time; the estimate counts it as exact (conservative):
-    // a 128k prompt in chunks of 2048 counts its 2.1 GB score block with flash too
+    // flash with q8 full reads the packed rows (docs/FP_CONTRACT_FLASH_KV.md): no dense
+    // dequantised temporary and no score block, only the decode partials; combinations flash
+    // refuses (4-bit, q8 + window) are counted as exact (conservative)
     let q8c = KvCacheConfig { quant: Some(KvQuant::Q8), prefill_chunk: Some(2048), ..full };
+    let q8_exact = estimate(&m4, 131_072, 131_088, &q8c, KvUse::PromptThenDecode);
     let q8_flash = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 131_072, 131_088, &q8c, KvUse::PromptThenDecode);
-    assert_eq!(q8_flash.attention_scratch_bytes, page(256 * 32 * 131_072 * 2) + page(1));
-    assert_eq!(q8_flash, estimate(&m4, 131_072, 131_088, &q8c, KvUse::PromptThenDecode));
+    assert!(q8_exact.transient_bytes > 0);
+    assert_eq!(q8_flash.transient_bytes, 0);
+    assert_eq!(q8_flash.attention_scratch_bytes, page(32 * 1025 * 130 * 4) + flush);
+    assert_eq!(q8_flash.bytes, q8_exact.bytes);
+    for refused in [KvCacheConfig { quant: Some(KvQuant::Q4), ..q8c }, KvCacheConfig { window: Some(4096), ..q8c }] {
+        assert_eq!(estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 131_072, 131_088, &refused, KvUse::PromptThenDecode), estimate(&m4, 131_072, 131_088, &refused, KvUse::PromptThenDecode));
+    }
     // flash with a chunked prompt: the 3-row last chunk of 1027 tokens (chunks of 512) runs
     // the split decode over 9 segments; small, so every layer's is alive
     let c512 = KvCacheConfig { prefill_chunk: Some(512), ..full };
     let e = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 1027, 1043, &c512, KvUse::PromptThenDecode);
     assert_eq!(e.attention_scratch_bytes, 36 * page(32 * 3 * 9 * 130 * 4));
+    // flash + window (docs/FP_CONTRACT_FLASH_KV.md): one node reads the stores (no gathered
+    // prefill temporaries); decode partials over at most 1 + 257 + 1 sink and window segments
+    let win = KvCacheConfig { window: Some(32_768), sinks: 4, ..full };
+    let exact_win = estimate(&m4, 131_072, 131_088, &win, KvUse::PromptThenDecode);
+    let flash_win = estimate(&KvDims { attn: rustmlx::AttnImpl::Flash, ..m4 }, 131_072, 131_088, &win, KvUse::PromptThenDecode);
+    assert!(exact_win.transient_bytes > 0 && exact_win.attention_scratch_bytes == 0);
+    assert_eq!(flash_win.transient_bytes, 0);
+    assert_eq!(flash_win.attention_scratch_bytes, 36 * page(32 * 259 * 130 * 4));
+    assert_eq!(flash_win.bytes, exact_win.bytes);
 
     // chunks of 512 rows: every chunk's nodes are equal, rows = the chunk (within the budget)
     let chunked = KvCacheConfig { prefill_chunk: Some(512), ..full };
@@ -353,4 +369,46 @@ fn attention_scratch_is_measured() {
     let o = Array::attention(&q, &k, &v, 1.0 / (d as f32).sqrt(), mask);
     let peak = peak_of(|| o.eval().unwrap());
     assert_eq!(peak, est + page(tq * h * d * 4), "estimated {est}");
+}
+
+/// Flash attention over the 8-bit full cache and the window cache (docs/FP_CONTRACT_FLASH_KV.md)
+/// builds one KV-attention node per layer reading the stores (no dequantise, gather or
+/// multi-row softmax nodes), so a multi-token call's peak beyond a one-token call's is the
+/// estimate's prefill temporaries: none (exact attention: dense K and V of every row, or the
+/// gathered key range). A one-token call allocates the decode partials the estimate counts.
+#[test]
+fn flash_cache_modes_have_no_prefill_temporaries() {
+    let _g = serial();
+    let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), prefill_chunk: Some(512), ..Default::default() };
+    let win = KvCacheConfig { window: Some(4096), sinks: 4, prefill_chunk: Some(512), ..Default::default() };
+    for cfg in [q8, win] {
+        let mut m = model(3, 64);
+        m.attn_impl = rustmlx::AttnImpl::Flash;
+        let est = m.kv_estimate(8100, 8192, &cfg, KvUse::PromptThenDecode);
+        let exact = model(3, 64).kv_estimate(8100, 8192, &cfg, KvUse::PromptThenDecode);
+        assert!(exact.transient_bytes > 0 && est.transient_bytes == 0, "{cfg:?}");
+        let mut cache = m.new_cache_with(cfg).unwrap();
+        m.forward(&tokens(8100, 1), &mut cache, true).unwrap().eval().unwrap();
+        let rows = cache.capacity();
+        let one = peak_of(|| m.forward(&[5], &mut cache, true).unwrap().eval().unwrap());
+        let out = m.forward(&[6, 7], &mut cache, true).unwrap();
+        let stats = rustmlx::graph_stats(&[&out]);
+        let count = |name: &str| stats.iter().find(|s| s.0 == name).map_or(0, |s| s.1);
+        assert_eq!(count("KvAttention"), 3, "{cfg:?}: {stats:?}");
+        for name in ["KvDequantize", "KvSoftmaxDots", "KvPvFix", "Attention", "FlashAttention", "Concat"] {
+            assert_eq!(count(name), 0, "{cfg:?}: a {name} node: {stats:?}");
+        }
+        let two = peak_of(|| out.eval().unwrap());
+        let many = peak_of(|| m.forward(&tokens(64, 9), &mut cache, true).unwrap().eval().unwrap());
+        assert_eq!(cache.capacity(), rows, "no growth during the measured calls");
+        eprintln!("{cfg:?}: one {one} two {two} many {many}, estimate scratch {}", est.attention_scratch_bytes);
+        // one row: the decode partials of the 3 layers (alive together: below the flush), as
+        // estimated, plus the call's other activations (< 1 MiB); two rows: twice the partials;
+        // 64 rows (the prefill schedule, no partials): the layers' activations only (tensors of
+        // 64 rows x 8192 bf16, 1 MiB each, alive until the flush: about 37 MiB), never a
+        // layer's dense K and V (2 x 64 heads x 8192 rows x 256 B = 268 MB in q8 mode) or the
+        // gathered key range (151 MB in window mode) that exact attention's estimate counts
+        assert!(one >= est.attention_scratch_bytes && one <= est.attention_scratch_bytes + (1 << 20), "{cfg:?}: one {one}, estimated {}", est.attention_scratch_bytes);
+        assert!(two <= 2 * one + (1 << 20) && many <= 48 << 20 && many < exact.transient_bytes / 4, "{cfg:?}: one {one}, two {two}, 64 rows {many}");
+    }
 }

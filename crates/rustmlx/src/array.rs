@@ -112,9 +112,9 @@ pub(crate) enum Prim {
     /// KV cache: the dense rows [B, Hkv, N, D] (node dtype) of a quantised store view
     /// [B, Hkv, N, row words] (rows contiguous, heads evenly spaced).
     KvDequantize(reference::kvcache::Quant),
-    /// KV cache attention; inputs [q [B,H,Tq,D] row-major, k store, v store], each store a
-    /// row-major [B, Hkv, rows, D] (dtype) or [B, Hkv, rows, row words] (U32, quantised).
-    KvAttention { scale_bits: u32, offset: u32, layout: reference::kvcache::Layout, quant: Option<reference::kvcache::Quant> },
+    /// KV cache attention, exact or `flash`; inputs [q [B,H,Tq,D], k, v stores], each a
+    /// row-major [B, Hkv, rows, D] (dtype) or [.., row words] (U32, quantised).
+    KvAttention { scale_bits: u32, offset: u32, layout: reference::kvcache::Layout, quant: Option<reference::kvcache::Quant>, flash: bool },
     /// KV cache, multi-row calls: the probabilities [B, Hkv, G·Tq, nu] from rounded dot
     /// products (input, same shape) over a gathered key range: key position j at column j
     /// (j < sinks) or j - shift; +0 at invisible columns.

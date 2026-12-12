@@ -85,7 +85,7 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
 | GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see ROADMAP, "Performance analysis" (split-K round) |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 71 tok/s decode (56 before the split-K quantised matmuls), about 650 tok/s prefill at 512 tokens |
 | Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
-| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k; at 128k (Qwen3-8B Q4_K_M, chunk 2048) flash measured 73 tok/s on an interim f32 tile, while the default exact path now runs about 100 tok/s since its prefill fix, so exact is the faster prefill there. Details: ROADMAP, "Flash attention (opt-in)" |
+| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k; at 128k (Qwen3-8B Q4_K_M, chunk 2048) flash measured 73 tok/s on an interim f32 tile, while the default exact path now runs about 100 tok/s since its prefill fix, so exact is the faster prefill there. With a window or `--kv-quant q8` (8B, 32k): decode 53 vs 40 tok/s (window) and 27 vs 10 (q8), prefill same (window) or 27% slower (q8): [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md), "Status". Details: ROADMAP, "Flash attention (opt-in)" |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine
 (`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one
@@ -146,8 +146,11 @@ let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, 
 let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg, KvUse::PromptThenDecode); // bytes/token, rows, peak
 ```
 
-`--attn flash` combines with the full cache (chunked or not); a window or a quantised cache defines
-its own exact attention, so `--attn flash` with `--kv-window` or `--kv-quant` is refused with an error.
+`--attn flash` combines with the full cache (chunked or not), with a window (and sinks), and with
+`--kv-quant q8` on the full cache: each combination is its own pinned definition
+([FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md); flash reads the packed 8-bit rows directly, with no
+dense copy). `--attn flash` with `--kv-quant q4`, or with a window and `--kv-quant` together, is refused
+with an error.
 
 Before generating, `generate` estimates the peak KV memory for the prompt plus max-tokens
 (`kvcache::estimate`) and refuses a context whose peak KV plus weights exceed 90% of Metal's recommended
@@ -160,18 +163,18 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   rows per layer, one page-rounded buffer per layer and chunk (on the CPU stream: the call's starting stores,
   held whole, exactly as allocated; a growth's old buffers are these). `generate` and `bench_long` pass
   `KvUse::PromptThenDecode` (one prompt call, then single-token steps): no later chunked call, no copies;
-- prefill temporaries: in full q8 mode a multi-token call dequantises every cached row of a layer (dense K
-  and V at the context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered
-  dense, and its scores and probabilities run in blocks of at most 128 MiB each (one query row when a row
-  is larger). A layer's temporaries live until eval's next flush after its attention, so
+- prefill temporaries (exact attention; `--attn flash` reads the stores, packed rows included, and has
+  none): in full q8 mode a multi-token call dequantises every cached row of a layer (dense K and V at the
+  context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered dense, and its
+  scores and probabilities run in blocks of at most 128 MiB each (one query row when a row is larger). A layer's temporaries live until eval's next flush after its attention, so
   `ceil(256 MiB / per layer) + 1` layers' are counted (two for the 4B in q8 at 100k), at most every layer;
 - the attention scratch (full and q8-full modes): exact multi-row attention on the GPU runs its query rows
   in passes of at least 256 rows (fewer when the call has fewer, or when one buffer of the device's
   `maxBufferLength` holds fewer), with a [query heads, rows, keys] score block per pass:
   `max(512 MiB, 256 x heads x keys x dtype bytes)`, from the shapes and that fixed limit only. (`--attn
-  flash`, which refuses a quantised cache, allocates only its split decode's segment partials, about 17 MB per layer
-  at 128k for the 8B; the CPU stream one node's copies of q, k, v and its output, K and V over the stores'
-  capacity.) With 32 query heads the score block
+  flash`, in every cache mode it runs with, allocates only its split decode's segment partials, about 17 MB
+  per layer at 128k for the 8B, and with a window only over the sink and window segments; the CPU stream one
+  node's copies of q, k, v and its output, K and V over the stores' capacity.) With 32 query heads the score block
   is 32 KiB per cached key in f32 (GGUF models run in f32) or 16 KiB in bf16: for a 2048-token chunk at
   32k / 64k / 128k keys, 1.1 / 2.1 / 4.3 GB in f32 (0.5 / 1.1 / 2.1 GB in bf16), about 11% of the 8B's or
   the 4B's KV cache. Blocks count towards eval's 256 MiB flush, so one past 256 MiB is alone; smaller ones

@@ -185,6 +185,8 @@ default (exact) attention above is unchanged. Flash attention is **its own numer
 softmax over fixed key blocks and fixed key segments, pinned below. GPU == CPU bit for bit (T2) and
 deterministic, but its results differ from default attention by rounding. In the contract's sense it is a
 **different model**: outputs, logits and tokens are compared with default attention only for closeness.
+Over a window/sinks or quantised KV cache, flash has its own pinned definitions (one per combination):
+[FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md).
 
 Notation: `R(x)` = store-then-load in the activation dtype. `+ · fma` are `reference::ops`; `exp` is the owned
 `exp_f32`; `max` is the selection max of "Reductions" (operands flushed by bits, NaN wins canonically, +0 beats
@@ -1136,6 +1138,8 @@ The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops
 different model** from the default: its logits are not the default model's logits, and nothing here promises
 they are close. Each mode is defined below exactly, so its bits are GPU == CPU (T2) under that mode. Quality
 against the default is measured and reported (docs/inference.md, ROADMAP item 3), never assumed.
+Flash attention over these modes is pinned separately, each combination its own definition (window
+blocks over absolute positions; 8-bit only: flash over the dequantised rows, read packed): [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md).
 
 Notation: a forward call appends T tokens at positions `offset .. offset + T`; query row i has position
 `p = offset + i`. K and V rows are the post-RoPE keys and the values of one KV head, D = head_dim. R = store
