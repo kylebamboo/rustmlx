@@ -52,6 +52,11 @@ so the plan cache and the fused-kernel cache are not touched. The policy test
 | M5 | running fold rounded to the activation dtype after every add | yes | yes |
 | M6 | a segment chain not restarted at +0 | a lane's chain continues from its segment of the previous round | a thread's chain continues across the boundary |
 
+The MoE decode gate + up kernel (`gather_gguf_qmatvec_swiglu`) runs two folds through
+`rx_qmv_rows`, the same code as `rx_qmv_row`. `fold_mutants_reach_the_fused_gate_up` checks
+that under every mutant its bits equal SwiGLU of the mutated `gather_gguf_qmatvec` outputs, so
+it inherits the `GgufMoe x Decode` cells, and that every mutant changes them on its inputs.
+
 **Equivalent mutants** (same bits on every input; not live, so not in the matrix):
 - commuting the operands of one fold `add` (`tot = acc + tot`): IEEE addition is commutative;
 - starting the fold at `-0` instead of `p_0`: `-0` is the identity of `add` for every value that is

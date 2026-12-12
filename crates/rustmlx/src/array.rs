@@ -88,6 +88,10 @@ pub(crate) enum Prim {
     /// Mixture of experts: the k largest of each row's last axis (selection order, ties to
     /// the lower index), as U32 indices in ascending order; input row-major float.
     TopK { k: u32 },
+    /// MoE routing, fused (`moe::route`): `top_k(softmax(f32(l)), k)`; input logits [T, E].
+    RouteTopK { k: u32 },
+    /// MoE routing, fused: the combine weights; inputs [logits, idx (a `RouteTopK` node)].
+    RouteWeights { norm: bool },
     /// Mixture of experts: x [T, s, K] (strided view) @ W[idx]^T; inputs [x, idx U32 [T, s],
     /// w [E, N, K] (strided view)] -> [T, s, N].
     GatherMatmul,
@@ -96,6 +100,9 @@ pub(crate) enum Prim {
     GatherQMatmul { group: u32, bits: u32 },
     /// As `GatherMatmul` over GGUF experts; inputs [x, idx, qs [E, N, K/per_word], meta [E, N, ..]].
     GatherGgufMatmul(reference::gguf::GgufFormat),
+    /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);
+    /// inputs [x, idx, gate qs, gate meta, up qs, up meta].
+    GatherGgufSwiGlu(reference::gguf::GgufFormat),
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,

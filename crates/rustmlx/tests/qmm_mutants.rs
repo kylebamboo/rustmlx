@@ -512,6 +512,37 @@ fn fold_mutants_killed_gguf_moe() {
     run_consumer(GgufMoe);
 }
 
+/// The MoE decode gate + up kernel (`gather_gguf_qmatvec_swiglu`: two folds through
+/// `rx_qmv_rows`) inherits the `GgufMoe x Decode` cells: under every mutant its bits equal
+/// swiglu of the mutated `gather_gguf_qmatvec` outputs (same build), and on the order-sensitive
+/// inputs below every mutant changes them (bf16, so M5 is live; K = 3072: 12 segments, two
+/// rounds, for M6).
+#[test]
+fn fold_mutants_reach_the_fused_gate_up() {
+    let mut r = Rng::new(0x5eed_f00d);
+    let (e, n, t, s, dt) = (3usize, 40usize, 2usize, 2usize, Dtype::BF16);
+    for k in [1024, 3072] {
+        let x = activations(&mut r, t, k);
+        let raw: Vec<Vec<u8>> = (0..2).map(|_| rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &weights(&mut r, e * n, k), k, 1, None).unwrap()).collect();
+        let w: Vec<GgufWeight> = raw.iter().map(|b| GgufWeight::from_blocks(b, GgufFormat::Q8_0, &[e, n, k], Device::Gpu).unwrap()).collect();
+        let ix = Array::from_indices(&[2, 0, 1, 2], &[t, s], Device::Gpu).unwrap();
+        let hb = || x_array(&x, &[t, 1, k], dt, Device::Gpu).broadcast_to(&[t, s, k]);
+        let fused = || hb().try_gather_gguf_swiglu(&ix, &w[0], &w[1]).unwrap();
+        let separate = || Array::swiglu(&hb().try_gather_gguf_matmul(&ix, &w[0]).unwrap(), &hb().try_gather_gguf_matmul(&ix, &w[1]).unwrap());
+        let def = fused().to_bits().unwrap();
+        assert_eq!(def, separate().to_bits().unwrap(), "the definition: fused != separate (K {k})");
+        for m in MUTANTS {
+            let (y, z) = (fused(), separate());
+            rustmlx::eval_with_fold_mutant(mutant_ctx(m.define()), &[&y, &z]).unwrap();
+            let got = y.to_bits().unwrap();
+            assert_eq!(got, z.to_bits().unwrap(), "{m:?}: the fused kernel does not run the family's fold (K {k})");
+            if m != NoRestart || k > QMV_SG_MAX * SEG {
+                assert_ne!(got, def, "{m:?} x fused gate+up: not caught (K {k})");
+            }
+        }
+    }
+}
+
 /// The matrix has exactly one row per (mutant, consumer), and every consumer of the family named
 /// in docs/FP_CONTRACT.md "Quantised matmul family" maps to rows here: a new consumer path
 /// (a new op or kernel name in that section) fails this test until it is added.
@@ -537,6 +568,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("gather_gguf_matmul", &[GgufMoe], &[Decode, Prefill]),
         ("gather_gguf_qmatvec", &[GgufMoe], &[Decode]),
         ("gather_gguf_qmatmul", &[GgufMoe], &[Prefill]),
+        ("gather_gguf_qmatvec_swiglu", &[GgufMoe], &[Decode]),
         ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Decode]),
         ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Prefill]),
     ];

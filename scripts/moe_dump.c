@@ -1,0 +1,113 @@
+// Dev-only oracle (never a dependency): llama.cpp's MoE routing on WikiText chunks, for
+// `examples/moe_route_cmp.rs` (docs/moe.md "Why the MoE's KLD is higher"). Links the
+// installed libllama; an eval callback copies each layer's `ffn_moe_logits`, `ffn_moe_probs`
+// and `ffn_moe_topk` tensors, and the logits of the scored positions (256..510) are saved.
+// Sizes are Qwen3-30B-A3B's (48 layers, 128 experts, top-8) and llama-perplexity's -c 512.
+//
+//   cc -O2 -I$(brew --prefix)/include scripts/moe_dump.c -L$(brew --prefix)/lib -lllama -lggml -lggml-base -o moe_dump
+//   ./moe_dump MODEL.gguf wiki.test.raw CHUNKS OUT_DIR   # writes tokens.bin, llama_c{i}_{route,logits}.bin
+#include "llama.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define NL 48
+#define E 128
+#define K 8
+#define CTX 512
+static float rl[NL][CTX][E], pr[NL][CTX][E];
+static int tk[NL][CTX][K];
+static int seen[3][NL];
+static int layer_of(const char *n, const char *p) {
+    size_t l = strlen(p);
+    if (strncmp(n, p, l) || n[l] != '-') return -1;
+    return atoi(n + l + 1);
+}
+static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
+    (void)ud;
+    const char *n = t->name;
+    int L, which = -1;
+    if ((L = layer_of(n, "ffn_moe_logits")) >= 0) which = 0;
+    else if ((L = layer_of(n, "ffn_moe_probs")) >= 0) which = 1;
+    else if ((L = layer_of(n, "ffn_moe_topk")) >= 0) which = 2;
+    if (strchr(n, ' ')) which = -1;
+    if (ask) return which >= 0;
+    if (which < 0 || L >= NL) return true;
+    int T = (int)t->ne[1];
+    if (T != CTX) { fprintf(stderr, "tensor %s ne1=%lld ne0=%lld\n", n, (long long)t->ne[1], (long long)t->ne[0]); exit(1); }
+    struct ggml_tensor *src = t;
+    size_t off = 0;
+    if (t->view_src) { src = t->view_src; off = t->view_offs; }
+    size_t nb = ggml_nbytes(src);
+    char *buf = malloc(nb);
+    ggml_backend_tensor_get(src, buf, 0, nb);
+    for (int r = 0; r < T; r++)
+        for (int c = 0; c < t->ne[0]; c++) {
+            char *p = buf + off + r * t->nb[1] + c * t->nb[0];
+            if (which == 0) rl[L][r][c] = *(float *)p;
+            else if (which == 1) pr[L][r][c] = *(float *)p;
+            else tk[L][r][c] = *(int *)p;
+        }
+    free(buf);
+    seen[which][L]++;
+    return true;
+}
+int main(int argc, char **argv) {
+    if (argc < 5) { fprintf(stderr, "usage: moe_dump model corpus nchunks outdir\n"); return 2; }
+    const char *model = argv[1], *corpus = argv[2], *out = argv[4];
+    int nch = atoi(argv[3]);
+    llama_backend_init();
+    struct llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 999;
+    struct llama_model *m = llama_model_load_from_file(model, mp);
+    const struct llama_vocab *v = llama_model_get_vocab(m);
+    FILE *f = fopen(corpus, "rb");
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *txt = malloc(sz + 1);
+    if (fread(txt, 1, sz, f) != (size_t)sz) return 1;
+    fclose(f);
+    if (sz > 0 && txt[sz - 1] == '\n') sz--;
+    txt[sz] = 0;
+    int cap = sz + 16;
+    llama_token *toks = malloc(cap * 4);
+    int nt = llama_tokenize(v, txt, sz, toks, cap, true, false);
+    fprintf(stderr, "tokens %d add_bos %d\n", nt, llama_vocab_get_add_bos(v));
+    struct llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = CTX; cp.n_batch = CTX; cp.n_ubatch = CTX; cp.cb_eval = cb; cp.cb_eval_user_data = NULL; cp.n_seq_max = 1;
+    struct llama_context *ctx = llama_init_from_model(m, cp);
+    int nv = llama_vocab_n_tokens(v);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/tokens.bin", out);
+    f = fopen(path, "wb");
+    for (int c = 0; c < nch; c++) {
+        if (llama_vocab_get_add_bos(v)) toks[c * CTX] = llama_vocab_bos(v);
+        fwrite(toks + c * CTX, 4, CTX, f);
+    }
+    fclose(f);
+    struct llama_batch b = llama_batch_init(CTX, 0, 1);
+    for (int c = 0; c < nch; c++) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        memset(seen, 0, sizeof seen);
+        b.n_tokens = CTX;
+        for (int i = 0; i < CTX; i++) { b.token[i] = toks[c * CTX + i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
+        if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
+        for (int w = 0; w < 3; w++)
+            for (int L = 0; L < NL; L++)
+                if (seen[w][L] != 1) fprintf(stderr, "seen[%d][%d]=%d\n", w, L, seen[w][L]);
+        snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c);
+        f = fopen(path, "wb");
+        fwrite(rl, 4, NL * CTX * E, f);
+        fwrite(pr, 4, NL * CTX * E, f);
+        fwrite(tk, 4, NL * CTX * K, f);
+        fclose(f);
+        snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c);
+        f = fopen(path, "wb");
+        for (int i = CTX / 2; i < CTX - 1; i++) fwrite(llama_get_logits_ith(ctx, i), 4, nv, f);
+        fclose(f);
+        fprintf(stderr, "chunk %d done\n", c);
+    }
+    return 0;
+}

@@ -53,7 +53,10 @@ as one [E, N, K] weight per projection; block-quantised ones run `gather_gguf_ma
 matmul family: f32 weights, 256-element segment chains, left fold, one rounding), with the expert's
 rows reached by a row offset `e * N` into the repacked planes (decode: `gather_gguf_qmatvec`,
 qmatvec's schedule per (token, slot); prefill: `moe_bucket`, then `gather_gguf_qmatmul` tiles per
-(expert, row block)). Its merge step has kill-matrix rows (docs/MUTATION.md).
+(expert, row block)). Its merge step has kill-matrix rows (docs/MUTATION.md). In decode, gate and
+up run as one node, `gather_gguf_qmatvec_swiglu` (both experts' rows over one staged x, then SwiGLU on
+the stored values), and the routing after the router as two (`RouteTopK`, `RouteWeights`): 19 dispatches
+per MoE layer and token instead of 24, same bits (FP_CONTRACT.md "Mixture of experts", fused nodes).
 
 ### Routing: llama.cpp against the pinned definition
 
@@ -95,10 +98,39 @@ the gathered matrix-vector chains are the limit.
 against it; docs/EVAL.md): mean KLD **0.0019 ± 0.0001**, median 0.0004, 99th percentile 0.024; same
 top-1 token **98.0 ± 0.3 %**; RMS Δp 1.29 %; PPL 9.744 (rustmlx) against 9.712 (llama.cpp's base;
 9.758 in its own run). For comparison, a dense Qwen3-0.6B Q4_K_M file gives 0.0006 between the
-engines (docs/EVAL.md). The likely source of the MoE's extra difference (not yet measured per layer:
-llama.cpp's tools do not dump the full selection) is a top-8 selection that flips between engines when
-two router probabilities lie within rounding of each other, a discrete change that one rounding
-difference can cause.
+engines (docs/EVAL.md).
+
+### Why the MoE's KLD is higher: selections flip on near-ties of the router logits
+
+Measured on the first 4 WikiText chunks (2048 positions x 48 layers = 98 304 selections; 1020 scored
+tokens, mean KLD 0.0021, about the 10-chunk 0.0019). llama.cpp's selections, router logits and
+logits come from `scripts/moe_dump.c` (an eval callback on the installed libllama: the full
+`ffn_moe_topk` and `ffn_moe_logits` per layer); `examples/moe_route_cmp.rs` compares them with
+rustmlx's per layer and token.
+
+- **The routing functions never disagree.** On the same logits, both engines' top-8 equal the exact
+  ranking of the logits (computed in f64, softmax being monotone) in all 98 304 cases. The pinned
+  details (f32 fixed-tree softmax, ties to the lower index) and llama.cpp's (its softmax, unspecified
+  tie order) never decide a selection: no two of these probabilities tie.
+- **The router logits differ, and the difference grows with depth.** The RMS difference between the
+  engines' router logits is 0.0008 at layer 0, 0.010 at layer 10, 0.022 at layer 24 and 0.026 to 0.031
+  over layers 30 to 47: the hidden states drift apart by rounding (different summation orders in every
+  matmul and in attention), as in a dense model.
+- **A selection flips when the 8th and 9th logits are closer than that difference.** 6.5 % of the
+  selections differ between the engines (layer 0: 0.4 %; layers 23 to 35: 9 to 12 %), almost always by
+  one expert (6255 of 6372; two experts 111 times, three 6 times). The gap between the 8th and 9th
+  router logits has median 0.067 over all selections but 0.011 over the flipped ones; half of the
+  selections with a gap below 0.001 flip, 31 % below 0.01, 10 % below 0.1, and none above 0.28.
+- **The flips carry the KLD.** Tokens whose own position flips in no layer (23 % of the scored tokens)
+  have mean KLD **0.00037** (below the dense 0.6B's 0.0006); tokens with a flip at their position have
+  0.0027, rising with the number of flipped layers (1: 0.0008, 2-3: 0.0031, 4 or more: 0.0033), and
+  carry **96 %** of the total.
+
+So the extra KLD is the selection's discontinuity amplifying ordinary rounding differences: a swapped
+8th expert changes the layer's output by more than rounding, and later layers carry the change on.
+Neither engine's routing rules are at fault, and no choice of tie-breaking or combine order in our
+definition would remove it; only matching llama.cpp's arithmetic everywhere would. Our definition
+stands.
 
 ## Fine-tuning MoE models
 

@@ -186,22 +186,26 @@ static inline float rx_qmv_seg(threadgroup const float* xs, thread const Src& sr
 // The schedule shared by `qmatvec`, `gguf_qmatvec` and the gathered (mixture-of-experts)
 // `gather_qmatvec`: one output row. The row of x at `a_base` (k stride a_cs) against the
 // N x K weight matrix of `src`; outputs C[c_base + col] for the 32 columns from n0.
-// `nsg` = simdgroups in the threadgroup (uniform).
-template <typename T, typename Src>
-static inline void rx_qmv_row(device const typename T::bits* A, long a_base, long a_cs, thread const Src& src,
-                              uint N, uint K, device typename T::bits* C, ulong c_base, uint n0, uint tid, uint nsg,
-                              threadgroup RxQmvSmem<typename T::bits>& sm) {
+// `nsg` = simdgroups in the threadgroup (uniform). `rx_qmv_rows`: the same for NS weight
+// matrices of one x row (each its own chains and fold; x staged once), leaving each output's
+// fold in tot[i] on simdgroup 0 (the MoE gate+up kernel; NS = 1 is `rx_qmv_row`).
+template <typename T, typename Src, uint NS>
+static inline void rx_qmv_rows(device const typename T::bits* A, long a_base, long a_cs, thread const Src* src,
+                               uint N, uint K, uint n0, uint tid, uint nsg,
+                               threadgroup RxQmvSmem<typename T::bits>& sm, thread float (&tots)[NS]) {
     const uint lane = tid % 32u, sg = tid / 32u, col = n0 + lane;
     const bool live = col < N;
     const uint nseg = (K + RX_QSEG - 1u) / RX_QSEG;
     threadgroup float* xs = sm.xs[sg];
-    float tot = -0.0f; // the left fold (simdgroup 0)
+    _Pragma("unroll") for (uint q = 0; q < NS; ++q) tots[q] = -0.0f; // the left fold (simdgroup 0)
 #if RX_MUTANT == 6
-    float carry = 0.0f; // mutant: a lane's chain continues from its previous round's segment
+    float carry[NS]; // mutant: a lane's chain continues from its previous round's segment
+    _Pragma("unroll") for (uint q = 0; q < NS; ++q) carry[q] = 0.0f;
 #endif
     for (uint s0 = 0; s0 < nseg; s0 += nsg) {
         const uint s = s0 + sg;
-        float p = 0.0f;
+        float pp[NS];
+        _Pragma("unroll") for (uint q = 0; q < NS; ++q) pp[q] = 0.0f;
         if (s < nseg) { // uniform over the simdgroup
             const uint k0 = s * RX_QSEG, len = min(K - k0, RX_QSEG);
             _Pragma("unroll") for (uint i = 0; i < RX_QSEG / 32u; ++i) {
@@ -209,12 +213,17 @@ static inline void rx_qmv_row(device const typename T::bits* A, long a_base, lon
                 xs[e] = e < len ? T::load(A[a_base + long(k0 + e) * a_cs]) : 0.0f;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("unroll") for (uint q = 0; q < NS; ++q) {
 #if RX_MUTANT == 6
-            if (live) p = carry = rx_qmv_seg(xs, src, col, k0, len, carry);
+                if (live) pp[q] = carry[q] = rx_qmv_seg(xs, src[q], col, k0, len, carry[q]);
 #else
-            if (live) p = rx_qmv_seg(xs, src, col, k0, len, 0.0f);
+                if (live) pp[q] = rx_qmv_seg(xs, src[q], col, k0, len, 0.0f);
 #endif
+            }
         }
+        _Pragma("unroll") for (uint q = 0; q < NS; ++q) {
+        const float p = pp[q];
+        thread float& tot = tots[q];
         sm.part[sg][lane] = p;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -239,8 +248,17 @@ static inline void rx_qmv_row(device const typename T::bits* A, long a_base, lon
 #endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    if (sg == 0u && live) C[c_base + col] = T::store(tot);
+}
+
+template <typename T, typename Src>
+static inline void rx_qmv_row(device const typename T::bits* A, long a_base, long a_cs, thread const Src& src,
+                              uint N, uint K, device typename T::bits* C, ulong c_base, uint n0, uint tid, uint nsg,
+                              threadgroup RxQmvSmem<typename T::bits>& sm) {
+    float tot[1];
+    rx_qmv_rows<T, Src, 1>(A, a_base, a_cs, &src, N, K, n0, tid, nsg, sm, tot);
+    if (tid < 32u && n0 + tid < N) C[c_base + n0 + tid] = T::store(tot[0]);
 }
 
 // The affine row (qmatvec, gather_qmatvec): weight planes WQ/S/Bz already offset to the

@@ -28,6 +28,7 @@ struct RxMvCfg {
     typedef typename T::bits bits;
     enum : uint {
         C = C_, NP = NP_, R = R_,
+        CT = C_ < 32u ? 32u : C_,  // consumer threads: one whole simdgroup when C < 32
         V = 16 / sizeof(bits),     // elements per 16-byte vector
         KT = KB_ / sizeof(bits),   // k per tile (KB_ bytes of each column)
         KP = KT + V,               // padded row pitch of the W tile
@@ -35,7 +36,7 @@ struct RxMvCfg {
         LD = C_ * KT / NP_,        // elements per producer per tile (scalar path)
         LX = (R_ * KT + NP_ - 1) / NP_,
     };
-    static_assert(R_ >= 1u && R_ <= 4u && C_ % 32u == 0u && C_ % V == 0u && KT % V == 0u && LDV * V * NP_ == C_ * KT, "matvec geometry");
+    static_assert(R_ >= 1u && R_ <= 4u && (C_ % 32u == 0u || C_ < 32u) && C_ % V == 0u && KT % V == 0u && LDV * V * NP_ == C_ * KT, "matvec geometry");
 };
 
 template <typename Cf>
@@ -158,21 +159,21 @@ inline void rx_matvec_body_cfg(thread const ASrc& asrc,
     const bool kvec = P.b_rs == 1 && boff % Cf::V == 0 && P.b_cs % Cf::V == 0 && K % Cf::V == 0;
     const bool nvec = !kvec && P.b_cs == 1 && boff % Cf::V == 0 && P.b_rs % Cf::V == 0 && P.n % Cf::V == 0;
     const RxMvStager<T, Cf, ASrc> st{B + boff, P.b_cs, P.b_rs, asrc, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.n, K, kvec, nvec, tg.x == 0};
-    const bool producer = tid >= Cf::C;
+    const bool producer = tid >= Cf::CT;
     float acc[Cf::R];
     _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i) acc[i] = 0.0f;
-    if (producer && K > 0) st.stage(col0, 0, tid - Cf::C, sm.W[0], sm.X[0]);
+    if (producer && K > 0) st.stage(col0, 0, tid - Cf::CT, sm.W[0], sm.X[0]);
     uint h = 0;
     for (uint k0 = 0; k0 < K; k0 += Cf::KT, h ^= 1u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (producer) {
-            if (k0 + Cf::KT < K) st.stage(col0, k0 + Cf::KT, tid - Cf::C, sm.W[h ^ 1u], sm.X[h ^ 1u]);
-        } else {
+            if (k0 + Cf::KT < K) st.stage(col0, k0 + Cf::KT, tid - Cf::CT, sm.W[h ^ 1u], sm.X[h ^ 1u]);
+        } else if (tid < Cf::C) {
             rx_mv_tile<T, Cf>(sm.W[h], sm.X[h], tid, min(uint(Cf::KT), K - k0), acc);
         }
     }
     const uint c = col0 + tid;
-    if (!producer && c < P.n) {
+    if (tid < Cf::C && c < P.n) {
         const ulong base = ulong(bz) * P.m * P.n;
         _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i)
             if (i < P.m) epi(base + ulong(i) * P.n + c, T::store(acc[i]));
@@ -231,3 +232,11 @@ RX_INSTANTIATE("matvec1_bf16", matvec, RxBF16, RxMv<RxBF16, 1>)
 RX_INSTANTIATE("matvec4_f32", matvec, RxF32, RxMv<RxF32, 4>)
 RX_INSTANTIATE("matvec4_f16", matvec, RxF16, RxMv<RxF16, 4>)
 RX_INSTANTIATE("matvec4_bf16", matvec, RxBF16, RxMv<RxBF16, 4>)
+
+// matvec1n: M = 1 with few columns (the plain kernel only; host rule `matmul::narrow`): 8
+// columns per threadgroup and 1 KiB of each column per tile (KT = 256 for f32, 512 for
+// f16/bf16), so 4x the threadgroups and a quarter of the tile round trips of matvec1; the
+// consumers are lanes 0..7 of simdgroup 0, then 256 producers: 288 threads, as matvec1.
+RX_INSTANTIATE("matvec1n_f32", matvec, RxF32, RxMvCfg<RxF32, 8, 1024, 256, 1>)
+RX_INSTANTIATE("matvec1n_f16", matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>)
+RX_INSTANTIATE("matvec1n_bf16", matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>)

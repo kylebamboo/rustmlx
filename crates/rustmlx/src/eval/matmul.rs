@@ -23,6 +23,32 @@ pub(crate) fn kernel(p: &MatmulParams) -> &'static str {
     }
 }
 
+/// Columns up to which a plain (unfused) one-row matmul runs `matvec1n` (8 columns per
+/// threadgroup, 1 KiB tiles) instead of `matvec1` (32 columns, 256-byte tiles). Measured on M3
+/// Ultra (`bench_matvec`, chained, K = 2048): a narrow layer has too few threadgroups to cover
+/// the tile round trips, e.g. the MoE router (N = 128): see the table in docs/MATMUL_TUNING.md.
+pub(crate) const NARROW_MAX_N: u32 = 256;
+
+/// Whether a plain dense matmul runs `matvec1n` (same bits as `matvec1`: the schedule only).
+pub(crate) fn narrow(p: &MatmulParams) -> bool {
+    p.m <= 1 && p.n <= NARROW_MAX_N
+}
+
+/// The kernel of a plain (unfused) dense matmul node: [`kernel`], or `matvec1n` when [`narrow`].
+pub(crate) fn plain_kernel(p: &MatmulParams) -> &'static str {
+    if narrow(p) { "matvec1n" } else { kernel(p) }
+}
+
+/// [`dispatch`] for a plain node, with the `matvec1n` grid when [`narrow`].
+pub(crate) fn dispatch_plain(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) -> Result<()> {
+    if !narrow(p) {
+        return dispatch(enc, p, max_threads);
+    }
+    check_threads(p, max_threads)?;
+    enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_NARROW_COLS), 1, p.batch as usize), MTLSize::x(MatmulParams::MV_THREADS));
+    Ok(())
+}
+
 /// Threads per threadgroup of the schedule's kernel. The kernels are compiled for exactly
 /// this many (the matrix-vector kernel's consumer and producer roles are fixed by thread
 /// index), so it is not adjustable at dispatch.
@@ -89,7 +115,7 @@ pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) 
 
 /// Kernel-class label of a dense matmul node (profile mode).
 pub(crate) fn label(inputs: &[crate::Array]) -> String {
-    super::matmul_params(&inputs[0], &inputs[1]).map_or_else(|_| "matmul".into(), |p| kernel(&p).into())
+    super::matmul_params(&inputs[0], &inputs[1]).map_or_else(|_| "matmul".into(), |p| plain_kernel(&p).into())
 }
 
 #[cfg(test)]
@@ -117,5 +143,17 @@ mod tests {
         let tiled = params(5);
         assert_eq!(threads_per_group(&tiled), MatmulParams::THREADS_X * MatmulParams::THREADS_Y);
         assert!(check_threads(&tiled, kernels::THREADGROUP).is_ok());
+    }
+
+    /// The narrow rule: `matvec1n` exactly for one row and N <= NARROW_MAX_N, plain nodes only
+    /// (a fused head keeps `kernel`'s family). Bits: tests/matvec.rs runs both kernels.
+    #[test]
+    fn narrow_rule() {
+        for (m, n, want) in [(1, 128, true), (1, NARROW_MAX_N, true), (1, NARROW_MAX_N + 1, false), (0, 8, true), (2, 128, false), (5, 128, false)] {
+            let p = MatmulParams { n, ..params(m) };
+            assert_eq!(narrow(&p), want, "m {m} n {n}");
+            assert_eq!(plain_kernel(&p) == "matvec1n", want);
+            assert_eq!(kernel(&p), if m <= 1 { "matvec1" } else if m <= 4 { "matvec4" } else { "matmul" });
+        }
     }
 }

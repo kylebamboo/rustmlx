@@ -320,3 +320,81 @@ fn experts_past_the_index_bound_are_refused() {
         assert!(x.try_gather_matmul(&ix, &w(bad)).is_err(), "{bad} experts");
     }
 }
+
+/// The fused routing nodes equal the separate ops (`route_ops`) bit for bit on both streams:
+/// adversarial logits (ties, +-0, subnormals, NaN and +-inf rows), every logits and weights
+/// dtype, E past one threadgroup (strided loops) and k past one threadgroup.
+#[test]
+fn fused_route_equals_separate_ops() {
+    let mut r = Rng::new(910);
+    for (t, e, k) in [(23, 128, 8), (11, 8, 3), (7, 300, 9), (3, 600, 300), (5, 4, 4), (0, 16, 2)] {
+        let x = adversarial_rows(&mut r, t, e);
+        for (ldt, wdt) in [(Dtype::F32, Dtype::F32), (Dtype::BF16, Dtype::BF16), (Dtype::F16, Dtype::F32), (Dtype::F32, Dtype::F16)] {
+            for norm in [false, true] {
+                let mut res = vec![];
+                for d in [Device::Gpu, Device::Cpu] {
+                    let l = Array::from_slice(&x, &[t, e], d).unwrap().astype(ldt);
+                    let (fi, fw) = rustmlx::moe::route(&l, k, norm, wdt).unwrap();
+                    let (oi, ow) = rustmlx::moe::route_ops(&l, k, norm, wdt).unwrap();
+                    let got = (fi.to_bits().unwrap(), fw.to_bits().unwrap());
+                    assert_eq!(got, (oi.to_bits().unwrap(), ow.to_bits().unwrap()), "t {t} e {e} k {k} {ldt:?} {wdt:?} norm {norm} {d:?}");
+                    res.push(got);
+                }
+                assert_eq!(res[0], res[1], "GPU != CPU");
+            }
+        }
+    }
+    // a strided (transposed) logits view is made contiguous first
+    let x: Vec<f32> = (0..64).map(|i| ((i * 13) % 7) as f32 * 0.25).collect();
+    let l = Array::from_slice(&x, &[8, 8], Device::Gpu).unwrap().t();
+    let (a, b) = (rustmlx::moe::route(&l, 2, true, Dtype::F32).unwrap(), rustmlx::moe::route_ops(&l, 2, true, Dtype::F32).unwrap());
+    assert_eq!((a.0.to_bits().unwrap(), a.1.to_bits().unwrap()), (b.0.to_bits().unwrap(), b.1.to_bits().unwrap()));
+    assert!(rustmlx::moe::route(&l, 0, true, Dtype::F32).is_err() && rustmlx::moe::route(&l, 9, true, Dtype::F32).is_err());
+}
+
+/// The fused weights' gradient w.r.t. the logits is the separate ops' gradient (same
+/// selection node), on both streams.
+#[test]
+fn fused_route_gradient_equals_separate_ops() {
+    let mut r = Rng::new(911);
+    let (t, e, k) = (6, 16, 4);
+    let x: Vec<f32> = (0..t * e).map(|_| r.uniform(-2.0, 2.0)).collect();
+    let gv: Vec<f32> = (0..t * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+    for d in [Device::Gpu, Device::Cpu] {
+        for norm in [false, true] {
+            let l = Array::from_slice(&x, &[t, e], d).unwrap().astype(Dtype::BF16);
+            let g = Array::from_slice(&gv, &[t, k], d).unwrap().astype(Dtype::BF16);
+            let run = |fused: bool| {
+                let f = |p: &[Array]| {
+                    let (_, w) = if fused { rustmlx::moe::route(&p[0], k, norm, Dtype::BF16)? } else { rustmlx::moe::route_ops(&p[0], k, norm, Dtype::BF16)? };
+                    Ok(vec![w])
+                };
+                let (_, gl) = rustmlx::grad::vjp(f, std::slice::from_ref(&l), std::slice::from_ref(&g)).unwrap();
+                gl[0].to_bits().unwrap()
+            };
+            assert_eq!(run(true), run(false), "norm {norm} {d:?}");
+        }
+    }
+}
+
+/// The prefill bucketing (`moe_bucket`) over many rows: more buckets than threads (E = 300),
+/// several 32-row steps per simdgroup, a skewed expert mix and out-of-range indices. Rows
+/// are computed independently, so GPU == CPU checks every row reached its slot.
+#[test]
+fn bucketing_many_rows_and_experts() {
+    let mut r = Rng::new(912);
+    for (e, t, s) in [(300, 400, 6), (8, 700, 4), (3, 37, 1)] {
+        let (n, k) = (8, 16);
+        let p = packed(&mut r, e, n, k);
+        let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        let idx: Vec<u32> = (0..t * s).map(|i| if i % 97 == 5 { (e + i) as u32 } else if i % 3 == 0 { 1 } else { ((i * 7919) % e) as u32 }).collect();
+        let mut res = vec![];
+        for d in [Device::Gpu, Device::Cpu] {
+            let w = Array::from_slice(&p.dense, &[e, n, k], d).unwrap();
+            let ix = Array::from_indices(&idx, &[t, s], d).unwrap();
+            let x = Array::from_slice(&xv, &[t, s, k], d).unwrap();
+            res.push(x.try_gather_matmul(&ix, &w).unwrap().to_bits().unwrap());
+        }
+        assert_eq!(res[0], res[1], "E {e} T {t} s {s}: GPU != CPU");
+    }
+}
