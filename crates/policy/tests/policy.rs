@@ -438,8 +438,8 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
     ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
-    // +106 B: matvec narrow-layer mutants; +204 B: GGUF MoE experts in the family and MoE sections
-    ("docs/FP_CONTRACT.md", 1313, 112_543),
+    // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections
+    ("docs/FP_CONTRACT.md", 1313, 112_602),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     ("docs/ROADMAP.md", 1095, 83_807),
 ];

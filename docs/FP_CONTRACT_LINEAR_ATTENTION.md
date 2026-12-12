@@ -15,7 +15,8 @@ Shared definitions (f32, each op rounded once):
   LINEAR_ATTENTION.md for the difference below x ≈ −17).
 - **Zero-centred RMSNorm** (every Qwen3.5 decoder norm, and q/k norm): the stored weight w is applied as
   `w1 = f32(w) + 1`, computed once at load (one f32 rounding); `y = R(rms_norm(f32(x), w1))` with the RMSNorm
-  definition above run in f32, so the only rounding to dt is the last one.
+  definition above run in f32, so the only rounding to dt is the last one. A GGUF file stores `w1` itself
+  (f32; llama.cpp's converter computes the same `f32(w) + 1`), used as stored.
 
 **Linear-attention layer**, input `h` [B, T, D] in dt, with Hk key heads of dim Dk, Hv value heads of dim Dv
 (Hv a multiple of Hk), C = 2·Hk·Dk + Hv·Dv conv channels, kernel K:
@@ -32,7 +33,10 @@ Shared definitions (f32, each op rounded once):
    `q̂_i = x̂_i · σ` with `σ = rsqrt(f32(Dk))` (correctly rounded).
 5. **Gates** (f32): `β = f32(R(sigmoid(f32(b))))` (rounded to dt once, as HF's bf16 sigmoid);
    `g = A · softplus(f32(a) + f32(dt_bias))` with `A = neg(exp(f32(A_log)))` computed once at load;
-   `α = exp(g)`.
+   `α = exp(g)`. A GGUF file stores A itself (`ssm_a`, f32: llama.cpp's converter computes `-exp(A_log)` with
+   PyTorch's exp, which differs from the owned exp on some values; at most 1 ulp on Qwen3.5-9B): **the file's A is used as
+   stored**, so a GGUF model and the checkpoint it came from can differ in A, and only there
+   (docs/LINEAR_ATTENTION.md, "GGUF files").
 6. **The recurrence** (`Prim::GatedDeltaRule`, the definition; one call may cover any T ≥ 1 tokens). State
    `S` [B, Hv, Dv, Dk] in f32: row (h, j) is value column j of head h (HF's `S[.., i, j]` is our
    `S[.., j, i]`). Value head h reads key head `κ = h / (Hv / Hk)`. For each (b, h, j) independently, for
@@ -53,7 +57,9 @@ Shared definitions (f32, each op rounded once):
 7. **Output.** `o = R(y)` (one rounding to dt); per value head over Dv, `n = R(rms_norm(o, 1))` (= R(x · r));
    `m = f32(n) · w_norm` in the promoted dtype: kept in f32 when the weight is stored in f32 (as in the
    published checkpoints), `R(n · w_norm)` when it is stored in dt; `out = R(f32(m) · silu(f32(z)))`; then
-   `out_proj`. These are HF's rounding points (`Qwen3_5RMSNormGated` under PyTorch type promotion, with the
+   `out_proj` (a GGUF file whose block-quantised `out_proj` keeps llama.cpp's tiled value-head column order
+   gets its input heads in that order, a bit move: the chain then runs over the file's column order). These are
+   HF's rounding points (`Qwen3_5RMSNormGated` under PyTorch type promotion, with the
    checkpoint's dtypes; HF loaded in bf16 rounds that weight and `A_log` to bf16 first).
 
 **Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first

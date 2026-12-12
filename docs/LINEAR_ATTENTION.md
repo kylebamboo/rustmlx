@@ -298,6 +298,62 @@ Prefill recurrence cost (0.8B, 512 tokens, 18 layers): 24.4 ms before, 17.9 ms a
 pipelining the per-token loads (same ops, same bits, logits hash unchanged): about 1 ms per layer, 2 us
 per token step.
 
+### GGUF files (llama.cpp `qwen35`)
+
+`Gguf::load_model` maps llama.cpp's `qwen35` files (sources: llama.cpp `src/llama-model.cpp`
+`LLM_ARCH_QWEN35`, `gguf-py/gguf/constants.py`, and the converter at 312cf03
+`convert_hf_to_gguf.py` `Qwen3NextModel` / `_LinearAttentionVReorderBase` and at 1579b02
+`conversion/qwen.py`; code: `crates/rustmlx/src/gguf/hybrid.rs`).
+
+| GGUF | Hugging Face | transform applied by the converter (undone / used as stored) |
+|---|---|---|
+| `blk.N.attn_qkv` + `attn_gate`, or stacked `attn_qkv_gate` (1579b02) | `linear_attn.in_proj_qkv`, `in_proj_z` | v rows (and z) in tiled head order; 1579b02 stacks [qkv \| z] by rows |
+| `ssm_beta` + `ssm_alpha`, or stacked `ssm_beta_alpha` | `in_proj_b`, `in_proj_a` | tiled rows; stacked [b \| a] |
+| `ssm_conv1d` (ne {K, C}, F32) | `conv1d.weight` [C, 1, K] | squeezed to [C, K]; v channels tiled |
+| `ssm_dt.bias` (F32) | `dt_bias` | tiled |
+| `ssm_a` (F32, no suffix) | `A_log` | **`-exp(A_log)`** with PyTorch's exp: loaded as A, used as stored |
+| `ssm_norm` (F32) | `linear_attn.norm.weight` | none (not zero-centred) |
+| `ssm_out` | `out_proj` | input columns tiled |
+| `attn_norm`, `post_attention_norm`, `attn_q_norm`, `attn_k_norm`, `output_norm` (F32) | the zero-centred norms | **`w + 1`** in f32: applied as stored (`HybridConfig::zero_centred_norms = false`) |
+| `attn_q` [2·H·hd, D] | `q_proj` (query and gate per head) | none |
+
+Keys: `qwen35.ssm.conv_kernel` (K), `ssm.state_size` (Dk; llama.cpp also uses it as Dv),
+`ssm.group_count` (Hk), `ssm.time_step_rank` (Hv), `ssm.inner_size` (Hv·Dv; we take Dv from it),
+`full_attention_interval` (layer i is linear iff (i+1) % interval != 0) or, from 1579b02,
+`attention.recurrent_layers` (one bool per block), checked against the tensors (`ssm_a` present);
+`rope.dimension_count` (head_dim × partial_rotary_factor; without it, the table's 0.25 for `qwen35`);
+`rope.dimension_sections` (mRoPE, which reduces to plain RoPE for text) is ignored;
+`nextn_predict_layers`: that many multi-token-prediction blocks follow the decoder in `block_count`
+(1579b02 exports the MTP head) and are skipped. The attention output gate is always on.
+
+Every tensor is converted to f32 before these transforms, so `w + 1` is exactly our `f32(w) + 1`. The
+tiled value-head order (Hk < Hv: stored head `r·Hk + g` = Hugging Face head `g·(Hv/Hk) + r`) is undone
+exactly: whole rows (also block-quantised rows), and a dense `ssm_out`'s columns. A block-quantised
+`ssm_out` cannot have its columns moved, so the layer's output heads are put into tiled order before it
+(`GatedDeltaNet::out_tiled`, a bit copy); its chain then runs over the file's column order, a defined
+difference from the checkpoint (quantised files have no checkpoint to equal anyway). 1-D tensors and the
+conv keep their stored f32 (the safetensors path computes the norms in f32 too); matrices take the
+embedding's dtype.
+
+Results (Qwen3.5-0.8B, Hk = Hv = 16, converted with llama.cpp 1579b02's converter, which writes the
+stacked layout and the MTP block):
+- **BF16 file == the safetensors checkpoint, bit for bit, GPU and CPU**, once A is the same: llama.cpp's
+  `ssm_a` differs from our `neg(exp(f32(A_log)))` in 27 of the 288 A values (PyTorch's exp is not the
+  owned exp); with the GGUF's A put into the safetensors model the logits are identical
+  (`tests/gguf_moe/real.rs`, `real_qwen35_bf16_gguf_equals_safetensors`). Greedy: "The capital of
+  France is Paris."
+- **Qwen3.5-9B BF16** (Hk = 16 < Hv = 32: the tiled value heads are undone in every linear layer): GPU
+  logits == the safetensors checkpoint's on a 16-token prompt, bit for bit, even before A is substituted
+  (71 of 768 A values differ, each by 1 ulp, and change no bf16 logit there); coherent greedy output.
+- **Q8_0** (`llama-quantize`): GPU == CPU logits, the same greedy answer. Decode 201 tok/s (4.96 ms per
+  token, `bench_decode`) vs llama.cpp 269 tok/s (`llama-bench` tg64): 0.75x. Peak footprint 1.94 GB.
+- Synthetic files (`tests/gguf_moe/hybrid_models.rs`: both converter layouts, Hv = 3·Hk so the tiled
+  order is not its own inverse) == the safetensors checkpoint bit for bit; each of these loader mutants
+  fails them: `ssm_a` read as `A_log`, conv taps reversed, conv v channels not un-tiled, the un-tiling
+  inverted, norms + 1 applied twice, norms rounded to bf16, a quantised `ssm_out`'s input not tiled.
+- Not supported: the `qwen35` GGUF tokenizer (`tokenizer.ggml.pre = "qwen35"`, whose regex adds
+  `\p{M}` to Qwen2's); load the tokenizer from `tokenizer.json`. `qwen35moe` files are refused.
+
 ### Open issues (v1)
 - **Dense bf16 decode.** Done (`matvec.metal`, one chain per output, a fusion head): 9B 5.3 -> 26.6
   tok/s. Further gains need a faster chain step (T2-safe) or a dense split-K (a contract change;
@@ -306,8 +362,8 @@ per token step.
   threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
   8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
   about 40 small nodes per layer (fused into a few dispatches).
-- **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load. GGUF `qwen35`
-  files: the GGUF loader does not map the `ssm_*` tensors yet. LoRA on hybrid models and autodiff
+- **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load (`qwen35moe` GGUF
+  files too). LoRA on hybrid models and autodiff
   through the recurrence: refused (`Error::Unsupported`). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
   Qwen3.5 checkpoint was tried. Qwen4 (hyper-connections, indexed attention, n-gram embeddings): notes

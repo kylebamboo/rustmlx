@@ -2,7 +2,7 @@
 //! - `RUSTMLX_GGUF_MOE`: a llama.cpp `qwen3moe` file (Qwen3-30B-A3B, e.g. the official Q4_K_M);
 //! - `RUSTMLX_QWEN35_GGUF`: a llama.cpp `qwen35` file (Qwen3.5-0.8B converted by
 //!   `convert_hf_to_gguf.py`, BF16 or Q8_0), and `RUSTMLX_QWEN35_DIR`: the Hugging Face checkpoint
-//!   it was converted from (for the BF16 comparison).
+//!   it was converted from (for the BF16 comparison; `RUSTMLX_GPU_ONLY=1` skips its CPU stream).
 //!
 //! `RUSTMLX_GGUF_MOE=<file> cargo test --release -p rustmlx --test gguf_moe real -- --ignored --nocapture --test-threads=1`
 
@@ -37,7 +37,8 @@ fn real_moe_gguf_streams_agree_and_answer() {
     let g = gg.load_model().unwrap();
     println!("loaded in {:.1?}", t0.elapsed());
     assert!(g.layers.iter().all(|l| matches!(&l.mlp, FeedForward::Moe(m) if matches!(m.gate, rustmlx::moe::Experts::Gguf { .. }) && m.norm_topk_prob)));
-    let text = greedy(&g, &tok, CHAT, 40);
+    // Qwen3's soft switch: answer without the thinking block
+    let text = greedy(&g, &tok, &CHAT.replace(" Answer in one sentence.", " Answer in one sentence. /no_think"), 40);
     println!("answer: {text:?}");
     assert!(text.contains("Paris"), "{text:?}");
     let mut input = tok.encode("<|im_start|>user\nName three rivers in Europe and the seas they flow into.<|im_end|>\n", false).unwrap();
@@ -80,7 +81,9 @@ fn real_qwen35_bf16_gguf_equals_safetensors() {
         }
     }
     println!("A = -exp(A_log): {differ} of {total} values differ between PyTorch's exp (GGUF) and the owned exp, by at most {max_ulp} ulp");
-    for dev in [Device::Gpu, Device::Cpu] {
+    // RUSTMLX_GPU_ONLY=1: skip the CPU stream (a large model's CPU forward takes many minutes)
+    let devs: &[Device] = if std::env::var("RUSTMLX_GPU_ONLY").is_ok() { &[Device::Gpu] } else { &[Device::Gpu, Device::Cpu] };
+    for &dev in devs {
         let mg = if dev == Device::Gpu { None } else { Some(Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap()) };
         let mm = mg.as_ref().unwrap_or(&m);
         assert_eq!(logits(mm, &ids), logits(&st, &ids), "{dev:?}: GGUF != safetensors (A substituted)");

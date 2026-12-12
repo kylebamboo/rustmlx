@@ -116,3 +116,19 @@ fn gathered_gguf_matmul_refuses_bad_shapes() {
     assert!(x.try_gather_gguf_matmul(&ix, &on_gpu).is_err(), "device mismatch");
     assert_eq!(x.try_gather_gguf_matmul(&ix, &w3).unwrap().shape(), &[1, 2, 32]);
 }
+
+/// Large tensors are repacked in row chunks on several threads (packed experts): the planes
+/// equal one whole-tensor `reference::gguf::repack`, uneven last chunk included.
+#[test]
+fn chunked_repack_equals_whole_repack() {
+    let mut r = Rng::new(0x6e05);
+    for (fmt, n, k) in [(GgufFormat::Q8_0, 4099, 2048), (GgufFormat::Q6K, 2063, 8192)] {
+        let raw = blocks(fmt, &mut r, n * k / fmt.block_elems());
+        assert!(raw.len() > 8 << 20, "{fmt:?}: not past the chunk size");
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
+        let p = reference::gguf::repack(fmt, &raw, n, k).unwrap();
+        let (qs, meta) = w.planes();
+        assert_eq!(qs.to_bits().unwrap(), p.qs, "{fmt:?} qs");
+        assert_eq!(meta.to_bits().unwrap(), p.meta, "{fmt:?} meta");
+    }
+}

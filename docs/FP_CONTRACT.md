@@ -1041,7 +1041,7 @@ Sources of the semantics, read 2026-12 on `main`: Hugging Face transformers
 `models/qwen3_vl_moe/modeling_qwen3_vl_moe.py` (`Qwen3VLMoeTextTopKRouter.forward`),
 `models/qwen2_moe/modeling_qwen2_moe.py` (`Qwen2MoeSparseMoeBlock.forward`); mlx-vlm
 `mlx_vlm/models/qwen3_vl_moe/language.py` (`Qwen3VLMoESparseMoeBlock.__call__`). Where they differ we follow
-HF and list the difference. **Our definition fixes the bits**; agreement with either is a semantic match, not a
+HF and list the difference (llama.cpp's `build_moe_ffn`, for GGUF files: docs/moe.md). **Our definition fixes the bits**; agreement with either is a semantic match, not a
 bit match.
 
 One MoE layer, input `h` [T, D] in the activation dtype dt, E experts, k selected (1 ≤ k ≤ E). Every step is a
