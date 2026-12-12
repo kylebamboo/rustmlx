@@ -9,6 +9,9 @@
 //!   == prefill rows; inf/NaN in gap, evicted and later keys never reach a row; mutants of the
 //!   oracle (block layout, sinks, window edge, combine order, gap chains, ring map) detected;
 //! - models: GPU == CPU and chunked == one-shot == token-by-token decode in flash window mode.
+//!
+//! One test turns on a process-wide schedule knob (`flash_every_segment_for_tests`), so the
+//! tests here run one at a time.
 
 use reference::dtype::Dtype;
 use reference::math::exp_f32;
@@ -16,6 +19,12 @@ use reference::ops::{add, div, fma, mul, sub};
 use reference::rng::Rng;
 use rustmlx::kvcache::{KvCacheConfig, KvLayout, KvQuant};
 use rustmlx::{Array, AttnImpl, AttnMask, Device};
+use std::sync::Mutex;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn r_(dt: Dtype, x: f32) -> f32 {
     dt.load(dt.store(x))
@@ -290,6 +299,7 @@ fn layouts() -> Vec<(KvLayout, usize, Vec<usize>)> {
 
 #[test]
 fn flash_window_equals_the_oracle_on_both_streams() {
+    let _g = serial();
     let heads = [(8usize, 2usize, 64usize), (4, 4, 128), (8, 1, 256), (2, 1, 32)];
     let mut n = 0;
     for (li, (l, p0, tqs)) in layouts().into_iter().enumerate() {
@@ -311,6 +321,7 @@ fn flash_window_equals_the_oracle_on_both_streams() {
 /// the full cache. Bit for bit, decode and prefill rows, both streams.
 #[test]
 fn cross_oracles_flash_with_a_window_mask_and_the_full_cache() {
+    let _g = serial();
     for (l, p0, tq) in [(lay(0, 37, 53), 1000, 1), (lay(0, 37, 53), 1000, 17), (lay(0, 100, 0), 260, 9), (lay(0, 1000, 0), 300, 1), (lay(0, 1000, 0), 300, 40)] {
         let c = Case { h: 8, hkv: 2, d: 64, lay: l, dt: Dtype::BF16 };
         let x = fill(&c, p0, tq, 1.5, 7);
@@ -329,6 +340,7 @@ fn cross_oracles_flash_with_a_window_mask_and_the_full_cache() {
 /// GPU == CPU == the oracle over the positions it sees.
 #[test]
 fn long_ring_wrap_every_decode_step() {
+    let _g = serial();
     let c = Case { h: 2, hkv: 1, d: 32, lay: lay(5, 37, 53), dt: Dtype::BF16 };
     let mut r = Rng::new(31);
     let rows = 5 + 53;
@@ -354,6 +366,7 @@ fn long_ring_wrap_every_decode_step() {
 /// skip).
 #[test]
 fn skipping_segments_equals_running_every_segment() {
+    let _g = serial();
     let run = |every: bool, f: &dyn Fn() -> Vec<u32>| {
         let _guard = every.then(rustmlx::kvcache::flash_every_segment_for_tests);
         f()
@@ -379,6 +392,7 @@ fn skipping_segments_equals_running_every_segment() {
 /// A multi-row call's rows == single-row calls at the same positions (decode == prefill).
 #[test]
 fn decode_rows_equal_prefill_rows() {
+    let _g = serial();
     for (l, p0, tq) in [(lay(5, 37, 53), 700, 17), (lay(133, 129, 170), 2000, 40), (lay(31, 33, 0), 300, 20)] {
         let c = Case { h: 4, hkv: 2, d: 64, lay: l, dt: Dtype::BF16 };
         let x = fill(&c, p0, tq, 1.5, 9);
@@ -400,6 +414,7 @@ fn decode_rows_equal_prefill_rows() {
 /// its rows NaN; scores up to ~1e30 never overflow. Prefill and decode schedules.
 #[test]
 fn non_finite_and_large_values() {
+    let _g = serial();
     for (p0, tq) in [(296, 24), (316, 4)] {
         non_finite_case(p0, tq);
     }
@@ -448,6 +463,7 @@ fn non_finite_case(p0: usize, tq: usize) {
 /// Each oracle mutant differs from the GPU result on a case built to expose it.
 #[test]
 fn oracle_mutants_are_detected() {
+    let _g = serial();
     let cases = [
         (Mutant::LogicalBlocks, lay(0, 37, 53), 1000),
         (Mutant::LogicalBlocks, lay(5, 37, 0), 300),
@@ -578,6 +594,7 @@ fn q8_flash(c: &Case, group: u32, x: &Q8, p0: usize, tq: usize, dev: Device) -> 
 /// and prefill schedules, every dtype, groups 32 and 64, D 64 .. 256, GQA/MQA.
 #[test]
 fn flash_q8_is_flash_over_the_dequantised_rows() {
+    let _g = serial();
     let cases = [(0usize, 1usize), (31, 3), (127, 4), (200, 17), (1000, 1), (1000, 40), (2000, 4)];
     let heads = [(8usize, 2usize, 64usize), (4, 4, 128), (8, 1, 256), (2, 1, 32)];
     for (ci, &(p0, tq)) in cases.iter().enumerate() {
@@ -610,6 +627,7 @@ fn flash_q8_is_flash_over_the_dequantised_rows() {
 /// keys are detected.
 #[test]
 fn flash_q8_visible_keys_poison_and_mutants() {
+    let _g = serial();
     let c = Case { h: 4, hkv: 2, d: 128, lay: KvLayout::FULL, dt: Dtype::BF16 };
     for (p0, tq) in [(296, 24), (316, 4)] {
         let last = p0 + tq - 1;
@@ -691,6 +709,7 @@ fn flash_q8_visible_keys_poison_and_mutants() {
 /// window + quantised refused with flash.
 #[test]
 fn model_in_flash_cache_modes() {
+    let _g = serial();
     let toks: Vec<u32> = (0..300).map(|i| (i * 13 + 5) % 80).collect();
     let w = |window, sinks, chunk| KvCacheConfig { window: Some(window), sinks, prefill_chunk: Some(chunk), ..Default::default() };
     let run = |m: &rustmlx::nn::LlamaModel, cfg: KvCacheConfig, n: usize, split: Option<usize>| -> Vec<u32> {
@@ -717,8 +736,8 @@ fn model_in_flash_cache_modes() {
     let full = run(&g, KvCacheConfig::default(), 200, None);
     assert_eq!(run(&g, w(200, 0, 64), 200, None), full, "a covering window != the full cache");
     assert_eq!(run(&g, w(150, 60, 64), 200, Some(1)), full, "covering sinks + window != the full cache");
-    // refused: window + 8-bit; 4-bit unchunked (one row, the decode and the prefill schedules)
-    // and chunked (a 9-token call in chunks of 4)
+    // refused (in `KvCache::attend`, before any schedule runs): window + 8-bit; 4-bit in 1-, 4-
+    // and 9-token calls, unchunked and in chunks of 4
     let q4 = |chunk| KvCacheConfig { quant: Some(KvQuant { bits: 4, group: 32 }), prefill_chunk: chunk, ..Default::default() };
     for (bad, why) in [(KvCacheConfig { window: Some(8), ..q8(Some(4)) }, "window"), (q4(None), "8-bit"), (q4(Some(4)), "8-bit")] {
         for n in [1, 4, 9] {

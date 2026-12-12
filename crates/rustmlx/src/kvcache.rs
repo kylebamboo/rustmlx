@@ -62,30 +62,32 @@ pub fn set_query_chunk_rows(rows: usize) {
     QUERY_CHUNK_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
-static FLASH_EVERY_SEGMENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FLASH_EVERY_SEGMENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// While the returned guard lives, flash attention over a KV cache runs every key segment
-/// instead of only those holding a key some query row sees (docs/FP_CONTRACT_FLASH_KV.md); the
-/// guard's drop restores the default. A process-wide schedule knob for tests: the skipped
-/// segments change nothing, so results are identical either way.
+/// instead of only those holding a key some query row sees (docs/FP_CONTRACT_FLASH_KV.md).
+/// Guards nest (the knob is on while any lives). A process-wide schedule knob for tests: the
+/// skipped segments change nothing, so results are identical either way.
 #[doc(hidden)]
+#[must_use = "the knob is off once the guard drops"]
 pub fn flash_every_segment_for_tests() -> FlashEverySegment {
-    FLASH_EVERY_SEGMENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    FLASH_EVERY_SEGMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FlashEverySegment(())
 }
 
 /// Guard of [`flash_every_segment_for_tests`].
 #[doc(hidden)]
+#[must_use = "the knob is off once the guard drops"]
 pub struct FlashEverySegment(());
 
 impl Drop for FlashEverySegment {
     fn drop(&mut self) {
-        FLASH_EVERY_SEGMENT.store(false, std::sync::atomic::Ordering::Relaxed);
+        FLASH_EVERY_SEGMENT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 pub(crate) fn flash_every_segment() -> bool {
-    FLASH_EVERY_SEGMENT.load(std::sync::atomic::Ordering::Relaxed)
+    FLASH_EVERY_SEGMENT.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// Parse a KV storage name as the `generate` CLI takes it: `none` (keys and values stored in

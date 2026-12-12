@@ -374,9 +374,10 @@ fn attention_scratch_is_measured() {
 
 /// Flash attention over the 8-bit full cache and the window cache (docs/FP_CONTRACT_FLASH_KV.md)
 /// builds one KV-attention node per layer reading the stores (no dequantise, gather or
-/// multi-row softmax nodes), so a multi-token call's peak beyond a one-token call's is the
-/// estimate's prefill temporaries: none (exact attention: dense K and V of every row, or the
-/// gathered key range). A one-token call allocates the decode partials the estimate counts.
+/// multi-row softmax nodes). A 64-token call's peak is within the estimate's prefill
+/// temporaries (none; exact attention: dense K and V of every row, or the gathered key range)
+/// plus an allowance for the layers' activations. A one-token call allocates its decode
+/// partials over the dispatched segments, which the estimate bounds.
 #[test]
 fn flash_cache_modes_have_no_prefill_temporaries() {
     let _g = serial();

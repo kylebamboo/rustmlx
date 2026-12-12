@@ -266,8 +266,8 @@ Tests: `rustmlx/tests/flash_kv.rs` unless named otherwise.
   and prefill, and 8-bit prefill tiles whose rows end before the call's last segment (8-bit decode sees
   every segment up to its row: nothing to skip); the reference's sink-and-window walk == every segment
   (`reference::kvcache`).
-- Refusals, at model level, for calls of 1, 4 and 9 tokens: 4-bit unchunked (decode and prefill
-  schedules) and chunked (chunks of 4), and window + quantised.
+- Refusals, at model level (in `KvCache::attend`, before any schedule runs): 4-bit in 1-, 4- and
+  9-token calls, unchunked and in chunks of 4; window + quantised.
 - Memory (`kv_memory.rs`): the estimate's formula for both modes; measured, a call builds one
   `KvAttention` node per layer and no `KvDequantize`, `KvSoftmaxDots`, `KvPvFix`, `Attention`,
   `FlashAttention` or `Concat` node; a 64-row call's peak is within the estimate's prefill
