@@ -31,6 +31,39 @@ template <typename T, typename F>
     rx_qmv_row<T>(A, a_base, P.x_cs, src, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
 }
 
+// Decode gate + up + SwiGLU of the MoE layer in one dispatch: grid (ceil(N / 32), T * kk);
+// 32 * nsg threads. The two qmatvec rows of the row's expert over one staged x (each its own
+// segment chains and left fold, `rx_qmv_rows`), each fold stored to T, then `rx_swiglu_f32` on
+// the stored values: equal to swiglu(gather_gguf_qmatvec(gate), gather_gguf_qmatvec(up)) bit
+// for bit. Buffers: x 0, gate QS 1, gate META 2, up QS 3, Y 4, params 5 (aux = bits of -1.0,
+// SwiGLU's run-time `neg_one`), idx 6, up META 7.
+template <typename T, typename F>
+[[kernel]] void gather_gguf_qmatvec_swiglu(device const typename T::bits* A   [[buffer(0)]],
+                                           device const uint*             GQ  [[buffer(1)]],
+                                           device const uint*             GM  [[buffer(2)]],
+                                           device const uint*             UQ  [[buffer(3)]],
+                                           device typename T::bits*       C   [[buffer(4)]],
+                                           constant RxGatherParams&       P   [[buffer(5)]],
+                                           device const uint*             idx [[buffer(6)]],
+                                           device const uint*             UM  [[buffer(7)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           uint3 lt [[thread_position_in_threadgroup]],
+                                           uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvSmem<typename T::bits> sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 32u;
+    const uint e = idx[P.idx_off + r];
+    const bool out = lt.x < 32u && n0 + lt.x < P.n;
+    if (e >= P.e) { // uniform over the threadgroup: swiglu(NaN, NaN) is the canonical NaN
+        if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
+    float tot[2];
+    rx_qmv_rows<T, RxQmvGguf<T, F>, 2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
+}
+
 // Grid (ceil(N / BN), max_items); WX x WY threads. Item = (expert, up to BM rows), from
 // `moe_bucket`: the tiled core with the gathered-row A loader and the dequantising GGUF B tile.
 template <typename T, typename F, typename C>
@@ -54,6 +87,7 @@ template <typename T, typename F, typename C>
 
 #define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                  \
     RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                           \
+    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)             \
     RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmBig)                  \
     RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall)
 #define RX_INST_GATHER_GGUF(FN, F)            \

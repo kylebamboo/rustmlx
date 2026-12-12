@@ -433,13 +433,15 @@ const MAX_LINE_BYTES: usize = 2000;
 const OVERSIZED: &[(&str, usize, usize)] = &[
     // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
     ("crates/rustmlx/src/eval.rs", 1807, 93_091),
-    // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE)
-    ("crates/rustmlx/src/array.rs", 1399, 64_170),
+    // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE);
+    // +446 B: Prim::RouteTopK, RouteWeights, GatherGgufSwiGlu (fused MoE decode nodes)
+    ("crates/rustmlx/src/array.rs", 1406, 64_616),
     // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
     ("crates/rustmlx/src/lora.rs", 1089, 52_353),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
-    // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections
-    ("docs/FP_CONTRACT.md", 1313, 112_602),
+    // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections;
+    // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
+    ("docs/FP_CONTRACT.md", 1317, 113_346),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     ("docs/ROADMAP.md", 1095, 83_807),
 ];

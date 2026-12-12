@@ -124,7 +124,7 @@ separate primitive (contraction is off):
 - C[i, j] = one FMA chain in k order: `acc = +0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }` with
   `ops::fma` semantics, then a single store in the output dtype. K = 0 gives +0.
 - Two schedules, same bits: tiled (64×64 output tiles, 16-wide k tiles) and, for M ≤ 4 (decode),
-  matrix-vector (`matvec.metal`, one lane per output column). Both stage exactly widened values through
+  matrix-vector (`matvec.metal`, one lane per output column; 32 columns per threadgroup, or 8 with longer k tiles for a plain one-row node with N ≤ 256, `matvec1n`). Both stage exactly widened values through
   threadgroup memory, walk k in order and stop at K (no `fma` against padding: 0 × inf gives NaN).
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
@@ -260,7 +260,7 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 **A documented definition change (v2).** It applies to every matmul over quantised weights:
 `quantized_matmul` (MLX affine; `qmatvec`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
 `gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
-`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`), in every schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
+`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
 bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
 embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
 `matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
@@ -305,7 +305,7 @@ chain with f32 weights.
 - **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
   atomics, and dense matmul stays one chain per output.
 - **Kernels** (each a schedule of the definition above):
-  - matrix-vector (`rx_qmv_row`: `qmatvec`, `gguf_qmatvec`, both gathered kernels): one lane per
+  - matrix-vector (`rx_qmv_row`: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_rows` runs it for two weight matrices over one staged x, each its own chains and fold): one lane per
     (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
     of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
     the partials go through threadgroup memory and one lane per column folds them in segment order
@@ -1113,6 +1113,11 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   common prefill case), else 64-row tiles; dense experts use 64-row tiles. Same bits either way. A dispatch
   binds a fixed set of buffers (x, idx, the packed weight planes, output, parameters, bucket scratch): the
   count does not depend on E.
+- **Fused nodes** (same bits as the steps above; `moe::route_ops` and the separate ops are the tested
+  twins): steps 2-4 always run as two nodes, `RouteTopK` (softmax and top-k) and `RouteWeights`
+  (softmax, gather, sum, divide, cast; its VJP is the separate ops' with the same `idx`); GGUF gate + up
+  with one format run as one `gather_gguf_qmatvec_swiglu` node (two folds over one staged x, each stored
+  to dt, then SwiGLU) exactly when T·k ≤ 32 (decode), else as the step-5 ops.
 - **Chip independence.** Routing uses only bit-flushed comparisons (top-k), the fixed softmax tree with the
   owned exp, and correctly rounded `+ - * / fma`: nothing chip-specific beyond what `fpcheck` already
   measures. `fpcheck` runs a top-k probe (GPU vs reference on tie-heavy and NaN rows), so a run on another

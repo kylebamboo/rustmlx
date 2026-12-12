@@ -53,7 +53,10 @@ as one [E, N, K] weight per projection; block-quantised ones run `gather_gguf_ma
 matmul family: f32 weights, 256-element segment chains, left fold, one rounding), with the expert's
 rows reached by a row offset `e * N` into the repacked planes (decode: `gather_gguf_qmatvec`,
 qmatvec's schedule per (token, slot); prefill: `moe_bucket`, then `gather_gguf_qmatmul` tiles per
-(expert, row block)). Its merge step has kill-matrix rows (docs/MUTATION.md).
+(expert, row block)). Its merge step has kill-matrix rows (docs/MUTATION.md). In decode, gate and
+up run as one node, `gather_gguf_qmatvec_swiglu` (both experts' rows over one staged x, then SwiGLU on
+the stored values), and the routing after the router as two (`RouteTopK`, `RouteWeights`): 19 dispatches
+per MoE layer and token instead of 24, same bits (FP_CONTRACT.md "Mixture of experts", fused nodes).
 
 ### Routing: llama.cpp against the pinned definition
 
@@ -81,24 +84,78 @@ measured below.
 
 | | rustmlx | llama.cpp (build 12977, `llama-bench`) |
 |---|---|---|
-| GPU == CPU logits | bit for bit, 16-token input through all 48 layers (CPU stream 255 s; `tests/gguf_moe/real.rs`) | |
+| GPU == CPU logits | bit for bit, 16-token input through all 48 layers (CPU stream about 210 s; `tests/gguf_moe/real.rs`) | |
 | Greedy ("... Answer in one sentence. /no_think") | "The capital of France is Paris." | |
-| Decode | 68.4 tok/s (14.6 ms/token, `bench_decode`, median after a 20-token prompt) | 122.1 tok/s (tg64): rustmlx 0.56x |
-| Prefill 512 / 2048 | 627 / 719 tok/s (`bench_prefill`) | 1966 / 1806 tok/s: 0.32x / 0.40x |
-| Memory | peak footprint 20.1 GB (`/usr/bin/time -l`): the experts are repacked into aligned planes (a copy of the 17.3 GiB of weights); load 11.5 s (70 s before the repack ran on several threads) | |
+| Decode | 72-74 tok/s (13.6-13.9 ms/token, `bench_decode`, median after a 20-token prompt; 68.8 before the fused nodes) | 127.8 tok/s (tg64): rustmlx 0.57x |
+| Prefill 512 / 2048 | 674-680 / 805-816 tok/s (`bench_prefill`; 620 / 678-728 before) | 1968 / 1805 tok/s: 0.34x / 0.45x |
+| Memory | peak footprint 20.1 GB, maximum resident set 38.1 GB (`/usr/bin/time -l`, decode): see "Memory" below; load 11.5 s | |
 
-Decode GPU time is 13.5 ms of the 14.6 ms per token (1159 dispatches): as for the MLX checkpoint,
-the gathered matrix-vector chains are the limit.
+Measured 2026-12 with nothing else large running, alternating the two builds twice (same logits
+hashes). Decode: 919 dispatches per token (1159 before), GPU 12.5-12.9 ms of 13.6-13.9. Per MoE layer,
+per-node profile (each node in its own command buffer, about 3-4 us of overhead each): router 35.8 ->
+27.9 us (`matvec1n`), routing 36 -> 26 us (5 nodes -> `RouteTopK` + `RouteWeights`), gate + up + SwiGLU
+65 -> 49 us (one node), down 35 us; attention projections and attention are about half of the step.
+Prefill 512: the gathered matmuls are 69 % of GPU time (603 -> 533 ms; the old bucketing alone was
+103 ms); prefill 2048: attention is 12 %.
 
 **Agreement with llama.cpp on this file** (WikiText-2 test, `-c 512`, 10 chunks, 2550 scored tokens:
 `llama-perplexity --kl-divergence-base`, then `eval_ppl --kl-divergence` scoring rustmlx's logits
 against it; docs/EVAL.md): mean KLD **0.0019 ± 0.0001**, median 0.0004, 99th percentile 0.024; same
 top-1 token **98.0 ± 0.3 %**; RMS Δp 1.29 %; PPL 9.744 (rustmlx) against 9.712 (llama.cpp's base;
 9.758 in its own run). For comparison, a dense Qwen3-0.6B Q4_K_M file gives 0.0006 between the
-engines (docs/EVAL.md). The likely source of the MoE's extra difference (not yet measured per layer:
-llama.cpp's tools do not dump the full selection) is a top-8 selection that flips between engines when
-two router probabilities lie within rounding of each other, a discrete change that one rounding
-difference can cause.
+engines (docs/EVAL.md).
+
+### Memory: what the repack costs
+
+Every block-quantised tensor (dense and experts) is repacked into aligned planes of almost the
+same size (Q4_K and Q8_0: equal; Q6_K: 212 bytes per 210-byte block), and the file stays mapped
+private and copy-on-write. Measured with `/usr/bin/time -l` (the GPU == CPU test): **peak footprint
+21.3 GB, maximum resident set 38.5 GB**. The difference, about 17 GB, is the file's pages that the
+repack read: clean and file-backed, so in the resident set but not in the footprint, and the OS
+drops them under pressure. So the repack does not double the memory that cannot be reclaimed; it
+doubles the resident set until the page cache is trimmed.
+
+| option | footprint | resident set | cost and risk |
+|---|---|---|---|
+| now: repack into new storage | ~21 GB | ~38 GB until the file pages are dropped | load 11.5 s |
+| repack in place in the private mapping | unchanged (the written pages become anonymous copy-on-write pages) | ~21 GB | Q6_K's planes are 1 % larger than its blocks, so it needs another layout or a copy; no other view of the file may overlap a rewritten tensor; load time unchanged |
+| repack, then `madvise` the read range away | unchanged | ~21 GB soon after load | one FFI call per tensor in `crates/metal`; only hastens what memory pressure does anyway |
+| kernels read the native blocks (no repack) | ~3 GB (KV cache and activations; the weights are clean file pages) | the file's pages, all reclaimable | new word sources for every format, for decode and prefill and gathered; Q6_K (210 bytes) and Q8_0 (34) blocks are only 2-byte aligned. The dequantised values and chains are unchanged, so the bits are the same and testable against the planes. Load time near zero. Speed to be measured |
+
+Only the last option lowers the footprint, and it is a kernel project for every format, not a
+local change, so none is implemented yet.
+
+### Why the MoE's KLD is higher: selections flip on near-ties of the router logits
+
+Measured on the first 4 WikiText chunks (2048 positions x 48 layers = 98 304 selections; 1020 scored
+tokens, mean KLD 0.0021, about the 10-chunk 0.0019). llama.cpp's selections, router logits and
+logits come from `scripts/moe_dump.c` (an eval callback on the installed libllama: the full
+`ffn_moe_topk` and `ffn_moe_logits` per layer); `examples/moe_route_cmp.rs` compares them with
+rustmlx's per layer and token.
+
+- **The routing functions never disagree.** On the same logits, both engines' top-8 equal the exact
+  ranking of the logits (computed in f64, softmax being monotone) in all 98 304 cases. The pinned
+  details (f32 fixed-tree softmax, ties to the lower index) and llama.cpp's (its softmax, unspecified
+  tie order) never decide a selection: no two of these probabilities tie.
+- **The router logits differ, and the difference grows with depth.** The RMS difference between the
+  engines' router logits is 0.0008 at layer 0, 0.010 at layer 10, 0.022 at layer 24 and 0.026 to 0.031
+  over layers 30 to 47: the hidden states drift apart by rounding (different summation orders in every
+  matmul and in attention), as in a dense model.
+- **A selection flips when the 8th and 9th logits are closer than that difference.** 6.5 % of the
+  selections differ between the engines (layer 0: 0.4 %; layers 23 to 35: 9 to 12 %), almost always by
+  one expert (6255 of 6372; two experts 111 times, three 6 times). The gap between the 8th and 9th
+  router logits has median 0.067 over all selections but 0.011 over the flipped ones; half of the
+  selections with a gap below 0.001 flip, 31 % below 0.01, 10 % below 0.1, and none above 0.28.
+- **The flips carry the KLD.** Tokens whose own position flips in no layer (23 % of the scored tokens)
+  have mean KLD **0.00037** (below the dense 0.6B's 0.0006); tokens with a flip at their position have
+  0.0027, rising with the number of flipped layers (1: 0.0008, 2-3: 0.0031, 4 or more: 0.0033), and
+  carry **96 %** of the total.
+
+So the extra KLD is the selection's discontinuity amplifying ordinary rounding differences: a swapped
+8th expert changes the layer's output by more than rounding, and later layers carry the change on.
+Neither engine's routing rules are at fault, and no choice of tie-breaking or combine order in our
+definition would remove it; only matching llama.cpp's arithmetic everywhere would. Our definition
+stands.
 
 ## Fine-tuning MoE models
 

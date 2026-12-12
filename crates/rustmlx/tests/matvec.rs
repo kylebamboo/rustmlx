@@ -117,8 +117,9 @@ fn check_layouts(x: &[u32], w: &[u32], m: usize, k: usize, n: usize, dt: Dtype, 
 #[test]
 fn matvec_shapes_layouts_and_rows_all_dtypes() {
     let mut r = Rng::new(61);
-    // (K, N): one off the 128/64-k tile and the 32-column group, K = 1, K < V, long K
-    let shapes = [(1, 1), (3, 5), (8, 32), (63, 31), (64, 33), (65, 64), (127, 7), (128, 32), (129, 97), (300, 70), (1000, 40), (4100, 33)];
+    // (K, N): one off the 128/64-k tile and the 32-column group, K = 1, K < V, long K; M = 1
+    // runs `matvec1n` up to N = 256 (its 8-column groups, 256/512-k tiles) and `matvec1` above
+    let shapes = [(1, 1), (3, 5), (8, 32), (63, 31), (64, 33), (65, 64), (127, 7), (128, 32), (129, 97), (300, 70), (1000, 40), (4100, 33), (520, 257), (65, 300)];
     for dt in FLOATS {
         for &(k, n) in &shapes {
             for m in 1..=5 {

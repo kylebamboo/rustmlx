@@ -54,6 +54,60 @@ fn gathered_gguf_matmul_equals_per_row_gguf_matmul() {
     }
 }
 
+/// The fused decode gate + up + SwiGLU node equals swiglu of the two gathered matmuls on both
+/// streams: every format, every dtype, K of one segment and of several rounds (K = 2304:
+/// 9 segments, past one round of 8 simdgroups), x as the layer's broadcast view, out-of-range
+/// rows (NaN), and the separate ops chosen past the decode rows (prefill) or for mixed formats.
+#[test]
+fn fused_gate_up_swiglu_equals_separate_ops() {
+    let mut r = Rng::new(0x6e06);
+    for fmt in GgufFormat::ALL {
+        let ks: &[usize] = if fmt.block_elems() == 32 { &[64, 2304] } else { &[256, 2304] };
+        for &k in ks {
+            for (t, s, e) in [(1usize, 4usize, 6usize), (3, 2, 3), (20, 2, 4)] {
+                let n = 40;
+                let (rg, ru) = (blocks(fmt, &mut r, e * n * k / fmt.block_elems()), blocks(fmt, &mut r, e * n * k / fmt.block_elems()));
+                let hv: Vec<f32> = (0..t * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+                let idx: Vec<u32> = (0..t * s).map(|i| if i % 7 == 3 { (e + 2) as u32 } else { ((i * 5 + 1) % e) as u32 }).collect();
+                for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+                    let mut res = vec![];
+                    for d in [Device::Gpu, Device::Cpu] {
+                        let (g, _) = experts(fmt, &rg, e, n, k, d);
+                        let (u, _) = experts(fmt, &ru, e, n, k, d);
+                        let hb = Array::from_slice(&hv, &[t, 1, k], d).unwrap().astype(dt).broadcast_to(&[t, s, k]);
+                        let ix = Array::from_indices(&idx, &[t, s], d).unwrap();
+                        let fused = hb.try_gather_gguf_swiglu(&ix, &g, &u).unwrap().to_bits().unwrap();
+                        let sep = Array::swiglu(&hb.try_gather_gguf_matmul(&ix, &g).unwrap(), &hb.try_gather_gguf_matmul(&ix, &u).unwrap());
+                        assert_eq!(fused, sep.to_bits().unwrap(), "{fmt:?} K {k} T {t} s {s} {dt:?} {d:?}");
+                        res.push(fused);
+                    }
+                    assert_eq!(res[0], res[1], "{fmt:?} K {k} T {t} {dt:?}: GPU != CPU");
+                }
+            }
+        }
+    }
+    // mixed formats: the separate ops; the gradient equals the separate ops' gradient
+    let (e, n, k, t, s) = (3, 32, 256, 2, 2);
+    let (rg, ru) = (blocks(GgufFormat::Q4K, &mut r, e * n), blocks(GgufFormat::Q6K, &mut r, e * n));
+    let gv: Vec<f32> = (0..t * s * n).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+    for d in [Device::Gpu, Device::Cpu] {
+        let (g, _) = experts(GgufFormat::Q4K, &rg, e, n, k, d);
+        let (u6, _) = experts(GgufFormat::Q6K, &ru, e, n, k, d);
+        let (u4, _) = experts(GgufFormat::Q4K, &ru[..e * n * 144], e, n, k, d);
+        let x = Array::from_slice(&xv, &[t, s, k], d).unwrap();
+        let ix = Array::from_indices(&[0, 2, 1, 1], &[t, s], d).unwrap();
+        let sep = |u: &GgufWeight| Array::swiglu(&x.try_gather_gguf_matmul(&ix, &g).unwrap(), &x.try_gather_gguf_matmul(&ix, u).unwrap()).to_bits().unwrap();
+        assert_eq!(x.try_gather_gguf_swiglu(&ix, &g, &u6).unwrap().to_bits().unwrap(), sep(&u6));
+        let ct = Array::from_slice(&gv, &[t, s, n], d).unwrap();
+        let grad = |fused: bool| {
+            let f = |v: &[Array]| Ok(vec![if fused { v[0].try_gather_gguf_swiglu(&ix, &g, &u4)? } else { Array::try_swiglu(&v[0].try_gather_gguf_matmul(&ix, &g)?, &v[0].try_gather_gguf_matmul(&ix, &u4)?)? }]);
+            rustmlx::grad::vjp(f, std::slice::from_ref(&x), std::slice::from_ref(&ct)).unwrap().1[0].to_bits().unwrap()
+        };
+        assert_eq!(grad(true), grad(false), "{d:?}");
+    }
+}
+
 /// Indices >= E give canonical-NaN rows in both schedules; other rows are unaffected.
 #[test]
 fn gathered_gguf_out_of_range_rows_are_nan() {

@@ -14,7 +14,7 @@ struct RxGatherParams {
     long x_ts, x_js, x_cs, x_off;   // x [T, kk, K]: token, slot and k strides; offset (elements)
     long w_es, w_ns, w_ks, w_off;   // dense W: expert, output-column and contraction strides; offset
     uint t, kk, n, k;               // tokens, slots, outputs N, contraction K
-    uint e, idx_off, max_items, pad;
+    uint e, idx_off, max_items, aux; // aux: kernel-specific (the SwiGLU kernel: bits of -1.0)
 };
 
 // ---- top-k --------------------------------------------------------------------------------
@@ -25,20 +25,10 @@ static inline uint rx_desc_key(float x) {
     return rx_sort_key(as_type<float>(as_type<uint>(x) ^ 0x80000000u)); // key of -x (sign flip)
 }
 
-// One threadgroup (RX_TG threads) per row: rank of e = entries before it; selected if rank < K;
-// its output slot = selected entries with a lower index.
-template <typename T>
-[[kernel]] void moe_topk(device const typename T::bits* x [[buffer(0)]],
-                         device uint*                   y [[buffer(1)]],
-                         constant uint&                 E [[buffer(2)]],
-                         constant uint&                 K [[buffer(3)]],
-                         constant uint&             x_off [[buffer(4)]],
-                         uint row [[threadgroup_position_in_grid]],
-                         uint tid [[thread_position_in_threadgroup]]) {
-    threadgroup uint keys[RX_MOE_MAX_E];
-    threadgroup uchar sel[RX_MOE_MAX_E];
-    for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(T::load(x[x_off + ulong(row) * E + e]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+// One threadgroup (RX_TG threads) per row, over the row's keys (written by the caller, then a
+// barrier): rank of e = entries before it; selected if rank < K; its output slot = selected
+// entries with a lower index. Writes the K indices to y[0..K).
+static inline void rx_topk_keys(threadgroup const uint* keys, threadgroup uchar* sel, uint E, uint K, uint tid, device uint* y) {
     for (uint e = tid; e < E; e += RX_TG) {
         const uint ke = keys[e];
         uint rank = 0;
@@ -53,9 +43,103 @@ template <typename T>
         if (sel[e] == 0) continue;
         uint pos = 0;
         for (uint j = 0; j < e; ++j) pos += sel[j];
-        y[ulong(row) * K + pos] = e;
+        y[pos] = e;
     }
 }
+
+template <typename T>
+[[kernel]] void moe_topk(device const typename T::bits* x [[buffer(0)]],
+                         device uint*                   y [[buffer(1)]],
+                         constant uint&                 E [[buffer(2)]],
+                         constant uint&                 K [[buffer(3)]],
+                         constant uint&             x_off [[buffer(4)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint keys[RX_MOE_MAX_E];
+    threadgroup uchar sel[RX_MOE_MAX_E];
+    for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(T::load(x[x_off + ulong(row) * E + e]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rx_topk_keys(keys, sel, E, K, tid, y + ulong(row) * K);
+}
+
+// ---- fused routing (FP_CONTRACT.md "Mixture of experts", steps 2-4) -------------------------
+// One threadgroup per row of router logits l [T, E] (T = the logits' dtype, row-major from
+// x_off). p = softmax(f32(l)) with softmax_rows' exact ops (the same strided per-thread
+// loops, the same max and sum trees, p_i = F32(exp(x_i - m) / s)), then
+//  - moe_route_topk: idx = top_k(p, K) (moe_topk on p): U32 [T, K];
+//  - moe_route_weights (inputs l and that idx): w_j = p[idx_j]; with `norm`,
+//    s = F32(tree-sum of w) (sum_rows' tree) and w_j = F32(w_j / s); stored once as W.
+// Equal bit for bit to the unfused ops (moe::route_ops): replaces 3-5 dispatches per layer.
+template <typename T>
+static inline void rx_route_softmax(device const typename T::bits* xr, uint E, uint t, uint lane, uint sg,
+                                    threadgroup float* partial, thread float& m, thread float& s) {
+    m = -INFINITY;
+    for (uint i = t; i < E; i += RX_TG) m = rx_max(m, rx_flush(T::load(xr[i])));
+    m = rx_tg_max(m, partial, lane, sg);
+    s = 0.0f;
+    for (uint i = t; i < E; i += RX_TG) s = s + rx_exp(T::load(xr[i]) - m);
+    s = rx_tg_sum(s, partial, lane, sg);
+}
+
+template <typename T>
+[[kernel]] void moe_route_topk(device const typename T::bits* x [[buffer(0)]],
+                               device uint*                   y [[buffer(1)]],
+                               constant uint&                 E [[buffer(2)]],
+                               constant uint&                 K [[buffer(3)]],
+                               constant uint&             x_off [[buffer(4)]],
+                               uint row  [[threadgroup_position_in_grid]],
+                               uint tid  [[thread_position_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    threadgroup uint keys[RX_MOE_MAX_E];
+    threadgroup uchar sel[RX_MOE_MAX_E];
+    device const typename T::bits* xr = x + x_off + ulong(row) * E;
+    float m, s;
+    rx_route_softmax<T>(xr, E, tid, lane, sg, partial, m, s);
+    for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(RxF32::load(RxF32::store(rx_exp(T::load(xr[e]) - m) / s)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rx_topk_keys(keys, sel, E, K, tid, y + ulong(row) * K);
+}
+
+template <typename T, typename W>
+[[kernel]] void moe_route_weights(device const typename T::bits* x    [[buffer(0)]],
+                                  device const uint*             idx  [[buffer(1)]],
+                                  device typename W::bits*       y    [[buffer(2)]],
+                                  constant uint&                 E    [[buffer(3)]],
+                                  constant uint&                 K    [[buffer(4)]],
+                                  constant uint&             x_off    [[buffer(5)]],
+                                  constant uint&              norm    [[buffer(6)]],
+                                  uint row  [[threadgroup_position_in_grid]],
+                                  uint tid  [[thread_position_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    device const typename T::bits* xr = x + x_off + ulong(row) * E;
+    device const uint* ir = idx + ulong(row) * K;
+    float m, s;
+    rx_route_softmax<T>(xr, E, tid, lane, sg, partial, m, s);
+    float sw = 1.0f;
+    if (norm != 0u) { // uniform
+        float acc = 0.0f;
+        for (uint j = tid; j < K; j += RX_TG) acc = acc + RxF32::load(RxF32::store(rx_exp(T::load(xr[ir[j]]) - m) / s));
+        sw = RxF32::load(RxF32::store(rx_tg_sum(acc, partial, lane, sg)));
+    }
+    for (uint j = tid; j < K; j += RX_TG) {
+        const float p = RxF32::load(RxF32::store(rx_exp(T::load(xr[ir[j]]) - m) / s));
+        y[ulong(row) * K + j] = W::store(norm != 0u ? RxF32::load(RxF32::store(p / sw)) : p);
+    }
+}
+
+#define RX_INST_ROUTE(TN, T)                                                          \
+    RX_INSTANTIATE("moe_route_topk_" #TN, moe_route_topk, T)                          \
+    RX_INSTANTIATE("moe_route_weights_" #TN "_f32", moe_route_weights, T, RxF32)      \
+    RX_INSTANTIATE("moe_route_weights_" #TN "_f16", moe_route_weights, T, RxF16)      \
+    RX_INSTANTIATE("moe_route_weights_" #TN "_bf16", moe_route_weights, T, RxBF16)
+RX_INST_ROUTE(f32, RxF32)
+RX_INST_ROUTE(f16, RxF16)
+RX_INST_ROUTE(bf16, RxBF16)
+
 RX_INSTANTIATE("moe_topk_f32", moe_topk, RxF32)
 RX_INSTANTIATE("moe_topk_f16", moe_topk, RxF16)
 RX_INSTANTIATE("moe_topk_bf16", moe_topk, RxBF16)
@@ -90,21 +174,57 @@ template <typename T, uint BITS, uint GROUP>
 // ---- prefill: rows bucketed by expert, then tiles per (expert, row block) ------------------
 
 // Scratch layout (u32): [0] item count; items (expert, start, len) x max_items; order [R]
-// (row ids grouped by expert, ascending within each); counts [E + 1] (bucket E: indices >= E).
-// One threadgroup of RX_TG threads; deterministic (no atomics): thread b owns buckets b,
-// b + RX_TG, ...; thread 0 writes the prefix and the items.
+// (row ids grouped by expert, ascending within each); counts [E + 1] (bucket E: indices >= E);
+// then RX_TG / 32 per-simdgroup histograms [E + 1] (working space). One threadgroup of RX_TG
+// threads; deterministic, no atomics. Simdgroup s owns the s-th contiguous range of rows and
+// walks it 32 rows at a time: a lane's rank among the step's lanes with the same bucket comes
+// from 32 shuffles, and only the last such lane adds to the bucket's count, so every count and
+// position is a plain sum. Then a prefix over the simdgroups per bucket, thread 0 writes the
+// bucket starts and the items, and each simdgroup places its rows in order. (M3 Ultra,
+// Qwen3-30B-A3B prefill, 128 experts: the previous one-thread-per-bucket scan over every row
+// took 0.72 ms per gathered matmul at 512 tokens and 2.9 ms at 2048: 13-14 % of prefill.)
+static inline void rx_bucket_step(uint b, uint lane, thread uint& before, thread uint& same) {
+    before = 0;
+    same = 0;
+    for (ushort j = 0; j < RX_SIMD; ++j) {
+        if (simd_shuffle(b, j) == b) {
+            ++same;
+            before += j < lane ? 1u : 0u;
+        }
+    }
+}
+
 [[kernel]] void moe_bucket(device const uint* idx [[buffer(0)]],
                            device uint*       sc  [[buffer(1)]],
                            constant RxGatherParams& P [[buffer(2)]],
                            constant uint&     BM  [[buffer(3)]],
-                           uint tid [[thread_position_in_threadgroup]]) {
-    const uint R = P.t * P.kk, E = P.e;
+                           uint tid  [[thread_position_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint R = P.t * P.kk, E = P.e, NB = E + 1u, NSG = RX_TG / RX_SIMD;
     device uint* items = sc + 1;
     device uint* order = items + 3u * P.max_items;
     device uint* cnt = order + R;
-    for (uint b = tid; b <= E; b += RX_TG) {
+    device uint* hist = cnt + NB + sg * NB; // this simdgroup's counts, then its running starts
+    const uint span = (R + NSG - 1u) / NSG, lo = min(sg * span, R), hi = min(lo + span, R);
+    for (uint b = lane; b < NB; b += RX_SIMD) hist[b] = 0;
+    simdgroup_barrier(mem_flags::mem_device);
+    for (uint r0 = lo; r0 < hi; r0 += RX_SIMD) {
+        const uint r = r0 + lane;
+        const uint b = r < hi ? min(idx[P.idx_off + r], E) : 0xffffffffu;
+        uint before, same;
+        rx_bucket_step(b, lane, before, same);
+        if (r < hi && before + 1u == same) hist[b] += same;
+        simdgroup_barrier(mem_flags::mem_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint b = tid; b < NB; b += RX_TG) { // exclusive prefix over the simdgroups
         uint c = 0;
-        for (uint r = 0; r < R; ++r) c += min(idx[P.idx_off + r], E) == b ? 1u : 0u;
+        for (uint s = 0; s < NSG; ++s) {
+            const uint v = cnt[NB + s * NB + b];
+            cnt[NB + s * NB + b] = c;
+            c += v;
+        }
         cnt[b] = c;
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -124,11 +244,15 @@ template <typename T, uint BITS, uint GROUP>
         sc[0] = n;
     }
     threadgroup_barrier(mem_flags::mem_device);
-    for (uint b = tid; b <= E; b += RX_TG) {
-        uint p = cnt[b];
-        for (uint r = 0; r < R; ++r) {
-            if (min(idx[P.idx_off + r], E) == b) order[p++] = r;
-        }
+    for (uint r0 = lo; r0 < hi; r0 += RX_SIMD) {
+        const uint r = r0 + lane;
+        const uint b = r < hi ? min(idx[P.idx_off + r], E) : 0xffffffffu;
+        uint before, same;
+        rx_bucket_step(b, lane, before, same);
+        if (r < hi) order[cnt[b] + hist[b] + before] = r;
+        simdgroup_barrier(mem_flags::mem_device);
+        if (r < hi && before + 1u == same) hist[b] += same;
+        simdgroup_barrier(mem_flags::mem_device);
     }
 }
 

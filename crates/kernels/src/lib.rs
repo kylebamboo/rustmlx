@@ -194,6 +194,8 @@ impl MatmulParams {
     pub const MV_COLS: usize = 32;
     pub const MV_THREADS: usize = 288;
     pub const MV_MAX_M: usize = 4;
+    /// Columns per threadgroup of `matvec1n` (`RxMvCfg<T, 8, ..>`; same MV_THREADS).
+    pub const MV_NARROW_COLS: usize = 8;
     pub fn to_bytes(&self) -> Vec<u8> {
         Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .i64s(&[self.a_rs, self.a_cs, self.a_bs, self.a_off, self.b_rs, self.b_cs, self.b_bs, self.b_off])
@@ -299,6 +301,8 @@ pub struct GatherParams {
     pub e: u32,
     pub idx_off: u32,
     pub max_items: u32,
+    /// Kernel-specific word (`gather_gguf_qmatvec_swiglu`: the bits of -1.0).
+    pub aux: u32,
 }
 
 impl GatherParams {
@@ -306,7 +310,7 @@ impl GatherParams {
     pub fn to_bytes(&self) -> Vec<u8> {
         Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .i64s(&[self.x_ts, self.x_js, self.x_cs, self.x_off, self.w_es, self.w_ns, self.w_ks, self.w_off])
-            .u32s(&[self.t, self.kk, self.n, self.k, self.e, self.idx_off, self.max_items, 0])
+            .u32s(&[self.t, self.kk, self.n, self.k, self.e, self.idx_off, self.max_items, self.aux])
             .0
     }
 }

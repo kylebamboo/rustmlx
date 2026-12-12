@@ -107,6 +107,27 @@ impl Array {
     /// `ffn_*_exps` tensor, K the quantised axis). `y[t, j] = gguf_matmul(x[t, j], expert
     /// idx[t, j])`, bit for bit (the quantised matmul family; see [`Array::try_gather_matmul`]).
     pub fn try_gather_gguf_matmul(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
+        let (ins, shape) = self.gguf_gather_inputs(idx, w)?;
+        Array::op(Prim::GatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
+    }
+
+    /// `swiglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (the MoE
+    /// layer's gate and up). One fused node (gguf_moe.metal `gather_gguf_qmatvec_swiglu`) when
+    /// the rows take the matrix-vector schedule (T * slots <= `GATHER_QMV_MAX_ROWS`: decode)
+    /// and gate and up share format and shape; otherwise the separate ops. Same bits either
+    /// way. Measured on M3 Ultra, Qwen3-30B-A3B decode: 3 dispatches per layer become one.
+    pub fn try_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
+        let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
+        let (ui, _) = self.gguf_gather_inputs(idx, up)?;
+        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+            return Array::try_swiglu(&self.try_gather_gguf_matmul(idx, gate)?, &self.try_gather_gguf_matmul(idx, up)?);
+        }
+        let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
+        Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
+    }
+
+    /// The inputs [x, idx, qs, meta] and output shape [T, slots, N] of a GGUF gathered matmul.
+    fn gguf_gather_inputs(&self, idx: &Array, w: &GgufWeight) -> Result<(Vec<Array>, Vec<usize>)> {
         let &[e, n, k] = w.shape() else {
             return Err(invalid(format!("gather_gguf_matmul: experts of shape {:?} must be [E, N, K]", w.shape())));
         };
@@ -116,8 +137,7 @@ impl Array {
         let (t, s) = self.gather_checks(idx, e, k, "gather_gguf_matmul")?;
         let (qs, meta) = w.planes();
         let r3 = |a: &Array| a.try_contiguous()?.try_reshape(&[e, n, a.shape()[1]]);
-        let ins = vec![self.clone(), idx.try_contiguous()?, r3(qs)?, r3(meta)?];
-        Array::op(Prim::GatherGgufMatmul(w.format()), self.dtype(), vec![t, s, n], self.device(), ins)
+        Ok((vec![self.clone(), idx.try_contiguous()?, r3(qs)?, r3(meta)?], vec![t, s, n]))
     }
 }
 
@@ -203,6 +223,46 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
             Ok(1)
         }
+        Prim::RouteTopK { k } => {
+            let x = &inputs[0];
+            enc.set_pipeline(&*ctx.pipeline(&format!("moe_route_topk_{}", x.dtype().name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, out.buffer(), 0);
+            enc.set_value(2, u32_of(x.shape()[1], "experts")?);
+            enc.set_value(3, k);
+            enc.set_value(4, u32_of(x.offset(), "route offset")?);
+            enc.dispatch_threadgroups(MTLSize::x(x.shape()[0]), MTLSize::x(THREADGROUP));
+            Ok(1)
+        }
+        Prim::RouteWeights { norm } => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            enc.set_pipeline(&*ctx.pipeline(&format!("moe_route_weights_{}_{}", x.dtype().name(), dt.name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), idx.offset() * 4);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u32_of(x.shape()[1], "experts")?);
+            enc.set_value(4, u32_of(idx.shape()[1], "slots")?);
+            enc.set_value(5, u32_of(x.offset(), "route offset")?);
+            enc.set_value(6, u32::from(norm));
+            enc.dispatch_threadgroups(MTLSize::x(x.shape()[0]), MTLSize::x(THREADGROUP));
+            Ok(1)
+        }
+        Prim::GatherGgufSwiGlu(fmt) => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, k) = (node.shape()[2], x.shape()[2]);
+            let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
+            p.aux = (-1.0f32).to_bits();
+            enc.set_pipeline(&*ctx.pipeline(&format!("gather_gguf_qmatvec_swiglu_{}_{}", fmt.name(), dt.name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for (slot, j) in [(1, 2), (2, 3), (3, 4), (7, 5)] {
+                enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(4, out.buffer(), 0);
+            enc.set_bytes(5, &p.to_bytes());
+            enc.set_buffer(6, ins[1].buffer(), 0);
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
+            Ok(1)
+        }
         Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
@@ -251,7 +311,8 @@ pub(crate) fn encode_gpu(
                 return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
             }
             p.max_items = max_items as u32;
-            let words = 1 + 3 * max_items + rows + e + 1;
+            // + the bucketing's per-simdgroup counts (moe.metal `moe_bucket`)
+            let words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
             let sc = Arc::new(Storage::alloc(words * 4)?);
             enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
             enc.set_buffer(0, ins[1].buffer(), 0);
@@ -338,6 +399,41 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 })
                 .collect())
         }
+        Prim::RouteTopK { .. } | Prim::RouteWeights { .. } => {
+            // the unfused ops' spec: softmax (stored f32), top_k; gather, tree-sum, div, store
+            let x = &inputs[0];
+            let xb = bits_of(&ins[0], x)?;
+            let (t, e) = (x.shape()[0], x.shape()[1]);
+            let f32b = |v: f32| f32::from_bits(Dtype::F32.store(v));
+            let p_row = |r: usize| -> Vec<f32> {
+                let row: Vec<f32> = (0..e).map(|c| x.dtype().load(xb[x.offset() + r * e + c])).collect();
+                reference::norm::softmax_row(&row).into_iter().map(f32b).collect()
+            };
+            if let Prim::RouteTopK { k } = prim {
+                return Ok((0..t).flat_map(|r| reference::moe::top_k_row(&p_row(r), k as usize)).collect());
+            }
+            let idx = &inputs[1];
+            let ib = bits_of(&ins[1], idx)?;
+            let k = idx.shape()[1];
+            let norm = matches!(prim, Prim::RouteWeights { norm: true });
+            let mut out = Vec::with_capacity(t * k);
+            for r in 0..t {
+                let p = p_row(r);
+                let w: Vec<f32> = (0..k).map(|j| p.get(ib[idx.offset() + r * k + j] as usize).copied().unwrap_or(f32::NAN)).collect();
+                let s = f32b(reference::reduce::sum_row_f32(&w));
+                out.extend(w.iter().map(|&v| odt.store(if norm { f32b(reference::ops::div(v, s)) } else { v })));
+            }
+            Ok(out)
+        }
+        Prim::GatherGgufSwiGlu(fmt) => {
+            // the unfused definition: both gathered matmuls (stored), then swiglu
+            let part = |j: usize| {
+                let (i, s) = ([inputs[0].clone(), inputs[1].clone(), inputs[j].clone(), inputs[j + 1].clone()], [ins[0].clone(), ins[1].clone(), ins[j].clone(), ins[j + 1].clone()]);
+                run_cpu(Prim::GatherGgufMatmul(fmt), node, &i, &s)
+            };
+            let (g, u) = (part(2)?, part(4)?);
+            Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
+        }
         Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?);
@@ -355,24 +451,32 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let mut used: Vec<usize> = ex.iter().map(|&e| e as usize).filter(|&e| e < e_count).collect();
             used.sort_unstable();
             used.dedup();
-            let raw = |j: usize| -> Result<Vec<u32>> {
-                let a = &inputs[j];
-                let b = bits_of(&ins[j], a)?;
-                Ok(b[a.offset()..a.offset() + a.size()].to_vec())
-            };
             let slabs: Vec<Vec<f32>> = match prim {
                 Prim::GatherGgufMatmul(fmt) => {
-                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes
-                    let planes = reference::gguf::Planes { qs: raw(2)?, meta: raw(3)? };
-                    par_map(used.len(), |u| (0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, used[u] * n + i / k, i % k)).collect())?
+                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes: read only
+                    // the used experts' rows (decode uses k of E), never the whole planes
+                    let rows = |j: usize, e: usize| {
+                        let (a, w) = (&inputs[j], inputs[j].shape()[2]);
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                    };
+                    let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
+                        let planes = reference::gguf::Planes { qs: rows(2, used[u])?, meta: rows(3, used[u])? };
+                        Ok((0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, i / k, i % k)).collect())
+                    })?;
+                    per.into_iter().collect::<Result<_>>()?
                 }
                 Prim::GatherQMatmul { group, bits } => {
-                    let (wq, sc, bi) = (raw(2)?, raw(3)?, raw(4)?);
+                    // only the used experts' rows of the planes, as for GGUF experts
+                    let rows = |j: usize, e: usize| {
+                        let (a, w) = (&inputs[j], inputs[j].shape()[2]);
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                    };
                     let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
-                    par_map(used.len(), |u| {
-                        let e = used[u];
-                        (0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e * n + i / k, i % k)).collect()
-                    })?
+                    let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
+                        let (wq, sc, bi) = (rows(2, used[u])?, rows(3, used[u])?, rows(4, used[u])?);
+                        Ok((0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, i / k, i % k)).collect())
+                    })?;
+                    per.into_iter().collect::<Result<_>>()?
                 }
                 _ => {
                     let w = &inputs[2];
@@ -417,7 +521,22 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
 /// matmul over the dense or dequantised experts).
 pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array) -> Result<Vec<Option<Array>>> {
     match prim {
-        Prim::TopK { .. } => Ok(vec![None]),
+        Prim::TopK { .. } | Prim::RouteTopK { .. } => Ok(vec![None]),
+        Prim::GatherGgufSwiGlu(fmt) => {
+            // the unfused graph's VJP (both gathered matmuls, then swiglu)
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let mk = |p: &Array, j: usize| Array::op(Prim::GatherGgufMatmul(fmt), g.dtype(), g.shape().to_vec(), g.device(), vec![p.clone(), idx.clone(), inputs[j].clone(), inputs[j + 1].clone()]);
+            let f = |p: &[Array]| Ok(vec![Array::try_swiglu(&mk(&p[0], 2)?, &mk(&p[0], 4)?)?]);
+            let (_, gx) = crate::grad::vjp(f, std::slice::from_ref(x), std::slice::from_ref(g))?;
+            Ok(vec![gx.into_iter().next(), None, None, None, None, None])
+        }
+        Prim::RouteWeights { norm } => {
+            // the unfused graph's VJP, with the forward's selection node
+            let idx = &inputs[1];
+            let f = |p: &[Array]| Ok(vec![route_weights_ops(&p[0], idx, norm, g.dtype())?]);
+            let (_, gl) = crate::grad::vjp(f, &inputs[..1], std::slice::from_ref(g))?;
+            Ok(vec![gl.into_iter().next(), None])
+        }
         Prim::GatherMatmul => {
             let wt = inputs[2].try_transpose(&[0, 2, 1])?;
             Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None])
@@ -450,15 +569,42 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array) -> Result<Vec<Option<
 /// selected experts in ascending id and `w` [T, k] their combine weights in `dt`:
 /// `p = softmax(f32(logits))`, `w = gather_last(p, idx)`, renormalised by its fixed-tree sum
 /// if `norm`, then rounded once to `dt` (docs/FP_CONTRACT.md "Mixture of experts").
+///
+/// Two fused nodes (moe.metal "fused routing"), always: `idx` (softmax and top-k) and `w`
+/// (softmax, gather, sum, divide, cast), each one dispatch and equal bit for bit to
+/// [`route_ops`], the same function as separate ops (tests/moe_ops.rs). Measured on M3
+/// Ultra, Qwen3-30B-A3B decode: the separate ops are 5 dispatches per layer.
 pub fn route(logits: &Array, k: usize, norm: bool, dt: Dtype) -> Result<(Array, Array)> {
-    let p = logits.try_astype(Dtype::F32)?.try_softmax(-1)?;
-    let idx = p.try_top_k(k)?;
-    let mut w = p.try_gather_last(&idx)?;
+    let (t, e) = match logits.shape() {
+        &[t, e] if logits.dtype().is_float() => (t, e),
+        s => return Err(invalid(format!("route: logits {s:?} {:?} must be float [T, E]", logits.dtype()))),
+    };
+    let fail = || invalid(format!("route: k = {k} over {e} experts (need 1 <= k <= E <= {MAX_EXPERTS}) or dtype {dt:?}"));
+    if k == 0 || k > e || e > MAX_EXPERTS || !dt.is_float() {
+        return Err(fail());
+    }
+    let l = logits.try_contiguous()?;
+    let idx = Array::op(Prim::RouteTopK { k: k as u32 }, Dtype::U32, vec![t, k], l.device(), vec![l.clone()])?;
+    let w = Array::op(Prim::RouteWeights { norm }, dt, vec![t, k], l.device(), vec![l, idx.clone()])?;
+    Ok((idx, w))
+}
+
+/// [`route`] as separate ops: the definition the fused nodes equal.
+pub fn route_ops(logits: &Array, k: usize, norm: bool, dt: Dtype) -> Result<(Array, Array)> {
+    let idx = logits.try_astype(Dtype::F32)?.try_softmax(-1)?.try_top_k(k)?;
+    let w = route_weights_ops(logits, &idx, norm, dt)?;
+    Ok((idx, w))
+}
+
+/// The combine weights of selection `idx` as separate ops: `gather_last(p, idx)`,
+/// renormalised by its fixed-tree sum if `norm`, rounded once to `dt`.
+fn route_weights_ops(logits: &Array, idx: &Array, norm: bool, dt: Dtype) -> Result<Array> {
+    let mut w = logits.try_astype(Dtype::F32)?.try_softmax(-1)?.try_gather_last(idx)?;
     if norm {
         let s = w.try_sum_axes(&[-1], true)?;
         w = w.try_binary(&s, BinaryOp::Div)?;
     }
-    Ok((idx, w.try_astype(dt)?))
+    w.try_astype(dt)
 }
 
 /// `matmul(w [T, 1, k], y [T, k, D])` -> [T, D]: per output one FMA chain over the slots in
@@ -678,7 +824,10 @@ impl SparseMoe {
         let dt = h.dtype();
         let (idx, w) = route(&self.router.forward(&h)?, self.top_k, self.norm_topk_prob, dt)?;
         let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
-        let a = Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?;
+        let a = match (&self.gate, &self.up) {
+            (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
+            _ => Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?,
+        };
         let y = self.down.forward(&a, &idx)?;
         let mut out = combine(&w, &y)?;
         if let Some(s) = &self.shared {
@@ -688,3 +837,6 @@ impl SparseMoe {
         Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })
     }
 }
+
+#[cfg(test)]
+mod tests;

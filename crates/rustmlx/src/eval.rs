@@ -1243,13 +1243,13 @@ fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            let pso = ctx.pipeline(&format!("{}_{}", matmul::kernel(&p), node.dtype().name()))?;
+            let pso = ctx.pipeline(&format!("{}_{}", matmul::plain_kernel(&p), node.dtype().name()))?;
             enc.set_pipeline(&pso);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            matmul::dispatch(enc, &p, pso.max_total_threads_per_threadgroup())?;
+            matmul::dispatch_plain(enc, &p, pso.max_total_threads_per_threadgroup())?;
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
@@ -1302,7 +1302,7 @@ fn encode_gpu(
             enc.set_value(4, u(rows)?);
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
-        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
+        Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
         Prim::GatedDeltaRule => {
@@ -1660,7 +1660,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             let rows = n.checked_div(m).unwrap_or(0);
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
-        Prim::TopK { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
+        Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule => crate::linear::run_cpu(inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
