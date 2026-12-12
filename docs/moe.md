@@ -84,14 +84,19 @@ measured below.
 
 | | rustmlx | llama.cpp (build 12977, `llama-bench`) |
 |---|---|---|
-| GPU == CPU logits | bit for bit, 16-token input through all 48 layers (CPU stream 255 s; `tests/gguf_moe/real.rs`) | |
+| GPU == CPU logits | bit for bit, 16-token input through all 48 layers (CPU stream about 210 s; `tests/gguf_moe/real.rs`) | |
 | Greedy ("... Answer in one sentence. /no_think") | "The capital of France is Paris." | |
-| Decode | 68.4 tok/s (14.6 ms/token, `bench_decode`, median after a 20-token prompt) | 122.1 tok/s (tg64): rustmlx 0.56x |
-| Prefill 512 / 2048 | 627 / 719 tok/s (`bench_prefill`) | 1966 / 1806 tok/s: 0.32x / 0.40x |
-| Memory | peak footprint 20.1 GB (`/usr/bin/time -l`): the experts are repacked into aligned planes (a copy of the 17.3 GiB of weights); load 11.5 s (70 s before the repack ran on several threads) | |
+| Decode | 72-74 tok/s (13.6-13.9 ms/token, `bench_decode`, median after a 20-token prompt; 68.8 before the fused nodes) | 127.8 tok/s (tg64): rustmlx 0.57x |
+| Prefill 512 / 2048 | 674-680 / 805-816 tok/s (`bench_prefill`; 620 / 678-728 before) | 1968 / 1805 tok/s: 0.34x / 0.45x |
+| Memory | peak footprint 20.1 GB, maximum resident set 38.1 GB (`/usr/bin/time -l`, decode): see "Memory" below; load 11.5 s | |
 
-Decode GPU time is 13.5 ms of the 14.6 ms per token (1159 dispatches): as for the MLX checkpoint,
-the gathered matrix-vector chains are the limit.
+Measured 2026-12 with nothing else large running, alternating the two builds twice (same logits
+hashes). Decode: 919 dispatches per token (1159 before), GPU 12.5-12.9 ms of 13.6-13.9. Per MoE layer,
+per-node profile (each node in its own command buffer, about 3-4 us of overhead each): router 35.8 ->
+27.9 us (`matvec1n`), routing 36 -> 26 us (5 nodes -> `RouteTopK` + `RouteWeights`), gate + up + SwiGLU
+65 -> 49 us (one node), down 35 us; attention projections and attention are about half of the step.
+Prefill 512: the gathered matmuls are 69 % of GPU time (603 -> 533 ms; the old bucketing alone was
+103 ms); prefill 2048: attention is 12 %.
 
 **Agreement with llama.cpp on this file** (WikiText-2 test, `-c 512`, 10 chunks, 2550 scored tokens:
 `llama-perplexity --kl-divergence-base`, then `eval_ppl --kl-divergence` scoring rustmlx's logits
@@ -99,6 +104,26 @@ against it; docs/EVAL.md): mean KLD **0.0019 ± 0.0001**, median 0.0004, 99th pe
 top-1 token **98.0 ± 0.3 %**; RMS Δp 1.29 %; PPL 9.744 (rustmlx) against 9.712 (llama.cpp's base;
 9.758 in its own run). For comparison, a dense Qwen3-0.6B Q4_K_M file gives 0.0006 between the
 engines (docs/EVAL.md).
+
+### Memory: what the repack costs
+
+Every block-quantised tensor (dense and experts) is repacked into aligned planes of almost the
+same size (Q4_K and Q8_0: equal; Q6_K: 212 bytes per 210-byte block), and the file stays mapped
+private and copy-on-write. Measured with `/usr/bin/time -l` (the GPU == CPU test): **peak footprint
+21.3 GB, maximum resident set 38.5 GB**. The difference, about 17 GB, is the file's pages that the
+repack read: clean and file-backed, so in the resident set but not in the footprint, and the OS
+drops them under pressure. So the repack does not double the memory that cannot be reclaimed; it
+doubles the resident set until the page cache is trimmed.
+
+| option | footprint | resident set | cost and risk |
+|---|---|---|---|
+| now: repack into new storage | ~21 GB | ~38 GB until the file pages are dropped | load 11.5 s |
+| repack in place in the private mapping | unchanged (the written pages become anonymous copy-on-write pages) | ~21 GB | Q6_K's planes are 1 % larger than its blocks, so it needs another layout or a copy; no other view of the file may overlap a rewritten tensor; load time unchanged |
+| repack, then `madvise` the read range away | unchanged | ~21 GB soon after load | one FFI call per tensor in `crates/metal`; only hastens what memory pressure does anyway |
+| kernels read the native blocks (no repack) | ~3 GB (KV cache and activations; the weights are clean file pages) | the file's pages, all reclaimable | new word sources for every format, for decode and prefill and gathered; Q6_K (210 bytes) and Q8_0 (34) blocks are only 2-byte aligned. The dequantised values and chains are unchanged, so the bits are the same and testable against the planes. Load time near zero. Speed to be measured |
+
+Only the last option lowers the footprint, and it is a kernel project for every format, not a
+local change, so none is implemented yet.
 
 ### Why the MoE's KLD is higher: selections flip on near-ties of the router logits
 

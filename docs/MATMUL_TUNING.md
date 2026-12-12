@@ -528,3 +528,19 @@ single-dispatch time, which carries the command buffer's fixed cost (about 9 us:
   least a quarter of the outputs). Kernel mutants, each failing `tests/matvec.rs`: k reversed in a
   16-byte block, neighbouring columns' outputs swapped, each tile's partial added to the sum, a -0
   start, a 2^-20 start, the sum rounded to T per tile.
+
+## Decode matrix-vector: the MoE router (`matvec1n`)
+
+The router of Qwen3-30B-A3B is an F32 [128, 2048] matmul per layer and token. With 32 columns per
+threadgroup, `matvec1` runs only 4 threadgroups, and each walks K in 32 tiles of 64 elements: the
+tile round trips bound it, not bandwidth (1 MB in about 32 us). `matvec1n` (8 columns per
+threadgroup, 1 KiB of each column per tile, the same 288 threads) runs 16 threadgroups through 8
+tiles. It is chosen for plain one-row nodes with N <= 256 (`eval::matmul::narrow`; a fused head
+keeps `matvec1`). Same chains, same bits.
+
+| M3 Ultra, per-node profile on the real model (`bench_decode --trace`) | `matvec1` | `matvec1n` |
+|---|---|---|
+| router, F32 [128, 2048] | 35.8 us | 27.9 us |
+
+On bf16 (`bench_matvec`, chained, N = 128 to 512, K = 2048) both take 21 to 24 us: the 2048-long
+dependent FMA chain itself is then the floor, so the gain is confined to f32's shorter tiles.
