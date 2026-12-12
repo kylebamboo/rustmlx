@@ -321,7 +321,8 @@ Keys: `qwen35.ssm.conv_kernel` (K), `ssm.state_size` (Dk; llama.cpp also uses it
 `ssm.group_count` (Hk), `ssm.time_step_rank` (Hv), `ssm.inner_size` (Hv·Dv; we take Dv from it),
 `full_attention_interval` (layer i is linear iff (i+1) % interval != 0) or, from 1579b02,
 `attention.recurrent_layers` (one bool per block), checked against the tensors (`ssm_a` present);
-`rope.dimension_count` (head_dim × partial_rotary_factor; without it, the table's 0.25 for `qwen35`);
+`rope.dimension_count` (the rotary dims, used as stored: even, 2..=head_dim; without it, head_dim × the
+table's 0.25 for `qwen35`);
 `rope.dimension_sections` (mRoPE, which reduces to plain RoPE for text) is ignored;
 `nextn_predict_layers`: that many multi-token-prediction blocks follow the decoder in `block_count`
 (1579b02 exports the MTP head) and are skipped. The attention output gate is always on.
@@ -330,7 +331,8 @@ Every tensor is converted to f32 before these transforms, so `w + 1` is exactly 
 tiled value-head order (Hk < Hv: stored head `r·Hk + g` = Hugging Face head `g·(Hv/Hk) + r`) is undone
 exactly: whole rows (also block-quantised rows), and a dense `ssm_out`'s columns. A block-quantised
 `ssm_out` cannot have its columns moved, so the layer's output heads are put into tiled order before it
-(`GatedDeltaNet::out_tiled`, a bit copy); its chain then runs over the file's column order, a defined
+(`GatedDeltaNet::out_tiled`, a bit copy, set per layer: a file may mix quantised and float `ssm_out`
+tensors); its chain then runs over the file's column order, a defined
 difference from the checkpoint (quantised files have no checkpoint to equal anyway). 1-D tensors and the
 conv keep their stored f32 (the safetensors path computes the norms in f32 too); matrices take the
 embedding's dtype.

@@ -9,7 +9,7 @@ use rustmlx::Error;
 use rustmlx::gguf::{GgmlType, Gguf, Value};
 
 /// `path` rewritten with its metadata and tensors edited (tensor bytes copied as stored).
-fn rewrite(path: &PathBuf, tag: &str, md: impl Fn(&mut Vec<(String, Value)>), ts: impl Fn(&mut Vec<GTensor>)) -> PathBuf {
+pub(crate) fn rewrite(path: &PathBuf, tag: &str, md: impl Fn(&mut Vec<(String, Value)>), ts: impl Fn(&mut Vec<GTensor>)) -> PathBuf {
     let g = Gguf::open(path, Device::Cpu).unwrap();
     let mut m = g.header().metadata.clone();
     md(&mut m);
@@ -18,7 +18,7 @@ fn rewrite(path: &PathBuf, tag: &str, md: impl Fn(&mut Vec<(String, Value)>), ts
     write_gguf(&m, t, tag)
 }
 
-fn set(md: &mut Vec<(String, Value)>, k: &str, v: Option<Value>) {
+pub(crate) fn set(md: &mut Vec<(String, Value)>, k: &str, v: Option<Value>) {
     md.retain(|(x, _)| x != k);
     if let Some(v) = v {
         md.push((k.into(), v));

@@ -191,6 +191,9 @@ Applied one at a time to the source (a script swaps one string, runs `cargo test
 | zero-centred norms: + 1 applied again | the same |
 | norms rounded to the activation dtype | `hybrid_models::qwen35_bf16_gguf_equals_safetensors` |
 | a block-quantised `ssm_out`'s input not tiled | `hybrid_models::qwen35_q8_0_gguf_gpu_equals_cpu_and_tracks_the_checkpoint` |
+| the input tiled on every linear layer once any `ssm_out` is block-quantised (a file-wide flag) | `hybrid_models::qwen35_mixed_quantised_and_float_ssm_out` |
+| `rope.dimension_count` through the factor `rd / hd` (refuses hd 112 / rd 58, hd 120 / rd 62) | `hybrid_models::qwen35_rope_dimension_count_is_used_as_stored` |
+| an odd `rope.dimension_count` accepted | the same |
 
 ## Two-stage argmax (hand-applied mutants)
 

@@ -90,6 +90,12 @@ fn tile(v: &[f32], shape: &[usize], axis: usize, start: usize, hd: usize) -> Vec
 /// `ssm_beta_alpha` = [b | a] stacked by rows, `attention.recurrent_layers`, and an MTP block
 /// appended (`nextn_predict_layers` 1, block_count + 1).
 pub(crate) fn hybrid_to_gguf_layout(s: &Synth, mat: GgmlType, rope_dims: Option<usize>, stacked: bool, tag: &str) -> PathBuf {
+    hybrid_to_gguf_with(s, mat, &[], rope_dims, stacked, tag)
+}
+
+/// As [`hybrid_to_gguf_layout`], with per-tensor type overrides (GGUF name -> type), as
+/// llama.cpp's per-tensor quantisation overrides and dynamic quants produce.
+pub(crate) fn hybrid_to_gguf_with(s: &Synth, mat: GgmlType, over: &[(&str, GgmlType)], rope_dims: Option<usize>, stacked: bool, tag: &str) -> PathBuf {
     let a = "qwen35";
     let mut md = base_md(a, LAYERS + usize::from(stacked), D, I);
     if stacked {
@@ -127,7 +133,7 @@ pub(crate) fn hybrid_to_gguf_layout(s: &Synth, mat: GgmlType, rope_dims: Option<
             "ssm_out" => tile(&v, &shape, 1, 0, DV),
             _ => v,
         };
-        let ty = if shape.len() == 1 || part == "ssm_conv1d" || g.ends_with("_norm.weight") { GgmlType::F32 } else if g == "token_embd.weight" { GgmlType::BF16 } else { mat };
+        let ty = if shape.len() == 1 || part == "ssm_conv1d" || g.ends_with("_norm.weight") { GgmlType::F32 } else if g == "token_embd.weight" { GgmlType::BF16 } else { over.iter().find(|o| o.0 == g).map_or(mat, |o| o.1) };
         ts.push((g, v, shape, ty));
     }
     if stacked {
@@ -227,4 +233,54 @@ fn q8_tracks(stacked: bool) {
     assert!(err < 0.05 * scale, "Q8_0 logits off by {err} (max |logit| {scale})");
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();
+}
+
+/// A file mixing a block-quantised `ssm_out` (layer 0: its input heads are tiled) and a BF16
+/// one (layer 1: its columns are un-tiled at load, so its input must not be tiled), Hv = 3 Hk.
+/// Expected: the safetensors model with only layer 0's `out_proj` replaced by the file's Q8_0
+/// weight (tiled column order) and `out_tiled` set on layer 0 alone, bit for bit.
+#[test]
+fn qwen35_mixed_quantised_and_float_ssm_out() {
+    let s = hybrid_synth(0x38);
+    let dir = s.save_dir(&hybrid_config(), "q35mix");
+    let path = hybrid_to_gguf_with(&s, GgmlType::BF16, &[("blk.0.ssm_out.weight", GgmlType::Q8_0)], Some(HD / 2), false, "q35mix");
+    let toks = tokens(15, 10);
+    let gc = Gguf::open(&path, Device::Cpu).unwrap();
+    let raw = gc.raw_bytes("blk.0.ssm_out.weight").unwrap();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut want = LlamaModel::load(&dir, dev).unwrap();
+        let rustmlx::nn::Mixer::Linear(g0) = &mut want.layers[0].mixer else { panic!("layer 0 is linear") };
+        g0.out = rustmlx::nn::Linear::Gguf { w: GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[D, HV * DV], dev).unwrap(), bias: None };
+        g0.out_tiled = Some(HK);
+        let m = Gguf::open(&path, dev).unwrap().load_model().unwrap();
+        let tiled: Vec<Option<usize>> = m.layers.iter().filter_map(|l| if let rustmlx::nn::Mixer::Linear(g) = &l.mixer { Some(g.out_tiled) } else { None }).collect();
+        assert_eq!(tiled, [Some(HK), None, None], "{dev:?}: out_tiled per layer");
+        assert_eq!(logits(&m, &toks), logits(&want, &toks), "{dev:?}: mixed ssm_out file");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_file(&path).ok();
+}
+
+/// `rope.dimension_count` is used as stored when even and in 2..=head_dim, including values
+/// whose factor rd / head_dim does not round-trip (hd 112 / rd 58, hd 120 / rd 62); odd or out
+/// of range values are refused.
+#[test]
+fn qwen35_rope_dimension_count_is_used_as_stored() {
+    let s = hybrid_synth(0x39);
+    let base = hybrid_to_gguf(&s, GgmlType::BF16, Some(HD / 2), "q35rd");
+    for (hd, rd, ok) in [(112usize, 58usize, true), (120, 62, true), (HD, HD, true), (HD, 2, true), (HD, 15, false), (HD, HD + 2, false), (HD, 0, false)] {
+        let p = crate::errors::rewrite(&base, &format!("q35rd-{hd}-{rd}"), |m| {
+            crate::errors::set(m, "qwen35.rope.dimension_count", Some(Value::U32(rd as u32)));
+            crate::errors::set(m, "qwen35.attention.key_length", Some(Value::U32(hd as u32)));
+            crate::errors::set(m, "qwen35.attention.value_length", Some(Value::U32(hd as u32)));
+        }, |_| {});
+        let mc = Gguf::open(&p, Device::Cpu).unwrap().model_config();
+        std::fs::remove_file(&p).ok();
+        match (ok, mc) {
+            (true, Ok(mc)) => assert_eq!((mc.config.head_dim, mc.config.hybrid.unwrap().rotary_dim), (hd, rd)),
+            (false, Err(_)) => {}
+            (ok, r) => panic!("hd {hd} rd {rd}: expected ok = {ok}, got {:?}", r.map(|m| m.config.hybrid.map(|h| h.rotary_dim))),
+        }
+    }
+    std::fs::remove_file(&base).ok();
 }
