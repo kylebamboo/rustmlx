@@ -118,3 +118,9 @@ pub fn rint(a: f32) -> f32 {
 pub fn round(a: f32) -> f32 {
     flush(a).round()
 }
+
+/// IEEE-754 correctly rounded `f64` square root (host-only T0 algorithms, e.g. Procrustes).
+#[inline]
+pub fn sqrt_f64(a: f64) -> f64 {
+    a.sqrt()
+}

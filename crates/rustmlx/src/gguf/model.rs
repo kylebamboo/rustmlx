@@ -200,10 +200,13 @@ impl Gguf {
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
     /// llama.cpp names (`token_embd`, `blk.N.attn_q`, ...) to the Hugging Face names
-    /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Activations take
-    /// the embedding's dtype; any F32/F16/BF16 tensor of another dtype (e.g. llama.cpp's
-    /// F32 norms in an F16 file) is converted to it (exact when widening, rounded to
-    /// nearest even when narrowing). Tensors of the block-quantised types in
+    /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Architectures:
+    /// [`Arch`] (dense, the MoE `qwen3moe` / `qwen2moe` with packed experts, the Qwen3.5
+    /// hybrid `qwen35`). Activations take the embedding's dtype; any F32/F16/BF16 tensor of
+    /// another dtype (e.g. llama.cpp's F32 norms in an F16 file) is converted to it (exact when
+    /// widening, rounded to nearest even when narrowing), except in `qwen35` files, whose 1-D
+    /// tensors (the norms stored as w + 1, A, dt_bias) and `ssm_conv1d` keep their stored dtype
+    /// (the safetensors path computes them in f32). Tensors of the block-quantised types in
     /// [`SUPPORTED_QUANT`] become GGUF block-quantised layers (a quantised embedding makes
     /// activations f32). `llama` Q/K rows are un-permuted (exact, also for quantised rows).
     /// Other quantised types (IQ1-IQ3, TQ1_0/TQ2_0, MXFP4, Q8_1, Q8_K, integer types) and
@@ -222,7 +225,9 @@ impl Gguf {
         let lin = lin.as_ref();
         let mut arrays = HashMap::new();
         let mut quantised = HashMap::new();
-        let mut out_tiled = false;
+        // layers whose block-quantised ssm_out keeps the tiled column order (per layer: a file
+        // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
+        let mut out_tiled = std::collections::HashSet::new();
         for t in self.tensors() {
             let (layer, part) = layer_part(&t.name);
             if layer.is_some_and(|i| i >= c.num_layers) && mc.mtp_layers > 0 {
@@ -261,7 +266,9 @@ impl Gguf {
                     }
                     match tiled {
                         // a quantised out_proj's columns cannot move: its input heads are tiled instead
-                        Some(_) if part == "ssm_out" => out_tiled = true,
+                        Some(_) if part == "ssm_out" => {
+                            out_tiled.insert(layer.unwrap_or(usize::MAX));
+                        }
                         Some((l, (start, hd))) => raw = super::hybrid::untile_raw_rows(&raw, t.row_bytes(), start, hd, l)?,
                         None => {}
                     }
@@ -291,9 +298,11 @@ impl Gguf {
             }
         }
         let mut m = LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)?;
-        if let (true, Some(l)) = (out_tiled, lin) {
-            for b in &mut m.layers {
-                if let crate::nn::Mixer::Linear(g) = &mut b.mixer {
+        if let Some(l) = lin {
+            for (i, b) in m.layers.iter_mut().enumerate() {
+                if let crate::nn::Mixer::Linear(g) = &mut b.mixer
+                    && out_tiled.contains(&i)
+                {
                     g.out_tiled = Some(l.num_k_heads);
                 }
             }

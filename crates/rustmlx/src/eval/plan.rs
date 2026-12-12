@@ -114,6 +114,11 @@ type Bound = (Vec<Option<usize>>, Vec<Option<RegionRun>>);
 /// failure, a member evaluated concurrently) runs per node. All new kernels of an eval
 /// compile together (one library).
 pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positions, roots: &HashSet<*const Node>) -> Result<Bound> {
+    // an unhealthy kernel environment is retried every ENV_RETRY_EVALS fused evals; once it
+    // recovers, plans that ran regions per node meanwhile are dropped
+    if ctx.generated_tick() {
+        clear_plan_cache();
+    }
     // computed before planning, while no temporary handles inflate the reference counts
     let live = liveness(order, pos, roots);
     timeline::mark("liveness");
@@ -295,7 +300,8 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
                 share[j] = Some(src);
             }
         }
-        match crate::fuse::codegen(&members, &write, |n, k| ctx.generated_lookup(n, k)) {
+        // a name held by another key (a collision) generates no source: its status below
+        match crate::fuse::codegen(&members, &write, |n, k| Ok(ctx.generated_lookup(n, k).unwrap_or(true))) {
             Ok(g) => {
                 // in the order every pass checks them, whatever earlier evals compiled or marked:
                 // the layout, then the kernel's failure mark (the decision of the pass that
@@ -331,8 +337,10 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
     #[cfg(test)]
     super::region_tests::before_compile();
     if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
-        // the environment failed (`generated_last_error` has it): nothing is marked, these
-        // regions run per node this time and the next eval compiles again
+        // the environment is unhealthy (`generated_last_error` has the first error since the
+        // last clear): nothing is marked, and these regions run per node (a cacheable plan)
+        // until it recovers (`generated_tick`: retried every ENV_RETRY_EVALS evals, and on
+        // clear_kernel_cache). Isolated `Failed` marks persist across clears.
         timeline::mark("compile_error");
     }
     // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
@@ -340,16 +348,18 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
         .into_iter()
         .map(|p| {
             let (name, key, members, write, share, ext_refs, head, layout) = p?;
-            // fetched by the full key: a name another key holds (a collision) is an error,
-            // never that kernel
-            let cannot_run = match ctx.generated_pipeline(&name, &key) {
-                Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, key, members, pso, write, share, ext_refs, head, layout })),
-                Ok(_) => true,
-                // kernels that cannot be built are marked (permanent)
-                Err(_) if ctx.generated_failed(&name, &key) => true,
-                Err(_) => {
-                    // not compiled (the environment failed, or a concurrent clear_kernel_cache)
-                    // or a name collision: run per node this time only
+            // fetched by the full key: a name another key holds (a collision) is never that kernel
+            let cannot_run = match ctx.generated_status(&name, &key) {
+                kernels::GeneratedStatus::Ready(pso) if matmul::head_fits(head, &pso) => {
+                    return Some(Arc::new(RegionSpec { name, key, members, pso, write, share, ext_refs, head, layout }));
+                }
+                // too few threads, or an isolated failure (permanent): re-planned or per node
+                kernels::GeneratedStatus::Ready(_) | kernels::GeneratedStatus::Failed => true,
+                // deterministic (the graph, the source, the environment's health): per node, and
+                // the plan may be cached
+                kernels::GeneratedStatus::Collision | kernels::GeneratedStatus::Unhealthy => false,
+                kernels::GeneratedStatus::Missing => {
+                    // removed by a concurrent clear_kernel_cache: per node this time only
                     transient = true;
                     false
                 }
@@ -382,9 +392,10 @@ const PLAN_CACHE_MAX: usize = 64;
 /// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
 /// a growing KV length) never hit, so their keys must not accumulate.
 pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
-/// Bumped whenever the cache is emptied (a clear, or full): a plan built before a clear is
-/// never stored after it, and while it is unchanged every stored plan is still there.
+/// Bumped by every clear: a plan built before a clear is never stored after it.
 pub(super) static PLAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Times the cache was emptied because it was full (other threads' plans stay storable).
+static PLAN_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -415,7 +426,7 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
     let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
     if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
         map.clear();
-        PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        PLAN_FULL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     let bucket = map.entry(key_hash(&key)).or_default();
     if !bucket.iter().any(|(k, _)| *k == key) {
@@ -423,21 +434,23 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
     }
 }
 
-/// Drop every cached plan (and with it the pipelines they hold). Returns the new generation:
-/// while `plan_generation()` still equals it, every plan stored since is still cached.
-pub(crate) fn clear_plan_cache() -> u64 {
+/// Drop every cached plan (and with it the pipelines they hold). Returns the cache's new epoch
+/// (`plan_epoch`): while it is unchanged, every plan stored since is still cached.
+pub(crate) fn clear_plan_cache() -> (u64, u64) {
     let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let epoch = plan_epoch();
     let dropped = guard.take();
     drop(guard);
     drop(dropped);
-    generation
+    epoch
 }
 
-/// The plan cache's generation (`clear_plan_cache`).
-#[cfg(test)]
-pub(super) fn plan_generation() -> u64 {
-    PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+/// The plan cache's epoch: (clears, emptyings because full). While it is unchanged, every
+/// plan stored since it was read is still cached.
+pub(super) fn plan_epoch() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Acquire;
+    (PLAN_GENERATION.load(Acquire), PLAN_FULL.load(Acquire))
 }
 
 /// Plan-cache (hits, misses, entries).

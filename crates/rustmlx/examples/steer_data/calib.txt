@@ -1,0 +1,162 @@
+# Calibration prompts for Procrustes residual-stream steering (~160 diverse factual & linguistic completion stems).
+# One raw completion prompt per line, no trailing spaces, strictly disjoint from eval.tsv entities and stems.
+The capital of Australia is
+The capital of Brazil is
+The capital of Mexico is
+The capital of Argentina is
+The capital of Peru is
+The capital of Chile is
+The capital of Colombia is
+The capital of Portugal is
+The capital of Greece is
+The capital of Sweden is
+The capital of Norway is
+The capital of Finland is
+The capital of Denmark is
+The capital of Poland is
+The capital of Austria is
+The capital of Hungary is
+The capital of Ireland is
+The capital of Belgium is
+The capital of the Netherlands is
+The capital of Turkey is
+The capital of India is
+The capital of China is
+The capital of South Korea is
+The capital of Thailand is
+The capital of Kenya is
+The chemical symbol for hydrogen is
+The chemical symbol for helium is
+The chemical symbol for carbon is
+The chemical symbol for nitrogen is
+The chemical symbol for oxygen is
+The chemical symbol for neon is
+The chemical symbol for magnesium is
+The chemical symbol for aluminum is
+The chemical symbol for silicon is
+The chemical symbol for phosphorus is
+The chemical symbol for sulfur is
+The chemical symbol for chlorine is
+The chemical symbol for potassium is
+The chemical symbol for calcium is
+The chemical symbol for zinc is
+The chemical symbol for tin is
+The chemical symbol for lead is
+The chemical symbol for platinum is
+The chemical symbol for uranium is
+The chemical symbol for tungsten is
+The official language of Brazil is
+The official language of Portugal is
+The official language of Greece is
+The official language of Poland is
+The official language of Sweden is
+The official language of Norway is
+The official language of Denmark is
+The official language of Hungary is
+The official language of Turkey is
+The official language of Vietnam is
+The official language of Thailand is
+The official language of South Korea is
+The official language of the Netherlands is
+The official language of Iran is
+The official language of Mexico is
+The Mexican currency is the
+The Indian currency is the
+The Swiss currency is the
+The Chinese currency is the
+The Brazilian currency is the
+The Swedish currency is the
+The Turkish currency is the
+The Thai currency is the
+The Polish currency is the
+The South Korean currency is the
+The official currency of Portugal is the
+The official currency of Greece is the
+The largest continent by land area is
+The largest ocean on Earth is the
+The second largest ocean on Earth is the
+The highest mountain peak on Earth is Mount
+The largest desert in Africa is the
+The longest river in Brazil is the
+The continent where Kenya is located is
+The continent where Australia is located is
+The continent where India is located is
+The continent where Sweden is located is
+The mountain range that separates Europe and Asia is the
+The body of water between Europe and Africa is the
+The deepest trench in the ocean is the Mariana
+The coldest continent on Earth is
+The river that flows through Baghdad is the
+The last name of the author who wrote Pride and Prejudice is
+The last name of the author who wrote Oliver Twist is
+The last name of the author who wrote Crime and Punishment is
+The last name of the author who wrote Don Quixote is
+The last name of the author who wrote Nineteen Eighty-Four is
+The last name of the author who wrote Frankenstein is
+The last name of the scientist who discovered penicillin is
+The last name of the scientist who discovered radium is
+The last name of the inventor of the telephone is
+The last name of the inventor of the printing press is
+The last name of the astronomer who improved the telescope in 1609 is
+The last name of the composer who wrote the Fifth Symphony is
+The last name of the painter who created The Starry Night is
+The last name of the painter who created Guernica is
+The ancient Greek mathematician who wrote Elements was
+The ancient Greek mathematician who shouted Eureka was
+The ancient Greek philosopher who founded the Lyceum was
+The Renaissance artist who painted the Mona Lisa was Leonardo da
+The star at the center of the solar system is the
+The natural satellite that orbits Earth is the
+The galaxy that contains our solar system is the Milky
+The third planet from the Sun is
+The seventh planet from the Sun is
+The force that keeps planets in orbit around the Sun is
+The organ that pumps blood through the human body is the
+The organelle known as the powerhouse of the cell is the
+The gas that plants absorb during photosynthesis is carbon
+The gas that humans inhale to survive is
+The green pigment in plant leaves is called
+The molecule that carries genetic information in living organisms is
+The largest organ of the human body is the
+The process by which liquid water turns into vapor is called
+The freezing point of water in degrees Celsius is
+The boiling point of water at sea level in degrees Celsius is
+The subatomic particle with a negative electric charge is the
+The subatomic particle with a positive electric charge is the
+The SI unit of electrical resistance is the
+The SI unit of energy is the
+The opposite of fast is
+The opposite of tall is
+The opposite of wet is
+The opposite of hard is
+The opposite of full is
+The opposite of strong is
+The opposite of young is
+The opposite of rich is
+The opposite of true is
+The opposite of up is
+Puppy is to dog as kitten is to
+Bird is to fly as fish is to
+Hand is to glove as foot is to
+Eye is to see as ear is to
+Doctor is to hospital as teacher is to
+King is to queen as prince is to
+The day of the week after Sunday is
+The day of the week after Wednesday is
+The day of the week after Thursday is
+The month of the year after January is
+The month of the year after May is
+The month of the year after September is
+The month of the year after November is
+One plus one equals
+One plus two equals
+Two plus three equals
+Three plus three equals
+Five plus three equals
+Five plus five equals
+The past tense of the verb eat is
+The plural form of the word child is
+The plural form of the word mouse is
+The past tense of the verb go is
+The past tense of the verb write is
+The comparative form of the adjective good is
