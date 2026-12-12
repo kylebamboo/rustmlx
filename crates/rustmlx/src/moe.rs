@@ -63,7 +63,9 @@ impl Array {
             && idx.shape() == &self.shape()[..2]
             && idx.device() == self.device()
             && self.shape()[2] == k
-            && kernels::row_len(e).is_ok(); // moe_bucket's `b <= E` loop steps by the threadgroup
+            // moe_bucket counts E + 1 buckets in 32-bit `uint`s (`b < E + 1`, stepping by 32 or
+            // the threadgroup): the bound keeps E + 1 and every step below 2^32
+            && kernels::row_len(e).is_ok();
         if !ok {
             return Err(invalid(format!(
                 "{what}: x {:?} must be [T, slots, K={k}] with idx U32 [T, slots] on its device and at most {} experts; got idx {:?} {:?}, {e} experts",

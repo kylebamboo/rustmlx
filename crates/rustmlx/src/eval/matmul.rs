@@ -35,17 +35,42 @@ pub(crate) fn narrow(p: &MatmulParams) -> bool {
     p.m <= 1 && p.n <= NARROW_MAX_N
 }
 
-/// The kernel of a plain (unfused) dense matmul node: [`kernel`], or `matvec1n` when [`narrow`].
+/// The kernel of a plain (unfused) dense matmul node by the rule: [`kernel`], or `matvec1n` when
+/// [`narrow`] (profile labels; [`plain_pipeline`] decides what runs).
 pub(crate) fn plain_kernel(p: &MatmulParams) -> &'static str {
     if narrow(p) { "matvec1n" } else { kernel(p) }
 }
 
-/// [`dispatch`] for a plain node, with the `matvec1n` grid when [`narrow`].
-pub(crate) fn dispatch_plain(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) -> Result<()> {
-    if !narrow(p) {
+/// The pipeline of a plain dense matmul node, and whether it is `matvec1n`: that one when
+/// [`narrow`] and its pipeline allows `MV_THREADS` threads per threadgroup (pipeline creation
+/// only guarantees `kernels::THREADGROUP`), else [`kernel`]'s (`matvec1`: the same bits). A pure
+/// function of the pipeline's reported limit.
+pub(crate) fn plain_pipeline(ctx: &kernels::Context, p: &MatmulParams, dt: &str) -> Result<(std::sync::Arc<ComputePipeline>, bool)> {
+    if narrow(p) {
+        let pso = ctx.pipeline(&format!("matvec1n_{dt}"))?;
+        let max = pso.max_total_threads_per_threadgroup();
+        #[cfg(test)]
+        let max = NARROW_LIMIT.with(std::cell::Cell::get).map_or(max, |l| l.min(max));
+        if max >= MatmulParams::MV_THREADS {
+            return Ok((pso, true));
+        }
+    }
+    Ok((ctx.pipeline(&format!("{}_{dt}", kernel(p)))?, false))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override: a lower reported limit for `matvec1n`'s pipeline on this thread.
+    pub(crate) static NARROW_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`dispatch`] for a plain node, with the `matvec1n` grid when `narrow_kernel` (from
+/// [`plain_pipeline`]).
+pub(crate) fn dispatch_plain(enc: &NodeEncoder, p: &MatmulParams, narrow_kernel: bool, max_threads: usize) -> Result<()> {
+    if !narrow_kernel {
         return dispatch(enc, p, max_threads);
     }
-    check_threads(p, max_threads)?;
+    check_threads(p, "matvec1n", max_threads)?;
     enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_NARROW_COLS), 1, p.batch as usize), MTLSize::x(MatmulParams::MV_THREADS));
     Ok(())
 }
@@ -60,13 +85,13 @@ pub(crate) fn threads_per_group(p: &MatmulParams) -> usize {
 /// `Unsupported` if a pipeline allowing at most `max_threads` threads per threadgroup cannot
 /// run the schedule. Pipeline creation only guarantees `kernels::THREADGROUP` (256); a
 /// register-heavy kernel (a fused matvec head, say) may allow fewer than the matvec's
-/// `MV_THREADS`, and dispatching more than the limit is undefined.
-pub(crate) fn check_threads(p: &MatmulParams, max_threads: usize) -> Result<()> {
+/// `MV_THREADS`, and dispatching more than the limit is undefined. `name`: the kernel the error
+/// names (the one actually bound).
+pub(crate) fn check_threads(p: &MatmulParams, name: &str, max_threads: usize) -> Result<()> {
     let need = threads_per_group(p);
     if need > max_threads {
         return Err(Error::Unsupported(format!(
-            "{}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}",
-            kernel(p)
+            "{name}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}"
         )));
     }
     Ok(())
@@ -103,7 +128,7 @@ pub(crate) fn head_fits(head: Option<(usize, HeadKind)>, pso: &ComputePipeline) 
 /// The plain matvec kernel has no other schedule to fall back to: a device whose limit for it
 /// is below `MV_THREADS` gets this clear `Unsupported` (never a silently different kernel).
 pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) -> Result<()> {
-    check_threads(p, max_threads)?;
+    check_threads(p, kernel(p), max_threads)?;
     if is_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(MatmulParams::MV_THREADS));
@@ -135,15 +160,15 @@ mod tests {
             let p = params(m);
             const { assert!(MatmulParams::MV_THREADS > kernels::THREADGROUP, "the case the guard exists for") };
             for max in [kernels::THREADGROUP, MatmulParams::MV_THREADS - 1] {
-                let e = check_threads(&p, max).expect_err("a limit below the matvec threadgroup must be refused");
+                let e = check_threads(&p, kernel(&p), max).expect_err("a limit below the matvec threadgroup must be refused");
                 assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
             }
-            assert!(check_threads(&p, MatmulParams::MV_THREADS).is_ok());
-            assert!(check_threads(&p, 1024).is_ok());
+            assert!(check_threads(&p, kernel(&p), MatmulParams::MV_THREADS).is_ok());
+            assert!(check_threads(&p, kernel(&p), 1024).is_ok());
         }
         let tiled = params(5);
         assert_eq!(threads_per_group(&tiled), MatmulParams::THREADS_X * MatmulParams::THREADS_Y);
-        assert!(check_threads(&tiled, kernels::THREADGROUP).is_ok());
+        assert!(check_threads(&tiled, "matmul", kernels::THREADGROUP).is_ok());
     }
 
     /// The narrow rule: `matvec1n` exactly for one row and N <= NARROW_MAX_N, plain nodes only
@@ -156,5 +181,28 @@ mod tests {
             assert_eq!(plain_kernel(&p) == "matvec1n", want);
             assert_eq!(kernel(&p), if m <= 1 { "matvec1" } else if m <= 4 { "matvec4" } else { "matmul" });
         }
+    }
+
+    /// Review fix: a `matvec1n` pipeline allowing fewer than MV_THREADS threads falls back to
+    /// `matvec1` (same bits) instead of failing the eval; with the limit lifted it runs again.
+    #[test]
+    fn narrow_pipeline_below_the_schedule_falls_back_to_matvec1() -> crate::Result<()> {
+        use crate::{Array, Device};
+        let (k, n) = (300, 128);
+        let xv: Vec<f32> = (0..k).map(|i| ((i * 7) % 13) as f32 * 0.25 - 1.5).collect();
+        let wv: Vec<f32> = (0..n * k).map(|i| ((i * 11) % 17) as f32 * 0.125 - 1.0).collect();
+        let run = |d: Device| -> crate::Result<Vec<u32>> { Array::from_slice(&xv, &[1, k], d)?.try_matmul(&Array::from_slice(&wv, &[n, k], d)?.t())?.to_bits() };
+        let want = run(Device::Cpu)?;
+        let ctx = crate::context()?;
+        let p = MatmulParams { n: n as u32, k: k as u32, ..params(1) };
+        assert!(plain_pipeline(ctx, &p, "f32")?.1, "without a limit: matvec1n");
+        NARROW_LIMIT.with(|l| l.set(Some(MatmulParams::MV_THREADS - 1)));
+        let chosen = plain_pipeline(ctx, &p, "f32").map(|(_, narrow)| narrow);
+        let got = run(Device::Gpu);
+        NARROW_LIMIT.with(|l| l.set(None));
+        assert!(!chosen?, "below the limit: matvec1");
+        assert_eq!(got?, want, "the fallback gives the same bits");
+        assert_eq!(run(Device::Gpu)?, want);
+        Ok(())
     }
 }
