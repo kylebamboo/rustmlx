@@ -62,7 +62,9 @@ impl Gguf {
         // else the factor llama.cpp's architecture implies (rope::DEFAULT_PARTIAL_FACTORS)
         let factor = crate::rope::default_partial_factor(arch).ok_or_else(|| Error::Internal(format!("no partial RoPE factor for {arch}")))?;
         let rotary_dim = match rotary {
-            Some(rd) => crate::rope::rotary_dim(head_dim, rd as f64 / head_dim as f64)?,
+            // used as stored (rd / head_dim * head_dim need not round-trip exactly)
+            Some(rd) if rd >= 2 && rd <= head_dim && rd.is_multiple_of(2) => rd,
+            Some(rd) => return Err(md_err(format!("{arch}.rope.dimension_count {rd}: need an even value in 2..={head_dim}"))),
             None => crate::rope::rotary_dim(head_dim, factor)?,
         };
         // the attention output gate is part of the architecture (q rows = 2 * heads * head_dim,
