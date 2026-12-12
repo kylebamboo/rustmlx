@@ -7,6 +7,7 @@ use std::sync::Arc;
 /// not kept, and the total key size stays bounded.
 #[test]
 fn generation_guard_and_bounds() {
+    let _g = super::region_tests::serial(); // (it clears the cache the region tests count on)
     let has = |k: &[u64]| plan_cache_get(k).is_some();
     let stale = PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     clear_plan_cache(); // a clear lands between planning and the put

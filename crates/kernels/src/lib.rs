@@ -10,7 +10,7 @@ pub use metal;
 
 mod generated;
 pub mod probe;
-pub use generated::GeneratedStats;
+pub use generated::{CacheEntry, Environment, GeneratedStats};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 

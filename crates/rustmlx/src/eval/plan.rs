@@ -187,7 +187,7 @@ fn verify_hit(ctx: &kernels::Context, order: &[Array], pos: &super::order::Posit
     }
     let same = |a: &Option<Arc<RegionSpec>>, b: &Option<Arc<RegionSpec>>| match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => (&a.name, &a.members, &a.write, &a.share, &a.ext_refs, a.head, &a.layout) == (&b.name, &b.members, &b.write, &b.share, &b.ext_refs, b.head, &b.layout),
+        (Some(a), Some(b)) => (&a.name, &a.key, &a.members, &a.write, &a.share, &a.ext_refs, a.head, &a.layout) == (&b.name, &b.key, &b.members, &b.write, &b.share, &b.ext_refs, b.head, &b.layout),
         _ => false,
     };
     if fresh.len() != cached.len() || !fresh.iter().zip(cached.iter()).all(|(a, b)| same(a, b)) {
@@ -205,6 +205,9 @@ pub(super) struct RegionSpec {
     /// the generated kernel's name (its structural key's hash; compared by `verify_hit`)
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub name: String,
+    /// its full structural key (the kernel's identity)
+    #[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+    pub key: Vec<u8>,
     pub members: Vec<usize>,
     pub pso: Arc<kernels::metal::ComputePipeline>,
     /// members the kernel writes
@@ -304,7 +307,7 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
                         continue;
                     }
                 };
-                if ctx.generated_failed(&g.name) {
+                if ctx.generated_failed(&g.name, &g.key) {
                     if let Some(h) = matvec_prologue_head(g.head, &r.members) {
                         retry.push(h);
                     }
@@ -340,10 +343,10 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
             // fetched by the full key: a name another key holds (a collision) is an error,
             // never that kernel
             let cannot_run = match ctx.generated_pipeline(&name, &key) {
-                Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, members, pso, write, share, ext_refs, head, layout })),
+                Ok(pso) if matmul::head_fits(head, &pso) => return Some(Arc::new(RegionSpec { name, key, members, pso, write, share, ext_refs, head, layout })),
                 Ok(_) => true,
                 // kernels that cannot be built are marked (permanent)
-                Err(_) if ctx.generated_failed(&name) => true,
+                Err(_) if ctx.generated_failed(&name, &key) => true,
                 Err(_) => {
                     // not compiled (the environment failed, or a concurrent clear_kernel_cache)
                     // or a name collision: run per node this time only
@@ -379,11 +382,9 @@ const PLAN_CACHE_MAX: usize = 64;
 /// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
 /// a growing KV length) never hit, so their keys must not accumulate.
 pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;
-/// Bumped by every clear: a plan built before a clear is never stored after it.
+/// Bumped whenever the cache is emptied (a clear, or full): a plan built before a clear is
+/// never stored after it, and while it is unchanged every stored plan is still there.
 pub(super) static PLAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Times the cache was emptied (a clear, or full): a test may see a miss right after one.
-#[cfg(test)]
-pub(super) static PLAN_EMPTIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLAN_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -414,8 +415,7 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
     let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, _)| (n + 1, w + k.len()));
     if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
         map.clear();
-        #[cfg(test)]
-        PLAN_EMPTIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     let bucket = map.entry(key_hash(&key)).or_default();
     if !bucket.iter().any(|(k, _)| *k == key) {
@@ -423,15 +423,21 @@ pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64) {
     }
 }
 
-/// Drop every cached plan (and with it the pipelines they hold).
-pub(crate) fn clear_plan_cache() {
+/// Drop every cached plan (and with it the pipelines they hold). Returns the new generation:
+/// while `plan_generation()` still equals it, every plan stored since is still cached.
+pub(crate) fn clear_plan_cache() -> u64 {
     let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    #[cfg(test)]
-    PLAN_EMPTIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let generation = PLAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let dropped = guard.take();
     drop(guard);
     drop(dropped);
+    generation
+}
+
+/// The plan cache's generation (`clear_plan_cache`).
+#[cfg(test)]
+pub(super) fn plan_generation() -> u64 {
+    PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Plan-cache (hits, misses, entries).
