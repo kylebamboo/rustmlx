@@ -290,6 +290,7 @@ fn a_name_collision_never_dispatches_the_other_kernel() {
     });
     let epoch = plan::plan_epoch();
     let got_b = bits(b(&x2, &y2), true);
+    BEFORE_COMPILE.with(|h| h.borrow_mut().take()); // (ran, or never leaks into later evals)
     // the collision is deterministic: B's per-node plan is cached and reused
     let s0 = plan::plan_cache_thread_stats();
     let again = bits(b(&x2, &y2), true);
@@ -381,9 +382,10 @@ fn plans_of(id: u64) -> Vec<u64> {
     guard.as_ref().map_or(vec![], |m| m.values().flatten().filter_map(|(_, _, o)| o.filter(|(i, _)| *i == id).map(|(_, e)| e)).collect())
 }
 
-/// Review fix: plans that can never hit again (a context's older epochs, a dropped context's)
-/// are evicted by the next put, so short-lived contexts and epoch changes never fill the cache
-/// and empty it under the process context's live plans.
+/// Review fix: plans that can never hit again are evicted (a context's older epochs by its next
+/// put, a context's plans when it drops), so short-lived contexts and epoch changes never fill
+/// the cache and empty it under the process context's live plans. Retried if another test
+/// empties the cache meanwhile (the process context's own plans can), failing if it never holds.
 #[test]
 fn dead_plans_never_push_out_live_ones() {
     let _g = serial();
@@ -395,44 +397,62 @@ fn dead_plans_never_push_out_live_ones() {
         let z = build();
         eval_in(ctx, &[&z], EvalOptions { fuse: true }).unwrap();
     };
-    let start = plan::plan_epoch();
-    run(None); // the process context's plan
     let b = kernels::Context::new().unwrap();
-    for _ in 0..2 * plan::PLAN_CACHE_MAX {
-        b.set_generated_base(None); // a new epoch of b
-        run(Some(&b));
-        assert!(plans_of(b.id()).len() <= 1, "b's older epochs are evicted");
-    }
-    let c_id = {
-        let c = kernels::Context::new().unwrap();
-        run(Some(&c));
-        c.id()
-    };
-    b.set_generated_base(None);
-    run(Some(&b)); // a put after c dropped
-    assert!(plans_of(c_id).is_empty(), "a dropped context's plans are evicted");
-    if plan::plan_epoch() == start {
+    let mut held = false;
+    for _attempt in 0..5 {
+        let start = plan::plan_epoch();
+        run(None); // the process context's plan
+        for _ in 0..2 * plan::PLAN_CACHE_MAX {
+            b.set_generated_base(None); // a new epoch of b
+            run(Some(&b));
+            assert!(plans_of(b.id()).len() <= 1, "b's older epochs are evicted");
+        }
+        let c_id = {
+            let c = kernels::Context::new().unwrap();
+            run(Some(&c));
+            assert_eq!(plans_of(c.id()).len(), 1, "c's plan is stored");
+            c.id()
+        };
+        assert!(plans_of(c_id).is_empty(), "a dropped context's plans go when it drops");
         let s0 = plan::plan_cache_thread_stats();
         run(None);
-        assert_eq!(plan::plan_cache_thread_stats().0 - s0.0, 1, "the process context's plan survived");
+        let hit = plan::plan_cache_thread_stats().0 - s0.0 == 1;
+        if plan::plan_epoch() == start {
+            assert!(hit, "the process context's plan survived");
+            held = true;
+            break;
+        }
     }
+    assert!(held, "another test emptied the plan cache in every attempt");
 }
 
-/// Review fix: a plan made while the context's epoch changed (here bumped by a hook mid-plan) is
-/// not stored under the epoch read before planning, where another thread could hit it.
+/// Review fix: epochs only grow, and a plan is stored only if its context's epoch is unchanged
+/// when the cache's lock is held. A hook bumps the epoch mid-plan and plans the same graph at
+/// the new epoch (a nested eval); the first plan, at the old epoch, is then neither stored nor
+/// evicts the newer one.
 #[test]
-fn a_plan_is_not_stored_under_an_epoch_that_changed_during_planning() {
+fn an_old_epoch_plan_neither_stores_nor_evicts_newer_ones() {
     let _g = serial();
     let dev = Device::Gpu;
     let b = std::sync::Arc::new(kernels::Context::new().unwrap());
     let (x, y) = (leaf(18, &[3, 6], 0.4, dev), leaf(18, &[3, 6], 1.4, dev));
-    let z = x.try_binary(&y, BinaryOp::Sub).unwrap().try_abs().unwrap().try_binary(&y, BinaryOp::Add).unwrap();
+    let build = move || x.try_binary(&y, BinaryOp::Sub).unwrap().try_abs().unwrap().try_binary(&y, BinaryOp::Add).unwrap();
     let before = b.generated_epoch();
-    let hooked = b.clone();
-    BEFORE_COMPILE.with(|h| *h.borrow_mut() = Some(Box::new(move || hooked.set_generated_base(None))));
-    eval_in(Some(&b), &[&z], EvalOptions { fuse: true }).unwrap();
-    assert_ne!(b.generated_epoch(), before, "the hook ran");
-    assert!(!plans_of(b.id()).contains(&before), "stored under the epoch read before planning");
+    let (hooked, nested) = (b.clone(), build.clone());
+    BEFORE_COMPILE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            hooked.set_generated_base(None);
+            let z = nested();
+            eval_in(Some(&hooked), &[&z], EvalOptions { fuse: true }).unwrap();
+        }))
+    });
+    let z = build();
+    let r = eval_in(Some(&b), &[&z], EvalOptions { fuse: true });
+    BEFORE_COMPILE.with(|h| h.borrow_mut().take());
+    r.unwrap();
+    let after = b.generated_epoch();
+    assert!(after > before, "the hook ran");
+    assert_eq!(plans_of(b.id()), vec![after], "only the newer plan is cached");
 }
 
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region
