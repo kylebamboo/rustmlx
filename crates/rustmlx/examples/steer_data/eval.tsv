@@ -1,0 +1,25 @@
+# donor_prompt	recip_prompt	expected_donor_next	expected_recip_next
+The capital of France is	The capital of Japan is	 Paris	 Tokyo
+The chemical symbol for gold is	The chemical symbol for iron is	 Au	 Fe
+The official language of France is	The official language of Japan is	 French	 Japanese
+The planet known as the Red Planet is	The largest planet in the solar system is	 Mars	 Jupiter
+The Japanese currency is the	The British currency is the	 yen	 pound
+The last name of the playwright who wrote Hamlet is	The last name of the naturalist who wrote On the Origin of Species is	 Shakespeare	 Darwin
+The opposite of hot is	The opposite of dark is	 cold	 light
+Three plus one equals	Five plus two equals	 four	 seven
+The capital of Italy is	The capital of Germany is	 Rome	 Berlin
+The chemical symbol for silver is	The chemical symbol for copper is	 Ag	 Cu
+The official language of Germany is	The official language of Spain is	 German	 Spanish
+The closest planet to the Sun is	The hottest planet in the solar system is	 Mercury	 Venus
+The US currency is the	The official currency of Spain is the	 dollar	 euro
+The last name of the physicist who developed the theory of relativity is	The last name of the physicist who formulated the laws of motion is	 Einstein	 Newton
+The opposite of day is	The opposite of summer is	 night	 winter
+The day of the week after Monday is	The day of the week after Friday is	 Tuesday	 Saturday
+The capital of Spain is	The capital of Egypt is	 Madrid	 Cairo
+The chemical symbol for sodium is	The chemical symbol for mercury is	 Na	 Hg
+The official language of Italy is	The official language of Russia is	 Italian	 Russian
+The planet famous for its rings is	The eighth planet from the Sun is	 Saturn	 Neptune
+The ancient Greek poet who wrote the Iliad was	The ancient Greek philosopher who wrote The Republic was	 Homer	 Plato
+The opposite of north is	The opposite of east is	 south	 west
+The capital of the United Kingdom is	The capital of Canada is	 London	 Ottawa
+The month of the year after March is	The month of the year after July is	 April	 August

@@ -9,6 +9,7 @@
 use crate::json::{self, Json};
 use crate::linear::Call;
 use crate::safetensors::SafeTensors;
+use crate::steer;
 use crate::{Array, AttnMask, Device, Error, GgufWeight, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};
 use std::collections::HashMap;
@@ -521,6 +522,7 @@ pub struct LlamaModel {
     /// Attention implementation: `Exact` (default) or the opt-in `Flash` (a different
     /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
     pub attn_impl: crate::AttnImpl,
+    pub steer: Option<steer::ResidualSteer>,
 }
 
 impl LlamaModel {
@@ -626,7 +628,7 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact })
+        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact, steer: None })
     }
 
     /// An empty cache in the default (full) mode.
@@ -753,9 +755,10 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
+        let n = self.layers.len();
         let offset = match &cache {
-            Some(cache) if cache.num_layers() != self.layers.len() => {
-                return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.layers.len())));
+            Some(cache) if cache.num_layers() != n => {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {n}", cache.num_layers())));
             }
             Some(cache) => cache.len(),
             None => 0,
@@ -769,15 +772,16 @@ impl LlamaModel {
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
-        let rope_len = rope_len.unwrap_or((offset + t) as u64);
-        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, rope_len, dev)?;
+        let end = rope_len.unwrap_or((offset + t) as u64);
+        let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: 0 };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
-        let mut new_kv = Vec::with_capacity(self.layers.len());
-        let mut new_lin = Vec::with_capacity(self.layers.len());
+        let mut new_kv = Vec::with_capacity(n);
+        let mut new_lin = Vec::with_capacity(n);
+        steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
@@ -791,8 +795,8 @@ impl LlamaModel {
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     x = add(&x, &y)?;
-                    let hm = layer.post_attn_norm.forward(&x)?;
-                    x = add(&x, &layer.mlp.forward(&hm)?)?;
+                    x = add(&x, &layer.mlp.forward(&layer.post_attn_norm.forward(&x)?)?)?;
+                    x = steer::hook(&self.steer, i, x, offset, end as usize)?;
                     continue;
                 }
             };
@@ -855,6 +859,7 @@ impl LlamaModel {
                 }
             };
             x = add(&x, &yd)?;
+            x = steer::hook(&self.steer, i, x, offset, end as usize)?;
         }
         if let Some(cache) = cache {
             cache.commit(new_kv, new_lin, t);

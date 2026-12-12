@@ -38,6 +38,7 @@ pub mod random;
 pub mod rope;
 pub mod safetensors;
 mod sha256;
+pub mod steer;
 pub mod tokenizer;
 
 pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
