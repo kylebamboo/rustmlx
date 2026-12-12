@@ -36,8 +36,8 @@ impl Array {
     /// `beta` [B, T, Hv], `state` [B, Hv, Dv, Dk] (value column j of head h is row (h, j)).
     /// Value head h reads key head `h / (Hv / Hk)`. Returns (new state [B, Hv, Dv, Dk],
     /// y [B, T, Hv, Dv]), both views of one new f32 buffer `[state | y]` (never `state`'s own:
-    /// a re-run after a failed evaluation must see the old state). No gradient
-    /// (`Error::Unsupported`).
+    /// a re-run after a failed evaluation must see the old state). Its gradient is pinned in
+    /// docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md ([`grad`]).
     pub fn try_gated_delta_rule(q: &Array, k: &Array, v: &Array, alpha: &Array, beta: &Array, state: &Array) -> Result<(Array, Array)> {
         let all = [q, k, v, alpha, beta, state];
         if all.iter().any(|a| a.dtype() != Dtype::F32 || a.device() != q.device()) {
@@ -89,18 +89,20 @@ fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("gated_delta_rule {what} beyond 2^32-1")))
 }
 
-/// GPU stream of `Prim::GatedDeltaRule`: one dispatch into a new output buffer.
-pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
+/// GPU stream of `Prim::GatedDeltaRule` and `Prim::GatedDeltaRuleVjp`: one dispatch into a new
+/// output buffer (the same grid: one simdgroup per value column).
+pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), prim: Prim, inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
     let d = dims_of(inputs);
     let ne = d.dk.div_ceil(LANES);
-    enc.set_pipeline(&*ctx.pipeline(&format!("gdr_f32_e{ne}"))?);
+    let name = if prim == Prim::GatedDeltaRuleVjp { "gdr_vjp_f32" } else { "gdr_f32" };
+    enc.set_pipeline(&*ctx.pipeline(&format!("{name}_e{ne}"))?);
     for (j, (a, s)) in inputs.iter().zip(ins).enumerate() {
         enc.set_buffer(j, s.buffer(), a.offset() * 4);
     }
-    enc.set_buffer(6, out.buffer(), 0);
+    enc.set_buffer(inputs.len(), out.buffer(), 0);
     let u = |x| u32_of(x, "dimension");
     let params = GdrParams { b: u(d.b)?, t: u(d.t)?, hk: u(d.hk)?, hv: u(d.hv)?, dk: u(d.dk)?, dv: u(d.dv)? };
-    enc.set_bytes(7, &params.to_bytes());
+    enc.set_bytes(inputs.len() + 1, &params.to_bytes());
     enc.dispatch_threadgroups(MTLSize::new(d.dv.div_ceil(GDR_COLS), d.hv, d.b), MTLSize::x(GDR_COLS * LANES));
     Ok(1)
 }
@@ -111,10 +113,13 @@ fn values(st: &Storage, a: &Array) -> Result<Vec<f32>> {
     Ok((0..a.size()).map(|i| f32::from_bits(w[a.offset() + i])).collect()) // row-major inputs
 }
 
-/// CPU stream (the spec, executed directly): stored bits of `[state | y]`.
-pub(crate) fn run_cpu(inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {
+/// CPU stream (the spec, executed directly): stored bits of `[state | y]` (or of the VJP's output).
+pub(crate) fn run_cpu(prim: Prim, inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {
     let d = dims_of(inputs);
     let vals = inputs.iter().zip(ins).map(|(a, s)| values(s, a)).collect::<Result<Vec<_>>>()?;
+    if prim == Prim::GatedDeltaRuleVjp {
+        return grad::run_cpu(&d, &vals);
+    }
     let [q, k, v, alpha, beta, state] = vals.as_slice() else { return Err(Error::Internal("gated_delta_rule takes six inputs".into())) };
     let cols = d.b * d.hv * d.dv;
     let per_col: Vec<(Vec<f32>, Vec<f32>)> = crate::moe::par_map(cols, |c| {
@@ -414,11 +419,18 @@ impl GatedDeltaNet {
     /// The layer on `h` [B, T, D] after `state` (`None`: from the start). Returns the output
     /// [B, T, D] and the state after the T tokens.
     pub fn forward(&self, h: &Array, state: Option<&LinearState>) -> Result<(Array, LinearState)> {
+        self.forward_adapted(h, state, &[None; 5])
+    }
+
+    /// [`GatedDeltaNet::forward`] with LoRA adapters on in_proj_qkv, in_proj_z, in_proj_b,
+    /// in_proj_a and out_proj (in that order; docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md, "LoRA on
+    /// hybrid models"). With none it is `forward`'s graph.
+    pub fn forward_adapted(&self, h: &Array, state: Option<&LinearState>, lora: &[Option<&crate::lora::LoraLayer>; 5]) -> Result<(Array, LinearState)> {
         let cfg = &self.cfg;
         let (b, t) = (h.shape()[0], h.shape()[1]);
         let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
         let dt = h.dtype();
-        let ys = self.proj.forward(h)?;
+        let ys = crate::lora::adapt_all(self.proj.forward(h)?, h, &lora[..4])?;
         let [qkv, z, bl, al] = ys.as_slice() else { return Err(Error::Internal("linear attention projections yield four outputs".into())) };
         let zero;
         let st = match state {
@@ -458,12 +470,15 @@ impl GatedDeltaNet {
             n.try_binary(&self.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
         };
         let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
-        let mut g = m.try_binary(&silu_f32(&zf)?, BinaryOp::Mul)?.try_astype(dt)?;
+        let g = m.try_binary(&silu_f32(&zf)?, BinaryOp::Mul)?.try_astype(dt)?;
+        let mut gt = g.clone();
         if let Some(hk) = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
             // grouped head g * R + r -> tiled position r * Hk + g
-            g = g.try_reshape(&[b, t, hk, hv / hk, dv])?.try_transpose(&[0, 1, 3, 2, 4])?.try_contiguous()?;
+            gt = g.try_reshape(&[b, t, hk, hv / hk, dv])?.try_transpose(&[0, 1, 3, 2, 4])?.try_contiguous()?;
         }
-        let out = self.out.forward(&g.try_reshape(&[b, t, nv])?)?;
+        let out = self.out.forward(&gt.try_reshape(&[b, t, nv])?)?;
+        // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
+        let [out] = crate::lora::adapt_all(vec![out], &g.try_reshape(&[b, t, nv])?, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
         Ok((out, LinearState { conv: conv_next, s: s1 }))
     }
 }
@@ -588,6 +603,8 @@ pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize
     let later = usage == crate::kvcache::KvUse::MultiTurn;
     (stored > 0).then_some((stored, if later { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
+
+pub mod grad;
 
 #[cfg(test)]
 mod tests;

@@ -106,6 +106,9 @@ pub(crate) enum Prim {
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
+    /// Its VJP over one chunk (`crate::linear::grad`); inputs [q, k, v, alpha, beta, state, dy, dS] -> f32
+    /// [Kc | Qc | dv | dbeta | dalpha | dS0] (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
+    GatedDeltaRuleVjp,
     /// KV cache (docs/FP_CONTRACT.md "KV cache modes"): quantise rows; input x [.., D]
     /// row-major -> U32 [.., row words].
     KvQuantize(reference::kvcache::Quant),

@@ -42,6 +42,10 @@ pub struct Config {
     pub moe: Option<crate::moe::MoeConfig>,
     /// Hybrid linear attention (Qwen3.5), if the config has `layer_types`.
     pub hybrid: Option<HybridConfig>,
+    /// Hugging Face names the decoder `model.language_model.` (a `*ForConditionalGeneration`,
+    /// e.g. Qwen3-VL or Qwen3.5, also as an MLX conversion or GGUF file) rather than `model.` (a
+    /// causal LM): the prefix of PEFT's module paths, so of LoRA adapter files.
+    pub language_model_prefix: bool,
 }
 
 pub use crate::linear::{HybridConfig, LayerKind};
@@ -107,6 +111,12 @@ impl Config {
         let head_dim = int("head_dim").unwrap_or(hidden_size / num_heads);
         let moe = crate::moe::MoeConfig::from_json(t)?;
         let hybrid = crate::linear::hybrid_from_json(t, head_dim, num_layers, moe.is_some())?;
+        // ConditionalGeneration: a nested text_config or that architecture; a Qwen3.5 hybrid
+        // unless it says it is the text-only CausalLM (every published one is a VL checkpoint)
+        let archs = root.get("architectures").and_then(Json::as_array).unwrap_or(&[]);
+        let arch = |p: &dyn Fn(&str) -> bool| archs.iter().any(|x| x.as_str().is_some_and(p));
+        let causal_35 = root.get("model_type").and_then(Json::as_str) == Some("qwen3_5_text") || arch(&|a| a == "Qwen3_5ForCausalLM");
+        let language_model_prefix = root.get("text_config").is_some_and(|x| !x.is_null()) || arch(&|a| a.ends_with("ForConditionalGeneration")) || (hybrid.is_some() && !causal_35);
         crate::rope::check_config(t, head_dim, hybrid.as_ref().map(|h| h.rotary_dim), &rope_scaling)?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
@@ -127,6 +137,7 @@ impl Config {
             quantization,
             moe,
             hybrid,
+            language_model_prefix,
         })
     }
 }
@@ -764,9 +775,6 @@ impl LlamaModel {
             None => 0,
         };
         if let Some(ad) = &self.adapter {
-            if self.config.hybrid.is_some() {
-                return Err(Error::Unsupported("LoRA adapters on a hybrid linear-attention model".into()));
-            }
             ad.check_model(self)?;
         }
         let dev = self.device;
@@ -791,11 +799,12 @@ impl LlamaModel {
                 Mixer::Attention(a) => a,
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
-                    let (y, st) = la.forward(&h, prev.as_ref())?;
+                    let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
+                    let (y, st) = la.forward_adapted(&h, prev.as_ref(), &ads)?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     x = add(&x, &y)?;
-                    x = add(&x, &layer.mlp.forward(&layer.post_attn_norm.forward(&x)?)?)?;
+                    x = add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?;
                     x = steer::hook(&self.steer, i, x, offset, end as usize)?;
                     continue;
                 }
@@ -840,24 +849,7 @@ impl LlamaModel {
             };
             let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
             x = add(&x, &yo)?;
-            let h = layer.post_attn_norm.forward(&x)?;
-            let yd = match &layer.mlp {
-                FeedForward::Dense(mlp) => {
-                    let gu = crate::lora::adapt_all(mlp.gate_up.forward(&h)?, &h, &[lora(M::Gate), lora(M::Up)])?;
-                    let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-                    let s = Array::try_swiglu(g, u)?;
-                    let [yd] = crate::lora::adapt_all(vec![mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
-                    yd
-                }
-                // MoE layers: adapters attach to attention only (v1); `LoraAdapter::new`/`load`
-                // refuse MLP targets on them, so none can be present here
-                FeedForward::Moe(moe) => {
-                    if [M::Gate, M::Up, M::Down].into_iter().any(|m| lora(m).is_some()) {
-                        return Err(Error::Unsupported(format!("LoRA on the experts of MoE layer {i}")));
-                    }
-                    moe.forward(&h)?
-                }
-            };
+            let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;
             x = steer::hook(&self.steer, i, x, offset, end as usize)?;
         }

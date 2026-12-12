@@ -4,8 +4,11 @@
 //! data, seed and flags give the same losses and adapter bits on every run, on GPU or `--cpu`.
 //!
 //! cargo run --release -p rustmlx --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
-//!     [--alpha A] [--mlp] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
+//!     [--alpha A] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
 //!     --out <adapter-dir> <model>
+//!
+//! `--linear-attn` also adapts the linear-attention projections (in_proj_qkv/z/b/a, out_proj) of
+//! a hybrid model's Gated DeltaNet layers (Qwen3.5); q/k/v/o adapt its full-attention layers.
 //!
 //! `--data`: one JSON object per line, `{"prompt": "...", "response": "..."}`; without it a
 //! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML or
@@ -31,7 +34,7 @@ const BUILTIN: [(&str, &str); 3] = [
 ];
 
 fn usage() -> ! {
-    eprintln!("usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--mlp] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>");
+    eprintln!("usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>");
     std::process::exit(2)
 }
 
@@ -39,6 +42,7 @@ fn main() -> Result<()> {
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
+    let mut linear_attn = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
@@ -62,6 +66,7 @@ fn main() -> Result<()> {
         match a.as_str() {
             "--cpu" => cpu = true,
             "--mlp" => mlp = true,
+            "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => lr = num(val("a number")) as f32,
@@ -80,6 +85,9 @@ fn main() -> Result<()> {
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
     if mlp {
         cfg = cfg.with_mlp();
+    }
+    if linear_attn {
+        cfg = cfg.with_linear_attn();
     }
     // PEFT tools resolve the base model from the adapter config: record what was trained on
     cfg.base_model_name_or_path = Some(model_path.clone());

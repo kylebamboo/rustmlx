@@ -209,7 +209,7 @@ fn config_semantics_follow_peft() {
         "task_type": "CAUSAL_LM", "trainable_token_indices": null, "use_dora": false, "use_qalora": false, "use_rslora": true}"#;
     let c = LoraConfig::from_json(&json::parse(text).unwrap()).unwrap();
     assert_eq!((c.r, c.alpha, c.use_rslora, c.base_model_name_or_path.as_deref()), (16, 32.0, true, Some("unsloth/qwen3-0.6b")));
-    assert!(Module::ALL.iter().all(|&m| c.targets(0, m)));
+    assert!(Module::ALL[..7].iter().all(|&m| c.targets(0, m)));
     let all = LoraConfig::from_json(&json::parse(r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"target_modules":"ALL-LINEAR"}"#).unwrap()).unwrap();
     assert_eq!(all.target_modules, Targets::AllLinear);
     // the written config parses back to itself

@@ -756,6 +756,13 @@ These are exact (no rounding), so their semantics are fixed bit for bit:
     `d_gate = ((g · f32(up)) · s) · (1 + x · (1 − s))`. It is finite for every finite x. Differentiating
     the defining graph instead gives `0 · inf = NaN` once `exp(-x)` overflows (x below about -88),
     which happens in Qwen3-0.6B's last MLP; the old rule is caught by `tests/grad.rs`;
+  - `exp`'s VJP is `mul(g, e)` with `e = where(g == 0, where(y == +inf, +0, y), y)` (flushed compares; y
+    the output): it equals `g · y` bit for bit unless y = +inf and g is ±0 (or subnormal), where it gives
+    `g · (+0)` = ±0 instead of NaN (0·inf). Proof: y = exp(x) is ≥ +0 or NaN; where the guard does not fire,
+    e = y; where it fires (g flushed zero), with y finite, `g · (+0)` and `g · y` are both the zero with g's
+    sign (DAZ flushes a subnormal g; −0 stays −0); y NaN keeps e = y, so NaN; a NaN g fails `g == 0`, so NaN.
+    This keeps the gradients of the SiLU, sigmoid and softplus graphs (linear attention, gated attention)
+    finite where exp overflows, as SwiGLU's explicit rule does. Without it, d silu(x) at x < -88.7 is NaN;
   - `maximum`/`minimum` send the gradient to the selected operand, with ties going to the first;
   - `max` reductions send it to every position equal to the max (flushed compare);
   - `abs` at 0 and `relu` at 0 use the `x < 0` and `x > 0` branches;
@@ -1273,7 +1280,8 @@ mutation checks listed there.
 
 Pinned in its own file: [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md) (the Qwen3.5
 hybrid decoder: `Prim::GatedDeltaRule`, the Gated DeltaNet layer graph, the gated partial-RoPE attention, the
-zero-centred norms, and the recurrent states in the KV cache).
+zero-centred norms, and the recurrent states in the KV cache). Its gradient and LoRA on hybrids:
+[FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

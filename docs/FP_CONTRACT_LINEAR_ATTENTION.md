@@ -101,9 +101,9 @@ changes that attention output: its states then differ from the default cache's. 
 different model (as for any layer after attention), not a state difference; linear layers before the first
 attention layer have bit-identical states in every mode.
 
-**Not in v1.** Autodiff through `Prim::GatedDeltaRule` is refused (`Error::Unsupported`); the conv, gates and
-norms are differentiable graphs. LoRA targets on linear-attention layers are refused. MoE hybrids
-(Qwen3.5-MoE, Qwen3-Next) are refused at load.
+**Gradients.** `Prim::GatedDeltaRule` has a pinned VJP, and LoRA runs on hybrid models (linear-attention
+projections included): [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). The conv,
+gates and norms are differentiable graphs. MoE hybrids (Qwen3.5-MoE, Qwen3-Next) are refused at load.
 
 - **Evidence:** `rustmlx/tests/linear_attention/`: the recurrence GPU == CPU == an independent hand-written
   oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,

@@ -12,6 +12,11 @@
 
 use crate::ops::{add, fma, mul, sub};
 
+/// The sign-bit flip (`neg` of the contract).
+fn neg(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() ^ 0x8000_0000)
+}
+
 /// Lanes of the per-column reduction (one simdgroup).
 pub const LANES: usize = 32;
 
@@ -111,6 +116,76 @@ pub fn gated_delta_rule(d: &GdrDims, q: &[f32], k: &[f32], v: &[f32], alpha: &[f
         }
     }
     (st, y)
+}
+
+/// One column's results of the gated delta rule's VJP over a chunk of T tokens
+/// (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md): per token t the Dk-vectors `kc`, `qc`
+/// (`[t * Dk + i]`) and the scalars `dv`, `dbeta`, `dalpha` (this column's contributions), and
+/// `ds0`, the cotangent of the start state row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnVjp {
+    pub kc: Vec<f32>,
+    pub qc: Vec<f32>,
+    pub dv: Vec<f32>,
+    pub dbeta: Vec<f32>,
+    pub dalpha: Vec<f32>,
+    pub ds0: Vec<f32>,
+}
+
+/// The VJP of [`column`] for column `(b, h, j)`: `s0` is the start state row, `dy` [B, T, Hv, Dv]
+/// the output cotangent, `ds` the cotangent row of the final state. Phase 1 recomputes the states
+/// with [`step`] (the forward's bits); phase 2 runs the pinned backward steps for t = T-1..0.
+#[allow(clippy::too_many_arguments)]
+pub fn column_vjp(d: &GdrDims, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32], dy: &[f32], b: usize, h: usize, j: usize, s0: &[f32], ds: &[f32]) -> ColumnVjp {
+    let (dk, kh) = (d.dk, h / (d.hv / d.hk));
+    let at = |t: usize| ((b * d.t + t) * d.hk + kh) * dk;
+    let g_of = |t: usize| (b * d.t + t) * d.hv + h;
+    // phase 1: S_t after every token
+    let mut states = Vec::with_capacity(d.t * dk);
+    let mut s = s0.to_vec();
+    let mut qc = Vec::with_capacity(d.t * dk);
+    for t in 0..d.t {
+        let (o, g) = (at(t), g_of(t));
+        step(&mut s, &q[o..o + dk], &k[o..o + dk], v[g * d.dv + j], alpha[g], beta[g]);
+        let dyt = dy[g * d.dv + j];
+        qc.extend(s.iter().map(|&x| mul(dyt, x)));
+        states.extend_from_slice(&s);
+    }
+    // phase 2
+    let mut dd = ds.to_vec();
+    let (mut kc, mut dv, mut dbeta, mut dalpha) = (vec![0.0; d.t * dk], vec![0.0; d.t], vec![0.0; d.t], vec![0.0; d.t]);
+    let mut gg = vec![0.0f32; dk];
+    let mut sp = vec![0.0f32; dk];
+    let mut pp = vec![0.0f32; dk];
+    for t in (0..d.t).rev() {
+        let (o, g) = (at(t), g_of(t));
+        let (kk, qq) = (&k[o..o + dk], &q[o..o + dk]);
+        let prev = if t == 0 { s0 } else { &states[(t - 1) * dk..t * dk] };
+        let (a, bt, dyt) = (alpha[g], beta[g], dy[g * d.dv + j]);
+        for (x, &p) in sp.iter_mut().zip(prev) {
+            *x = mul(p, a);
+        }
+        let kv = lane_sum(&sp, kk);
+        let r = sub(v[g * d.dv + j], kv);
+        let delta = mul(r, bt);
+        for i in 0..dk {
+            gg[i] = fma(qq[i], dyt, dd[i]);
+        }
+        let ddelta = lane_sum(&gg, kk);
+        let dvt = mul(ddelta, bt);
+        let dkv = neg(dvt);
+        dv[t] = dvt;
+        dbeta[t] = mul(ddelta, r);
+        for i in 0..dk {
+            pp[i] = fma(kk[i], dkv, gg[i]);
+        }
+        dalpha[t] = lane_sum(&pp, prev);
+        for i in 0..dk {
+            kc[t * dk + i] = fma(delta, gg[i], mul(dkv, sp[i]));
+            dd[i] = mul(pp[i], a);
+        }
+    }
+    ColumnVjp { kc, qc, dv, dbeta, dalpha, ds0: dd }
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 mod batching;
 mod files;
+mod hybrid;
 mod identity;
 mod loss_grad;
 mod real;

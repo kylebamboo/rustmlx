@@ -1231,8 +1231,8 @@ fn encode_gpu(
         Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
-        Prim::GatedDeltaRule => {
-            dispatches = crate::linear::encode_gpu((ctx, enc), inputs, ins, out)?;
+        Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {
+            dispatches = crate::linear::encode_gpu((ctx, enc), prim, inputs, ins, out)?;
         }
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
@@ -1587,7 +1587,7 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
         Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
-        Prim::GatedDeltaRule => crate::linear::run_cpu(inputs, ins)?,
+        Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),

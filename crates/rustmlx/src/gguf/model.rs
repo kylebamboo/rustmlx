@@ -193,6 +193,8 @@ impl Gguf {
             tie_word_embeddings: Some(self.info("output.weight").is_none()),
             quantization: None,
             moe,
+            // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
+            language_model_prefix: hybrid.is_some(),
             hybrid,
         };
         Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers })

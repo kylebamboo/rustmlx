@@ -365,8 +365,9 @@ stacked layout and the MTP block):
   8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
   about 40 small nodes per layer (fused into a few dispatches).
 - **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load (`qwen35moe` GGUF
-  files too). LoRA on hybrid models and autodiff
-  through the recurrence: refused (`Error::Unsupported`). mlx-lm conversions (conv weights [C, K, 1], norms
+  files too). Second-order gradients through the recurrence: refused (`Error::Unsupported`). LoRA and
+  first-order autodiff are supported ([lora.md](lora.md#hybrid-models-qwen35),
+  [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md)). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
   Qwen3.5 checkpoint was tried. Qwen4 (hyper-connections, indexed attention, n-gram embeddings): notes
   in LINEAR_ATTENTION.md.

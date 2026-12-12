@@ -224,8 +224,8 @@ Left:
   (`tests/peft_interop.rs`; measured 1.6-2.3e-7).
 - Speed: the backward pass dequantises each frozen weight per step (a transposed quantised matmul
   kernel would avoid it), and the tied output head's backward multiplies by the whole vocabulary.
-- Adapters for models whose decoder prefix is not `model.` (e.g. VL checkpoints'
-  `model.language_model.`): names are always written as `model.layers...`.
+- Hybrids (Qwen3.5): done, every decoder projection incl. linear attention ([lora.md](lora.md#hybrid-models-qwen35)).
+  VL prefix: done. A `*ForConditionalGeneration` (Qwen3-VL, Qwen3.5) saves PEFT's `model.language_model.` names.
 
 ### Long context (item 3)
 

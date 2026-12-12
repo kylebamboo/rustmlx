@@ -433,19 +433,22 @@ const MAX_LINE_BYTES: usize = 2000;
 const OVERSIZED: &[(&str, usize, usize)] = &[
     // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
     // the prefill attention schedule moved to eval/attention.rs
-    ("crates/rustmlx/src/eval.rs", 1731, 87_767),
+    // +64 B: Prim::GatedDeltaRuleVjp shares the GatedDeltaRule dispatch arms (LoRA on hybrids)
+    ("crates/rustmlx/src/eval.rs", 1731, 87_831),
     // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE);
     // +446 B: Prim::RouteTopK, RouteWeights, GatherGgufSwiGlu (fused MoE decode nodes)
-    ("crates/rustmlx/src/array.rs", 1406, 64_616),
-    // + base_arrays over Mixer::{Attention, Linear} (hybrid linear attention)
-    ("crates/rustmlx/src/lora.rs", 1089, 52_353),
+    // + Prim::GatedDeltaRuleVjp (the gated delta rule's gradient, LoRA on hybrids)
+    ("crates/rustmlx/src/array.rs", 1409, 64_838),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
     // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections;
     // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
     // +397 B: stubs linking FP_CONTRACT_FLASH_KV.md (flash over the window and quantised caches)
-    ("docs/FP_CONTRACT.md", 1321, 113_743),
+    // +877 B: the exp VJP guard (Autodiff) and the link to FP_CONTRACT_LINEAR_ATTENTION_GRAD.md
+    // (LoRA on hybrids); ceiling = the merged file's measured size
+    ("docs/FP_CONTRACT.md", 1329, 114_620),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
-    ("docs/ROADMAP.md", 1095, 83_807),
+    // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
+    ("docs/ROADMAP.md", 1092, 83_810),
 ];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).

@@ -225,6 +225,24 @@ extra config fields or tensor naming. Differences in practice:
 - `save_method="merged_16bit"` / `"merged_4bit"` write merged full models, not adapters.
   Those are ordinary model directories for `LlamaModel::load`.
 
+## 7. Qwen3.5 (hybrid) module names
+
+Read from unsloth 2026.12.6 / unsloth_zoo 2026.12.5 (same wheels as section 6) and the Qwen3.5-0.8B checkpoint:
+
+- The linear-attention projections are `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_b`,
+  `in_proj_a`, `out_proj` (all `nn.Linear`; `conv1d` is an `nn.Conv1d`, not adapted by `all-linear` or
+  Unsloth). `in_proj_qkvz` / `in_proj_ba` are Qwen3-Next's layout (`unsloth/utils/ulysses_hybrid.py:48`),
+  refused at load by rustmlx.
+- The published checkpoints are `Qwen3_5ForConditionalGeneration`. The decoder is under
+  `model.language_model.`, so PEFT names a module `model.language_model.layers.{i}.linear_attn.in_proj_qkv`.
+  Unsloth remaps its own saved state dicts to that layout (`_qwen3_5_vlm_state_dict_for_save`,
+  `save.py:1603`).
+- Unsloth's vision path builds `target_modules` as a regex (`get_peft_regex`,
+  `unsloth_zoo/peft_utils.py:180`). It matches every `nn.Linear` leaf of the language layers whose path
+  contains an attention or MLP tag (`attn` matches `linear_attn`), so all five linear-attention
+  projections are included. The regex is saved as a string. rustmlx refuses string `target_modules`; a
+  list of names works.
+
 ## Fixtures and harness
 
 `scripts/peft_reference.py` (dev-only; the venv setup is in its docstring) has three

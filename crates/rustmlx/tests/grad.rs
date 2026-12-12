@@ -220,3 +220,67 @@ fn batch_shared_weight_gradient_is_one_chain() {
     }
     assert_eq!(per_device[0], per_device[1], "GPU == CPU");
 }
+
+/// The exp VJP guard (docs/FP_CONTRACT.md, autodiff): the SiLU, sigmoid and softplus graphs of
+/// linear attention and gated attention have finite gradients where exp overflows, equal to the
+/// analytic derivative's f32 value there (0 for SiLU and sigmoid far left, 1 for softplus far
+/// right), identical on both streams; elsewhere they match finite differences. The mutant (the
+/// plain `g · y`, written out here as the chain rule through the defining graph) is NaN there.
+#[test]
+fn exp_guard_keeps_silu_sigmoid_softplus_gradients_finite() {
+    use rustmlx::linear::{sigmoid_f32, silu_f32, softplus_f32};
+    let far = [-1e4f32, -1e3, -100.0, -95.0, -89.0, -88.8];
+    let fs: [(&str, F, f32); 3] = [("silu", |p| sum_all(&silu_f32(&p[0])?), 0.0), ("sigmoid", |p| sum_all(&sigmoid_f32(&p[0])?), 0.0), ("softplus(-x)", |p| sum_all(&softplus_f32(&p[0].try_neg()?)?), 1.0)];
+    let mut bad = vec![];
+    for (name, f, want) in fs {
+        let mut per = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let g = grad(f, &[Array::from_slice(&far, &[far.len()], dev).unwrap()]).unwrap()[0].to_vec().unwrap();
+            // softplus is evaluated at -x: d/dx softplus(-x) = -1 at x -> -inf
+            let want = if name.starts_with("softplus") { -want } else { want };
+            if !g.iter().all(|&v| v == want) {
+                bad.push(format!("{name} {dev:?}: gradient {g:?} at {far:?}, want {want}"));
+            }
+            per.push(g.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(per[0], per[1], "{name}: GPU != CPU");
+        // moderate inputs: finite differences (T3)
+        check(name, f, &[(vec![-30.0, -3.0, -0.5, 0.0, 0.7, 4.0, 25.0], vec![7])], 1e-2, 2e-2);
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // the mutant: d silu = g/d + (-(g·y)/d)·exp(-x)·(-1) through the graph, without the guard
+    let x = Array::from_slice(&far, &[far.len()], Device::Gpu).unwrap();
+    let e = x.try_neg().unwrap().try_exp().unwrap();
+    let d = &Array::scalar(1.0, Device::Gpu).unwrap() + &e;
+    let y = &x / &d;
+    let one = Array::scalar(1.0, Device::Gpu).unwrap();
+    let gb = (&(&one * &y) / &d).try_neg().unwrap();
+    let mutant = &(&one / &d) + &(&gb * &e).try_neg().unwrap();
+    assert!(mutant.to_vec().unwrap().iter().any(|v| v.is_nan()), "the unguarded rule is not NaN here: the test would not catch it");
+}
+
+/// The guard leaves the gradient bits of exp itself unchanged wherever exp is finite, for zero
+/// cotangents of both signs, and NaN cotangents stay NaN (vjp with explicit cotangents).
+#[test]
+fn exp_guard_is_identity_where_exp_is_finite() {
+    let xs = [-200.0f32, -87.0, -1.0, 0.0, 1.0, 80.0, 88.7, 89.0, 200.0, f32::NAN];
+    let gs = [0.0f32, -0.0, 1.0, -2.5, 1e-40, f32::NAN, 0.0, -0.0, 3.0, 0.0];
+    for dev in [Device::Gpu, Device::Cpu] {
+        let x = Array::from_slice(&xs, &[xs.len()], dev).unwrap();
+        let g = Array::from_slice(&gs, &[gs.len()], dev).unwrap();
+        let (_, c) = vjp(|p| Ok(vec![p[0].try_exp()?]), &[x], &[g]).unwrap();
+        let got = c[0].to_vec().unwrap();
+        for i in 0..xs.len() {
+            let y = reference::math::exp_f32(xs[i]);
+            let plain = reference::ops::mul(gs[i], y);
+            if y.is_infinite() && reference::ops::mul(gs[i], 1.0) == 0.0 {
+                assert_eq!(got[i].to_bits(), reference::ops::mul(gs[i], 0.0).to_bits(), "{dev:?} x {} g {}: zero cotangent at exp = inf", xs[i], gs[i]);
+                assert!(plain.is_nan());
+            } else if plain.is_nan() {
+                assert!(got[i].is_nan(), "{dev:?} x {} g {}", xs[i], gs[i]);
+            } else {
+                assert_eq!(got[i].to_bits(), plain.to_bits(), "{dev:?} x {} g {}: guard changed a finite product", xs[i], gs[i]);
+            }
+        }
+    }
+}

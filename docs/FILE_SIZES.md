@@ -260,7 +260,7 @@ Becomes a directory test crate, `tests/lora/main.rs`, so the binary stays `lora`
   `batching.rs` (894–1247, 1318–1331), `real.rs` (the two `#[ignore]` real-model tests).
 Each module starts `use super::*;`. Effort: 40 min.
 
-### 5. `crates/rustmlx/src/lora.rs` (1085 lines, 15k tokens): now (check the hybrid diff first)
+### 5. `crates/rustmlx/src/lora.rs` (1085 lines, 15k tokens): done
 
 Public module (`rustmlx::lora::*`), used by `nn.rs` only through `Module`, `LoraAdapter` and
 `adapt_all`, all kept by re-exports, so the in-flight `nn.rs` edits do not conflict.
@@ -432,9 +432,9 @@ prefill (171–458) as `attention_prefill.metal`. Constraints:
 `metal/src/lib.rs` (12), `tokenizer/mod.rs` (13), `QUANTIZE.md` (15), `gguf.rs` (11).
 About 6 h; removes 5 of the 9 ratchet entries.
 
-**Status (2026-12):** all of these are done except `lora.rs` (5), left for after the hybrid
-(linear-attention) branch, which may touch it. The `OVERSIZED` list is now `eval.rs`, `array.rs`,
-`lora.rs`, `FP_CONTRACT.md` and `ROADMAP.md` (`kvcache.rs` left it with the KV agent's split).
+**Status (2026-12):** all of these are done (`lora.rs` with LoRA on hybrids: `lora/config.rs`,
+`adapter.rs`, `train.rs`; `base_arrays` stayed with the adapter). The `OVERSIZED` list is now `eval.rs`, `array.rs`,
+`FP_CONTRACT.md` and `ROADMAP.md` (`kvcache.rs` left it with the KV agent's split).
 
 **After the in-flight agents merge** (f32-dequant/split-K, hybrid linear attention, KV cache):
 `eval.rs` (1), `array.rs` (3), `FP_CONTRACT.md` (2), `ROADMAP.md` (8), `nn.rs` / `moe.rs`

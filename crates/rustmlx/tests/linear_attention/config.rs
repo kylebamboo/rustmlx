@@ -74,8 +74,10 @@ pub(crate) fn unsupported_hybrids_are_refused() {
     }
 }
 
+/// First-order gradients flow through the recurrence (tests/linear_attention/grad.rs); the VJP node
+/// itself has none (second order is refused).
 #[test]
-pub(crate) fn gradient_through_the_recurrence_is_refused() {
+pub(crate) fn second_order_gradient_through_the_recurrence_is_refused() {
     let _g = super::serial();
     let x = inputs(GdrDims { b: 1, t: 2, hk: 1, hv: 1, dk: 4, dv: 2 }, 1);
     let q = arr(&x.q, &[1, 2, 1, 4], Device::Cpu);
@@ -83,7 +85,14 @@ pub(crate) fn gradient_through_the_recurrence_is_refused() {
         let (_, y) = Array::try_gated_delta_rule(&q[0], &arr(&x.k, &[1, 2, 1, 4], Device::Cpu), &arr(&x.v, &[1, 2, 1, 2], Device::Cpu), &arr(&x.al, &[1, 2, 1], Device::Cpu), &arr(&x.be, &[1, 2, 1], Device::Cpu), &arr(&x.s, &[1, 1, 2, 4], Device::Cpu))?;
         y.try_sum_axes(&[0, 1, 2, 3], false)
     };
-    assert!(matches!(rustmlx::grad::grad(f, &[q]), Err(rustmlx::Error::Unsupported(_))));
+    assert!(rustmlx::grad::grad(f, std::slice::from_ref(&q)).is_ok());
+    let dy = arr(&[1.0, -2.0, 0.5, 3.0], &[1, 2, 1, 2], Device::Cpu);
+    let ds = arr(&[0.0; 8], &[1, 1, 2, 4], Device::Cpu);
+    let f2 = |q: &[Array]| -> rustmlx::Result<Array> {
+        let g = rustmlx::linear::grad::gated_delta_rule_vjp(&q[0], &arr(&x.k, &[1, 2, 1, 4], Device::Cpu), &arr(&x.v, &[1, 2, 1, 2], Device::Cpu), &arr(&x.al, &[1, 2, 1], Device::Cpu), &arr(&x.be, &[1, 2, 1], Device::Cpu), &arr(&x.s, &[1, 1, 2, 4], Device::Cpu), &dy, &ds, None)?;
+        g[1].try_sum_axes(&[0, 1, 2, 3], false)
+    };
+    assert!(matches!(rustmlx::grad::grad(f2, &[q]), Err(rustmlx::Error::Unsupported(_))));
 }
 
 /// Review finding: a missing `partial_rotary_factor` meant full RoPE (Qwen3.5's default is 0.25),

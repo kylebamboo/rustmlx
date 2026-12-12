@@ -164,7 +164,14 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
         Prim::Unary(op) => {
             let x = &inputs[0];
             let gx = match op {
-                UnaryOp::Exp => g.try_binary(node, BinaryOp::Mul)?,
+                UnaryOp::Exp => {
+                    // g · y, but a zero g at y = +inf gives that zero, not 0 · inf = NaN
+                    // (docs/FP_CONTRACT.md, autodiff): bit-identical to g · y whenever y is finite
+                    let (z, inf) = (c(0.0)?, c(f32::INFINITY)?);
+                    let y_inf = Array::try_where(&node.try_compare(&inf, CompareOp::Eq)?, &z, node)?;
+                    let e = Array::try_where(&g.try_compare(&z, CompareOp::Eq)?, &y_inf, node)?;
+                    g.try_binary(&e, BinaryOp::Mul)?
+                }
                 UnaryOp::Log => g.try_binary(x, BinaryOp::Div)?,
                 UnaryOp::Neg => g.try_neg()?,
                 UnaryOp::Abs => Array::try_where(&x.try_compare(&c(0.0)?, CompareOp::Lt)?, &g.try_neg()?, g)?,
@@ -198,7 +205,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             vec![Some(gx)]
         }
         Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation => vec![None; inputs.len()],
-        Prim::GatedDeltaRule => return Err(Error::Unsupported("gradient of the gated delta rule (v1: linear attention is inference only)".into())),
+        Prim::GatedDeltaRule => crate::linear::grad::vjp(inputs, g)?,
+        Prim::GatedDeltaRuleVjp => return Err(Error::Unsupported("second-order gradient of the gated delta rule".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
         Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
         Prim::GatherLast => {

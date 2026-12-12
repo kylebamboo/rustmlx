@@ -23,6 +23,7 @@ mod model;
 mod kv_cache;
 mod config;
 mod real;
+mod grad;
 
 /// One test at a time: the decode plan-reuse test counts plan-cache misses, and the cache
 /// (process-wide, bounded) clears itself when other tests' graphs fill it.
