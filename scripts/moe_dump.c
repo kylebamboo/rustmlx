@@ -53,6 +53,15 @@ static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     seen[which][L]++;
     return true;
 }
+static void die(const char *what, const char *arg) {
+    fprintf(stderr, "moe_dump: %s %s\n", what, arg ? arg : "");
+    exit(1);
+}
+static FILE *open_or_die(const char *path, const char *mode) {
+    FILE *f = fopen(path, mode);
+    if (!f) die("cannot open", path);
+    return f;
+}
 int main(int argc, char **argv) {
     if (argc < 5) { fprintf(stderr, "usage: moe_dump model corpus nchunks outdir\n"); return 2; }
     const char *model = argv[1], *corpus = argv[2], *out = argv[4];
@@ -61,27 +70,33 @@ int main(int argc, char **argv) {
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
     struct llama_model *m = llama_model_load_from_file(model, mp);
+    if (!m) die("cannot load the model", model);
     const struct llama_vocab *v = llama_model_get_vocab(m);
-    FILE *f = fopen(corpus, "rb");
+    FILE *f = open_or_die(corpus, "rb");
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     char *txt = malloc(sz + 1);
-    if (fread(txt, 1, sz, f) != (size_t)sz) return 1;
+    if (!txt || fread(txt, 1, sz, f) != (size_t)sz) die("cannot read", corpus);
     fclose(f);
     if (sz > 0 && txt[sz - 1] == '\n') sz--;
     txt[sz] = 0;
     int cap = sz + 16;
-    llama_token *toks = malloc(cap * 4);
+    llama_token *toks = malloc((size_t)cap * sizeof(llama_token));
+    if (!toks) die("out of memory", NULL);
     int nt = llama_tokenize(v, txt, sz, toks, cap, true, false);
-    fprintf(stderr, "tokens %d add_bos %d\n", nt, llama_vocab_get_add_bos(v));
+    if (nt < 0) die("tokenization failed (or overflowed the buffer)", corpus);
+    if (nch > nt / CTX) nch = nt / CTX; // whole chunks only, as llama-perplexity
+    if (nch < 1) die("fewer tokens than one chunk in", corpus);
+    fprintf(stderr, "tokens %d add_bos %d chunks %d\n", nt, llama_vocab_get_add_bos(v), nch);
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = CTX; cp.n_batch = CTX; cp.n_ubatch = CTX; cp.cb_eval = cb; cp.cb_eval_user_data = NULL; cp.n_seq_max = 1;
     struct llama_context *ctx = llama_init_from_model(m, cp);
+    if (!ctx) die("cannot create a context for", model);
     int nv = llama_vocab_n_tokens(v);
     char path[1024];
     snprintf(path, sizeof path, "%s/tokens.bin", out);
-    f = fopen(path, "wb");
+    f = open_or_die(path, "wb");
     for (int c = 0; c < nch; c++) {
         if (llama_vocab_get_add_bos(v)) toks[c * CTX] = llama_vocab_bos(v);
         fwrite(toks + c * CTX, 4, CTX, f);
@@ -98,13 +113,13 @@ int main(int argc, char **argv) {
             for (int L = 0; L < NL; L++)
                 if (seen[w][L] != 1) fprintf(stderr, "seen[%d][%d]=%d\n", w, L, seen[w][L]);
         snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c);
-        f = fopen(path, "wb");
+        f = open_or_die(path, "wb");
         fwrite(rl, 4, NL * CTX * E, f);
         fwrite(pr, 4, NL * CTX * E, f);
         fwrite(tk, 4, NL * CTX * K, f);
         fclose(f);
         snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c);
-        f = fopen(path, "wb");
+        f = open_or_die(path, "wb");
         for (int i = CTX / 2; i < CTX - 1; i++) fwrite(llama_get_logits_ith(ctx, i), 4, nv, f);
         fclose(f);
         fprintf(stderr, "chunk %d done\n", c);

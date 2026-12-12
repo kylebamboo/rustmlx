@@ -5,8 +5,11 @@
 //
 // Schedule (bit-neutral; host constants `kernels::MatmulParams::MV_*`): a threadgroup owns C
 // consecutive output columns and every row (m <= R) of one batch entry, and K advances in
-// KT-wide tiles (256 bytes of each weight column). Its first C threads are consumers, one
-// column each; the NP threads after them are producers. Producers stage tile t+1 into one
+// KT-wide tiles (KB_ bytes of each weight column: 256 for matvec1/matvec4 and fused heads,
+// 1024 for matvec1n). The first CT = max(C, 32) threads are the consumer side: threads 0..C-1
+// chain one column each, and when C < 32 (matvec1n: C = 8) the rest of that simdgroup idles,
+// so producers never share a simdgroup with a chain; the NP threads after CT are producers
+// (CT + NP = 288 in every configuration). Producers stage tile t+1 into one
 // half of a double-buffered threadgroup tile (weights as stored bits, W[col][k]; x widened
 // exactly to f32, X[row][k], rows >= m zero) while the consumers run their R chains through
 // tile t in the other half, in k order, widening each weight at use, and stopping at K in a

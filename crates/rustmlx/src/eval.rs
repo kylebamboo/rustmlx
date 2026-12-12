@@ -1243,13 +1243,13 @@ fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            let pso = ctx.pipeline(&format!("{}_{}", matmul::plain_kernel(&p), node.dtype().name()))?;
+            let (pso, narrow) = matmul::plain_pipeline(ctx, &p, node.dtype().name())?;
             enc.set_pipeline(&pso);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
-            matmul::dispatch_plain(enc, &p, pso.max_total_threads_per_threadgroup())?;
+            matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
         }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
