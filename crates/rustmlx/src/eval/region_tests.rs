@@ -207,8 +207,8 @@ fn a_failed_prologue_kernel_replans_the_same_way_every_time() {
 /// each plan, with the bits checked against `want`.
 fn fresh_hit_fresh(build: &dyn Fn() -> Array, want: &[u32]) -> Vec<Planned> {
     let mut plans = vec![];
-    // the generation of the fresh plan: while it holds, that plan is still cached
-    let mut token = 0;
+    // the cache's epoch before the fresh plan: while it holds, that plan is still cached
+    let mut token = (0, 0);
     for fresh in [true, false, true] {
         if fresh {
             token = clear_plan_cache();
@@ -218,7 +218,7 @@ fn fresh_hit_fresh(build: &dyn Fn() -> Array, want: &[u32]) -> Vec<Planned> {
         plans.push(planned(&y));
         let s1 = plan::plan_cache_thread_stats();
         assert_eq!(y.to_bits().unwrap(), want);
-        if !fresh && plan::plan_generation() == token {
+        if !fresh && plan::plan_epoch() == token {
             assert!(s1.0 - s0.0 >= 1, "the second plan comes from the cache: {s0:?} {s1:?} {plans:?}");
         }
         if cfg!(debug_assertions) {
@@ -288,10 +288,53 @@ fn a_name_collision_never_dispatches_the_other_kernel() {
             *g.borrow_mut() = z.to_bits().unwrap();
         }))
     });
+    let epoch = plan::plan_epoch();
     let got_b = bits(b(&x2, &y2), true);
+    // the collision is deterministic: B's per-node plan is cached and reused
+    let s0 = plan::plan_cache_thread_stats();
+    let again = bits(b(&x2, &y2), true);
+    let s1 = plan::plan_cache_thread_stats();
     crate::fuse::NAME_OVERRIDE.with(|o| *o.borrow_mut() = None);
     assert_eq!(*got_a.borrow(), want_a, "A ran its own kernel");
-    assert_eq!(got_b, want_b, "B never ran A's kernel");
+    assert_eq!((got_b, again), (want_b.clone(), want_b), "B never ran A's kernel");
+    if plan::plan_epoch() == epoch {
+        assert_eq!(s1.0 - s0.0, 1, "the per-node plan of a collision is cached");
+    }
+}
+
+/// Review fix: an unhealthy kernel environment (a compiler failure injected into a context of
+/// this test's own) runs regions per node with a cacheable plan, and fusion resumes exactly at
+/// the ENV_RETRY_EVALS-th fused evaluation after the failure (a count, never a clock), once the
+/// compiler works again. Same bits throughout.
+#[test]
+fn an_unhealthy_environment_recovers_after_env_retry_evals() {
+    let _g = serial();
+    let ctx = kernels::Context::new().unwrap();
+    let dev = Device::Gpu;
+    let (x, y) = (leaf(26, &[2, 13], 0.25, dev), leaf(26, &[2, 13], 2.25, dev));
+    // a structure of its own: x * y + x, then max(., y)
+    let build = || x.try_binary(&y, BinaryOp::Mul).unwrap().try_binary(&x, BinaryOp::Add).unwrap().try_binary(&y, BinaryOp::Maximum).unwrap();
+    let run = |fuse: bool| {
+        let z = build();
+        let d = dispatches(|| eval_in(Some(&ctx), &[&z], EvalOptions { fuse }).unwrap());
+        (z.to_bits().unwrap(), d)
+    };
+    let (want, unfused) = run(false);
+    assert_eq!(unfused, 3);
+    ctx.set_generated_fault(true);
+    assert_eq!(run(true), (want.clone(), unfused), "the failing eval runs per node");
+    assert!(matches!(ctx.generated_environment(), kernels::Environment::Unhealthy { .. }));
+    ctx.set_generated_fault(false); // the compiler works again; nothing notices until the retry
+    for i in 1..kernels::ENV_RETRY_EVALS {
+        let epoch = plan::plan_epoch();
+        let s0 = plan::plan_cache_thread_stats();
+        assert_eq!(run(true), (want.clone(), unfused), "eval {i}: still per node");
+        if i > 1 && plan::plan_epoch() == epoch {
+            assert_eq!(plan::plan_cache_thread_stats().0 - s0.0, 1, "eval {i}: the per-node plan is cached");
+        }
+    }
+    assert_eq!(run(true), (want, 1), "the retry at ENV_RETRY_EVALS: fused again");
+    assert_eq!(ctx.generated_environment(), kernels::Environment::Healthy);
 }
 
 /// A row past `kernels::MAX_ROW` (32-bit row indices would wrap) never heads a fused region

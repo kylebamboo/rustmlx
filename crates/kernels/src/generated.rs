@@ -2,38 +2,47 @@
 //! health.
 //!
 //! Invariant: whether a region is fused depends only on the graph, the generator source and
-//! options, and the environment's health, never on evaluation order, threads, timing or which
-//! kernels were compiled together. State: one [`CacheEntry`] per kernel name, either a ready
-//! kernel or an isolated failure (the only permanent negative state), and one process-wide
-//! [`Environment`]. Rules:
+//! options, and the environment's health (itself a function of the evaluations counted below,
+//! never of wall-clock time), never on evaluation order, threads or which kernels were compiled
+//! together. State: one [`CacheEntry`] per kernel name, either a ready kernel or an isolated
+//! failure (the only permanent negative state), and one [`Environment`]. Rules:
 //!
-//! 1. **No permanent mark without isolation.** A key is marked `Failed` only when bisection
-//!    (rule 4) shows it failing as a singleton while the base library ([`generated_source`]
-//!    alone, a trivial library) builds in the same attempt; or when its library builds but it
-//!    has no function of its name, no pipeline, or a pipeline that breaks the dispatch contract.
+//! 1. **No permanent mark without isolation.** A key is marked `Failed` only when it fails on
+//!    its own while the base library ([`generated_source`] alone) builds in the same attempt:
+//!    as a singleton library found by bisection (rule 4), or, its library built, when its
+//!    function or pipeline cannot be made; a pipeline that breaks the dispatch contract is the
+//!    kernel's own (marked). `Failed` marks persist across `clear_generated` (they follow from
+//!    the source); `reset_generated_failures` (hidden, tests) drops them.
 //! 2. **Collision.** A kernel is its full key (its name is a hash of it). A name held by
 //!    another key, or a second key for one name within a batch: the first key keeps the name,
-//!    the other is skipped and its region runs per node for that eval (the lookup by name and
-//!    key fails); nothing is marked.
+//!    the other's region runs per node; nothing is marked. ([`GeneratedStatus::Collision`]:
+//!    deterministic, so a plan may keep it.)
 //! 3. **Environmental failure.** The bit-exact options rejected, or the base library failing:
-//!    the environment becomes `Unhealthy { cause }` for this generator source and options,
-//!    no kernel is marked or unmarked, and every compile under them is refused at once (regions
-//!    run per node, nothing recompiled per eval) until `clear_generated` or a change of the
-//!    source or options. No time or count enters it.
+//!    the environment becomes `Unhealthy { cause }` for this generator source and options, no
+//!    kernel is marked or unmarked, and every compile under them is refused at once.
+//!    **Recovery:** every [`ENV_RETRY_EVALS`] evaluations since it became unhealthy (counted
+//!    by `generated_tick`, one per fused evaluation), one base-library compile is tried:
+//!    healthy again resumes fusion (`generated_tick` reports it), still failing restarts the
+//!    count. `clear_generated`, or a change of the source or options, makes it healthy at once.
 //! 4. **Bisection.** A batch library that does not build is split in halves and each compiled
 //!    again, down to the singletons at fault: about 2 log2 n libraries per fault.
-//! 5. **Atomic writes.** Under one lock, an entry is inserted only if its name is free: never
-//!    over another key's entry; a `Failed` entry only after the isolation check.
-//! 6. **Diagnostics.** `generated_last_error` keeps the cause of the first failure since the
-//!    last `clear_generated` (a later mark does not replace it); `clear_generated` drops ready
-//!    kernels, the environment's state and the last error (isolated failures stay: they follow
-//!    from the source).
+//! 5. **Atomic writes.** Under one lock, an entry is inserted only if its name is free (never
+//!    over another key's entry), a `Failed` entry only after the isolation check; and a compile
+//!    records nothing (entries, environment, error) if `clear_generated` ran since it started.
+//! 6. **Diagnostics.** `generated_last_error` is the cause of the first failure since the last
+//!    `clear_generated` (a later one does not replace it); `clear_generated` drops ready
+//!    kernels, the environment's state and the last error.
 
 use super::{Context, THREADGROUP, generated_source};
 use metal::*;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Evaluations between recovery attempts of an unhealthy environment (rule 3): one base-library
+/// compile per 256 fused evaluations at most (a decode token is one evaluation), so a failing
+/// compiler costs nothing measurable, and a recovered one resumes within 256 tokens.
+pub const ENV_RETRY_EVALS: u64 = 256;
 
 /// One kernel to build: (name, full structural key, source).
 type Source = (String, Vec<u8>, String);
@@ -49,9 +58,25 @@ pub enum CacheEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Environment {
     Healthy,
-    /// for the generator source and options hashed in `of`
-    Unhealthy { of: u64, cause: String },
+    /// for the generator source and options hashed in `of`; `evals` counted since
+    Unhealthy { of: u64, cause: String, evals: u64 },
 }
+
+/// What a kernel (name, key) is now (`generated_status`).
+pub enum GeneratedStatus {
+    Ready(Arc<ComputePipeline>),
+    /// an isolated failure (rule 1)
+    Failed,
+    /// the name is held by another key (rule 2)
+    Collision,
+    /// not compiled: the environment is unhealthy (rule 3)
+    Unhealthy,
+    /// not compiled (e.g. cleared since)
+    Missing,
+}
+
+/// A test hook run after each generated library compile, before its result is recorded.
+type BuildHook = Arc<dyn Fn(&Context) + Send + Sync>;
 
 /// The generated-kernel state, under one lock.
 pub(crate) struct Generated {
@@ -59,15 +84,20 @@ pub(crate) struct Generated {
     entries: HashMap<String, (Vec<u8>, CacheEntry)>,
     env: Environment,
     last_error: Option<String>,
-    /// base source override (`set_generated_base`: tests inject an environmental failure)
-    base: Option<String>,
+    /// bumped by `clear_generated`: a compile started before records nothing (rule 5)
+    clears: u64,
+    /// base source override and its hash (`set_generated_base`: tests inject a failure)
+    base: Option<(String, u64)>,
     /// libraries compiled for generated kernels (statistics)
     libraries: usize,
+    hook: Option<BuildHook>,
+    /// every library compile fails (`set_generated_fault`: tests inject a compiler failure)
+    fault: bool,
 }
 
 impl Default for Generated {
     fn default() -> Self {
-        Generated { entries: HashMap::new(), env: Environment::Healthy, last_error: None, base: None, libraries: 0 }
+        Generated { entries: HashMap::new(), env: Environment::Healthy, last_error: None, clears: 0, base: None, libraries: 0, hook: None, fault: false }
     }
 }
 
@@ -89,7 +119,22 @@ fn fnv(s: &str) -> u64 {
     s.bytes().chain(OPTIONS.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// The generator's base source and its hash (computed once).
+fn default_base() -> &'static (String, u64) {
+    static BASE: OnceLock<(String, u64)> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let s = generated_source();
+        let h = fnv(&s);
+        (s, h)
+    })
+}
+
 impl Generated {
+    fn base(&self) -> (&str, u64) {
+        let (s, h) = self.base.as_ref().unwrap_or_else(|| default_base());
+        (s, *h)
+    }
+
     fn note(&mut self, cause: String) {
         self.last_error.get_or_insert(cause);
     }
@@ -104,6 +149,10 @@ impl Generated {
             Entry::Occupied(_) => false,
         }
     }
+
+    fn unhealthy_for(&self, of: u64) -> bool {
+        matches!(&self.env, Environment::Unhealthy { of: o, .. } if *o == of)
+    }
 }
 
 impl Context {
@@ -112,7 +161,7 @@ impl Context {
     }
 
     /// Look up kernel (`name`, `key`): `Ok(true)` if its entry exists (ready, or failed: see
-    /// [`Context::generated_failed`]), `Ok(false)` if the name is free. A name held by another
+    /// [`Context::generated_status`]), `Ok(false)` if the name is free. A name held by another
     /// key is a collision (rule 2): an `Internal` error, never that kernel. Counts ready hits.
     pub fn generated_lookup(&self, name: &str, key: &[u8]) -> Result<bool> {
         match self.generated_state().entries.get(name) {
@@ -129,7 +178,29 @@ impl Context {
 
     /// Whether kernel (`name`, `key`) is an isolated failure (rule 1): its regions run otherwise.
     pub fn generated_failed(&self, name: &str, key: &[u8]) -> bool {
-        matches!(self.generated_state().entries.get(name), Some((k, CacheEntry::Failed { .. })) if k == key)
+        matches!(self.generated_status(name, key), GeneratedStatus::Failed)
+    }
+
+    /// What kernel (`name`, `key`) is now.
+    pub fn generated_status(&self, name: &str, key: &[u8]) -> GeneratedStatus {
+        let g = self.generated_state();
+        match g.entries.get(name) {
+            Some((k, CacheEntry::Ready(p))) if k == key => GeneratedStatus::Ready(p.clone()),
+            Some((k, CacheEntry::Failed { .. })) if k == key => GeneratedStatus::Failed,
+            Some(_) => GeneratedStatus::Collision,
+            None if g.unhealthy_for(g.base().1) => GeneratedStatus::Unhealthy,
+            None => GeneratedStatus::Missing,
+        }
+    }
+
+    /// The ready kernel (`name`, `key`): an `Internal` error if it is not compiled, failed, or
+    /// `name` is held by another key (a collision: never the other kernel).
+    pub fn generated_pipeline(&self, name: &str, key: &[u8]) -> Result<Arc<ComputePipeline>> {
+        match self.generated_status(name, key) {
+            GeneratedStatus::Ready(p) => Ok(p),
+            GeneratedStatus::Collision => Err(Error::Internal(format!("generated kernel name collision: {name}"))),
+            _ => Err(Error::Internal(format!("generated kernel {name} not compiled"))),
+        }
     }
 
     /// Mark kernels (name, key) failed with `cause`, as an isolated failure would be (tests;
@@ -142,6 +213,12 @@ impl Context {
         }
     }
 
+    /// Drop every `Failed` mark (tests only: marks otherwise persist, rule 1).
+    #[doc(hidden)]
+    pub fn reset_generated_failures(&self) {
+        self.generated_state().entries.retain(|_, (_, e)| matches!(e, CacheEntry::Ready(_)));
+    }
+
     /// The cause of the first failure since the last `clear_generated` (rule 6), if any.
     pub fn generated_last_error(&self) -> Option<String> {
         self.generated_state().last_error.clone()
@@ -150,18 +227,60 @@ impl Context {
     /// The environment's state (rule 3) for the current generator source and options.
     pub fn generated_environment(&self) -> Environment {
         let g = self.generated_state();
-        let base = g.base.clone().unwrap_or_else(generated_source);
-        match &g.env {
-            Environment::Unhealthy { of, .. } if *of == fnv(&base) => g.env.clone(),
-            _ => Environment::Healthy,
-        }
+        if g.unhealthy_for(g.base().1) { g.env.clone() } else { Environment::Healthy }
     }
 
     /// Use `base` instead of [`generated_source`] as every generated library's base (tests
     /// inject an environmental failure with a base that does not build); `None` restores it.
     #[doc(hidden)]
     pub fn set_generated_base(&self, base: Option<String>) {
-        self.generated_state().base = base;
+        self.generated_state().base = base.map(|b| {
+            let h = fnv(&b);
+            (b, h)
+        });
+    }
+
+    /// Make every generated library compile fail (tests: a compiler failure without a change of
+    /// the source).
+    #[doc(hidden)]
+    pub fn set_generated_fault(&self, fault: bool) {
+        self.generated_state().fault = fault;
+    }
+
+    /// Run `hook` after each generated library compile, before its result is recorded (tests).
+    #[doc(hidden)]
+    pub fn set_generated_build_hook(&self, hook: Option<BuildHook>) {
+        self.generated_state().hook = hook;
+    }
+
+    /// Count one fused evaluation (rule 3). While the environment is unhealthy, every
+    /// [`ENV_RETRY_EVALS`]-th call tries one base-library compile; returns true when that makes
+    /// it healthy again (fusion resumes: plans made meanwhile ran per node).
+    pub fn generated_tick(&self) -> bool {
+        let (base, of, clears) = {
+            let mut g = self.generated_state();
+            let (base, of) = g.base();
+            let base = base.to_string();
+            let clears = g.clears;
+            match &mut g.env {
+                Environment::Unhealthy { of: o, evals, .. } if *o == of => {
+                    *evals += 1;
+                    if *evals < ENV_RETRY_EVALS {
+                        return false;
+                    }
+                    *evals = 0;
+                }
+                _ => return false,
+            }
+            (base, of, clears)
+        };
+        let healthy = CompileOptions::bit_exact().is_ok_and(|o| self.library(&[], &base, &o).is_ok());
+        let mut g = self.generated_state();
+        if healthy && g.clears == clears && g.unhealthy_for(of) {
+            g.env = Environment::Healthy;
+            return true;
+        }
+        false
     }
 
     /// Compile generated kernels `(name, key, source)` whose names are free, in one library (the
@@ -169,11 +288,11 @@ impl Context {
     /// means the environment is unhealthy (rule 3): nothing is marked and those regions run per
     /// node.
     pub fn compile_generated(&self, kernels: &[Source]) -> Result<()> {
-        let (todo, base) = {
+        let (todo, base, of, clears) = {
             let g = self.generated_state();
-            let base = g.base.clone().unwrap_or_else(generated_source);
-            if let Environment::Unhealthy { of, cause } = &g.env
-                && *of == fnv(&base)
+            let (base, of) = g.base();
+            if let Environment::Unhealthy { cause, .. } = &g.env
+                && g.unhealthy_for(of)
             {
                 return Err(Error::Internal(format!("generated kernels: environment unhealthy ({cause})")));
             }
@@ -186,42 +305,49 @@ impl Context {
                     todo.push(k);
                 }
             }
-            (todo, base)
+            (todo, base.to_string(), of, g.clears)
         };
         if todo.is_empty() {
             return Ok(());
         }
-        let opts = CompileOptions::bit_exact().map_err(|e| self.unhealthy(&base, format!("bit-exact compile options: {e}")))?;
-        self.build(&todo, &base, &opts)
+        let at = Attempt { base: &base, of, clears };
+        let opts = CompileOptions::bit_exact().map_err(|e| self.unhealthy(&at, format!("bit-exact compile options: {e}")))?;
+        self.build(&todo, &at, &opts)
     }
 
     /// Build `kernels` in one library; bisect a failed batch (rule 4); check a failed singleton
     /// against the base library in the same attempt (rule 1, or rule 3).
-    fn build(&self, kernels: &[&Source], base: &str, opts: &CompileOptions) -> Result<()> {
-        match self.library(kernels, base, opts) {
+    fn build(&self, kernels: &[&Source], at: &Attempt, opts: &CompileOptions) -> Result<()> {
+        match self.library(kernels, at.base, opts) {
             Ok(lib) => {
                 for k in kernels {
-                    self.store(&lib, k);
+                    self.store(&lib, k, at, opts)?;
                 }
                 Ok(())
             }
-            Err(e) if kernels.len() == 1 => match self.library(&[], base, opts) {
-                Ok(_) => {
-                    let (name, key, _) = kernels[0];
-                    let mut g = self.generated_state();
-                    let cause = format!("{name}: {e}");
-                    if g.insert(name, key, CacheEntry::Failed { cause: cause.clone() }) {
-                        g.note(cause);
-                    }
-                    Ok(())
-                }
-                Err(b) => Err(self.unhealthy(base, format!("base library: {b} (after {e})"))),
-            },
+            Err(e) if kernels.len() == 1 => self.isolate(kernels[0], format!("{e}"), at, opts),
             Err(_) => {
                 let (a, b) = kernels.split_at(kernels.len() / 2);
-                self.build(a, base, opts)?;
-                self.build(b, base, opts)
+                self.build(a, at, opts)?;
+                self.build(b, at, opts)
             }
+        }
+    }
+
+    /// Rule 1: `k` failed on its own; mark it if the base library builds now, else the
+    /// environment is unhealthy (rule 3).
+    fn isolate(&self, k: &Source, why: String, at: &Attempt, opts: &CompileOptions) -> Result<()> {
+        match self.library(&[], at.base, opts) {
+            Ok(_) => {
+                let (name, key, _) = k;
+                let mut g = self.generated_state();
+                let cause = format!("{name}: {why}");
+                if g.clears == at.clears && g.insert(name, key, CacheEntry::Failed { cause: cause.clone() }) {
+                    g.note(cause);
+                }
+                Ok(())
+            }
+            Err(b) => Err(self.unhealthy(at, format!("base library: {b} (after {why})"))),
         }
     }
 
@@ -231,29 +357,43 @@ impl Context {
             src.push('\n');
             src.push_str(k);
         }
-        self.generated_state().libraries += 1;
-        self.device.new_library_with_source(&src, opts)
+        let (fault, hook) = {
+            let mut g = self.generated_state();
+            g.libraries += 1;
+            (g.fault, g.hook.clone())
+        };
+        let lib = if fault { Err(Error::Internal("injected compiler failure".into())) } else { self.device.new_library_with_source(&src, opts) };
+        if let Some(h) = hook {
+            h(self);
+        }
+        lib
     }
 
-    /// Rule 3: the environment is unhealthy for `base` (no kernel marked); its error.
-    fn unhealthy(&self, base: &str, cause: String) -> Error {
+    /// Rule 3: the environment is unhealthy (no kernel marked), unless a clear ran since the
+    /// attempt started (rule 5); its error.
+    fn unhealthy(&self, at: &Attempt, cause: String) -> Error {
         let mut g = self.generated_state();
-        g.env = Environment::Unhealthy { of: fnv(base), cause: cause.clone() };
-        g.note(cause.clone());
+        if g.clears == at.clears {
+            g.env = Environment::Unhealthy { of: at.of, cause: cause.clone(), evals: 0 };
+            g.note(cause.clone());
+        }
         Error::Internal(format!("generated kernels: environment unhealthy ({cause})"))
     }
 
-    /// Make `k`'s pipeline from its built library and store it, or mark it failed (rule 1: the
-    /// library built, so the fault is the kernel's own). Only a free name is written (rule 5).
-    fn store(&self, lib: &Library, k: &Source) {
+    /// Make `k`'s pipeline from its built library and store it; or mark it failed when its
+    /// function or pipeline cannot be made and the base library still builds (rule 1), or its
+    /// pipeline breaks the dispatch contract. Only a free name is written (rule 5).
+    fn store(&self, lib: &Library, k: &Source, at: &Attempt, opts: &CompileOptions) -> Result<()> {
         let (name, key, _) = k;
-        let made = lib.function(name).and_then(|f| self.device.new_compute_pipeline(&f));
-        let mut g = self.generated_state();
-        let entry = match made {
+        let entry = match lib.function(name).and_then(|f| self.device.new_compute_pipeline(&f)) {
             Ok(p) if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= THREADGROUP => CacheEntry::Ready(Arc::new(p)),
             Ok(_) => CacheEntry::Failed { cause: format!("{name}: generated pipeline violates the dispatch contract") },
-            Err(e) => CacheEntry::Failed { cause: format!("{name}: {e}") },
+            Err(e) => return self.isolate(k, format!("{e}"), at, opts),
         };
+        let mut g = self.generated_state();
+        if g.clears != at.clears {
+            return Ok(());
+        }
         let cause = match &entry {
             CacheEntry::Failed { cause } => Some(cause.clone()),
             CacheEntry::Ready(_) => None,
@@ -266,25 +406,18 @@ impl Context {
                 }
             }
         }
-    }
-
-    /// The ready kernel (`name`, `key`): an `Internal` error if it is not compiled, failed, or
-    /// `name` is held by another key (a collision: never the other kernel).
-    pub fn generated_pipeline(&self, name: &str, key: &[u8]) -> Result<Arc<ComputePipeline>> {
-        match self.generated_state().entries.get(name) {
-            Some((k, CacheEntry::Ready(p))) if k == key => Ok(p.clone()),
-            Some((k, _)) if k != key => Err(Error::Internal(format!("generated kernel name collision: {name}"))),
-            _ => Err(Error::Internal(format!("generated kernel {name} not compiled"))),
-        }
+        Ok(())
     }
 
     /// Drop every ready generated kernel (built-in pipelines stay), the environment's state
-    /// and the last error (rule 6). Later evals recompile as needed.
+    /// and the last error (rule 6); compiles in flight record nothing (rule 5). `Failed` marks
+    /// stay (rule 1). Later evals recompile as needed.
     pub fn clear_generated(&self) {
         let dropped: Vec<(String, (Vec<u8>, CacheEntry))> = {
             let mut g = self.generated_state();
             g.env = Environment::Healthy;
             g.last_error = None;
+            g.clears += 1;
             let (ready, failed) = std::mem::take(&mut g.entries).into_iter().partition(|(_, (_, e))| matches!(e, CacheEntry::Ready(_)));
             g.entries = failed;
             ready.into_iter().collect()
@@ -298,4 +431,11 @@ impl Context {
         let entries = g.entries.values().filter(|(_, e)| matches!(e, CacheEntry::Ready(_))).count();
         GeneratedStats { hits: self.generated_hits.load(Relaxed), misses: self.generated_misses.load(Relaxed), entries, libraries: g.libraries }
     }
+}
+
+/// One compile attempt: its base source, that source's hash, and the clear epoch it started in.
+struct Attempt<'a> {
+    base: &'a str,
+    of: u64,
+    clears: u64,
 }

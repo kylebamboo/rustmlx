@@ -4,7 +4,7 @@
 //! kernel is built depends only on its source and the environment's health, never on the batch
 //! or on history.
 
-use kernels::{Context, Environment};
+use kernels::{Context, ENV_RETRY_EVALS, Environment};
 
 fn kernel(name: &str) -> (String, Vec<u8>, String) {
     let src = format!("kernel void {name}(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) {{ o[i] = i; }}");
@@ -118,4 +118,79 @@ fn rule_6_clear_resets_the_diagnostics() {
     ctx.clear_generated();
     assert!(ctx.generated_last_error().is_none() && ctx.generated_stats().entries == 0);
     assert!(ctx.generated_failed(&bad.0, &bad.1), "a kernel fault follows from its source");
+    ctx.reset_generated_failures(); // (tests only)
+    assert!(!ctx.generated_failed(&bad.0, &bad.1));
+}
+
+/// Rule 3, recovery: an unhealthy environment refuses every compile and is retried with one
+/// base-library compile every ENV_RETRY_EVALS evaluations (`generated_tick`), never on time:
+/// still failing restarts the count; healthy again resumes.
+#[test]
+fn rule_3_recovery_every_env_retry_evals() {
+    let ctx = Context::new().unwrap();
+    let k = kernel("rx_test_gen_recover");
+    ctx.set_generated_fault(true); // the compiler fails, the source is unchanged
+    assert!(ctx.compile_generated(std::slice::from_ref(&k)).is_err());
+    assert!(matches!(ctx.generated_environment(), Environment::Unhealthy { .. }));
+    let libraries = || ctx.generated_stats().libraries;
+    for round in 0..2 {
+        let before = libraries();
+        for _ in 1..ENV_RETRY_EVALS {
+            assert!(!ctx.generated_tick());
+            assert!(ctx.compile_generated(std::slice::from_ref(&k)).is_err(), "refused");
+        }
+        assert_eq!(libraries(), before, "round {round}: nothing compiled before the retry");
+        if round == 1 {
+            ctx.set_generated_fault(false);
+        }
+        assert_eq!(ctx.generated_tick(), round == 1, "round {round}: the retry");
+        assert_eq!(libraries(), before + 1, "one base-library compile");
+    }
+    assert_eq!(ctx.generated_environment(), Environment::Healthy);
+    ctx.compile_generated(std::slice::from_ref(&k)).unwrap();
+    assert!(ctx.generated_pipeline(&k.0, &k.1).is_ok());
+}
+
+/// Rule 5: a `clear_generated` while a compile is in flight is not undone: that compile
+/// records nothing (no kernel, no environmental state, no error).
+#[test]
+fn rule_5_a_clear_during_a_compile_wins() {
+    let ctx = Context::new().unwrap();
+    let clear_once = || -> std::sync::Arc<dyn Fn(&Context) + Send + Sync> {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::sync::Arc::new(move |c: &Context| {
+            if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                c.clear_generated();
+            }
+        })
+    };
+    ctx.set_generated_build_hook(Some(clear_once()));
+    let k = kernel("rx_test_gen_raced");
+    ctx.compile_generated(std::slice::from_ref(&k)).unwrap();
+    assert!(ctx.generated_pipeline(&k.0, &k.1).is_err(), "built before the clear: not stored");
+    ctx.set_generated_fault(true);
+    ctx.set_generated_build_hook(Some(clear_once()));
+    let _ = ctx.compile_generated(std::slice::from_ref(&k));
+    assert_eq!(ctx.generated_environment(), Environment::Healthy, "failed before the clear: not recorded");
+    assert!(ctx.generated_last_error().is_none());
+}
+
+/// Rule 1: a kernel whose library built but whose function or pipeline cannot be made is
+/// marked only if the base library builds in the same attempt; otherwise the environment is
+/// unhealthy and nothing is marked.
+#[test]
+fn rule_1_a_pipeline_failure_is_isolated_only_in_a_healthy_environment() {
+    let ctx = Context::new().unwrap();
+    let mut missing = kernel("rx_test_gen_nofn");
+    missing.2 = "kernel void rx_test_gen_nofn_other(device uint* o [[buffer(0)]]) { o[0] = 1; }".into();
+    // the compiler fails right after the kernel's own library built
+    ctx.set_generated_build_hook(Some(std::sync::Arc::new(|c: &Context| c.set_generated_fault(true))));
+    assert!(ctx.compile_generated(std::slice::from_ref(&missing)).is_err());
+    assert!(!ctx.generated_failed(&missing.0, &missing.1), "not isolated: not marked");
+    assert!(matches!(ctx.generated_environment(), Environment::Unhealthy { .. }));
+    ctx.set_generated_build_hook(None);
+    ctx.set_generated_fault(false);
+    ctx.clear_generated();
+    ctx.compile_generated(std::slice::from_ref(&missing)).unwrap();
+    assert!(ctx.generated_failed(&missing.0, &missing.1), "isolated in a healthy environment");
 }
