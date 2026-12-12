@@ -382,9 +382,21 @@ pub fn context_alive(id: u64) -> bool {
     live_contexts().contains(&id)
 }
 
+/// Run by every `Context` drop with its id (`on_context_drop`).
+static CONTEXT_DROPPED: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+/// Register `f` to run with a context's id when it drops (once per process; later calls are
+/// ignored): rustmlx drops that context's cached plans, which hold its pipelines.
+pub fn on_context_drop(f: fn(u64)) {
+    let _ = CONTEXT_DROPPED.set(f);
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         live_contexts().remove(&self.id);
+        if let Some(f) = CONTEXT_DROPPED.get() {
+            f(self.id);
+        }
     }
 }
 

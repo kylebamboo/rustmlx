@@ -140,10 +140,10 @@ pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::orde
         None => {
             let (specs, transient) = plan_regions(ctx, order, pos, &live);
             // cache only a plan of the whole graph as it was keyed: no node evaluated
-            // concurrently during planning (that would shrink or break regions just once), and
-            // the context's epoch unchanged (a plan of a later state never under this key)
-            if !transient && order.iter().all(|a| !a.is_evaluated()) && ctx.generated_epoch() == owner.1 {
-                plan_cache_put(live.key, Arc::new(specs.clone()), generation, Some(owner));
+            // concurrently during planning (that would shrink or break regions just once); the
+            // put checks, under the cache's lock, that the context's epoch did not change
+            if !transient && order.iter().all(|a| !a.is_evaluated()) {
+                plan_cache_put(live.key, Arc::new(specs.clone()), generation, Some((ctx, owner.1)));
             }
             specs
         }
@@ -345,9 +345,10 @@ fn plan_once(ctx: &kernels::Context, order: &[Array], pos: &super::order::Positi
     super::region_tests::before_compile();
     if !sources.is_empty() && ctx.compile_generated(&sources).is_err() {
         // the environment is unhealthy (`generated_last_error` has the first error since the
-        // last clear): nothing is marked, and these regions run per node (a cacheable plan)
-        // until it recovers (`generated_tick`: retried every ENV_RETRY_EVALS evals, and on
-        // clear_kernel_cache). Isolated `Failed` marks persist across clears.
+        // last clear): nothing is marked, and these regions run per node until it recovers.
+        // This eval's plan is not cached (the failure moved the context's epoch); the next
+        // eval's per-node plan, at the new epoch, is. It recovers by `generated_tick` (retried
+        // every ENV_RETRY_EVALS evals) or clear_kernel_cache. Isolated `Failed` marks persist.
         timeline::mark("compile_error");
     }
     // hold each pipeline now: a concurrent clear_kernel_cache cannot pull it from under us
@@ -391,11 +392,13 @@ fn region_layout(members: &[Array], g: &crate::fuse::Generated) -> crate::Result
 
 /// Structural plan cache: full key -> region specs, keyed per `kernels::Context` and its epoch
 /// (the key's last two words), bounded (cleared when full), and dropped by `clear_kernel_cache`.
-/// Plans that can never hit again (their context dropped, or an older epoch of theirs) are
-/// evicted by the next put, so they never fill the cache and push out live plans.
+/// Plans that can never hit again are evicted: a context's plans when it drops (`evict_context`),
+/// and its strictly older epochs (and any dropped context's left over) by its next put.
 pub(super) type PlanSpecs = Arc<Vec<Option<Arc<RegionSpec>>>>;
-/// Hash of the full key -> (full key, specs, owner: (context id, epoch)) entries with that hash.
-type PlanMap = HashMap<u64, Vec<(Vec<u64>, PlanSpecs, Option<(u64, u64)>)>>;
+/// A cached plan: (full key, specs, owner: (context id, epoch)).
+type PlanEntry = (Vec<u64>, PlanSpecs, Option<(u64, u64)>);
+/// Hash of the full key -> the entries with that hash.
+type PlanMap = HashMap<u64, Vec<PlanEntry>>;
 pub(super) static PLAN_CACHE: std::sync::Mutex<Option<PlanMap>> = std::sync::Mutex::new(None);
 pub(super) const PLAN_CACHE_MAX: usize = 64;
 /// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
@@ -423,30 +426,68 @@ pub(super) fn plan_cache_get(key: &[u64]) -> Option<PlanSpecs> {
     hit
 }
 
-pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64, owner: Option<(u64, u64)>) {
+/// Store `specs` under `key` (planned in cache generation `generation`). `owner`: the context
+/// the plan was made on and its epoch then. Epochs only grow, so under the lock: a plan whose
+/// context moved to a newer epoch (or whose newer plans are already cached) is not stored, and
+/// only strictly older epochs of the context, and plans of dropped contexts, are evicted. What is
+/// evicted is dropped after the lock is released.
+pub(super) fn plan_cache_put(key: Vec<u64>, specs: PlanSpecs, generation: u64, owner: Option<(&kernels::Context, u64)>) {
     if key.len() > PLAN_CACHE_MAX_WORDS / 4 {
         return; // too large to be worth keeping
     }
-    let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
-        return; // cleared since this plan was built
+    // a dropped context's plans (holding its pipelines) go when it drops
+    kernels::on_context_drop(evict_context);
+    let mut evicted: Vec<PlanEntry> = vec![];
+    {
+        let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if PLAN_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return; // cleared since this plan was built
+        }
+        let owner = owner.map(|(ctx, epoch)| (ctx.id(), epoch, ctx.generated_epoch()));
+        if owner.is_some_and(|(_, epoch, now)| now != epoch) {
+            return; // the context moved on during planning: a plan of a later state
+        }
+        let map = guard.get_or_insert_with(HashMap::new);
+        let newer = |o: &Option<(u64, u64)>| owner.is_some_and(|(id, epoch, _)| o.is_some_and(|(i, e)| i == id && e > epoch));
+        if map.values().flatten().any(|(_, _, o)| newer(o)) {
+            return;
+        }
+        let dead = |o: &Option<(u64, u64)>| o.is_some_and(|(i, e)| !kernels::context_alive(i) || owner.is_some_and(|(id, epoch, _)| i == id && e < epoch));
+        for bucket in map.values_mut() {
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(bucket).into_iter().partition(|(_, _, o)| dead(o));
+            *bucket = kept;
+            evicted.extend(gone);
+        }
+        map.retain(|_, b| !b.is_empty());
+        let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, ..)| (n + 1, w + k.len()));
+        if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
+            evicted.extend(std::mem::take(map).into_values().flatten());
+            PLAN_FULL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let bucket = map.entry(key_hash(&key)).or_default();
+        if !bucket.iter().any(|(k, ..)| *k == key) {
+            bucket.push((key, specs, owner.map(|(id, epoch, _)| (id, epoch))));
+        }
     }
-    let map = guard.get_or_insert_with(HashMap::new);
-    // dead plans: of a dropped context, or of an older epoch of this plan's context
-    let dead = |o: &Option<(u64, u64)>| o.is_some_and(|(id, epoch)| !kernels::context_alive(id) || owner.is_some_and(|(i, e)| i == id && e != epoch));
-    for bucket in map.values_mut() {
-        bucket.retain(|(_, _, o)| !dead(o));
+    drop(evicted);
+}
+
+/// Drop the plans of context `id` (it is being dropped): they hold its pipelines and can never
+/// hit again. Dropped after the lock is released.
+fn evict_context(id: u64) {
+    let mut evicted = vec![];
+    {
+        let mut guard = PLAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            for bucket in map.values_mut() {
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(bucket).into_iter().partition(|(_, _, o)| o.is_some_and(|(i, _)| i == id));
+                *bucket = kept;
+                evicted.extend(gone);
+            }
+            map.retain(|_, b| !b.is_empty());
+        }
     }
-    map.retain(|_, b| !b.is_empty());
-    let (entries, words) = map.values().flatten().fold((0, 0), |(n, w), (k, ..)| (n + 1, w + k.len()));
-    if entries >= PLAN_CACHE_MAX || words + key.len() > PLAN_CACHE_MAX_WORDS {
-        map.clear();
-        PLAN_FULL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-    let bucket = map.entry(key_hash(&key)).or_default();
-    if !bucket.iter().any(|(k, ..)| *k == key) {
-        bucket.push((key, specs, owner));
-    }
+    drop(evicted);
 }
 
 /// Drop every cached plan (and with it the pipelines they hold). Returns the cache's new epoch
