@@ -20,6 +20,11 @@ const LAYERS: usize = 4; // linear, linear, linear, full (full_attention_interva
 /// A Qwen3.5 checkpoint (bf16 matrices and norms, f32 `A_log` and gated-norm weight, as the
 /// published ones), tied embeddings.
 pub(crate) fn hybrid_synth(seed: u64) -> Synth {
+    hybrid_synth_hd(seed, HD)
+}
+
+/// [`hybrid_synth`] with attention head size `hd`.
+pub(crate) fn hybrid_synth_hd(seed: u64, hd: usize) -> Synth {
     let (dt, sc) = (Dtype::BF16, 1.0 / (D as f32).sqrt());
     let mut s = Synth::new(seed);
     s.add("model.embed_tokens.weight", &[V, D], 1.0, 0.0, dt);
@@ -37,12 +42,12 @@ pub(crate) fn hybrid_synth(seed: u64) -> Synth {
             s.add(&format!("{l}.norm.weight"), &[DV], 0.3, 1.0, Dtype::F32);
             s.add(&format!("{l}.out_proj.weight"), &[D, HV * DV], 1.0 / ((HV * DV) as f32).sqrt(), 0.0, dt);
         } else {
-            s.add(&format!("{p}.self_attn.q_proj.weight"), &[H * HD * 2, D], sc, 0.0, dt);
-            s.add(&format!("{p}.self_attn.k_proj.weight"), &[HKV * HD, D], sc, 0.0, dt);
-            s.add(&format!("{p}.self_attn.v_proj.weight"), &[HKV * HD, D], sc, 0.0, dt);
-            s.add(&format!("{p}.self_attn.o_proj.weight"), &[D, H * HD], 1.0 / ((H * HD) as f32).sqrt(), 0.0, dt);
-            s.add(&format!("{p}.self_attn.q_norm.weight"), &[HD], 0.3, 0.0, dt);
-            s.add(&format!("{p}.self_attn.k_norm.weight"), &[HD], 0.3, 0.0, dt);
+            s.add(&format!("{p}.self_attn.q_proj.weight"), &[H * hd * 2, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.k_proj.weight"), &[HKV * hd, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.v_proj.weight"), &[HKV * hd, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.o_proj.weight"), &[D, H * hd], 1.0 / ((H * hd) as f32).sqrt(), 0.0, dt);
+            s.add(&format!("{p}.self_attn.q_norm.weight"), &[hd], 0.3, 0.0, dt);
+            s.add(&format!("{p}.self_attn.k_norm.weight"), &[hd], 0.3, 0.0, dt);
         }
         s.add(&format!("{p}.mlp.gate_proj.weight"), &[I, D], sc, 0.0, dt);
         s.add(&format!("{p}.mlp.up_proj.weight"), &[I, D], sc, 0.0, dt);
@@ -55,14 +60,19 @@ pub(crate) fn hybrid_synth(seed: u64) -> Synth {
 }
 
 pub(crate) fn hybrid_config() -> String {
+    hybrid_config_hd(HD, 0.5)
+}
+
+/// [`hybrid_config`] with head size `hd` and partial rotary factor `factor`.
+pub(crate) fn hybrid_config_hd(hd: usize, factor: f64) -> String {
     format!(
         r#"{{"model_type":"qwen3_5_text","hidden_size":{D},"num_hidden_layers":{LAYERS},"num_attention_heads":{H},
-        "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{I},"vocab_size":{V},"rms_norm_eps":1e-06,
+        "num_key_value_heads":{HKV},"head_dim":{hd},"intermediate_size":{I},"vocab_size":{V},"rms_norm_eps":1e-06,
         "attn_output_gate":true,"full_attention_interval":4,
         "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
         "linear_conv_kernel_dim":{KC},"linear_key_head_dim":{DK},"linear_num_key_heads":{HK},"linear_num_value_heads":{HV},
         "linear_value_head_dim":{DV},"tie_word_embeddings":true,
-        "rope_parameters":{{"rope_type":"default","rope_theta":10000000.0,"partial_rotary_factor":0.5}}}}"#
+        "rope_parameters":{{"rope_type":"default","rope_theta":10000000.0,"partial_rotary_factor":{factor}}}}}"#
     )
 }
 
@@ -98,6 +108,12 @@ pub(crate) fn hybrid_to_gguf_layout(s: &Synth, mat: GgmlType, rope_dims: Option<
 pub(crate) fn hybrid_to_gguf_with(s: &Synth, mat: GgmlType, over: &[(&str, GgmlType)], rope_dims: Option<usize>, stacked: bool, tag: &str) -> PathBuf {
     let a = "qwen35";
     let mut md = base_md(a, LAYERS + usize::from(stacked), D, I);
+    // the attention head size of the checkpoint (its q_norm)
+    if let Some(t) = s.ts.iter().find(|t| t.name.ends_with("self_attn.q_norm.weight")) {
+        md.retain(|(k, _)| !k.ends_with("attention.key_length") && !k.ends_with("attention.value_length"));
+        md.push((format!("{a}.attention.key_length"), u(t.shape[0])));
+        md.push((format!("{a}.attention.value_length"), u(t.shape[0])));
+    }
     if stacked {
         md.push((format!("{a}.nextn_predict_layers"), u(1)));
         let rec = (0..=LAYERS).map(|i| i < LAYERS && i % 4 != 3).collect();
@@ -283,4 +299,35 @@ fn qwen35_rope_dimension_count_is_used_as_stored() {
         }
     }
     std::fs::remove_file(&base).ok();
+}
+
+/// A forward at a rotary size whose half is odd (rd / 2 = 27 and 29 with head size 112), so the
+/// RoPE tables and the fused RoPE path run at that size: the GGUF model (rd used as stored)
+/// GPU == CPU == the safetensors model with the same rotary dims. hd 112 / rd 58 cannot be
+/// written as a config factor (58 / 112 * 112 != 58 in f64): that reference loads with
+/// 54 / 112 (exact) and takes rd 58 in its config.
+#[test]
+fn qwen35_odd_half_rotary_forward_equals_safetensors() {
+    let hd = 112;
+    let s = hybrid_synth_hd(0x3a, hd);
+    let dir = s.save_dir(&hybrid_config_hd(hd, 54.0 / 112.0), "q35odd");
+    let toks = tokens(13, 11);
+    for rd in [54usize, 58] {
+        let path = hybrid_to_gguf(&s, GgmlType::BF16, Some(rd), &format!("q35odd-{rd}"));
+        let mut want = LlamaModel::load(&dir, Device::Gpu).unwrap();
+        assert_eq!(want.config.hybrid.as_ref().unwrap().rotary_dim, 54);
+        want.config.hybrid.as_mut().unwrap().rotary_dim = rd;
+        let st = logits(&want, &toks);
+        for dev in [Device::Gpu, Device::Cpu] {
+            let m = Gguf::open(&path, dev).unwrap().load_model().unwrap();
+            assert_eq!((m.config.head_dim, m.config.hybrid.as_ref().unwrap().rotary_dim), (hd, rd));
+            assert_eq!(logits(&m, &toks), st, "rd {rd} {dev:?}: GGUF != safetensors");
+        }
+        if rd == 58 {
+            want.config.hybrid.as_mut().unwrap().rotary_dim = 54;
+            assert_ne!(logits(&want, &toks), st, "the rotary size must matter");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
