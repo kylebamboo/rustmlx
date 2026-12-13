@@ -535,7 +535,69 @@ pub(super) fn plan_all_tensors(
             }
         }
     }
+    check_layer_completeness(&tensors, arch, layers, extra)?;
     Ok((tensors, sources, shared_ff))
+}
+
+fn check_layer_completeness(
+    tensors: &[PlannedTensor],
+    arch: HfArch,
+    layers: usize,
+    extra: &ExtraConfig,
+) -> Result<()> {
+    let have: std::collections::BTreeSet<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+    let req = |name: String| -> Result<()> {
+        if have.contains(name.as_str()) {
+            Ok(())
+        } else {
+            Err(ferr(format!("checkpoint is missing required tensor {name}")))
+        }
+    };
+    let post_norm = if arch.is_hybrid() { "post_attention_norm" } else { "ffn_norm" };
+    for i in 0..layers {
+        req(format!("blk.{i}.attn_norm.weight"))?;
+        req(format!("blk.{i}.{post_norm}.weight"))?;
+        let is_lin = extra.hybrid.as_ref().is_some_and(|h| h.layer_types[i] == LayerKind::Linear);
+        if is_lin {
+            for s in [
+                "ssm_a",
+                "ssm_dt.bias",
+                "ssm_conv1d.weight",
+                "ssm_norm.weight",
+                "ssm_out.weight",
+                "attn_qkv_gate.weight",
+                "ssm_beta_alpha.weight",
+            ] {
+                req(format!("blk.{i}.{s}"))?;
+            }
+        } else {
+            for s in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
+                req(format!("blk.{i}.{s}"))?;
+            }
+        }
+        let is_sparse = extra.moe.as_ref().is_some_and(|m| m.is_sparse(i));
+        if is_sparse {
+            for s in ["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                req(format!("blk.{i}.{s}"))?;
+            }
+            let sh = [
+                have.contains(format!("blk.{i}.ffn_gate_shexp.weight").as_str()),
+                have.contains(format!("blk.{i}.ffn_up_shexp.weight").as_str()),
+                have.contains(format!("blk.{i}.ffn_down_shexp.weight").as_str()),
+            ];
+            if sh != [false, false, false] && sh != [true, true, true] {
+                return Err(ferr(format!("layer {i}: incomplete shared_expert projections")));
+            }
+            if have.contains(format!("blk.{i}.ffn_gate_inp_shexp.weight").as_str()) && !sh[0] {
+                return Err(ferr(format!("layer {i}: ffn_gate_inp_shexp.weight without shared_expert projections")));
+            }
+        } else {
+            for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                req(format!("blk.{i}.{s}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 type PendingProj = BTreeMap<usize, Option<(usize, String, Vec<usize>, String)>>;
@@ -701,6 +763,8 @@ fn plan_dense_tensors(
             tensors.push(PlannedTensor { hf_name: t.name, name, dims, src_dtype: t.dtype, ty });
         }
     }
+    let dummy = ExtraConfig { is_cond_gen: false, hybrid: None, full_attn_interval: 0, mrope_sections: [0; 4], moe: None };
+    check_layer_completeness(&tensors, arch, layers, &dummy)?;
     Ok((tensors, sources, None))
 }
 
@@ -711,21 +775,24 @@ fn normalize_hf_name(hf: &str, arch: HfArch, is_cond_gen: bool) -> Option<String
     {
         return None;
     }
-    if arch.is_hybrid() && (hf.starts_with("mtp.") || hf.starts_with("model.mtp.")) {
-        return None;
-    }
-    if is_cond_gen {
+    let stripped = if is_cond_gen {
         if hf.starts_with("model.visual.") || hf.starts_with("visual.") {
             return None;
         }
         if let Some(r) = hf.strip_prefix("model.language_model.") {
-            return Some(if r.starts_with("lm_head.") { r.to_string() } else { format!("model.{r}") });
+            if r.starts_with("lm_head.") { r.to_string() } else { format!("model.{r}") }
+        } else if let Some(r) = hf.strip_prefix("language_model.lm_head.") {
+            format!("lm_head.{r}")
+        } else {
+            hf.to_string()
         }
-        if let Some(r) = hf.strip_prefix("language_model.lm_head.") {
-            return Some(format!("lm_head.{r}"));
-        }
+    } else {
+        hf.to_string()
+    };
+    if arch.is_hybrid() && (stripped.starts_with("mtp.") || stripped.starts_with("model.mtp.")) {
+        return None;
     }
-    Some(hf.to_string())
+    Some(stripped)
 }
 
 /// Append architecture-specific hybrid (`qwen35*`) and MoE (`*moe`) metadata keys before `general.file_type`.

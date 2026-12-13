@@ -125,10 +125,19 @@ impl LlamaModel {
             });
         }
         if let Some(mc) = &mut config.moe {
-            mc.shared_intermediate_size = layers.iter().find_map(|b| match &b.mlp {
-                FeedForward::Moe(m) => m.shared.as_ref().map(|s| s.mlp.down.in_features()),
-                FeedForward::Dense(_) => None,
-            });
+            let widths: Vec<Option<usize>> = layers
+                .iter()
+                .filter_map(|b| match &b.mlp {
+                    FeedForward::Moe(m) => Some(m.shared.as_ref().map(|s| s.mlp.down.in_features())),
+                    FeedForward::Dense(_) => None,
+                })
+                .collect();
+            if let Some(&first) = widths.first() {
+                if widths.iter().any(|&w| w != first) {
+                    return Err(Error::Format("inconsistent MoE shared_expert presence or intermediate size across sparse layers".into()));
+                }
+                mc.shared_intermediate_size = first;
+            }
         }
         // output projection: "<root>lm_head" next to "<root>model." (a whole dotted
         // component), else a top-level "lm_head"

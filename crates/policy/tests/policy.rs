@@ -586,7 +586,7 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
     let refused = ["qwen3_next", "qwen4"];
     let mut v = vec![];
-    for f in ["nn.rs", "moe.rs", "moe/layer.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs"] {
+    for f in ["nn.rs", "moe.rs", "moe/layer.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs", "hf_to_gguf/hybrid_moe.rs"] {
         let p = root().join("crates/rustmlx/src").join(f);
         for (n, l) in code_lines(&p) {
             for q in quoted(&l) {

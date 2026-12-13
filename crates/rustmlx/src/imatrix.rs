@@ -127,22 +127,27 @@ impl Imatrix {
             let b = &file[h.data_start + t.offset..h.data_start + t.offset + t.nbytes];
             b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
         };
-        let nel = |t: &crate::gguf::TensorInfo| t.dims.iter().product::<usize>();
+        let nel = |t: &crate::gguf::TensorInfo| -> Option<usize> {
+            t.dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d))
+        };
         let mut entries = BTreeMap::new();
         for (name, p) in parts {
             let (Some(s2), Some(c)) = (p.in_sum2, p.counts) else {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
             };
-            if p.in_sum.is_some_and(|s| nel(s) != nel(s2)) {
+            if s2.ty != GgmlType::F32 || c.ty != GgmlType::F32 {
+                return Err(fmt_err(format!("sums and counts for {name:?} must be F32")));
+            }
+            let (Some(n_s2), Some(n_c)) = (nel(s2), nel(c)) else {
+                return Err(fmt_err(format!("dimension overflow for {name:?}")));
+            };
+            if p.in_sum.is_some_and(|s| nel(s) != Some(n_s2)) {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
             }
             // llama.cpp indexes sums by their ne0 (columns) x ne1 (matrices), one count per matrix
             let (cols, mats) = (s2.dims.first().copied().unwrap_or(0), s2.dims.get(1).copied().unwrap_or(1));
-            if nel(c) != mats || nel(s2) != cols * mats || cols == 0 {
+            if n_c != mats || cols == 0 || cols.checked_mul(mats) != Some(n_s2) {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
-            }
-            if s2.ty != GgmlType::F32 || c.ty != GgmlType::F32 {
-                return Err(fmt_err(format!("sums and counts for {name:?} must be F32")));
             }
             let in_sum = p.in_sum.filter(|s| s.ty == GgmlType::F32).map(f32s);
             // std::lround: half away from zero, as f32::round
@@ -265,6 +270,9 @@ impl Imatrix {
             if nmat == 0 || e.in_sum2.is_empty() || !e.in_sum2.len().is_multiple_of(nmat) {
                 return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: {} sums for {nmat} matrices", e.in_sum2.len())));
             }
+            if e.in_sum2.iter().any(|v| !v.is_finite()) {
+                return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: non-finite in_sum2 value")));
+            }
             let cols = e.in_sum2.len() / nmat;
             specs.push(TensorSpec { name: format!("{name}.in_sum2"), ty: GgmlType::F32, dims: vec![cols, nmat] });
             data.push(f32b(&e.in_sum2));
@@ -273,6 +281,9 @@ impl Imatrix {
             if let Some(s) = &e.in_sum {
                 if s.len() != e.in_sum2.len() {
                     return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: in_sum and in_sum2 lengths differ")));
+                }
+                if s.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: non-finite in_sum value")));
                 }
                 specs.push(TensorSpec { name: format!("{name}.in_sum"), ty: GgmlType::F32, dims: vec![cols, nmat] });
                 data.push(f32b(s));
@@ -304,6 +315,9 @@ impl Imatrix {
                     "imatrix entry {name:?}: legacy .dat format supports single-matrix entries only (got {} matrices; write .gguf instead)",
                     e.counts.len()
                 )));
+            }
+            if e.in_sum2.iter().any(|v| !v.is_finite()) {
+                return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: non-finite in_sum2 value")));
             }
             let nlen = i32::try_from(name.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: name too long")))?;
             let nval = i32::try_from(e.in_sum2.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: too many values")))?;

@@ -397,3 +397,82 @@ fn moe_collect_gpu_eq_cpu_and_feeds_3d_gguf_quantize() {
         assert!(l_cpu.iter().zip(&l_gpu).all(|(a, b)| a.to_bits() == b.to_bits()), "{qt:?}: GPU != CPU");
     }
 }
+
+
+#[test]
+fn review_regressions_overflow_dims_nonfinite_and_atomic_chunk_checks() {
+    use rustmlx::imatrix::{ImatrixCollector, ImatrixEntry, ImatrixFormat};
+    use rustmlx::steer::{PositionTarget, ResidualSteer, SteerOp};
+
+    // 1. Crafted GGUF imatrix with 0-byte `[1 << 33, 1 << 32, 0]` dimensions must fail closed
+    // with Error::Format rather than overflowing `dims.iter().product()` in debug builds.
+    let md = vec![("general.type".to_string(), Value::String("imatrix".into()))];
+    let marker_a = 0x1122_3344usize;
+    let marker_b = 0x5566_7788usize;
+    let specs = vec![
+        TensorSpec { name: "blk.0.attn_q.weight.in_sum2".into(), ty: GgmlType::F32, dims: vec![marker_a, marker_b, 0] },
+        TensorSpec { name: "blk.0.attn_q.weight.counts".into(), ty: GgmlType::F32, dims: vec![1, 1, 0] },
+    ];
+    let mut buf = Vec::new();
+    {
+        let mut w = GgufWriter::new(&mut buf, &md, specs).unwrap();
+        w.write_tensor(&[]).unwrap();
+        w.write_tensor(&[]).unwrap();
+        w.finish().unwrap();
+    }
+    let mut needle = [0u8; 16];
+    needle[..8].copy_from_slice(&(marker_a as u64).to_le_bytes());
+    needle[8..].copy_from_slice(&(marker_b as u64).to_le_bytes());
+    let pos = buf.windows(16).position(|w| w == needle).unwrap();
+    buf[pos..pos + 8].copy_from_slice(&(1u64 << 33).to_le_bytes());
+    buf[pos + 8..pos + 16].copy_from_slice(&(1u64 << 32).to_le_bytes());
+    assert!(matches!(Imatrix::from_bytes(&buf), Err(rustmlx::Error::Format(_))));
+
+    // 2. Non-finite in_sum2 rejected by both to_gguf_bytes and to_legacy_bytes
+    let mut bad_entries = std::collections::BTreeMap::new();
+    bad_entries.insert(
+        "blk.0.attn_q.weight".into(),
+        ImatrixEntry { in_sum2: vec![1.0, f32::NAN], counts: vec![4], in_sum: None },
+    );
+    let bad_im = Imatrix { format: ImatrixFormat::Gguf, entries: bad_entries, datasets: vec![], chunk_count: 1, chunk_size: 4 };
+    assert!(bad_im.to_gguf_bytes().is_err());
+    assert!(bad_im.to_legacy_bytes().is_err());
+
+    // 3. ImatrixCollector::collect_chunk re-validates model.steer and stays atomic on error
+    const D: usize = 8;
+    const V: usize = 16;
+    let cfg_json = format!(
+        r#"{{"model_type":"qwen3","hidden_size":{D},"num_hidden_layers":1,"num_attention_heads":2,
+        "num_key_value_heads":2,"head_dim":4,"intermediate_size":16,"vocab_size":{V},
+        "rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true}}"#
+    );
+    let cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
+    let mut map = HashMap::new();
+    for (k, sh) in [
+        ("model.embed_tokens.weight", &[V, D][..]),
+        ("model.norm.weight", &[D]),
+        ("model.layers.0.input_layernorm.weight", &[D]),
+        ("model.layers.0.post_attention_layernorm.weight", &[D]),
+        ("model.layers.0.self_attn.q_proj.weight", &[D, D]),
+        ("model.layers.0.self_attn.k_proj.weight", &[D, D]),
+        ("model.layers.0.self_attn.v_proj.weight", &[D, D]),
+        ("model.layers.0.self_attn.o_proj.weight", &[D, D]),
+        ("model.layers.0.self_attn.q_norm.weight", &[4]),
+        ("model.layers.0.self_attn.k_norm.weight", &[4]),
+        ("model.layers.0.mlp.gate_proj.weight", &[16, D]),
+        ("model.layers.0.mlp.up_proj.weight", &[16, D]),
+        ("model.layers.0.mlp.down_proj.weight", &[D, 16]),
+    ] {
+        let n: usize = sh.iter().product();
+        map.insert(k.to_string(), Array::from_slice(&vec![0.1f32; n], sh, Device::Cpu).unwrap());
+    }
+    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), Device::Cpu).unwrap();
+    let opts = CollectOptions { chunk_size: 4, ..Default::default() };
+    let mut col = ImatrixCollector::new(&m, &opts).unwrap();
+    col.collect_chunk(&m, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(col.chunk_count(), 1);
+    let tgt = Array::from_slice(&[0.0f32; D], &[D], Device::Cpu).unwrap();
+    m.steer = Some(ResidualSteer::new(0, PositionTarget::LastInCall, SteerOp::BlendTarget { target: tgt, alpha: 0.5 }).unwrap());
+    assert!(col.collect_chunk(&m, &[1, 2, 3, 4]).is_err());
+    assert_eq!(col.chunk_count(), 1);
+}

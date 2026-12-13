@@ -56,6 +56,7 @@ impl Linear {
             Linear::Gguf { w, bias } => (x.try_gguf_matmul(w)?, bias),
         };
         match bias {
+            Some(b) if b.dtype() != y.dtype() => y.try_binary(&b.try_astype(y.dtype())?, crate::BinaryOp::Add),
             Some(b) => y.try_binary(b, crate::BinaryOp::Add),
             None => Ok(y),
         }

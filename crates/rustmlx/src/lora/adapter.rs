@@ -525,6 +525,9 @@ impl LoraAdapter {
     }
 
     pub(super) fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
+        if model.is_f32_residual() {
+            return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
+        }
         if self.layers.len() != model.config.num_layers {
             return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), model.config.num_layers)));
         }

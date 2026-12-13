@@ -181,6 +181,9 @@ impl LoraAdapter {
     }
 
     fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
+        if model.is_f32_residual() {
+            return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
+        }
         let cfg_path = dir.join(CONFIG_FILE);
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
         let config = LoraConfig::from_json(&json::parse_bytes(&text)?)?;

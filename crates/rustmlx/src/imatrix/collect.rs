@@ -68,6 +68,19 @@ fn expert_sum2(x: &Array, idx_flat: &Array, num_experts: usize) -> Result<Array>
     Array::try_scatter_add_rows(&zero, idx_flat, &x2)
 }
 
+fn validate_model(model: &LlamaModel) -> Result<()> {
+    if model.qwen4.is_some() {
+        return Err(Error::Unsupported("imatrix: Qwen4 4-stream hyper-connection models are not supported".into()));
+    }
+    if model.steer.is_some() {
+        return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
+    }
+    if let Some(ad) = &model.adapter {
+        ad.check_model(model)?;
+    }
+    Ok(())
+}
+
 impl ImatrixCollector {
     /// Create a collector for `model` with `chunk_size` (`>= 1`).
     pub fn new(model: &LlamaModel, opts: &CollectOptions) -> Result<ImatrixCollector> {
@@ -78,15 +91,7 @@ impl ImatrixCollector {
         if opts.max_chunks == Some(0) {
             return Err(Error::InvalidArgument("imatrix: max_chunks must be at least 1".into()));
         }
-        if model.qwen4.is_some() {
-            return Err(Error::Unsupported("imatrix: Qwen4 4-stream hyper-connection models are not supported".into()));
-        }
-        if model.steer.is_some() {
-            return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
-        }
-        if let Some(ad) = &model.adapter {
-            ad.check_model(model)?;
-        }
+        validate_model(model)?;
         Ok(ImatrixCollector {
             chunk_size,
             chunk_count: 0,
@@ -102,8 +107,10 @@ impl ImatrixCollector {
     }
 
     /// Run one full chunk of `tokens` (`tokens.len() == chunk_size`) and accumulate all layer
-    /// squared-activation sums and counts.
+    /// squared-activation sums and counts. Atomic on error (`self` is mutated only after every
+    /// projection's update is verified finite and shape-compatible).
     pub fn collect_chunk(&mut self, model: &LlamaModel, tokens: &[u32]) -> Result<()> {
+        validate_model(model)?;
         if tokens.len() != self.chunk_size as usize {
             return Err(Error::InvalidArgument(format!("imatrix: chunk has {} tokens, expected {}", tokens.len(), self.chunk_size)));
         }
@@ -121,18 +128,10 @@ impl ImatrixCollector {
         }
         crate::eval(&roots)?;
 
+        let mut staged: Vec<(Vec<String>, Vec<f32>, Vec<i64>)> = Vec::with_capacity(stats.len());
         for st in stats {
-            match st {
-                Stat::Dense { names, s2, rows } => {
-                    let vals = s2.to_vec()?;
-                    for name in names {
-                        let e = self.entries.entry(name).or_insert_with(|| ImatrixEntry { in_sum2: vec![0.0; vals.len()], counts: vec![0], in_sum: None });
-                        for (dst, &v) in e.in_sum2.iter_mut().zip(&vals) {
-                            *dst = add(*dst, v);
-                        }
-                        e.counts[0] += rows;
-                    }
-                }
+            let (names, vals, c_add) = match st {
+                Stat::Dense { names, s2, rows } => (names, s2.to_vec()?, vec![rows]),
                 Stat::Moe { names, s2, idx, num_experts } => {
                     let vals = s2.to_vec()?;
                     let ids = idx.to_bits()?;
@@ -142,19 +141,46 @@ impl ImatrixCollector {
                             *slot += 1;
                         }
                     }
-                    for name in names {
-                        let e = self.entries.entry(name).or_insert_with(|| ImatrixEntry {
-                            in_sum2: vec![0.0; vals.len()],
-                            counts: vec![0; num_experts],
-                            in_sum: None,
-                        });
-                        for (dst, &v) in e.in_sum2.iter_mut().zip(&vals) {
-                            *dst = add(*dst, v);
-                        }
-                        for (dst, &c) in e.counts.iter_mut().zip(&c_add) {
-                            *dst += c;
-                        }
+                    (names, vals, c_add)
+                }
+            };
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Unsupported(format!(
+                    "imatrix: non-finite activation squared sum in {:?}",
+                    names.first().map_or("", String::as_str)
+                )));
+            }
+            for name in &names {
+                if let Some(e) = self.entries.get(name) {
+                    if e.in_sum2.len() != vals.len() || e.counts.len() != c_add.len() {
+                        return Err(Error::InvalidArgument(format!(
+                            "imatrix: entry {name:?} shape changed across chunks ([{}, {}] vs [{}, {}])",
+                            e.in_sum2.len(),
+                            e.counts.len(),
+                            vals.len(),
+                            c_add.len()
+                        )));
                     }
+                    if e.in_sum2.iter().zip(&vals).any(|(&dst, &v)| !add(dst, v).is_finite()) {
+                        return Err(Error::Unsupported(format!("imatrix: accumulated sum2 overflowed f32 in {name:?}")));
+                    }
+                }
+            }
+            staged.push((names, vals, c_add));
+        }
+
+        for (names, vals, c_add) in staged {
+            for name in names {
+                let e = self.entries.entry(name).or_insert_with(|| ImatrixEntry {
+                    in_sum2: vec![0.0; vals.len()],
+                    counts: vec![0; c_add.len()],
+                    in_sum: None,
+                });
+                for (dst, &v) in e.in_sum2.iter_mut().zip(&vals) {
+                    *dst = add(*dst, v);
+                }
+                for (dst, &c) in e.counts.iter_mut().zip(&c_add) {
+                    *dst += c;
                 }
             }
         }

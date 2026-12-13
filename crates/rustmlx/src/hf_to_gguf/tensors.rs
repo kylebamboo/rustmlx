@@ -202,12 +202,22 @@ fn decode_checked_f32(shards: &[SafeTensors], shard: usize, hf_name: &str) -> Re
     Ok((x, dtype, raw))
 }
 
-fn encode_dense(x: &[f32], ty: GgmlType) -> Vec<u8> {
-    match ty {
+fn encode_dense(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
+    Ok(match ty {
         GgmlType::F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        GgmlType::F16 => x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect(),
+        GgmlType::F16 => {
+            let mut out = Vec::with_capacity(x.len() * 2);
+            for (idx, &v) in x.iter().enumerate() {
+                let h = reference::fp::f32_to_f16(v);
+                if (h & 0x7c00) == 0x7c00 {
+                    return Err(unsup(format!("tensor {name:?} element {idx} ({v:e}) overflows F16")));
+                }
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+            out
+        }
         _ => x.iter().flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes()).collect(),
-    }
+    })
 }
 
 fn same_dtype(src_dtype: &str, ty: GgmlType) -> bool {
@@ -229,7 +239,7 @@ fn materialize_tensor(
     match source {
         TensorSource::Direct { shard, hf_name } => {
             let (x, dt, raw) = decode_checked_f32(shards, *shard, hf_name)?;
-            let mut out = if same_dtype(&dt, planned.ty) { raw } else { encode_dense(&x, planned.ty) };
+            let mut out = if same_dtype(&dt, planned.ty) { raw } else { encode_dense(&x, planned.ty, hf_name)? };
             if arch == HfArch::Llama {
                 let h_opt = if planned.name.ends_with("attn_q.weight") || planned.name.ends_with("attn_q.bias") {
                     Some(heads)
@@ -247,14 +257,14 @@ fn materialize_tensor(
         TensorSource::ZeroCentredNorm { shard, hf_name } => {
             let (x, _, _) = decode_checked_f32(shards, *shard, hf_name)?;
             let shifted: Vec<f32> = x.into_iter().map(|v| reference::ops::add(v, 1.0)).collect();
-            Ok(encode_dense(&shifted, GgmlType::F32))
+            encode_dense(&shifted, GgmlType::F32, hf_name)
         }
         TensorSource::Squeeze1DF32 { shard, hf_name, len } => {
             let (x, _, _) = decode_checked_f32(shards, *shard, hf_name)?;
             if x.len() != *len {
                 return Err(ferr(format!("tensor {hf_name:?}: expected {len} elements, got {}", x.len())));
             }
-            Ok(encode_dense(&x, GgmlType::F32))
+            encode_dense(&x, GgmlType::F32, hf_name)
         }
         TensorSource::SsmVector { shard, hf_name, exp_neg } => {
             let cfg = linear.ok_or_else(|| ferr("SsmVector without linear config"))?;
@@ -268,14 +278,14 @@ fn materialize_tensor(
                 }
             }
             let tiled = tile_rows_f32(&x, 1, 0, 1, cfg);
-            Ok(encode_dense(&tiled, GgmlType::F32))
+            encode_dense(&tiled, GgmlType::F32, hf_name)
         }
         TensorSource::SsmConv1d { shard, hf_name } => {
             let cfg = linear.ok_or_else(|| ferr("SsmConv1d without linear config"))?;
             let (x, _, _) = decode_checked_f32(shards, *shard, hf_name)?;
             let qk = 2 * cfg.num_k_heads * cfg.k_head_dim;
             let tiled = tile_rows_f32(&x, cfg.conv_kernel, qk, cfg.v_head_dim, cfg);
-            Ok(encode_dense(&tiled, GgmlType::F32))
+            encode_dense(&tiled, GgmlType::F32, hf_name)
         }
         TensorSource::SsmOut { shard, hf_name } => {
             let cfg = linear.ok_or_else(|| ferr("SsmOut without linear config"))?;
@@ -283,7 +293,7 @@ fn materialize_tensor(
             let cols = cfg.num_v_heads * cfg.v_head_dim;
             let rows = planned.dims[1];
             let tiled = tile_cols_f32(&x, rows, cols, cfg.v_head_dim, cfg);
-            Ok(encode_dense(&tiled, planned.ty))
+            encode_dense(&tiled, planned.ty, hf_name)
         }
         TensorSource::SsmStacked { a, b, qkv_gate } => {
             let cfg = linear.ok_or_else(|| ferr("SsmStacked without linear config"))?;
@@ -302,7 +312,7 @@ fn materialize_tensor(
             let mut stacked = Vec::with_capacity(ta.len() + tb.len());
             stacked.extend_from_slice(&ta);
             stacked.extend_from_slice(&tb);
-            Ok(encode_dense(&stacked, planned.ty))
+            encode_dense(&stacked, planned.ty, &planned.name)
         }
         TensorSource::ExpertStack2D { experts, rows, cols } => {
             let plane_elems = rows * cols;
@@ -315,7 +325,7 @@ fn materialize_tensor(
                 if same_dtype(&dt, planned.ty) {
                     out.extend_from_slice(&raw);
                 } else {
-                    out.extend_from_slice(&encode_dense(&x, planned.ty));
+                    out.extend_from_slice(&encode_dense(&x, planned.ty, hf_name)?);
                 }
             }
             Ok(out)
@@ -343,7 +353,7 @@ fn materialize_tensor(
                 let base = e * full_plane + row_start * cols;
                 sliced.extend_from_slice(&x[base..base + slice_rows * cols]);
             }
-            Ok(encode_dense(&sliced, planned.ty))
+            encode_dense(&sliced, planned.ty, hf_name)
         }
     }
 }

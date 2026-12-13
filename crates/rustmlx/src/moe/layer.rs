@@ -318,6 +318,16 @@ impl SparseMoe {
             }
             Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
         } else {
+            let shared_pfx = format!("{p}.shared_expert.");
+            let sh_gate = format!("{p}.shared_expert_gate.weight");
+            if w.names().any(|n| n.starts_with(&shared_pfx)) || w.contains(&sh_gate) {
+                return Err(Error::Format(format!("{p}: incomplete shared_expert weights")));
+            }
+            if let Some(want_si) = cfg.shared_intermediate_size {
+                return Err(Error::Format(format!(
+                    "{p}: config sets shared_expert_intermediate_size = {want_si}, but {p}.shared_expert.gate_proj.weight is missing"
+                )));
+            }
             None
         };
         let m = SparseMoe {

@@ -392,6 +392,7 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
                 && !t.name.starts_with("visual.")
                 && !t.name.starts_with("mtp.")
                 && !t.name.starts_with("model.mtp.")
+                && !t.name.starts_with("model.language_model.mtp.")
                 && (t.shape.len() == 2 || (t.shape.len() == 3 && !t.name.ends_with(".conv1d.weight")))
         }) {
             dts.insert(t.dtype.clone());

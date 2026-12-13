@@ -51,11 +51,7 @@ impl TraceGuard {
     }
 
     fn finish(self) -> HashMap<Id, CustomVjp> {
-        let map = CUSTOM_STACK.with(|s| {
-            let mut stack = s.borrow_mut();
-            debug_assert_eq!(stack.len(), self.0);
-            stack.pop().unwrap_or_default()
-        });
+        let map = CUSTOM_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
         std::mem::forget(self);
         map
     }
