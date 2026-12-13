@@ -102,6 +102,11 @@ impl GgufWeight {
         (&self.qs, &self.meta)
     }
 
+    /// Construct a weight from pre-validated row-stacked `(qs, meta)` planes (`Linear::fuse`).
+    pub(crate) fn from_planes(format: GgufFormat, shape: Vec<usize>, qs: Array, meta: Array) -> GgufWeight {
+        GgufWeight { format, shape, qs, meta }
+    }
+
     /// The same weight with subsequent ops on `device` (no copy).
     pub fn on(&self, device: Device) -> GgufWeight {
         GgufWeight { format: self.format, shape: self.shape.clone(), qs: self.qs.on(device), meta: self.meta.on(device) }

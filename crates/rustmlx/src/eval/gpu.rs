@@ -21,6 +21,7 @@ pub(super) fn encode_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
     prefill_scratch: Option<(&Storage, &Storage)>,
+    moe_bucket: crate::moe::MoeBucket<'_>,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let n = node.size();
@@ -418,10 +419,11 @@ pub(super) fn encode_gpu(
         | Prim::GatherMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
+        | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_) => {
-            dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+            dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, moe_bucket)?;
         }
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {
             dispatches = crate::linear::encode_gpu((ctx, enc), prim, inputs, ins, out)?;

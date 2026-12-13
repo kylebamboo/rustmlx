@@ -339,12 +339,11 @@ impl LlamaModel {
             };
             let yq = &yq;
             let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                let y = y.try_reshape(&[b, t, n, c.head_dim])?;
-                let y = match norm {
-                    Some(nm) => nm.forward(&y)?,
-                    None => y,
-                };
-                y.try_transpose(&[0, 2, 1, 3]) // [1, n, T, hd]
+                let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?; // [1, n, T, hd]
+                match norm {
+                    Some(nm) => nm.forward(&y),
+                    None => Ok(y),
+                }
             };
             let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;

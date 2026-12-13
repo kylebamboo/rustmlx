@@ -70,7 +70,9 @@ use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, OpenBatch, SCRAT
 #[cfg(test)]
 use reference::elementwise::BinaryOp;
 #[cfg(test)]
-use schedule::{LOCAL_COUNTS, SUBMIT_DISPATCHES};
+pub(crate) use schedule::LOCAL_COUNTS;
+#[cfg(test)]
+use schedule::SUBMIT_DISPATCHES;
 
 type Resolved = HashMap<*const Node, Arc<Storage>, order::PtrHash>;
 
@@ -241,21 +243,53 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                     }
                     _ => None,
                 };
+                // Bucketed MoE prefill gathers (`gate`, `up`, `down`, and MoE backward VJPs) over
+                // the same `idx` tensor share one deterministic `moe_bucket` dispatch + buffer.
+                let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &inputs)? } else { None } {
+                    Some((rows, e, bm, bytes)) => {
+                        let idx_off = inputs[1].offset();
+                        let found = batch
+                            .moe_buckets
+                            .iter()
+                            .find(|((st, off, r, ex, b), _)| Arc::ptr_eq(st, &ins[1]) && (*off, *r, *ex, *b) == (idx_off, rows, e, bm))
+                            .map(|(_, sc)| sc.clone());
+                        match found {
+                            Some(sc) => Some((sc, false)),
+                            None => {
+                                let sc = Arc::new(Storage::alloc(bytes)?);
+                                batch.moe_buckets.push(((ins[1].clone(), idx_off, rows, e, bm), sc.clone()));
+                                Some((sc, true))
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 if batch.open.is_none() {
                     batch.open = Some(OpenBatch::new(ctx)?);
                 }
                 let held = batch.keep_alive.len();
                 if let Some(open) = &mut batch.open {
-                    let reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
+                    let mut reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
                     let mut writes: Vec<&Storage> = vec![&*out];
                     if let Some((sc, bd)) = &resident {
                         writes.push(&**sc);
                         writes.push(&**bd);
                     }
+                    let mb_arg = match &moe_bucket {
+                        Some((sc, true)) => {
+                            writes.push(&**sc);
+                            crate::moe::MoeBucket::Build(sc)
+                        }
+                        Some((sc, false)) => {
+                            reads.push(&**sc);
+                            crate::moe::MoeBucket::Reuse(sc)
+                        }
+                        None => crate::moe::MoeBucket::None,
+                    };
                     open.order(&reads, &writes)?;
                     let enc = open.node_encoder()?;
                     let res_refs = resident.as_ref().map(|(sc, bd)| (&**sc, &**bd));
-                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, &mut batch.keep_alive)?;
+                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, mb_arg, &mut batch.keep_alive)?;
                     let k = enc.dispatch_count();
                     if k != claimed {
                         return Err(Error::Internal(format!("{prim:?}: encoded {k} dispatches but reported {claimed}")));
@@ -270,10 +304,14 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                 // memory this node added to the batch: its output unless donated (no new
                 // buffer), plus any non-resident scratch the encoder allocated
                 let scratch: usize = batch.keep_alive[held..].iter().map(|s| s.buffer().len()).sum();
-                batch.bytes += if donate { 0 } else { out_bytes } + scratch;
+                let mb_new = moe_bucket.as_ref().map_or(0, |(sc, built)| if *built { sc.buffer().len() } else { 0 });
+                batch.bytes += if donate { 0 } else { out_bytes } + scratch + mb_new;
                 if let Some((sc, bd)) = resident {
                     batch.keep_alive.push(sc);
                     batch.keep_alive.push(bd);
+                }
+                if let Some((sc, _)) = moe_bucket {
+                    batch.keep_alive.push(sc);
                 }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);

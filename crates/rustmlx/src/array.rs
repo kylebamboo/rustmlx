@@ -111,6 +111,9 @@ pub(crate) enum Prim {
     GatherQMatmul { group: u32, bits: u32 },
     /// g [T, s, N] @ dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, wq, scales, biases].
     GatherQMatmulT { group: u32, bits: u32 },
+    /// `swiglu(GatherQMatmul(gate), GatherQMatmul(up))`, decode rows only (`moe`);
+    /// inputs [x, idx, gate wq, gate scales, gate biases, up wq, up scales, up biases].
+    GatherQSwiGlu { group: u32, bits: u32 },
     /// As `GatherMatmul` over GGUF experts; inputs [x, idx, qs [E, N, K/per_word], meta [E, N, ..]].
     GatherGgufMatmul(reference::gguf::GgufFormat),
     /// g [T, s, N] @ gguf_dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, qs, meta].

@@ -171,6 +171,43 @@ template <typename T, uint BITS, uint GROUP>
     rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.x_cs, WQ + rows * wpr, S + rows * gpr, Bz + rows * gpr, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
 }
 
+// Decode gate + up + SwiGLU of an MLX-affine quantised MoE layer in one dispatch: grid
+// (ceil(N / 32), T * kk); 32 * nsg threads. Mirrors `gather_gguf_qmatvec_swiglu`: stages x once,
+// runs both `RxQmvAffine` folds through `rx_qmv_rows`, rounds each to T, then applies
+// `rx_swiglu_f32` and rounds to T (bit-identical to `swiglu(gather_qmatvec(gate), gather_qmatvec(up))`).
+template <typename T, uint BITS, uint GROUP>
+[[kernel]] void gather_qmatvec_swiglu(device const typename T::bits* A   [[buffer(0)]],
+                                      device const uint*             GW  [[buffer(1)]],
+                                      device const typename T::bits* GS  [[buffer(2)]],
+                                      device const typename T::bits* GB  [[buffer(3)]],
+                                      device typename T::bits*       C   [[buffer(4)]],
+                                      constant RxGatherParams&       P   [[buffer(5)]],
+                                      device const uint*             idx [[buffer(6)]],
+                                      device const uint*             UW  [[buffer(7)]],
+                                      device const typename T::bits* US  [[buffer(8)]],
+                                      device const typename T::bits* UB  [[buffer(9)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      uint3 lt [[thread_position_in_threadgroup]],
+                                      uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvSmem<typename T::bits> sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 32u;
+    const uint e = idx[P.idx_off + r];
+    const bool out = lt.x < 32u && n0 + lt.x < P.n;
+    if (e >= P.e) { // uniform over the threadgroup: swiglu(NaN, NaN) is the canonical NaN
+        if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    const ulong wpr = P.k * BITS / 32u, gpr = P.k / GROUP, rows = ulong(e) * P.n;
+    const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    const RxQmvAffine<T, BITS, GROUP> src[2] = {
+        {GW + rows * wpr, GS + rows * gpr, GB + rows * gpr, P.k},
+        {UW + rows * wpr, US + rows * gpr, UB + rows * gpr, P.k},
+    };
+    float tot[2];
+    rx_qmv_rows<T, RxQmvAffine<T, BITS, GROUP>, 2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
+}
+
 // ---- prefill: rows bucketed by expert, then tiles per (expert, row block) ------------------
 
 // Scratch layout (u32): [0] item count; items (expert, start, len) x max_items; order [R]
@@ -382,6 +419,7 @@ template <typename T, typename C>
 
 #define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                  \
     RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                 \
+    RX_INSTANTIATE("gather_qmatvec_swiglu" #BITS "_" #GROUP "_" #TN, gather_qmatvec_swiglu, T, BITS, GROUP)   \
     RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)        \
     RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall) \
     RX_INSTANTIATE("gather_qmatmul_t" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmBig)    \

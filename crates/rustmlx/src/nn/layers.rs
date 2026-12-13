@@ -62,8 +62,35 @@ impl Linear {
         };
         let cat = |xs: Vec<&Array>| Array::try_concatenate(&xs, 0);
         let fused = match parts {
-            // GGUF weights stay separate (stacking only saves dispatches, never changes bits)
-            [] | [Linear::Gguf { .. }, ..] => return Ok(None),
+            [] => return Ok(None),
+            [Linear::Gguf { w, bias }, ..] => {
+                if w.shape().len() != 2 {
+                    return Ok(None);
+                }
+                let (mut q, mut m, mut bs, mut total_n) = (vec![], vec![], vec![], 0usize);
+                for p in parts {
+                    match p {
+                        Linear::Gguf { w: w2, bias: b2 }
+                            if w2.format() == w.format()
+                                && w2.shape().len() == 2
+                                && w2.cols() == w.cols()
+                                && w2.device() == w.device()
+                                && same_bias(b2, bias) =>
+                        {
+                            let (qs, meta) = w2.planes();
+                            q.push(qs);
+                            m.push(meta);
+                            bs.extend(b2.iter());
+                            total_n = total_n.checked_add(w2.rows()).ok_or_else(|| Error::Format("fused GGUF rows overflow".into()))?;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Linear::Gguf {
+                    w: GgufWeight::from_planes(w.format(), vec![total_n, w.cols()], cat(q)?, cat(m)?),
+                    bias: if bias.is_some() { Some(cat(bs)?) } else { None },
+                }
+            }
             [Linear::Dense { w, bias }, ..] => {
                 let mut ws = vec![w];
                 let mut bs = vec![];
@@ -113,7 +140,10 @@ impl Linear {
         match &fused {
             Linear::Dense { w, bias } => crate::eval(&[w].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
             Linear::Quantized { wq, scales, biases, bias, .. } => crate::eval(&[wq, scales, biases].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
-            Linear::Gguf { .. } => {}
+            Linear::Gguf { w, bias } => {
+                let (qs, meta) = w.planes();
+                crate::eval(&[qs, meta].into_iter().chain(bias.iter()).collect::<Vec<_>>())?;
+            }
         }
         Ok(Some(fused))
     }

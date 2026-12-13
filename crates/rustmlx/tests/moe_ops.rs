@@ -399,3 +399,88 @@ fn bucketing_many_rows_and_experts() {
         assert_eq!(res[0], res[1], "E {e} T {t} s {s}: GPU != CPU");
     }
 }
+
+/// Fused MLX-affine MoE decode `gather_qmatvec_swiglu` (GPU == CPU == unfused, including out-of-range
+/// expert index and VJP `dx` parity) and shared once-per-layer `moe_bucket` in prefill (4 dispatches
+/// for 3 gathered matmuls over one `idx` instead of 6).
+#[test]
+fn gather_q_swiglu_and_shared_moe_bucket() {
+    let mut r = Rng::new(913);
+    let (e, n, k) = (4usize, 64usize, 64usize);
+    let pg = packed(&mut r, e, n, k);
+    let pu = packed(&mut r, e, n, k);
+    let pd = packed(&mut r, e, k, n);
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        for (t, s) in [(2usize, 3usize), (9, 4)] {
+            let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.5, 1.5)).collect();
+            let idx: Vec<u32> = (0..t * s).map(|i| if i == 1 { (e + 2) as u32 } else { (i * 5) as u32 % e as u32 }).collect();
+            let mut outs = vec![];
+            for d in [Device::Gpu, Device::Cpu] {
+                let x = Array::from_slice(&xv, &[t, s, k], d).unwrap().astype(dt);
+                let ix = Array::from_indices(&idx, &[t, s], d).unwrap();
+                let (gw, gs, gb) = quant_planes(&pg, dt, 32, 4, d);
+                let (uw, us, ub) = quant_planes(&pu, dt, 32, 4, d);
+                let fused = x.try_gather_q_swiglu(&ix, (&gw, &gs, &gb, 32, 4), (&uw, &us, &ub, 32, 4)).unwrap();
+                let sep = Array::swiglu(
+                    &x.try_gather_qmatmul(&ix, &gw, &gs, &gb, 32, 4).unwrap(),
+                    &x.try_gather_qmatmul(&ix, &uw, &us, &ub, 32, 4).unwrap(),
+                );
+                let fb = fused.to_bits().unwrap();
+                assert_eq!(fb, sep.to_bits().unwrap(), "{dt:?} T {t} s {s} {d:?}: fused != separate");
+                outs.push(fb);
+            }
+            assert_eq!(outs[0], outs[1], "{dt:?} T {t} s {s}: GPU != CPU");
+        }
+    }
+    // VJP `dx` parity on decode rows (`T * s = 6 <= 32`)
+    let (t, s) = (2usize, 3usize);
+    let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let gv: Vec<f32> = (0..t * s * n).map(|_| r.uniform(-0.5, 0.5)).collect();
+    let idx: Vec<u32> = (0..t * s).map(|i| (i % e) as u32).collect();
+    let x = Array::from_slice(&xv, &[t, s, k], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let g = Array::from_slice(&gv, &[t, s, n], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let ix = Array::from_indices(&idx, &[t, s], Device::Gpu).unwrap();
+    let (gw, gs, gb) = quant_planes(&pg, Dtype::BF16, 32, 4, Device::Gpu);
+    let (uw, us, ub) = quant_planes(&pu, Dtype::BF16, 32, 4, Device::Gpu);
+    let (_, gxf) = rustmlx::grad::vjp(
+        |p| Ok(vec![p[0].try_gather_q_swiglu(&ix, (&gw, &gs, &gb, 32, 4), (&uw, &us, &ub, 32, 4))?]),
+        std::slice::from_ref(&x),
+        std::slice::from_ref(&g),
+    )
+    .unwrap();
+    let (_, gxs) = rustmlx::grad::vjp(
+        |p| {
+            Ok(vec![Array::try_swiglu(
+                &p[0].try_gather_qmatmul(&ix, &gw, &gs, &gb, 32, 4)?,
+                &p[0].try_gather_qmatmul(&ix, &uw, &us, &ub, 32, 4)?,
+            )?])
+        },
+        std::slice::from_ref(&x),
+        std::slice::from_ref(&g),
+    )
+    .unwrap();
+    assert_eq!(gxf[0].to_bits().unwrap(), gxs[0].to_bits().unwrap(), "GatherQSwiGlu VJP dx mismatch");
+
+    // Shared `moe_bucket` across gate, up, and down on prefill rows (`T * s = 40 > 32`):
+    // GPU output equals CPU bit-for-bit (exact dispatch count 5 vs 7 is checked per-thread in
+    // `moe::tests::shared_moe_bucket_runs_once_per_layer`).
+    let (tp, sp) = (10usize, 4usize);
+    let xpv: Vec<f32> = (0..tp * sp * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let idxp: Vec<u32> = (0..tp * sp).map(|i| ((i * 3) % e) as u32).collect();
+    let build_layer = |d: Device| {
+        let xp = Array::from_slice(&xpv, &[tp, sp, k], d).unwrap();
+        let ixp = Array::from_indices(&idxp, &[tp, sp], d).unwrap();
+        let (gw, gs, gb) = quant_planes(&pg, Dtype::F32, 32, 4, d);
+        let (uw, us, ub) = quant_planes(&pu, Dtype::F32, 32, 4, d);
+        let (dw, ds, db) = quant_planes(&pd, Dtype::F32, 32, 4, d);
+        rustmlx::eval(&[&xp, &ixp, &gw, &gs, &gb, &uw, &us, &ub, &dw, &ds, &db]).unwrap();
+        let gate = xp.try_gather_qmatmul(&ixp, &gw, &gs, &gb, 32, 4).unwrap();
+        let up = xp.try_gather_qmatmul(&ixp, &uw, &us, &ub, 32, 4).unwrap();
+        let act = Array::swiglu(&gate, &up);
+        act.try_gather_qmatmul(&ixp, &dw, &ds, &db, 32, 4).unwrap()
+    };
+    let y_gpu = build_layer(Device::Gpu);
+    rustmlx::eval_with(&[&y_gpu], rustmlx::EvalOptions { fuse: false }).unwrap();
+    let y_cpu = build_layer(Device::Cpu);
+    assert_eq!(y_gpu.to_bits().unwrap(), y_cpu.to_bits().unwrap(), "shared moe_bucket GPU != CPU");
+}

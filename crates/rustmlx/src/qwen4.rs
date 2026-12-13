@@ -288,7 +288,7 @@ impl QsaIndexer {
         }
         let k_pool = self.pool_keys(&k_raw, n_pool, rotary_dim, rope_theta, rope_scaling, rope_end)?;
         let q_raw = self.q_proj.forward(cur)?.try_astype(Dtype::F32)?.try_reshape(&[b, t_q, self.num_heads, self.head_dim])?;
-        let q_idx = q_raw.try_rms_norm(&self.q_norm, self.eps)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos_q, sin_q, false)?;
+        let q_idx = q_raw.try_transpose(&[0, 2, 1, 3])?.try_rms_norm(&self.q_norm, self.eps)?.try_rope(cos_q, sin_q, false)?;
 
         let qk = q_idx.try_matmul(&k_pool.try_transpose(&[0, 1, 3, 2])?)?;
         let hs = qk.try_relu()?.try_binary(&Array::scalar(reference::ops::rsqrt(self.head_dim as f32), dev)?, BinaryOp::Mul)?;
@@ -724,12 +724,11 @@ pub(crate) fn forward_hidden(
                     (yq.clone(), None)
                 };
                 let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                    let y = y.try_reshape(&[b, t, nh, c.head_dim])?;
-                    let y = match norm {
-                        Some(nm) => nm.forward(&y)?,
-                        None => y,
-                    };
-                    y.try_transpose(&[0, 2, 1, 3])
+                    let y = y.try_reshape(&[b, t, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+                    match norm {
+                        Some(nm) => nm.forward(&y),
+                        None => Ok(y),
+                    }
                 };
                 let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
                 let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;

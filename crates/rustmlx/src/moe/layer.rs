@@ -305,6 +305,10 @@ impl SparseMoe {
         };
         let a = match (&self.gate, &self.up) {
             (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
+            (
+                Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
+                Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
+            ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
             _ => Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?,
         };
         let y = self.down.forward(&a, &idx)?;

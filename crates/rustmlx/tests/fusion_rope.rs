@@ -164,6 +164,43 @@ fn qk_norm_rope_with_prologue() {
     }
 }
 
+/// Multi-token (`T > 1`) prefill q/k-norm + RoPE: transposing `[1, T, H, D]` to `[1, H, T, D]`
+/// before `RmsNorm` fuses `Copy(transpose) + RmsNorm + Rope` into ONE dispatch per tensor and is
+/// bit-identical to norming `[1, T, H, D]` before transposing.
+#[test]
+fn prefill_qk_norm_rope_one_dispatch() {
+    let _g = serial();
+    for dt in [Dtype::F32, Dtype::BF16] {
+        for f32_norm in [false, true] {
+            if f32_norm && dt == Dtype::F32 {
+                continue;
+            }
+            for (t, h, d, rd) in [(5usize, 8usize, 64usize, 32usize), (16, 4, 128, 128)] {
+                let mut r = Rng::new((t * 100 + h * 10 + d + usize::from(f32_norm)) as u64);
+                let (qs, ws) = (data(&mut r, t * h * d, true), data(&mut r, d, false));
+                let wdt = if f32_norm { Dtype::F32 } else { dt };
+                let build_transposed_first = |dev: Device| {
+                    let q = leaf(&qs, &[1, t, h, d], dt, dev).try_transpose(&[0, 2, 1, 3]).unwrap();
+                    let w = leaf(&ws, &[d], wdt, dev);
+                    let (c, s) = tables(t, rd, false, &mut Rng::new(7), dev);
+                    let n = if f32_norm { q.astype(Dtype::F32).try_rms_norm(&w, 1e-6).unwrap().astype(dt) } else { q.try_rms_norm(&w, 1e-6).unwrap() };
+                    vec![n.try_rope(&c, &s, false).unwrap()]
+                };
+                let (df, _) = same(&format!("prefill {dt:?} T {t} f32_norm {f32_norm}"), &build_transposed_first);
+                assert_eq!(df, 1, "prefill Copy(transpose) + RmsNorm + Rope must be 1 dispatch");
+                // Also equal bit-for-bit to norm-before-transpose
+                let old = {
+                    let q = leaf(&qs, &[1, t, h, d], dt, Device::Gpu);
+                    let w = leaf(&ws, &[d], wdt, Device::Gpu);
+                    let (c, s) = tables(t, rd, false, &mut Rng::new(7), Device::Gpu);
+                    qk_norm_rope(&q, &w, &c, &s, f32_norm, false).to_bits().unwrap()
+                };
+                assert_eq!(build_transposed_first(Device::Gpu)[0].to_bits().unwrap(), old);
+            }
+        }
+    }
+}
+
 /// RoPE in headless regions: its input computed in the region (partner recomputed), or an
 /// external read at the partner, with an elementwise consumer of the rotation; several
 /// positions (T > 1) and leading batch dims.

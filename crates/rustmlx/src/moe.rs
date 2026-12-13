@@ -36,9 +36,46 @@ pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 /// (`RxMmSmall`) instead of 64-row ones. Bit-identical either way.
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 48;
 
-/// Buffer slots a gathered-matmul dispatch binds (x, idx, weight planes, output, params,
-/// bucket scratch): a constant, whatever the number of experts.
+/// Buffer slots a single-projection gathered-matmul dispatch binds (x, idx, weight planes,
+/// output, params, bucket scratch): a constant, whatever the number of experts (fused
+/// two-projection SwiGLU decode kernels bind the second projection's planes in slots 7..=9).
 pub const GATHER_BUFFER_SLOTS: usize = 8;
+
+/// Pre-allocated or reused expert-bucketing scratch passed into [`encode_gpu`] by `eval`.
+#[derive(Copy, Clone)]
+pub(crate) enum MoeBucket<'a> {
+    None,
+    Build(&'a Storage),
+    Reuse(&'a Storage),
+}
+
+/// `(rows, experts, bm, scratch_bytes)` when `prim` runs the bucketed MoE prefill schedule.
+pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize, usize, usize, usize)>> {
+    let is_gather = matches!(
+        prim,
+        Prim::GatherMatmul
+            | Prim::GatherQMatmul { .. }
+            | Prim::GatherQMatmulT { .. }
+            | Prim::GatherGgufMatmul(_)
+            | Prim::GatherGgufMatmulT(_)
+    );
+    if !is_gather {
+        return Ok(None);
+    }
+    let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
+    if matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_)) && rows <= GATHER_QMV_MAX_ROWS {
+        return Ok(None);
+    }
+    let e = inputs[2].shape()[0];
+    let small = !matches!(prim, Prim::GatherMatmul) && rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
+    let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
+    let max_items = rows.div_ceil(bm) + e + 1;
+    if max_items > 65535 {
+        return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
+    }
+    let words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
+    Ok(Some((rows, e, bm, words * 4)))
+}
 
 impl Array {
     /// The `k` largest entries of each row (last axis) in the selection order of
@@ -105,6 +142,51 @@ impl Array {
         let (t, s) = self.gather_checks(idx, e, k, "gather_qmatmul")?;
         let ins = vec![self.clone(), idx.try_contiguous()?, wq.try_contiguous()?, scales.try_contiguous()?, biases.try_contiguous()?];
         Array::op(Prim::GatherQMatmul { group: group as u32, bits }, self.dtype(), vec![t, s, n], self.device(), ins)
+    }
+
+    /// `swiglu(x.gather_qmatmul(idx, gate..), x.gather_qmatmul(idx, up..))` for MLX-affine
+    /// quantised MoE experts. One fused node (`moe.metal` `gather_qmatvec_swiglu`) on decode rows
+    /// (`T * slots <= GATHER_QMV_MAX_ROWS`) when `gate` and `up` share `(group, bits)` and shape;
+    /// otherwise the separate ops. Bit-identical either way (3 dispatches per layer become 1).
+    pub fn try_gather_q_swiglu(
+        &self,
+        idx: &Array,
+        gate: (&Array, &Array, &Array, usize, u32),
+        up: (&Array, &Array, &Array, usize, u32),
+    ) -> Result<Array> {
+        let (gw, gs, gb, gg, gbits) = gate;
+        let (uw, us, ub, ug, ubits) = up;
+        let (ge, gn, gk) = check_packed(gw, gs, gb, gg, gbits)?;
+        let (ue, un, uk) = check_packed(uw, us, ub, ug, ubits)?;
+        if gs.dtype() != self.dtype() || gs.device() != self.device() || us.dtype() != self.dtype() || us.device() != self.device() {
+            return Err(invalid(format!(
+                "gather_q_swiglu: x {:?} on {:?}, gate {:?} on {:?}, up {:?} on {:?}",
+                self.dtype(),
+                self.device(),
+                gs.dtype(),
+                gs.device(),
+                us.dtype(),
+                us.device()
+            )));
+        }
+        let (t, s) = self.gather_checks(idx, ge, gk, "gather_q_swiglu")?;
+        if (gg, gbits, ge, gn, gk) != (ug, ubits, ue, un, uk) || t * s > GATHER_QMV_MAX_ROWS {
+            return Array::try_swiglu(
+                &self.try_gather_qmatmul(idx, gw, gs, gb, gg, gbits)?,
+                &self.try_gather_qmatmul(idx, uw, us, ub, ug, ubits)?,
+            );
+        }
+        let ins = vec![
+            self.clone(),
+            idx.try_contiguous()?,
+            gw.try_contiguous()?,
+            gs.try_contiguous()?,
+            gb.try_contiguous()?,
+            uw.try_contiguous()?,
+            us.try_contiguous()?,
+            ub.try_contiguous()?,
+        ];
+        Array::op(Prim::GatherQSwiGlu { group: gg as u32, bits: gbits }, self.dtype(), vec![t, s, gn], self.device(), ins)
     }
 
     /// Gathered matmul over GGUF block-quantised packed experts: `w` of shape [E, N, K] (an
@@ -210,7 +292,7 @@ pub(crate) fn encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
-    scratch: &mut Vec<Arc<Storage>>,
+    bucket: MoeBucket<'_>,
 ) -> Result<usize> {
     let dt = node.dtype();
     match prim {
@@ -249,6 +331,22 @@ pub(crate) fn encode_gpu(
             enc.set_value(5, u32_of(x.offset(), "route offset")?);
             enc.set_value(6, u32::from(norm));
             enc.dispatch_threadgroups(MTLSize::x(x.shape()[0]), MTLSize::x(THREADGROUP));
+            Ok(1)
+        }
+        Prim::GatherQSwiGlu { group, bits } => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, k) = (node.shape()[2], x.shape()[2]);
+            let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
+            p.aux = (-1.0f32).to_bits();
+            enc.set_pipeline(&*ctx.pipeline(&format!("gather_qmatvec_swiglu{bits}_{group}_{}", dt.name()))?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for (slot, j) in [(1, 2), (2, 3), (3, 4), (7, 5), (8, 6), (9, 7)] {
+                enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(4, out.buffer(), 0);
+            enc.set_bytes(5, &p.to_bytes());
+            enc.set_buffer(6, ins[1].buffer(), 0);
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
             Ok(1)
         }
         Prim::GatherGgufSwiGlu(fmt) => {
@@ -319,15 +417,19 @@ pub(crate) fn encode_gpu(
                 return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
             }
             p.max_items = max_items as u32;
-            // + the bucketing's per-simdgroup counts (moe.metal `moe_bucket`)
-            let words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
-            let sc = Arc::new(Storage::alloc(words * 4)?);
-            enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
-            enc.set_buffer(0, ins[1].buffer(), 0);
-            enc.set_buffer(1, sc.buffer(), 0);
-            enc.set_bytes(2, &p.to_bytes());
-            enc.set_value(3, bm as u32);
-            enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
+            let (sc, built) = match bucket {
+                MoeBucket::Build(sc) => {
+                    enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
+                    enc.set_buffer(0, ins[1].buffer(), 0);
+                    enc.set_buffer(1, sc.buffer(), 0);
+                    enc.set_bytes(2, &p.to_bytes());
+                    enc.set_value(3, bm as u32);
+                    enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
+                    (sc, 1usize)
+                }
+                MoeBucket::Reuse(sc) => (sc, 0usize),
+                MoeBucket::None => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
+            };
             match prim {
                 Prim::GatherQMatmul { group, bits } => {
                     let kind = if small { "gather_qmatmul_small" } else { "gather_qmatmul" };
@@ -366,8 +468,7 @@ pub(crate) fn encode_gpu(
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
             enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(MatmulParams::TILE_N), max_items, 1), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
-            scratch.push(sc);
-            Ok(2)
+            Ok(built + 1)
         }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
     }
@@ -444,6 +545,15 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 out.extend(w.iter().map(|&v| odt.store(if norm { f32b(reference::ops::div(v, s)) } else { v })));
             }
             Ok(out)
+        }
+        Prim::GatherQSwiGlu { group, bits } => {
+            let part = |j: usize| {
+                let i = [inputs[0].clone(), inputs[1].clone(), inputs[j].clone(), inputs[j + 1].clone(), inputs[j + 2].clone()];
+                let s = [ins[0].clone(), ins[1].clone(), ins[j].clone(), ins[j + 1].clone(), ins[j + 2].clone()];
+                run_cpu(Prim::GatherQMatmul { group, bits }, node, &i, &s)
+            };
+            let (g, u) = (part(2)?, part(5)?);
+            Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
         }
         Prim::GatherGgufSwiGlu(fmt) => {
             // the unfused definition: both gathered matmuls (stored), then swiglu

@@ -306,6 +306,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
+        | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,

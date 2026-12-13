@@ -540,6 +540,28 @@ fn fold_mutants_reach_the_fused_gate_up() {
                 assert_ne!(got, def, "{m:?} x fused gate+up: not caught (K {k})");
             }
         }
+        // MLX-affine `gather_qmatvec_swiglu` inherits `Moe x Decode` identically
+        let r3 = |a: &Array| a.reshape(&[e, n, a.shape()[1]]);
+        let [gw, gs, gb] = affine_planes(&weights(&mut r, e * n, k), e * n, k, dt, 64, 4).0.each_ref().map(r3);
+        let [uw, us, ub] = affine_planes(&weights(&mut r, e * n, k), e * n, k, dt, 64, 4).0.each_ref().map(r3);
+        let qfused = || hb().try_gather_q_swiglu(&ix, (&gw, &gs, &gb, 64, 4), (&uw, &us, &ub, 64, 4)).unwrap();
+        let qsep = || {
+            Array::swiglu(
+                &hb().try_gather_qmatmul(&ix, &gw, &gs, &gb, 64, 4).unwrap(),
+                &hb().try_gather_qmatmul(&ix, &uw, &us, &ub, 64, 4).unwrap(),
+            )
+        };
+        let qdef = qfused().to_bits().unwrap();
+        assert_eq!(qdef, qsep().to_bits().unwrap(), "MLX definition: fused != separate (K {k})");
+        for m in MUTANTS {
+            let (y, z) = (qfused(), qsep());
+            rustmlx::eval_with_fold_mutant(mutant_ctx(m.define()), &[&y, &z]).unwrap();
+            let got = y.to_bits().unwrap();
+            assert_eq!(got, z.to_bits().unwrap(), "{m:?}: gather_qmatvec_swiglu does not run the family's fold (K {k})");
+            if m != NoRestart || k > QMV_SG_MAX * SEG {
+                assert_ne!(got, qdef, "{m:?} x MLX fused gate+up: not caught (K {k})");
+            }
+        }
     }
 }
 
@@ -565,6 +587,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("gguf_qmatmul", &[Q8_0, Q4K, Q6K], &[Prefill]),
         ("gather_qmatmul", &[Moe], &[Decode, Prefill]),
         ("gather_qmatvec", &[Moe], &[Decode]),
+        ("gather_qmatvec_swiglu", &[Moe], &[Decode]),
         ("gather_gguf_matmul", &[GgufMoe], &[Decode, Prefill]),
         ("gather_gguf_qmatvec", &[GgufMoe], &[Decode]),
         ("gather_gguf_qmatmul", &[GgufMoe], &[Prefill]),

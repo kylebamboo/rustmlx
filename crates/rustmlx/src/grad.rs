@@ -232,6 +232,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::GatherMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
+        | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_) => {

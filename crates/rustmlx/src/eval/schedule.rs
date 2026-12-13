@@ -235,7 +235,7 @@ pub(crate) static BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 thread_local! {
     /// Per-thread twins of DISPATCHES / BARRIERS for tests: eval encodes on the calling thread,
     /// so a test reads only its own counts even while other tests evaluate concurrently.
-    pub(super) static LOCAL_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(crate) static LOCAL_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Per-thread twin of COMMAND_BUFFERS for tests (same reason).
     pub(super) static LOCAL_COMMAND_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -266,6 +266,10 @@ pub(crate) static IN_PLACE_WRITES: std::sync::atomic::AtomicUsize = std::sync::a
 /// Command buffers committed by eval so far (process-wide; tests and diagnostics).
 pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Key + strong `idx` storage handle for a cached `moe_bucket` buffer within one `eval`: holding
+/// `Arc<Storage>` for `idx` prevents the pool from recycling `idx`'s address across mid-eval flushes.
+pub(super) type MoeBucketCacheEntry = ((Arc<Storage>, usize, usize, usize, usize), Arc<Storage>);
+
 /// The GPU work since the last flush: the open command buffer and the committed ones not yet
 /// waited for. Owns everything the encoded work touches until it completes.
 pub(super) struct GpuBatch {
@@ -283,6 +287,8 @@ pub(super) struct GpuBatch {
     /// Resident `(scores, bound)` buffers reused across exact-attention prefill nodes in this eval.
     /// Declared after `inflight` so unwinding drops/waits all in-flight command buffers first.
     pub(super) prefill_scratch: Option<(Arc<Storage>, Arc<Storage>)>,
+    /// Shared `moe_bucket` outputs keyed by `(idx_storage, idx_offset, rows, experts, bm)`.
+    pub(super) moe_buckets: Vec<MoeBucketCacheEntry>,
     /// Bytes and dispatches since the last flush (open and in flight).
     pub(super) bytes: usize,
     pub(super) dispatches: usize,
@@ -297,6 +303,7 @@ impl GpuBatch {
             open_dispatches: 0,
             inflight: vec![],
             prefill_scratch: None,
+            moe_buckets: vec![],
             bytes: 0,
             dispatches: 0,
         }

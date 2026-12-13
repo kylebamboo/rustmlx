@@ -18,6 +18,24 @@ const DW_CHUNK_ELEMS: usize = 16 * 1024 * 1024;
 pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w: bool) -> Result<Vec<Option<Array>>> {
     match prim {
         Prim::TopK { .. } | Prim::RouteTopK { .. } => Ok(vec![None]),
+        Prim::GatherQSwiGlu { group, bits } => {
+            if !need_x {
+                return Ok(vec![None; 8]);
+            }
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let mk = |p: &Array, j: usize| {
+                Array::op(
+                    Prim::GatherQMatmul { group, bits },
+                    g.dtype(),
+                    g.shape().to_vec(),
+                    g.device(),
+                    vec![p.clone(), idx.clone(), inputs[j].clone(), inputs[j + 1].clone(), inputs[j + 2].clone()],
+                )
+            };
+            let f = |p: &[Array]| Ok(vec![Array::try_swiglu(&mk(&p[0], 2)?, &mk(&p[0], 5)?)?]);
+            let (_, gx) = crate::grad::vjp(f, std::slice::from_ref(x), std::slice::from_ref(g))?;
+            Ok(vec![gx.into_iter().next(), None, None, None, None, None, None, None])
+        }
         Prim::GatherGgufSwiGlu(fmt) => {
             if !need_x {
                 return Ok(vec![None; 6]);
