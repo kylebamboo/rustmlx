@@ -134,6 +134,8 @@ pub struct MoeConfig {
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
+    /// Shared expert FFN intermediate width (`Some(I_shared)` on Qwen2-MoE / Qwen3.5-MoE / Qwen4 / Llama 4).
+    pub shared_intermediate_size: Option<usize>,
     pub norm_topk_prob: bool,
     /// Layer i is sparse iff i is not in `mlp_only_layers` and (i + 1) % step == 0 (HF).
     pub decoder_sparse_step: usize,
@@ -165,6 +167,7 @@ impl MoeConfig {
             num_experts,
             num_experts_per_tok: k,
             moe_intermediate_size: need("moe_intermediate_size")?,
+            shared_intermediate_size: int("shared_expert_intermediate_size").filter(|&w| w > 0),
             // HF's defaults when the key is absent: Qwen3-VL-MoE always renormalises; Qwen3-MoE
             // and Qwen2-MoE configs default to false
             norm_topk_prob: match t.get("norm_topk_prob") {
@@ -251,6 +254,11 @@ impl SparseMoe {
             let g_ok = g.as_ref().is_none_or(|gl| gl.in_features() == d && gl.out_features() == 1);
             if gp.in_features() != d || up.in_features() != d || up.out_features() != si || dn.in_features() != si || dn.out_features() != d || !g_ok {
                 return Err(Error::Format(format!("{p}: shared expert shapes do not match hidden size {d}")));
+            }
+            if let Some(want_si) = cfg.shared_intermediate_size
+                && si != want_si
+            {
+                return Err(Error::Format(format!("{p}: shared expert intermediate size {si} != config {want_si}")));
             }
             Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
         } else {

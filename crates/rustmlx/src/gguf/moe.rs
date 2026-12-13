@@ -61,7 +61,25 @@ impl Gguf {
         };
         let decoder_sparse_step = self.usize_key(&k("interleave_moe_layer_step"))?.unwrap_or(1).max(1);
         let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();
-        Ok(MoeConfig { num_experts, num_experts_per_tok: used, moe_intermediate_size: width, norm_topk_prob: norm, decoder_sparse_step, mlp_only_layers, sigmoid_pre_input })
+        let tensor_shared = (0..layers)
+            .find_map(|i| self.info(&format!("blk.{i}.ffn_gate_shexp.weight")).and_then(|t| t.shape().first().copied()))
+            .filter(|&w| w > 0);
+        let meta_shared = self.usize_key(&k("expert_shared_feed_forward_length"))?.filter(|&w| w > 0);
+        if let (Some(ms), Some(ts)) = (meta_shared, tensor_shared)
+            && ms != ts
+        {
+            return Err(md_err(format!("{} is {ms}, but ffn_gate_shexp has {ts} rows", k("expert_shared_feed_forward_length"))));
+        }
+        Ok(MoeConfig {
+            num_experts,
+            num_experts_per_tok: used,
+            moe_intermediate_size: width,
+            shared_intermediate_size: tensor_shared,
+            norm_topk_prob: norm,
+            decoder_sparse_step,
+            mlp_only_layers,
+            sigmoid_pre_input,
+        })
     }
 }
 

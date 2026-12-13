@@ -250,8 +250,8 @@ impl LoraAdapter {
                 continue;
             }
             let (layer, m, which, is_expert) = parse_name(name, c.num_layers).ok_or_else(|| {
-                if ["embed", "lm_head", "magnitude", "modules_to_save", "lora_embedding", "visual.", "mtp.", "conv1d", "shared_expert", ".experts.", ".mlp.gate."].iter().any(|s| name.contains(s)) {
-                    Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?} (only dense, switch_mlp, or uniform per-expert experts.0..E lora_A/lora_B and supported modules_to_save tensors are supported)"))
+                if ["embed", "lm_head", "magnitude", "modules_to_save", "lora_embedding", "visual.", "mtp.", "conv1d", "shared_expert_gate", ".experts.", ".mlp.gate."].iter().any(|s| name.contains(s)) {
+                    Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?} (only dense, shared_expert, switch_mlp, or uniform per-expert experts.0..E lora_A/lora_B and supported modules_to_save tensors are supported)"))
                 } else {
                     fmt(format!("unknown tensor {name:?}"))
                 }
@@ -380,7 +380,11 @@ fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bo
         let m = [Module::Gate, Module::Up, Module::Down].into_iter().find(|m| m.name() == ex)?;
         return Some((layer, m, which, true));
     }
-    let m = Module::ALL.into_iter().find(|m| format!("{}.{}", m.parent(), m.name()) == module_path)?;
+    let norm_mod = module_path
+        .replace("feed_forward.shared_expert.", "mlp.shared_expert.")
+        .replace("feed_forward.shared_experts.", "mlp.shared_expert.")
+        .replace("mlp.shared_experts.", "mlp.shared_expert.");
+    let m = Module::ALL.into_iter().find(|m| format!("{}.{}", m.parent(), m.name()) == norm_mod)?;
     Some((layer, m, which, false))
 }
 

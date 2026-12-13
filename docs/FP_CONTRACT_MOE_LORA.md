@@ -61,12 +61,24 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   6. `out = R_dt(sub(f32(base), d))`.
   When `B = +0.0`, `u = +0.0` and `d = +0.0`, so `sub(f32(base), +0.0)` preserves `-0` and leaves
   every base MoE logit bit-identical.
-- **Unadapted components:** the router (`mlp.gate`) and any Qwen2-MoE `shared_expert` stay frozen
-  (explicitly targeting them in `target_modules` is refused with `Error::Unsupported`).
+- **Shared expert LoRA adapters (`Module::SharedGate`, `Module::SharedUp`, `Module::SharedDown`):**
+  On MoE models whose sparse layers carry a shared expert (`Qwen2-MoE`, `Qwen3.5-MoE`, `Qwen4`,
+  `Llama 4`; `MoeConfig::shared_intermediate_size = Some(I_shared)`), the shared expert's three
+  projections (`mlp.shared_expert.{gate,up,down}_proj`, with HF path aliases `.mlp.shared_experts.`
+  and `.feed_forward.shared_expert.` canonicalised to `.mlp.shared_expert.`) occupy indices `12, 13, 14`
+  at the end of `Module::ALL` (preserving Philox initialisation and dropout keys `0..11` for all
+  existing modules). Each is adapted as a standard 2-D dense `LoraLayer` (`A: [r, in]`, `B: [out, r]`,
+  `f32`, `LoraLayer::apply`, `adapt_all` sharing `f32(h)` across `SharedGate` and `SharedUp`) before
+  any optional scalar `sigmoid(shared_expert_gate(h))` gating. Select via `--targets shared-expert`,
+  `--targets attn+shared-expert`, `--targets all-linear`, or explicit module paths; refuses with
+  `Error::Unsupported` on models without a shared expert.
+- **Unadapted components:** the router (`mlp.gate`) and the 1-row scalar `mlp.shared_expert_gate`
+  stay frozen (explicitly targeting them in `target_modules` is refused with `Error::Unsupported`).
 - **Default targets:** `LoraConfig::for_model(&Config)` defaults to attention-only (`q/k/v/o`, plus
   `linear_attn` on hybrids) on MoE models so default adapters remain PEFT/Unsloth-interoperable and
-  low-memory, and `"all-linear"` on dense and non-MoE hybrid models. Opt in to packed MoE expert
-  LoRA with `LoraConfig::all_linear()` or `LoraConfig::parse_targets("attn+experts")` / `"experts"`.
+  low-memory, and `"all-linear"` on dense and non-MoE hybrid models. Opt in to MoE shared-expert
+  and/or packed routed-expert LoRA with `LoraConfig::parse_targets("attn+shared-expert")`,
+  `"shared-expert"`, `"attn+experts"`, `"experts"`, or `LoraConfig::all_linear()`.
 
 ## Saved tensor layout (rustmlx-only for packed experts)
 

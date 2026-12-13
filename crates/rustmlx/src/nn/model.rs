@@ -45,7 +45,7 @@ impl LlamaModel {
         LlamaModel::from_weights(config, &w, device)
     }
 
-    pub fn from_weights(config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
+    pub fn from_weights(mut config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
         // locate the decoder: "<prefix>embed_tokens.weight" (e.g. "model." or "language_model.model.")
         let embed_name = w
             .names()
@@ -117,6 +117,12 @@ impl LlamaModel {
                 },
                 input_norm: norm(&format!("{l}.input_layernorm"))?,
                 post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
+            });
+        }
+        if let Some(mc) = &mut config.moe {
+            mc.shared_intermediate_size = layers.iter().find_map(|b| match &b.mlp {
+                FeedForward::Moe(m) => m.shared.as_ref().map(|s| s.mlp.down.in_features()),
+                FeedForward::Dense(_) => None,
             });
         }
         // output projection: "<root>lm_head" next to "<root>model." (a whole dotted

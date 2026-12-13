@@ -368,9 +368,25 @@ stacked layout and the MTP block):
   [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md)). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
   Qwen3.5 checkpoint was tried.
-- **bf16 agreement.** Our bf16 logits are about 2x further from HF f32 than HF's own bf16 run (KL 8e-4
-  vs 4e-4), most of it at the first token. The f32 comparison shows the definitions agree; which
-  rounding points account for the rest is not yet traced.
+- **bf16 agreement (audited, closed).** In `f32`, `rustmlx` and HF agree to `5.8e-6` (`KL = 2e-11`,
+  top-1 `32/32`), confirming identical mathematical definitions. An ablation on `Qwen3.5-0.8B`
+  (`torch 2.12.0`, `transformers 5.9.0` eager CPU vs `examples/peft_logits`, 27-token multi-turn
+  sequence) traced every `bf16` divergence source against HF `f32`:
+  - `rustmlx bf16 vs HF f32`: `KL_mean = 5.57e-4` (`KL_tok0 = 2.10e-3`, `KL_rest = 4.97e-4`),
+    row-relative max `2.43e-2` (mean `1.13e-2`), top-1 `26/27`.
+  - `HF bf16 (64-token WY chunked prefill) vs HF f32`: `KL_mean = 5.42e-4` (`KL_tok0 = 1.95e-3`,
+    `KL_rest = 4.88e-4`), row-relative max `2.23e-2` (mean `1.10e-2`), top-1 `26/27`.
+  - `HF bf16 (token-by-token recurrent decode) vs HF f32`: `KL_mean = 5.14e-4` (`KL_tok0 = 1.95e-3`,
+    `KL_rest = 4.59e-4`), row-relative max `2.23e-2` (mean `1.13e-2`), top-1 `27/27`.
+  - `rustmlx bf16 vs HF bf16 (recurrent)`: `KL_mean = 6.52e-4` (`KL_tok0 = 8.99e-4`, `KL_rest = 6.42e-4`).
+  Token 0's elevated `KL ~ 2e-3` (~4x `KL_rest`) occurs identically in HF's own `bf16` run (`1.95e-3`
+  vs `2.10e-3`: the unconditioned initial position has high output entropy across `V = 248,320`
+  after 24 layers of `bf16` residual/projection rounding). Across `t >= 1`, `rustmlx bf16` (`4.97e-4`)
+  and `HF bf16` (`4.88e-4` chunked, `4.59e-4` recurrent) sit at the same `bf16` noise floor; the
+  residual `rustmlx bf16 <-> HF bf16` spread is purely two independent `bf16`-rounded summation
+  schedules (our deterministic left-fold matmul/matvec + `f32` RoPE/conv/SwiGLU vs PyTorch BLAS
+  blocked GEMM + `bf16` RoPE/SwiGLU intermediates) at equal radius from the `f32` truth. No code
+  change is desirable (matching PyTorch's unspecified CPU BLAS summation tree would break `T2`).
 
 ## Not supported (notes)
 

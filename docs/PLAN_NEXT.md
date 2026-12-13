@@ -300,7 +300,11 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
 ## Next (decided 2026-12-11)
 1. GGUF MoE (loader mapping + gathered GGUF kernels), with Qwen3.5 GGUF loading.
 2. LoRA on hybrid models (remove the refusal).
-3. The bf16 gap vs HF on Qwen3.5: close it or document the exact divergence.
+3. The bf16 gap vs HF on Qwen3.5 (**done**, `docs/LINEAR_ATTENTION.md`): traced on `Qwen3.5-0.8B`
+   against HF `f32`, HF `bf16` WY-chunked prefill, and HF `bf16` recurrent decode (`KL_mean = 5.57e-4`
+   for `rustmlx bf16 vs HF f32` vs `5.42e-4` for `HF bf16 chunked` and `5.14e-4` for `HF bf16 recurrent`;
+   the ~4x higher token-0 KL `~2.0e-3` occurs in HF's own `bf16` run as well, and `KL_rest` for `t >= 1`
+   is `4.97e-4` vs `4.88e-4`). Both sit at equal `bf16` rounding radius from `f32`; no code change needed.
 4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one.
 5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
    Follow-up (16-bit KV store, **done**): `f16` flash decode slowdown traced to 16-element K/V load

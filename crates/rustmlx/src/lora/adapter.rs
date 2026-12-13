@@ -586,13 +586,24 @@ pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &crate::nn::Bloc
             let [yd] = crate::lora::adapt_all(vec![mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
             Ok(yd)
         }
-        FeedForward::Moe(moe) => moe_forward_adapted(moe, h, lora(M::Gate), lora(M::Up), lora(M::Down)),
+        FeedForward::Moe(moe) => moe_forward_adapted(
+            moe,
+            h,
+            [lora(M::Gate), lora(M::Up), lora(M::Down)],
+            [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
+        ),
     }
 }
 
-/// Sparse MoE forward with optional packed-expert LoRA adapters (docs/FP_CONTRACT_MOE_LORA.md).
-fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&LoraLayer>, up_l: Option<&LoraLayer>, down_l: Option<&LoraLayer>) -> Result<Array> {
-    if gate_l.is_none() && up_l.is_none() && down_l.is_none() {
+/// Sparse MoE forward with optional packed-expert and shared-expert LoRA adapters
+/// (docs/FP_CONTRACT_MOE_LORA.md).
+fn moe_forward_adapted(
+    moe: &crate::moe::SparseMoe,
+    x: &Array,
+    [gate_l, up_l, down_l]: [Option<&LoraLayer>; 3],
+    [sh_gate_l, sh_up_l, sh_down_l]: [Option<&LoraLayer>; 3],
+) -> Result<Array> {
+    if gate_l.is_none() && up_l.is_none() && down_l.is_none() && sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
         return moe.forward(x);
     }
     let d = x.shape().last().copied().unwrap_or(0);
@@ -614,6 +625,10 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
     let a = if gate_l.is_none() && up_l.is_none() {
         match (&moe.gate, &moe.up) {
             (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
+            (
+                crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
+                crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
+            ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
             _ => Array::try_swiglu(&moe.gate.forward(&hb, &idx)?, &moe.up.forward(&hb, &idx)?)?,
         }
     } else {
@@ -635,7 +650,17 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
         crate::moe::combine(&w, &y)?
     };
     if let Some(s) = &moe.shared {
-        let mut sh = s.mlp.forward(&h)?;
+        let mut sh = if sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
+            s.mlp.forward(&h)?
+        } else {
+            let gu = crate::lora::adapt_all(s.mlp.gate_up.forward(&h)?, &h, &[sh_gate_l, sh_up_l])?;
+            let [sg, su] = gu.as_slice() else { return Err(Error::Internal("shared gate_up yields two outputs".into())) };
+            let sa = Array::try_swiglu(sg, su)?;
+            let [sd] = crate::lora::adapt_all(vec![s.mlp.down.forward(&sa)?], &sa, &[sh_down_l])?
+                .try_into()
+                .map_err(|_| Error::Internal("shared down yields one output".into()))?;
+            sd
+        };
         if let Some(g) = &s.gate {
             sh = crate::moe::sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
         }

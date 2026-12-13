@@ -599,8 +599,8 @@ impl LoraAdapter {
                     };
                     let (shared_gu, shared_down, shared_gate) = match &m.shared {
                         Some(sh) => (
-                            Some(plan_projections(&sh.mlp.gate_up, &[None, None], target_dtype)?),
-                            Some(plan_linear(&sh.mlp.down, None, target_dtype)?),
+                            Some(plan_projections(&sh.mlp.gate_up, &[lo(Module::SharedGate), lo(Module::SharedUp)], target_dtype)?),
+                            Some(plan_linear(&sh.mlp.down, lo(Module::SharedDown), target_dtype)?),
                             sh.gate.as_ref().map(|g| plan_linear(g, None, target_dtype)).transpose()?,
                         ),
                         None => (None, None, None),

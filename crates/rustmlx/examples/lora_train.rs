@@ -123,7 +123,8 @@ adapter rank, targets & PEFT options:
   --alpha A                        LoRA alpha > 0 (default: 16.0; typically 2 * rank)
   --rslora                         Rank-stabilised scaling alpha / sqrt(r) (recommended for rank >= 32)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
-  --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | linear-attn | a,b
+  --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
+                                   attn+shared-expert | linear-attn | a,b
                                    (default: all-linear on dense/hybrid; attn on MoE)
   --rank-pattern K:R,...           Per-module rank overrides in PEFT first-match order
   --alpha-pattern K:A,...          Per-module alpha overrides in PEFT first-match order
