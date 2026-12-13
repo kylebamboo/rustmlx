@@ -257,14 +257,20 @@ impl LlamaModel {
         self.hidden(tokens, batch, None, None)?.try_reshape(&[batch, t, self.config.hidden_size])
     }
 
+    /// Final post-stack normalisation applied before the output head (identity on Qwen4).
+    pub(crate) fn norm_hidden_for_logits(&self, x: &Array) -> Result<Array> {
+        if self.qwen4.is_some() { Ok(x.clone()) } else { self.norm.forward(x) }
+    }
+
+    /// Output vocabulary projection (`lm_head`, or tied `embed_tokens`).
+    pub(crate) fn head_linear(&self) -> &Linear {
+        self.lm_head.as_ref().unwrap_or(&self.embed.0)
+    }
+
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        let x = if self.qwen4.is_some() { x.clone() } else { self.norm.forward(x)? };
-        match &self.lm_head {
-            Some(h) => h.forward(&x),
-            None => self.embed.0.forward(&x),
-        }
+        self.head_linear().forward(&self.norm_hidden_for_logits(x)?)
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns

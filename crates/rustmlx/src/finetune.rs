@@ -175,6 +175,16 @@ impl FullTrainer {
         self.config
     }
 
+    /// Current AdamW learning rate.
+    pub fn lr(&self) -> f32 {
+        self.opt.lr
+    }
+
+    /// Set the AdamW learning rate for subsequent optimiser updates (e.g. from [`crate::optim::LrSchedule`]).
+    pub fn set_lr(&mut self, lr: f32) {
+        self.opt.lr = lr;
+    }
+
     /// Number of trainable tensors.
     pub fn param_count(&self) -> usize {
         self.params.len()

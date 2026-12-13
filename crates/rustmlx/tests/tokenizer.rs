@@ -4,8 +4,8 @@
 //! configurations, with HF's encodings and decodings of a fuzz corpus.
 
 use rustmlx::json::{self, Json};
-use rustmlx::tokenizer::Tokenizer;
-use rustmlx::Error;
+use rustmlx::tokenizer::{Tokenizer, normalize_nfc};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
@@ -15,7 +15,7 @@ fn fixture(name: &str) -> PathBuf {
 fn check(kind: &str) -> (usize, usize) {
     let tok = Tokenizer::from_file(fixture(&format!("tokenizer_{kind}.json"))).unwrap();
     let cases = json::parse_bytes(&std::fs::read(fixture(&format!("tokenizer_{kind}_cases.json"))).unwrap()).unwrap();
-    let (mut ok, mut refused) = (0, 0);
+    let (mut ok, mut unstable_ok) = (0, 0);
     for c in cases.as_array().unwrap() {
         let text = c.get("text").and_then(Json::as_str).unwrap();
         let want: Vec<u32> = c.get("ids").and_then(Json::as_array).unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect();
@@ -24,34 +24,29 @@ fn check(kind: &str) -> (usize, usize) {
         // so a split difference that BPE happens to hide is still caught)
         let pieces: Vec<&str> = c.get("pieces").and_then(Json::as_array).unwrap().iter().map(|p| p.as_str().unwrap()).collect();
         assert_eq!(tok.pre_tokenize(text), pieces, "{kind} pieces: {text:?}");
-        match tok.encode(text, true) {
-            Ok(ids) => {
-                assert_eq!(ids, want, "{kind}: {text:?}");
-                assert_eq!(tok.decode(&ids, false).unwrap(), c.get("decoded").and_then(Json::as_str).unwrap(), "{kind} decode: {text:?}");
-                assert_eq!(tok.decode(&ids, true).unwrap(), c.get("decoded_skip").and_then(Json::as_str).unwrap(), "{kind} decode skip: {text:?}");
-                ok += 1;
-            }
-            Err(Error::Unsupported(_)) if unstable => refused += 1,
-            Err(e) => panic!("{kind}: {text:?}: {e}"),
-        }
+        let ids = tok.encode(text, true).unwrap_or_else(|e| panic!("{kind}: {text:?}: {e}"));
+        assert_eq!(ids, want, "{kind}: {text:?}");
+        assert_eq!(tok.decode(&ids, false).unwrap(), c.get("decoded").and_then(Json::as_str).unwrap(), "{kind} decode: {text:?}");
+        assert_eq!(tok.decode(&ids, true).unwrap(), c.get("decoded_skip").and_then(Json::as_str).unwrap(), "{kind} decode skip: {text:?}");
+        ok += 1;
         if unstable {
-            assert!(tok.encode(text, true).is_err(), "{kind}: NFC-unstable text must be refused: {text:?}");
+            unstable_ok += 1;
         }
     }
-    (ok, refused)
+    (ok, unstable_ok)
 }
 
 #[test]
 fn qwen_style_matches_hf() {
-    let (ok, refused) = check("qwen");
-    assert!(ok > 450 && refused > 0, "{ok} matched, {refused} refused");
+    let (ok, unstable_ok) = check("qwen");
+    assert!(ok > 500 && unstable_ok >= 35, "{ok} matched ({unstable_ok} NFC-normalised)");
 }
 
 /// Qwen3.5's pattern joins `\p{M}` to letter runs (`[\p{L}\p{M}]+`, `[^\s\p{L}\p{M}\p{N}]`).
 #[test]
 fn qwen35_style_matches_hf() {
-    let (ok, refused) = check("qwen35");
-    assert!(ok > 350 && refused > 0, "{ok} matched, {refused} refused");
+    let (ok, unstable_ok) = check("qwen35");
+    assert!(ok > 500 && unstable_ok >= 160, "{ok} matched ({unstable_ok} NFC-normalised)");
 }
 
 #[test]
@@ -257,4 +252,44 @@ fn real_deepseek_r1_qwen_tokenizer() {
     assert_eq!(*ids.last().unwrap(), tok.encode("\n", false).unwrap()[0]);
     assert_eq!(tok.decode(&ids, false).unwrap(), prompt);
     assert_eq!(tok.decode(&ids, true).unwrap(), "<｜User｜>What is 2+2?<｜Assistant｜><think>\n");
+}
+
+#[test]
+fn normalize_nfc_uax15_edge_cases() {
+    // Fast path borrows ASCII and already-NFC strings without allocating.
+    assert!(matches!(normalize_nfc("Hello, world! 123"), Cow::Borrowed(_)));
+    assert!(matches!(normalize_nfc("café 中文 Привет 😀"), Cow::Borrowed(_)));
+
+    // Decomposition + canonical ordering + unblocked vs blocked starter composition:
+    // a + dot_below (ccc=220) + circumflex (ccc=230) -> â (00E2) + dot_below -> ậ (1EAD),
+    // and reversed mark order a + circumflex (230) + dot_below (220) reorders to 220, 230 -> ậ!
+    assert_eq!(normalize_nfc("a\u{0323}\u{0302}"), "\u{1EAD}");
+    assert_eq!(normalize_nfc("a\u{0302}\u{0323}"), "\u{1EAD}");
+    // Same combining class (ccc=230 blocks ccc=230): a + grave (230) + circumflex (230) -> à + circumflex.
+    assert_eq!(normalize_nfc("a\u{0300}\u{0302}"), "\u{00E0}\u{0302}");
+    // Recursive multi-step decomposition/recomposition: Ế (1EBE) <-> E + circumflex + acute.
+    assert_eq!(normalize_nfc("E\u{0302}\u{0301}"), "\u{1EBE}");
+
+    // Hangul Jamo L+V -> LV, L+V+T -> LVT, LV+T -> LVT, and combining-mark blocking L + acute + V.
+    assert_eq!(normalize_nfc("\u{1100}\u{1161}"), "\u{AC00}");
+    assert_eq!(normalize_nfc("\u{1100}\u{1161}\u{11A8}"), "\u{AC01}");
+    assert_eq!(normalize_nfc("\u{AC00}\u{11A8}"), "\u{AC01}");
+    assert_eq!(normalize_nfc("\u{1100}\u{0301}\u{1161}"), "\u{1100}\u{0301}\u{1161}");
+
+    // Singletons & Full_Composition_Exclusion:
+    // Angstrom sign U+212B -> U+00C5 (Å); Ohm sign U+2126 -> U+03A9 (Ω)
+    assert_eq!(normalize_nfc("\u{212B}\u{2126}"), "\u{00C5}\u{03A9}");
+    // Composition exclusions stay decomposed (Hebrew U+FB1D, Devanagari U+0958, Greek U+0344).
+    assert_eq!(normalize_nfc("\u{FB1D}"), "\u{05D9}\u{05B4}");
+    assert_eq!(normalize_nfc("\u{0958}"), "\u{0915}\u{093C}");
+    assert_eq!(normalize_nfc("\u{0344}"), "\u{0308}\u{0301}");
+    // Compatibility decompositions are untouched under NFC (NFKC-only): ﬁ (FB01), ² (00B2).
+    assert_eq!(normalize_nfc("\u{FB01}\u{00B2}"), "\u{FB01}\u{00B2}");
+
+    // End-to-end NFC tokenizer identity: NFD and NFC encode to identical token IDs.
+    let tok = Tokenizer::from_file(fixture("tokenizer_qwen35.json")).unwrap();
+    assert_eq!(
+        tok.encode("caf\u{0065}\u{0301} na\u{0069}\u{0308}ve \u{1100}\u{1161}\u{11A8}", true).unwrap(),
+        tok.encode("caf\u{00E9} na\u{00EF}ve \u{AC01}", true).unwrap()
+    );
 }

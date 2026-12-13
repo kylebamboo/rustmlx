@@ -21,14 +21,77 @@
 
 use crate::array::{Prim, ReduceOp, ViewKind};
 use crate::{Array, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 type Id = *const crate::array::Node;
+type CustomRule = Box<dyn Fn(&Array, &HashSet<Id>) -> Result<Vec<Option<Array>>>>;
+
+struct CustomVjp {
+    inputs: Vec<Array>,
+    rule: CustomRule,
+}
+
+thread_local! {
+    /// Scoped custom VJP registrations for the active `vjp` / `value_and_grad` forward trace(s).
+    /// Empty outside `vjp` / `value_and_grad` so inference never stores anything.
+    static CUSTOM_STACK: RefCell<Vec<HashMap<Id, CustomVjp>>> = const { RefCell::new(vec![]) };
+}
+
+struct TraceGuard(usize);
+
+impl TraceGuard {
+    fn enter() -> Self {
+        let depth = CUSTOM_STACK.with(|s| {
+            let mut stack = s.borrow_mut();
+            stack.push(HashMap::new());
+            stack.len()
+        });
+        Self(depth)
+    }
+
+    fn finish(self) -> HashMap<Id, CustomVjp> {
+        let map = CUSTOM_STACK.with(|s| {
+            let mut stack = s.borrow_mut();
+            debug_assert_eq!(stack.len(), self.0);
+            stack.pop().unwrap_or_default()
+        });
+        std::mem::forget(self);
+        map
+    }
+}
+
+impl Drop for TraceGuard {
+    fn drop(&mut self) {
+        CUSTOM_STACK.with(|s| {
+            let mut stack = s.borrow_mut();
+            if stack.len() >= self.0 {
+                stack.truncate(self.0 - 1);
+            }
+        });
+    }
+}
+
+/// Register a checkpointed custom reverse-mode VJP rule for `out` over `inputs` during the active
+/// `vjp` / `value_and_grad` trace (no-op during ordinary forward evaluation outside autodiff).
+pub(crate) fn register_custom_vjp(
+    out: &Array,
+    inputs: Vec<Array>,
+    rule: impl Fn(&Array, &HashSet<Id>) -> Result<Vec<Option<Array>>> + 'static,
+) {
+    CUSTOM_STACK.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            top.insert(out.ptr_id(), CustomVjp { inputs, rule: Box::new(rule) });
+        }
+    });
+}
 
 /// `(f(primals), cotangents of the primals)` given output cotangents (one per output, same
 /// shape and dtype). A primal that does not influence any output gets a zero cotangent.
 pub fn vjp(f: impl FnOnce(&[Array]) -> Result<Vec<Array>>, primals: &[Array], cotangents: &[Array]) -> Result<(Vec<Array>, Vec<Array>)> {
+    let trace = TraceGuard::enter();
     let outs = f(primals)?;
+    let custom = trace.finish();
     if outs.len() != cotangents.len() {
         return Err(Error::InvalidArgument(format!("vjp: {} outputs but {} cotangents", outs.len(), cotangents.len())));
     }
@@ -37,18 +100,20 @@ pub fn vjp(f: impl FnOnce(&[Array]) -> Result<Vec<Array>>, primals: &[Array], co
             return Err(Error::InvalidArgument(format!("vjp: cotangent {:?} {:?} for output {:?} {:?}", c.shape(), c.dtype(), o.shape(), o.dtype())));
         }
     }
-    let grads = backward(&outs, cotangents, primals)?;
+    let grads = backward(&outs, cotangents, primals, &custom)?;
     Ok((outs, grads))
 }
 
 /// `(f(primals), d f / d primals)` for a scalar-valued (0-d, or single-element) `f`.
 pub fn value_and_grad(f: impl FnOnce(&[Array]) -> Result<Array>, primals: &[Array]) -> Result<(Array, Vec<Array>)> {
+    let trace = TraceGuard::enter();
     let out = f(primals)?;
+    let custom = trace.finish();
     if out.size() != 1 || !out.dtype().is_float() {
         return Err(Error::InvalidArgument(format!("value_and_grad needs a single float output, got {:?} {:?}", out.shape(), out.dtype())));
     }
     let one = constant(1.0, out.dtype(), out.device())?.try_broadcast_to(out.shape())?;
-    let grads = backward(std::slice::from_ref(&out), &[one], primals)?;
+    let grads = backward(std::slice::from_ref(&out), &[one], primals, &custom)?;
     Ok((out, grads))
 }
 
@@ -65,7 +130,7 @@ fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Result<Array> 
     constant(0.0, dtype, device)?.try_broadcast_to(shape)
 }
 
-fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<Vec<Array>> {
+fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &HashMap<Id, CustomVjp>) -> Result<Vec<Array>> {
     let primal_ids: HashSet<Id> = primals.iter().map(Array::ptr_id).collect();
     // deterministic post-order DFS from the outputs; stops at primals and evaluated leaves
     let mut order: Vec<Array> = vec![];
@@ -79,7 +144,13 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
         if !seen.insert(a.ptr_id()) {
             continue;
         }
-        let inputs = if primal_ids.contains(&a.ptr_id()) { None } else { a.pending().map(|(_, i)| i) };
+        let inputs = if primal_ids.contains(&a.ptr_id()) {
+            None
+        } else if let Some(cv) = custom.get(&a.ptr_id()) {
+            Some(cv.inputs.clone())
+        } else {
+            a.pending().map(|(_, i)| i)
+        };
         stack.push((a, true));
         if let Some(inputs) = inputs {
             for i in inputs.into_iter().rev() {
@@ -93,7 +164,12 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
     let mut active: HashSet<Id> = HashSet::new();
     for node in &order {
         let id = node.ptr_id();
-        if primal_ids.contains(&id) || node.pending().is_some_and(|(_, ins)| ins.iter().any(|i| active.contains(&i.ptr_id()))) {
+        let dep = if let Some(cv) = custom.get(&id) {
+            cv.inputs.iter().any(|i| active.contains(&i.ptr_id()))
+        } else {
+            node.pending().is_some_and(|(_, ins)| ins.iter().any(|i| active.contains(&i.ptr_id())))
+        };
+        if primal_ids.contains(&id) || dep {
             active.insert(id);
         }
     }
@@ -121,6 +197,17 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
             continue;
         }
         let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
+        if let Some(cv) = custom.get(&node.ptr_id()) {
+            let contribs = (cv.rule)(&g, &active)?;
+            for (inp, c) in cv.inputs.iter().zip(contribs) {
+                if let Some(c) = c
+                    && inp.dtype().is_float()
+                {
+                    add(&mut grads, inp, c)?;
+                }
+            }
+            continue;
+        }
         let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
         let contribs = rule(prim, node, &inputs, &g, &active)?;
         for (inp, c) in inputs.iter().zip(contribs) {

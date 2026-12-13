@@ -125,3 +125,130 @@ pub fn grad_norm(grads: &[Array]) -> Result<Array> {
     let refs: Vec<&Array> = parts.iter().collect();
     Array::try_concatenate(&refs, 0)?.try_sum(-1)?.try_sqrt()
 }
+
+/// Learning-rate decay curve after any linear warmup (`docs/FP_CONTRACT_LR_SCHEDULE.md`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LrScheduleKind {
+    #[default]
+    Constant,
+    Cosine,
+    Linear,
+}
+
+impl std::str::FromStr for LrScheduleKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "constant" | "const" => Ok(Self::Constant),
+            "cosine" | "cos" => Ok(Self::Cosine),
+            "linear" | "lin" => Ok(Self::Linear),
+            other => Err(Error::InvalidArgument(format!(
+                "unknown --lr-schedule {other:?} (expected constant, cosine, or linear)"
+            ))),
+        }
+    }
+}
+
+/// Deterministic host IEEE-754 `f64` learning-rate schedule (`docs/FP_CONTRACT_LR_SCHEDULE.md`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LrSchedule {
+    pub kind: LrScheduleKind,
+    pub max_lr: f32,
+    pub min_lr: f32,
+    pub warmup_steps: usize,
+    pub total_steps: usize,
+}
+
+impl LrSchedule {
+    /// Validate and construct an [`LrSchedule`].
+    pub fn new(kind: LrScheduleKind, max_lr: f32, min_lr: f32, warmup_steps: usize, total_steps: usize) -> Result<Self> {
+        if !max_lr.is_finite() || max_lr < 0.0 {
+            return Err(Error::InvalidArgument(format!("max_lr {max_lr} must be finite and >= 0")));
+        }
+        if !min_lr.is_finite() || min_lr < 0.0 || min_lr > max_lr {
+            return Err(Error::InvalidArgument(format!("min_lr {min_lr} must be finite and in [0, max_lr ({max_lr})]")));
+        }
+        Ok(Self { kind, max_lr, min_lr, warmup_steps, total_steps })
+    }
+
+    /// Learning rate for `0`-indexed optimiser step `step` (`docs/FP_CONTRACT_LR_SCHEDULE.md`).
+    pub fn lr_at(&self, step: usize) -> f32 {
+        if self.kind == LrScheduleKind::Constant && self.warmup_steps == 0 {
+            return self.max_lr;
+        }
+        if step < self.warmup_steps {
+            let frac = (step + 1) as f64 / self.warmup_steps as f64;
+            return (frac * f64::from(self.max_lr)) as f32;
+        }
+        if self.kind == LrScheduleKind::Constant {
+            return self.max_lr;
+        }
+        let peak_step = self.warmup_steps.saturating_sub(1);
+        if self.total_steps <= peak_step + 1 {
+            return if self.total_steps <= 1 && self.warmup_steps == 0 && step == 0 { self.max_lr } else { self.min_lr };
+        }
+        if step >= self.total_steps - 1 {
+            return self.min_lr;
+        }
+        let span = (self.total_steps - 1 - peak_step) as f64;
+        let p = (step - peak_step) as f64 / span;
+        let hi = f64::from(self.max_lr);
+        let lo = f64::from(self.min_lr);
+        match self.kind {
+            LrScheduleKind::Constant => self.max_lr,
+            LrScheduleKind::Linear => (lo + (1.0 - p) * (hi - lo)) as f32,
+            LrScheduleKind::Cosine => {
+                let (_, c) = reference::rope::sin_cos_f64(reference::rope::PI * p);
+                (lo + 0.5 * (1.0 + c) * (hi - lo)) as f32
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lr_schedule_endpoints_monotonicity_and_validation() {
+        assert!(LrSchedule::new(LrScheduleKind::Cosine, -1e-4, 0.0, 0, 10).is_err());
+        assert!(LrSchedule::new(LrScheduleKind::Cosine, 1e-4, 2e-4, 0, 10).is_err());
+        assert!(LrSchedule::new(LrScheduleKind::Cosine, f32::NAN, 0.0, 0, 10).is_err());
+        assert_eq!("cosine".parse::<LrScheduleKind>().unwrap(), LrScheduleKind::Cosine);
+        assert_eq!("LINEAR".parse::<LrScheduleKind>().unwrap(), LrScheduleKind::Linear);
+        assert_eq!("constant".parse::<LrScheduleKind>().unwrap(), LrScheduleKind::Constant);
+        assert!("exponential".parse::<LrScheduleKind>().is_err());
+
+        // Constant without warmup returns max_lr bit-for-bit.
+        let c = LrSchedule::new(LrScheduleKind::Constant, 2e-4, 0.0, 0, 50).unwrap();
+        for s in [0, 1, 49, 100] {
+            assert_eq!(c.lr_at(s).to_bits(), 2e-4f32.to_bits());
+        }
+
+        // Cosine with warmup = 4, total = 14: steps 0..3 warm linearly to max_lr at step 3,
+        // then decay monotonically to min_lr at step 13 (and clamp at min_lr beyond).
+        let cos = LrSchedule::new(LrScheduleKind::Cosine, 1e-3, 1e-4, 4, 14).unwrap();
+        assert_eq!(cos.lr_at(0), 2.5e-4);
+        assert_eq!(cos.lr_at(1), 5.0e-4);
+        assert_eq!(cos.lr_at(2), 7.5e-4);
+        assert_eq!(cos.lr_at(3).to_bits(), 1e-3f32.to_bits());
+        let mut prev = cos.lr_at(3);
+        for s in 4..14 {
+            let cur = cos.lr_at(s);
+            assert!(cur < prev, "cosine did not decrease at step {s}: {cur} >= {prev}");
+            prev = cur;
+        }
+        // Midpoint of decay (step 8: p = 0.5, cos(pi/2) = 0 -> midpoint 5.5e-4)
+        assert!((cos.lr_at(8) - 5.5e-4).abs() < 1e-9);
+        assert_eq!(cos.lr_at(13).to_bits(), 1e-4f32.to_bits());
+        assert_eq!(cos.lr_at(20).to_bits(), 1e-4f32.to_bits());
+
+        // Linear without warmup: step 0 = max_lr, midpoint = average, step T-1 = min_lr.
+        let lin = LrSchedule::new(LrScheduleKind::Linear, 1e-3, 2e-4, 0, 5).unwrap();
+        assert_eq!(lin.lr_at(0).to_bits(), 1e-3f32.to_bits());
+        assert!((lin.lr_at(2) - 6e-4).abs() < 1e-9);
+        assert_eq!(lin.lr_at(4).to_bits(), 2e-4f32.to_bits());
+    }
+}

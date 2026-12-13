@@ -41,6 +41,7 @@ use rustmlx::lora::{
     save_merged_checkpoint,
 };
 use rustmlx::nn::LlamaModel;
+use rustmlx::optim::{LrSchedule, LrScheduleKind};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
 use std::time::Instant;
@@ -53,7 +54,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -108,7 +109,10 @@ training & optimiser options:
   --out DIR                        Output PEFT adapter directory (required)
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ...} dataset (default: 3 built-in pairs)
   --steps N                        AdamW optimiser steps (default: 60)
-  --lr X                           AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
+  --lr X                           Peak AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
+  --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
+  --warmup-steps W                 Linear warmup steps from lr/W to lr (default: 0)
+  --min-lr M                       Floor learning rate at final decay step (default: 0.0)
   --batch B                        Sequences per micro-batch, right-padded (default: 1)
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
@@ -144,6 +148,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
+    let (mut sched_kind, mut warmup_steps, mut min_lr) = (LrScheduleKind::Constant, 0usize, 0.0f32);
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
     let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
@@ -179,6 +184,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => lr = num(val("a number")) as f32,
+            "--lr-schedule" => sched_kind = val("constant, cosine, or linear").parse()?,
+            "--warmup-steps" => warmup_steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
+            "--min-lr" => min_lr = num(val("a number")) as f32,
             "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
             "--alpha" => cfg.alpha = num(val("a number")),
             "--dropout" => cfg.dropout = num(val("a probability in [0, 1)")),
@@ -352,6 +360,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if adapter.has_moe_experts() && !peft_experts {
         eprintln!("note: saving packed 3-D switch_mlp MoE expert adapters (pass --peft-experts for 2-D PEFT/Unsloth per-expert keys, or --targets attn)");
     }
+    let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
     model.adapter = Some(adapter);
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
@@ -371,13 +380,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             mbs.push(Batch::new(seqs, pad)?);
         }
         let rows: usize = mbs.iter().map(|b| b.len() * b.width()).sum();
+        let step_lr = sched.lr_at(s);
+        trainer.set_lr(step_lr);
         let ts = Instant::now();
         let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(
-            "step {s:4}  rows {rows:5}  targets {:5}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
+            "step {s:4}  rows {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
             st.targets,
+            step_lr,
             st.loss,
             st.grad_norm,
             dt * 1e3,

@@ -1,10 +1,211 @@
 //! Training: the loss over masked next-token targets, padded batches, gradient accumulation and
 //! the AdamW trainer over the adapters (docs/FP_CONTRACT.md "LoRA").
 
-use crate::grad::value_and_grad;
-use crate::nn::LlamaModel;
+use crate::grad::{register_custom_vjp, value_and_grad, vjp};
+use crate::nn::{Linear, LlamaModel};
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Target rows per checkpointed vocabulary cross-entropy chunk (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
+pub const LOSS_CHUNK_ROWS: usize = 128;
+
+/// Test override for [`LOSS_CHUNK_ROWS`] (0 = default 128).
+#[doc(hidden)]
+pub static LOSS_CHUNK_ROWS_FORCE: AtomicUsize = AtomicUsize::new(0);
+
+fn clone_linear(l: &Linear) -> Linear {
+    match l {
+        Linear::Dense { w, bias } => Linear::Dense { w: w.clone(), bias: bias.clone() },
+        Linear::Quantized { wq, scales, biases, group, bits, bias } => Linear::Quantized {
+            wq: wq.clone(),
+            scales: scales.clone(),
+            biases: biases.clone(),
+            group: *group,
+            bits: *bits,
+            bias: bias.clone(),
+        },
+        Linear::Gguf { w, bias } => Linear::Gguf { w: w.clone(), bias: bias.clone() },
+    }
+}
+
+fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32]) -> Result<Array> {
+    let idx = Array::from_indices(ids_slice, &[ids_slice.len()], hc.device())?;
+    head.forward(hc)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()
+}
+
+/// Per-target negative log-likelihoods `[n]` (`F32`) from gathered hidden rows `x_tgt` (`[n, D]`),
+/// evaluated in checkpointed target-row chunks when `n > chunk` (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
+fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
+    let n = ids.len();
+    let h = model.norm_hidden_for_logits(x_tgt)?;
+    let head = model.head_linear();
+    let forced = LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed);
+    let chunk = if forced > 0 { forced } else { LOSS_CHUNK_ROWS };
+    if n <= chunk {
+        return head_nll_chunk(head, &h, ids);
+    }
+    let mut parts = Vec::with_capacity(n.div_ceil(chunk));
+    for lo in (0..n).step_by(chunk) {
+        let hi = (lo + chunk).min(n);
+        parts.push(head_nll_chunk(head, &h.try_slice(0, lo, hi)?, &ids[lo..hi])?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    let out = Array::try_concatenate(&refs, 0)?;
+    let ids_owned = ids.to_vec();
+    match head {
+        Linear::Dense { w, bias } => {
+            let mut custom_ins = vec![h.clone(), w.clone()];
+            if let Some(b) = bias {
+                custom_ins.push(b.clone());
+            }
+            let (h_cap, w_cap, b_cap) = (h, w.clone(), bias.clone());
+            register_custom_vjp(&out, custom_ins, move |g_nll, active| {
+                let need_h = active.contains(&h_cap.ptr_id());
+                let need_w = active.contains(&w_cap.ptr_id());
+                let need_b = b_cap.as_ref().is_some_and(|b| active.contains(&b.ptr_id()));
+                let n_ins = 2 + usize::from(b_cap.is_some());
+                if !need_h && !need_w && !need_b {
+                    return Ok(vec![None; n_ins]);
+                }
+                let mut gh_parts = Vec::new();
+                let mut acc_w: Option<Array> = None;
+                let mut acc_b: Option<Array> = None;
+                for lo in (0..n).step_by(chunk) {
+                    let hi = (lo + chunk).min(n);
+                    let hc = h_cap.try_slice(0, lo, hi)?;
+                    let gc = g_nll.try_slice(0, lo, hi)?;
+                    let idx = Array::from_indices(&ids_owned[lo..hi], &[hi - lo], hc.device())?;
+                    let raw_c = hc.try_matmul(&w_cap.t())?;
+                    let b_ref = b_cap.clone();
+                    let (_, g_tail) = vjp(
+                        move |p| {
+                            let y = match &b_ref {
+                                Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
+                                None => p[0].clone(),
+                            };
+                            Ok(vec![y.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
+                        },
+                        std::slice::from_ref(&raw_c),
+                        std::slice::from_ref(&gc),
+                    )?;
+                    let g_raw = &g_tail[0];
+                    if need_h {
+                        gh_parts.push(g_raw.try_matmul(&w_cap)?);
+                    }
+                    if need_w {
+                        let dw_c = g_raw.try_astype(Dtype::F32)?.t().try_matmul(&hc.try_astype(Dtype::F32)?)?;
+                        acc_w = Some(match acc_w {
+                            None => dw_c,
+                            Some(prev) => prev.try_binary(&dw_c, BinaryOp::Add)?,
+                        });
+                    }
+                    if need_b {
+                        let db_c = g_raw.try_astype(Dtype::F32)?.try_sum_axes(&[0], false)?;
+                        acc_b = Some(match acc_b {
+                            None => db_c,
+                            Some(prev) => prev.try_binary(&db_c, BinaryOp::Add)?,
+                        });
+                    }
+                }
+                let gh = if need_h {
+                    let refs: Vec<&Array> = gh_parts.iter().collect();
+                    Some(Array::try_concatenate(&refs, 0)?)
+                } else {
+                    None
+                };
+                let gw = match acc_w {
+                    Some(a) => Some(a.try_astype(w_cap.dtype())?),
+                    None => None,
+                };
+                let mut res = vec![gh, gw];
+                if let Some(b) = &b_cap {
+                    res.push(match acc_b {
+                        Some(a) => Some(a.try_astype(b.dtype())?),
+                        None => None,
+                    });
+                }
+                Ok(res)
+            });
+        }
+        Linear::Quantized { bias, .. } | Linear::Gguf { bias, .. } => {
+            let mut custom_ins = vec![h.clone()];
+            if let Some(b) = bias {
+                custom_ins.push(b.clone());
+            }
+            let (h_cap, b_cap, head_cap) = (h, bias.clone(), clone_linear(head));
+            register_custom_vjp(&out, custom_ins, move |g_nll, active| {
+                let need_h = active.contains(&h_cap.ptr_id());
+                let need_b = b_cap.as_ref().is_some_and(|b| active.contains(&b.ptr_id()));
+                let n_ins = 1 + usize::from(b_cap.is_some());
+                if !need_h && !need_b {
+                    return Ok(vec![None; n_ins]);
+                }
+                let mut gh_parts = Vec::new();
+                let mut acc_b: Option<Array> = None;
+                for lo in (0..n).step_by(chunk) {
+                    let hi = (lo + chunk).min(n);
+                    let hc = h_cap.try_slice(0, lo, hi)?;
+                    let gc = g_nll.try_slice(0, lo, hi)?;
+                    let idx = Array::from_indices(&ids_owned[lo..hi], &[hi - lo], hc.device())?;
+                    let raw_c = match &head_cap {
+                        Linear::Quantized { wq, scales, biases, group, bits, .. } => hc.try_quantized_matmul(wq, scales, biases, *group, *bits)?,
+                        Linear::Gguf { w, .. } => hc.try_gguf_matmul(w)?,
+                        Linear::Dense { .. } => return Err(Error::Internal("expected quantised head".into())),
+                    };
+                    let b_ref = b_cap.clone();
+                    let (_, g_tail) = vjp(
+                        move |p| {
+                            let y = match &b_ref {
+                                Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
+                                None => p[0].clone(),
+                            };
+                            Ok(vec![y.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
+                        },
+                        std::slice::from_ref(&raw_c),
+                        std::slice::from_ref(&gc),
+                    )?;
+                    let g_raw = &g_tail[0];
+                    if need_h {
+                        let head_c = clone_linear(&head_cap);
+                        let (_, cg) = vjp(
+                            move |p| match &head_c {
+                                Linear::Quantized { wq, scales, biases, group, bits, .. } => Ok(vec![p[0].try_quantized_matmul(wq, scales, biases, *group, *bits)?]),
+                                Linear::Gguf { w, .. } => Ok(vec![p[0].try_gguf_matmul(w)?]),
+                                Linear::Dense { .. } => Err(Error::Internal("expected quantised head".into())),
+                            },
+                            std::slice::from_ref(&hc),
+                            std::slice::from_ref(g_raw),
+                        )?;
+                        gh_parts.push(cg[0].clone());
+                    }
+                    if need_b {
+                        let db_c = g_raw.try_astype(Dtype::F32)?.try_sum_axes(&[0], false)?;
+                        acc_b = Some(match acc_b {
+                            None => db_c,
+                            Some(prev) => prev.try_binary(&db_c, BinaryOp::Add)?,
+                        });
+                    }
+                }
+                let gh = if need_h {
+                    let refs: Vec<&Array> = gh_parts.iter().collect();
+                    Some(Array::try_concatenate(&refs, 0)?)
+                } else {
+                    None
+                };
+                let mut res = vec![gh];
+                if let Some(b) = &b_cap {
+                    res.push(match acc_b {
+                        Some(a) => Some(a.try_astype(b.dtype())?),
+                        None => None,
+                    });
+                }
+                Ok(res)
+            });
+        }
+    }
+    Ok(out)
+}
 
 /// Loss mask for a prompt/completion pair: positions `>= prompt_len` (and >= 1) are targets.
 pub fn completion_mask(prompt_len: usize, len: usize) -> Vec<bool> {
@@ -41,9 +242,7 @@ pub fn loss(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<Array> 
     }
     let x = model.hidden_states(&tokens[..t - 1])?;
     let x = x.try_take_rows(&Array::from_indices(&rows, &[n], dev)?)?;
-    let logits = model.logits_from_hidden(&x)?.try_astype(Dtype::F32)?;
-    let lp = logits.try_log_softmax(-1)?.try_take_along_last(&Array::from_indices(&ids, &[n], dev)?)?;
-    let nll = lp.try_neg()?;
+    let nll = target_nlls(model, &x, &ids)?;
     nll.try_sum(-1)?.try_binary(&Array::scalar(n as f32, dev)?, BinaryOp::Div)
 }
 
@@ -175,9 +374,7 @@ pub fn batch_nll_sum(model: &LlamaModel, batch: &Batch) -> Result<Array> {
     let b = batch.len();
     let x = model.hidden_states_batch(&batch.input_ids(), b)?.try_reshape(&[b * w, model.config.hidden_size])?;
     let x = x.try_take_rows(&Array::from_indices(&rows, &[n], dev)?)?;
-    let logits = model.logits_from_hidden(&x)?.try_astype(Dtype::F32)?;
-    let lp = logits.try_log_softmax(-1)?.try_take_along_last(&Array::from_indices(&ids, &[n], dev)?)?;
-    lp.try_neg()?.try_sum(-1)
+    target_nlls(model, &x, &ids)?.try_sum(-1)
 }
 
 /// Mean next-token cross-entropy over every target of `batch`: `div(batch_nll_sum, f32(n))`
@@ -271,6 +468,16 @@ impl LoraTrainer {
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
         let t = trainable(model)?;
         Ok(LoraTrainer { opt: AdamW::new(&t.masters, lr, weight_decay)?, accum: None, dropout_step: 0 })
+    }
+
+    /// Current AdamW learning rate.
+    pub fn lr(&self) -> f32 {
+        self.opt.lr
+    }
+
+    /// Set the AdamW learning rate for subsequent optimiser updates (e.g. from [`crate::optim::LrSchedule`]).
+    pub fn set_lr(&mut self, lr: f32) {
+        self.opt.lr = lr;
     }
 
     fn no_pending(&self) -> Result<()> {

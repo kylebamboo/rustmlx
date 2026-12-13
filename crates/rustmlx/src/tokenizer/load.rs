@@ -128,18 +128,36 @@ impl Tokenizer {
                 return Err(fmt_err("empty added token"));
             }
             let special = flag(t, "special");
+            let normalized = t.get("normalized").and_then(Json::as_bool).unwrap_or(!special);
             put(&mut id_to_token, id, &content)?;
             if special {
                 special_ids.insert(id);
             }
-            added.push(AddedToken { content, id, user_defined: false });
+            let match_content = if nfc && normalized { super::nfc::normalize_nfc(&content).into_owned() } else { content.clone() };
+            if match_content.is_empty() {
+                return Err(fmt_err("empty normalized added token"));
+            }
+            added.push(AddedToken { content, match_content, id, normalized, user_defined: false });
         }
         let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
+        let mut raw_added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
+        let mut norm_added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
         for (i, t) in added.iter().enumerate() {
             added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
+            if t.normalized {
+                norm_added_by_first.entry(t.match_content.as_bytes()[0]).or_default().push(i);
+            } else {
+                raw_added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
+            }
         }
         for v in added_by_first.values_mut() {
             v.sort_by_key(|&i| std::cmp::Reverse(added[i].content.len()));
+        }
+        for v in raw_added_by_first.values_mut() {
+            v.sort_by_key(|&i| std::cmp::Reverse(added[i].content.len()));
+        }
+        for v in norm_added_by_first.values_mut() {
+            v.sort_by_key(|&i| std::cmp::Reverse(added[i].match_content.len()));
         }
         let mut templates = 0;
         let (prefix, suffix) = post_processor(get("post_processor"), &mut templates)?;
@@ -159,6 +177,8 @@ impl Tokenizer {
             byte_level_regex,
             added,
             added_by_first,
+            raw_added_by_first,
+            norm_added_by_first,
             special_ids,
             empty_ids: std::collections::HashSet::new(),
             byte_chars: bc,

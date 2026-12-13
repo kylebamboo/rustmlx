@@ -3,10 +3,9 @@
 //! Supported (anything else is refused at load time, never approximated):
 //! - model `BPE` (no dropout, no byte fallback, no subword prefix/suffix), optional
 //!   `ignore_merges`; merges as `"a b"` strings or `["a", "b"]` pairs;
-//! - normalizer: none or `NFC`. NFC is not implemented; instead [`Tokenizer::encode`]
-//!   refuses text containing any code point NFC could change or combine (see
-//!   `unicode_tables::NFC_UNSTABLE`), so accepted text is already NFC and the result is
-//!   exact. Rejecting valid input is acceptable; mis-tokenizing it is not;
+//! - normalizer: none or `NFC` (UAX #15 canonical decomposition, canonical combining-class
+//!   ordering, and starter composition in `nfc.rs`, with a zero-allocation fast path when no
+//!   `unicode_tables::NFC_UNSTABLE` code points are present);
 //! - pre-tokenizer: optionally `Split` with exactly the Qwen2/3 or Llama-3 pattern
 //!   (Isolated, not inverted), then `ByteLevel` (per piece: optional prefix space, then the
 //!   GPT-2 pattern if `use_regex`, which defaults to true as in HF). The patterns are
@@ -30,18 +29,22 @@
 //! and normalisation (none); see the `gguf` submodule.
 
 mod gguf;
-mod load;
 mod llama_cpp_tables;
+mod load;
+mod nfc;
+mod nfc_tables;
 mod pretokenize;
 mod unicode_tables;
 
 use crate::{Error, Result};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub use llama_cpp_tables::LLAMA_CPP_VERSION;
+pub use nfc::normalize_nfc;
 pub use unicode_tables::HF_TOKENIZERS_VERSION;
 
-use pretokenize::{Classes, Pattern, byte_chars, nfc_unstable, split};
+use pretokenize::{Classes, Pattern, byte_chars, split};
 
 /// Largest token id accepted (bounds the id table; real vocabularies are < 2^18).
 const MAX_VOCAB: usize = 1 << 24;
@@ -49,7 +52,10 @@ const MAX_VOCAB: usize = 1 << 24;
 #[derive(Clone, Debug)]
 struct AddedToken {
     content: String,
+    /// Content matched after normalization (`normalized: true` in `tokenizer.json`).
+    match_content: String,
     id: u32,
+    normalized: bool,
     /// Split out even without `parse_special` (llama.cpp's user-defined tokens; unused for
     /// tokenizer.json, where `parse_special = false` is not supported).
     user_defined: bool,
@@ -80,8 +86,12 @@ pub struct Tokenizer {
     /// ByteLevel `use_regex`: the GPT-2 pattern applied to every piece.
     byte_level_regex: bool,
     added: Vec<AddedToken>,
-    /// first byte -> indices into `added`, longest content first
+    /// first byte of raw `content` -> indices into `added`, longest content first (`token_to_id`)
     added_by_first: HashMap<u8, Vec<usize>>,
+    /// first byte -> `normalized: false` indices into `added` (matched on raw text before NFC)
+    raw_added_by_first: HashMap<u8, Vec<usize>>,
+    /// first byte -> `normalized: true` indices into `added` (matched on normalized text after NFC)
+    norm_added_by_first: HashMap<u8, Vec<usize>>,
     special_ids: std::collections::HashSet<u32>,
     /// Ids that decode to nothing (llama.cpp's UNUSED and BYTE token types in BPE vocabs).
     empty_ids: std::collections::HashSet<u32>,
@@ -128,9 +138,9 @@ impl Tokenizer {
     }
 
     /// Token ids of `text`. With `add_special_tokens`, the post-processor's template
-    /// (e.g. a BOS token) is applied. Errors (`Unsupported`) on text that NFC could change
-    /// when the tokenizer normalises with NFC. Special tokens written in the text are
-    /// recognised (`encode_with(text, add_special_tokens, true)`).
+    /// (e.g. a BOS token) is applied. Applies UAX #15 NFC normalisation when the tokenizer
+    /// specifies an NFC normalizer. Special tokens written in the text are recognised
+    /// (`encode_with(text, add_special_tokens, true)`).
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         self.encode_with(text, add_special_tokens, true)
     }
@@ -163,10 +173,13 @@ impl Tokenizer {
         let bytes = text.as_bytes();
         let (mut start, mut i) = (0, 0);
         while i < bytes.len() {
-            let hit = self.added_by_first.get(&bytes[i]).and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.content.as_bytes())));
+            let hit = self
+                .raw_added_by_first
+                .get(&bytes[i])
+                .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.content.as_bytes())));
             match hit {
                 Some(t) => {
-                    self.encode_plain(&text[start..i], &mut ids)?;
+                    self.encode_segment(&text[start..i], &mut ids)?;
                     ids.push(t.id);
                     i += t.content.len();
                     start = i;
@@ -174,7 +187,7 @@ impl Tokenizer {
                 None => i += 1,
             }
         }
-        self.encode_plain(&text[start..], &mut ids)?;
+        self.encode_segment(&text[start..], &mut ids)?;
         if add_special_tokens {
             ids.extend_from_slice(&self.suffix);
         }
@@ -214,15 +227,39 @@ impl Tokenizer {
         frags
     }
 
-    /// Text without added tokens: normalise (check), pre-tokenize, byte-level BPE.
-    fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+    /// Normalise a raw non-special segment, split `normalized: true` added tokens, and BPE-encode.
+    fn encode_segment(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.nfc
-            && let Some(c) = text.chars().find(|&c| nfc_unstable(c))
-        {
-            return Err(Error::Unsupported(format!("text contains U+{:04X}, which NFC normalisation could change (not implemented)", c as u32)));
+        let norm = if self.nfc { nfc::normalize_nfc(text) } else { Cow::Borrowed(text) };
+        if self.norm_added_by_first.is_empty() {
+            return self.encode_plain(&norm, ids);
+        }
+        let bytes = norm.as_bytes();
+        let (mut start, mut i) = (0, 0);
+        while i < bytes.len() {
+            let hit = self
+                .norm_added_by_first
+                .get(&bytes[i])
+                .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.match_content.as_bytes())));
+            match hit {
+                Some(t) => {
+                    self.encode_plain(&norm[start..i], ids)?;
+                    ids.push(t.id);
+                    i += t.match_content.len();
+                    start = i;
+                }
+                None => i += 1,
+            }
+        }
+        self.encode_plain(&norm[start..], ids)
+    }
+
+    /// Already-normalised text without added tokens: pre-tokenize, byte-level BPE.
+    fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
         }
         let mut err = None;
         self.for_each_piece(text, |piece| {

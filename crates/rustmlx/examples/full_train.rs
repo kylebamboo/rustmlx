@@ -11,6 +11,7 @@ use rustmlx::finetune::{FullTrainConfig, FullTrainer, save_checkpoint};
 use rustmlx::json;
 use rustmlx::lora::{Batch, completion_mask};
 use rustmlx::nn::LlamaModel;
+use rustmlx::optim::{LrSchedule, LrScheduleKind};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
 use std::time::Instant;
@@ -22,7 +23,7 @@ const BUILTIN: [(&str, &str); 3] = [
 ];
 
 fn usage() -> ! {
-    eprintln!("usage: full_train [--cpu] [--steps N] [--lr X] [--weight-decay W] [--freeze-embed] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model-dir>");
+    eprintln!("usage: full_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--weight-decay W] [--freeze-embed] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model-dir>");
     std::process::exit(2)
 }
 
@@ -41,7 +42,10 @@ options:
   --out DIR            Output Hugging Face safetensors checkpoint directory (required)
   --data FILE.jsonl    JSONL {\"prompt\": ..., \"response\": ...} dataset (default: 3 built-in pairs)
   --steps N            AdamW optimiser steps (default: 20)
-  --lr X               AdamW learning rate >= 0 (default: 1e-5)
+  --lr X               Peak AdamW learning rate >= 0 (default: 1e-5)
+  --lr-schedule KIND   constant | cosine | linear decay after warmup (default: constant)
+  --warmup-steps W     Linear warmup steps from lr/W to lr (default: 0)
+  --min-lr M           Floor learning rate at final decay step (default: 0.0)
   --weight-decay W     Decoupled AdamW weight decay >= 0 (default: 0.0; 0.01 typical for multi-epoch runs)
   --freeze-embed       Freeze embed_tokens.weight (and tied lm_head) to save 32 * V * D bytes of RAM
   --batch B            Sequences per micro-batch (default: 1)
@@ -58,6 +62,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let (mut steps, mut batch, mut accum) = (20usize, 1usize, 1usize);
+    let (mut sched_kind, mut warmup_steps, mut min_lr) = (LrScheduleKind::Constant, 0usize, 0.0f32);
     let mut cfg = FullTrainConfig::default();
     let (mut cpu, mut data, mut out, mut model_path) = (false, None::<String>, None::<String>, None::<String>);
     let mut args = raw_args.into_iter();
@@ -85,6 +90,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--freeze-embed" => cfg.freeze_embed = true,
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => cfg.lr = num(val("a number")) as f32,
+            "--lr-schedule" => sched_kind = val("constant, cosine, or linear").parse()?,
+            "--warmup-steps" => warmup_steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
+            "--min-lr" => min_lr = num(val("a number")) as f32,
             "--weight-decay" => cfg.weight_decay = num(val("a number")) as f32,
             "--batch" => batch = usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage()),
             "--accum" => accum = usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
@@ -104,6 +112,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("--weight-decay {} must be finite and >= 0", cfg.weight_decay);
         usage();
     }
+    let sched = LrSchedule::new(sched_kind, cfg.lr, min_lr, warmup_steps, steps)?;
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = std::path::Path::new(&model_path);
     if !path.is_dir() {
@@ -175,13 +184,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             mbs.push(Batch::new(seqs, pad)?);
         }
         let rows: usize = mbs.iter().map(|b| b.len() * b.width()).sum();
+        let step_lr = sched.lr_at(s);
+        trainer.set_lr(step_lr);
         let ts = Instant::now();
         let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(
-            "step {s:4}  rows {rows:5}  targets {:5}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
+            "step {s:4}  rows {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
             st.targets,
+            step_lr,
             st.loss,
             st.grad_norm,
             dt * 1e3,

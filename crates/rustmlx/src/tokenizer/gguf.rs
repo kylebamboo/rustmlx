@@ -274,7 +274,13 @@ impl Tokenizer {
                 }
                 // split even without parse_special: attribute USER_DEFINED without CONTROL
                 // or UNKNOWN (tokenizer_st_partition)
-                added.push(AddedToken { content: t.clone(), id: i as u32, user_defined: !control[i] && !unknown[i] });
+                added.push(AddedToken {
+                    content: t.clone(),
+                    match_content: t.clone(),
+                    id: i as u32,
+                    normalized: false,
+                    user_defined: !control[i] && !unknown[i],
+                });
             }
         }
         added.sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
@@ -311,6 +317,8 @@ impl Tokenizer {
             byte_level_regex: false,
             added,
             added_by_first,
+            raw_added_by_first: HashMap::new(),
+            norm_added_by_first: HashMap::new(),
             special_ids,
             empty_ids,
             byte_chars: bc,
