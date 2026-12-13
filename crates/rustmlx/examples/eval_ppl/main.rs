@@ -26,6 +26,11 @@
 //!                             run each chunk through a KV cache with this K/V store
 //!                             (docs/FP_CONTRACT_KV_DTYPE.md) instead of the cacheless forward
 //!                             (which attends over the unrounded f32 keys and values)
+//!   --kv-quant none|q8|q4     KV cache quantisation (docs/FP_CONTRACT.md "KV cache modes")
+//!   --kv-window N             KV sliding-window width (plus `--kv-sinks S` first positions)
+//!   --kv-sinks S              sink positions kept with `--kv-window` (default 0)
+//!   --prefill-chunk N         feed each chunk through the KV cache N tokens per step
+//!   --attn exact|flash        cached attention implementation (docs/FP_CONTRACT_FLASH_KV.md)
 //!
 //! The tokens follow llama-perplexity: the whole corpus is tokenised with `parse_special` off
 //! (the text of a control token such as `<|endoftext|>` is plain text; only user-defined tokens
@@ -50,7 +55,8 @@ use std::io::{BufReader, BufWriter, Write};
 use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
-[--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] [--kv-dtype f32|bf16|f16|default]";
+[--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -66,12 +72,48 @@ pub struct Args {
     pub tokens_from: Option<String>,
     pub per_token: Option<String>,
     pub kv_dtype: Option<String>,
+    pub kv_quant: Option<String>,
+    pub kv_window: Option<usize>,
+    pub kv_sinks: Option<usize>,
+    pub prefill_chunk: Option<usize>,
+    pub attn: Option<String>,
 }
 
 impl Args {
     /// Plain PPL mode tokenising `-f` with the model's tokenizer: the only mode that builds it.
     pub fn tokenizes(&self) -> bool {
         !self.kl && self.tokens_from.is_none() && self.logits.is_none()
+    }
+
+    /// Cached-forward mode, if any cache or `--attn` flag was given (`None`: cacheless forward).
+    pub fn kv_mode(&self) -> Result<Option<(rustmlx::AttnImpl, rustmlx::kvcache::KvCacheConfig)>> {
+        if self.kv_dtype.is_none()
+            && self.kv_quant.is_none()
+            && self.kv_window.is_none()
+            && self.kv_sinks.is_none()
+            && self.prefill_chunk.is_none()
+            && self.attn.is_none()
+        {
+            return Ok(None);
+        }
+        let attn = match self.attn.as_deref() {
+            Some(s) => s.parse()?,
+            None => rustmlx::AttnImpl::Exact,
+        };
+        let cfg = rustmlx::kvcache::KvCacheConfig {
+            window: self.kv_window,
+            sinks: self.kv_sinks.unwrap_or(0),
+            quant: match self.kv_quant.as_deref() {
+                Some(q) => rustmlx::kvcache::parse_kv_quant(q)?,
+                None => None,
+            },
+            store_dtype: match self.kv_dtype.as_deref() {
+                Some(s) => rustmlx::kvcache::parse_kv_dtype(s)?,
+                None => None,
+            },
+            prefill_chunk: self.prefill_chunk,
+        };
+        Ok(Some((attn, cfg)))
     }
 }
 
@@ -95,6 +137,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--tokens-from" => a.tokens_from = Some(val()?),
             "--per-token" => a.per_token = Some(val()?),
             "--kv-dtype" => a.kv_dtype = Some(val()?),
+            "--kv-quant" => a.kv_quant = Some(val()?),
+            "--kv-window" => a.kv_window = Some(num(val()?)?),
+            "--kv-sinks" => a.kv_sinks = Some(num(val()?)?),
+            "--prefill-chunk" => a.prefill_chunk = Some(num(val()?)?),
+            "--attn" => a.attn = Some(val()?),
             _ => return Err(format!("unknown flag {f}")),
         }
     }
@@ -107,11 +154,38 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     if a.chunks == Some(0) {
         return Err("--chunks must be at least 1".into());
     }
+    if a.kv_window == Some(0) {
+        return Err("--kv-window must be at least 1".into());
+    }
+    if a.prefill_chunk == Some(0) {
+        return Err("--prefill-chunk must be at least 1".into());
+    }
+    if a.kv_sinks.is_some_and(|s| s > 0) && a.kv_window.is_none() {
+        return Err("--kv-sinks needs --kv-window N".into());
+    }
     if let Some(k) = &a.kv_dtype {
         rustmlx::kvcache::parse_kv_dtype(k).map_err(|e| format!("--kv-dtype: {e}"))?;
-        if a.logits.is_some() {
-            return Err("--kv-dtype needs a model (-m): --logits takes saved logits".into());
-        }
+    }
+    if let Some(q) = &a.kv_quant {
+        rustmlx::kvcache::parse_kv_quant(q).map_err(|e| format!("--kv-quant: {e}"))?;
+    }
+    if let Some(s) = &a.attn {
+        s.parse::<rustmlx::AttnImpl>().map_err(|e| format!("--attn: {e}"))?;
+    }
+    if a.logits.is_some()
+        && let Some(flag) = [
+            a.kv_dtype.is_some().then_some("--kv-dtype"),
+            a.kv_quant.is_some().then_some("--kv-quant"),
+            a.kv_window.is_some().then_some("--kv-window"),
+            a.kv_sinks.is_some().then_some("--kv-sinks"),
+            a.prefill_chunk.is_some().then_some("--prefill-chunk"),
+            a.attn.is_some().then_some("--attn"),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+    {
+        return Err(format!("{flag} needs a model (-m): --logits takes saved logits"));
     }
     if a.tokenizes() && a.corpus.is_none() {
         return Err("PPL mode needs -f CORPUS (or --tokens-from FILE)".into());
@@ -211,11 +285,19 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         } else {
             Tokenizer::gguf_bos(g.header())?
         };
-        let model = g.load_model()?;
-        // the K/V store against this model (refused before any output file is created)
-        let kv = match a.kv_dtype.as_deref() {
-            Some(s) => {
-                let cfg = rustmlx::kvcache::KvCacheConfig { store_dtype: rustmlx::kvcache::parse_kv_dtype(s)?, ..Default::default() };
+        let mut model = g.load_model()?;
+        // the KV cache mode against this model (refused before any output file is created)
+        let kv = match a.kv_mode()? {
+            Some((attn, cfg)) => {
+                model.attn_impl = attn;
+                if attn == rustmlx::AttnImpl::Flash {
+                    if cfg.window.is_some() && cfg.quant.is_some() {
+                        return Err(Error::Unsupported("flash attention does not combine a KV window with KV quantisation".into()));
+                    }
+                    if cfg.quant.is_some_and(|q| q.bits != 8) {
+                        return Err(Error::Unsupported("flash attention needs an 8-bit KV cache; 4-bit is an experiment".into()));
+                    }
+                }
                 model.new_cache_with(cfg)?;
                 Some(cfg)
             }
@@ -393,7 +475,11 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         if let Some(e) = &exact {
             let (k, u) = e.kld();
             writeln!(out, "\n====== Exact (unquantised f32 base, f64, full vocabulary) ======").map_err(wio)?;
-            writeln!(out, "Mean    KLD: {k:10.6} ± {u:10.6}").map_err(wio)?;
+            writeln!(out, "Mean    KLD: {k:10.6} ± {u:10.6} ({k:.3e} ± {u:.3e})").map_err(wio)?;
+            if let Some((p99, max)) = e.p99_and_max() {
+                writeln!(out, "99.0%   KLD: {p99:10.6} ({p99:.3e})").map_err(wio)?;
+                writeln!(out, "Maximum KLD: {max:10.6} ({max:.3e})").map_err(wio)?;
+            }
             writeln!(out, "Same top p: {:6.3} %", 100.0 * e.same_top()).map_err(wio)?;
         }
     } else {

@@ -47,6 +47,24 @@ needle`, wikitext-2): 32k flash + q8, depth 0.1: found; 32k flash + window, dept
 window): found; depth 0.1 (outside the 4096-key window): missed, as the window mode defines; 128k flash
 + window (YaRN 4), depth 0.97: found.
 
+Closeness against exact attention of the same KV mode (`eval_ppl`, Qwen3-8B Q4_K_M GGUF, WikiText-2 test,
+`n_ctx = 8192`, stride 4096, 4095 scored tokens/chunk; exact full-vocabulary f64 `KL(p_exact || p_flash)` over
+unquantised f32 base logits):
+
+| Cache mode | Chunks (tokens) | Exact PPL | Flash PPL | Mean KLD | p99 KLD | Max KLD | Top-1 agree |
+|---|---|---|---|---|---|---|---|
+| full (f32 KV) | 12 (49,140) | 8.3911 ± 0.1089 | 8.3911 ± 0.1089 | 1.39e-11 | 7.14e-11 | 2.40e-7 | 100.000% |
+| window 4096 + 4 sinks (f32 KV) | 12 (49,140) | 8.4767 ± 0.1104 | 8.4767 ± 0.1104 | 1.51e-11 | 4.27e-11 | 4.73e-7 | 100.000% |
+| 8-bit (q8) full | 12 (49,140) | 8.3916 ± 0.1089 | 8.3930 ± 0.1089 | 1.62e-4 | 1.20e-3 | 1.32e0 | 99.534% |
+| full (bf16 KV default) | 3 (12,285) | 7.9056 ± 0.2005 | 7.9057 ± 0.2005 | 8.05e-6 | 8.23e-5 | 1.01e-2 | 99.910% |
+| window 4096 + 4 sinks (bf16 KV default) | 3 (12,285) | 7.9979 ± 0.2045 | 7.9982 ± 0.2045 | 1.01e-5 | 1.14e-4 | 1.59e-3 | 99.845% |
+
+With f32 KV, flash + window matches exact window to the same floating-point reassociation scale (~1e-11 mean
+KLD, 100% top-1) as flash full vs exact full. With bf16 KV on GGUF (f32 activations), exact prefill reads the
+current call's f32 `K`/`V` before bf16 storage whereas flash reads from the bf16 store (~1e-5 mean KLD). With
+q8, flash dequantises on the fly inside the online softmax loop (`R(fma(q, s, b))` per tile) rather than
+materialising `KvDequantize` + `KvPvFix` (~1.6e-4 mean KLD, +0.0014 PPL).
+
 Notation as in the two sections above: a forward call appends T tokens at positions `offset .. offset + T`;
 query row i has position `p = offset + i`; `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p − j < W}` is the window
 mode's visible set; R = store then load in the activation dtype; B = 32 (block), SEG = 128 (segment).
@@ -306,5 +324,5 @@ rounding; the 8-bit-only check dropped; the every-segment knob's prefill path cu
 **Not tested (yet).** The −0 corner of a chained trailing key (the NaN case above covers chained trailing
 keys); a flash-specific autodiff test (the KV cache prims refuse gradients as a whole).
 
-**Measurements**: speed, memory and needles are under "Status" above. Still to come: closeness
-(`flash_quality`-style KL) of each combination against its exact counterpart, reported, not gated.
+**Measurements**: speed, memory, needles, and `eval_ppl` KL closeness against each exact counterpart are
+reported under "Status" above (reported, not gated).

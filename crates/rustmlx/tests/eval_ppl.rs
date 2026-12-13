@@ -21,8 +21,9 @@ fn args(s: &str) -> Result<Args, String> {
     parse_args(s.split_whitespace().map(String::from))
 }
 
-/// `--kv-dtype` (a cached forward through that K/V store) is checked when parsing, and needs a
-/// model: saved logits (`--logits`) have no cache.
+/// `--kv-dtype` and the other cached-forward flags (`--attn`, `--kv-quant`, `--kv-window`,
+/// `--kv-sinks`, `--prefill-chunk`) are checked when parsing, and need a model: saved logits
+/// (`--logits`) have no cache.
 #[test]
 fn kv_dtype_is_checked_and_needs_a_model() {
     for v in ["f32", "bf16", "f16", "default"] {
@@ -30,6 +31,23 @@ fn kv_dtype_is_checked_and_needs_a_model() {
     }
     assert!(args("-m m.gguf -f c.txt --kv-dtype q8").unwrap_err().contains("--kv-dtype"));
     assert!(args("--logits l.bin --kv-dtype f32").unwrap_err().contains("needs a model"));
+
+    for ok in [
+        "--attn exact",
+        "--attn flash",
+        "--kv-quant q8 --attn flash",
+        "--kv-window 64 --kv-sinks 4 --prefill-chunk 16 --attn flash",
+    ] {
+        assert!(args(&format!("-m m.gguf -f c.txt {ok}")).is_ok(), "{ok}");
+    }
+    assert!(args("-m m.gguf -f c.txt --attn fast").unwrap_err().contains("--attn"));
+    assert!(args("-m m.gguf -f c.txt --kv-quant bf16").unwrap_err().contains("--kv-quant"));
+    assert!(args("-m m.gguf -f c.txt --kv-window 0").is_err());
+    assert!(args("-m m.gguf -f c.txt --prefill-chunk 0").is_err());
+    assert!(args("-m m.gguf -f c.txt --kv-sinks 4").is_err());
+    for f in ["--attn flash", "--kv-quant q8", "--kv-window 32", "--prefill-chunk 8"] {
+        assert!(args(&format!("--logits l.bin {f}")).unwrap_err().contains("needs a model"), "{f}");
+    }
 }
 
 #[test]

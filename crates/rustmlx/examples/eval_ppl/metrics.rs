@@ -410,6 +410,7 @@ pub fn log_softmax_f64(row: &[f32]) -> Vec<f64> {
 pub struct ExactKld {
     pub sum_kld: f64,
     pub sum_kld2: f64,
+    pub values: Vec<f64>,
     pub n_same_top: usize,
     pub count: usize,
 }
@@ -431,6 +432,7 @@ impl ExactKld {
         let k: f64 = lb.iter().zip(&lq).map(|(&b, &q)| b.exp() * (b - q)).sum();
         self.sum_kld += k;
         self.sum_kld2 += k * k;
+        self.values.push(k);
         self.count += 1;
         if argmax(logits) == argmax(base) {
             self.n_same_top += 1;
@@ -438,6 +440,19 @@ impl ExactKld {
     }
     pub fn kld(&self) -> (f64, f64) {
         mean_and_uncertainty(self.sum_kld, self.sum_kld2, self.count)
+    }
+    /// `(p99, max)` of the per-token exact KLDs (`None` if empty).
+    pub fn p99_and_max(&self) -> Option<(f64, f64)> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let mut s = self.values.clone();
+        s.sort_by(f64::total_cmp);
+        let pos = 0.99 * (s.len() - 1) as f64;
+        let i = pos as usize;
+        let f = pos - i as f64;
+        let p99 = if i + 1 < s.len() { s[i] * (1.0 - f) + s[i + 1] * f } else { s[i] };
+        Some((p99, s[s.len() - 1]))
     }
     pub fn same_top(&self) -> f64 {
         self.n_same_top as f64 / self.count as f64
