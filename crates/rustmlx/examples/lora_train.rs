@@ -237,6 +237,9 @@ fn main() -> Result<()> {
         let user = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜><｜User｜>" } else { "<｜User｜>" };
         let asst = if tok.token_to_id("<think>").is_some() { "<｜Assistant｜><think>\n" } else { "<｜Assistant｜>" };
         ((user, asst), "<｜end▁of▁sentence｜>")
+    } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
+        let user = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|><|header_start|>user<|header_end|>\n\n" } else { "<|header_start|>user<|header_end|>\n\n" };
+        ((user, "<|eot|><|header_start|>assistant<|header_end|>\n\n"), "<|eot|>")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         (("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n", "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"), "<|eot_id|>")
     } else {
@@ -271,7 +274,7 @@ fn main() -> Result<()> {
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
     // never attended by real tokens and never targets)
     // (only if it is a row of the model's embedding: some tokenizers list added tokens beyond it)
-    let pad = ["<|endoftext|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().find_map(|t| tok.token_to_id(t)).filter(|&id| (id as usize) < model.config.vocab_size).unwrap_or(0);
+    let pad = ["<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<｜end▁of▁sentence｜>"].iter().find_map(|t| tok.token_to_id(t)).filter(|&id| (id as usize) < model.config.vocab_size).unwrap_or(0);
     rustmlx::alloc::reset_peak();
     let t1 = Instant::now();
     // throughput counts computed positions (forward rows: B x W per micro-batch, pads included);

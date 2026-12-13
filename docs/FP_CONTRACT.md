@@ -1286,7 +1286,10 @@ mutation checks listed there.
 Pinned in its own file: [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md) (the Qwen3.5
 hybrid decoder: `Prim::GatedDeltaRule`, the Gated DeltaNet layer graph, the gated partial-RoPE attention, the
 zero-centred norms, and the recurrent states in the KV cache). Its gradient and LoRA on hybrids:
-[FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
+[FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). Qwen4 (`qwen4exp` / `qwen4_moe`)
+multi-stream hyper-connections, lightning-indexer sparse attention, and N-gram per-layer embeddings:
+[FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and
+sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

@@ -32,6 +32,9 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("qwen2moe", 1.0),
     ("qwen3moe", 1.0),
     ("qwen35", 0.25),
+    ("qwen35moe", 0.25),
+    ("qwen4exp", 0.25),
+    ("llama4", 1.0),
 ];
 
 /// The table's factor for `model_type`, if it has one ([`DEFAULT_PARTIAL_FACTORS`]).

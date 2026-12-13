@@ -31,13 +31,13 @@ println!("{}", tok.decode(&out, true)?);
 
 | | |
 |---|---|
-| Architectures | Llama, Qwen2, Qwen3 (dense); Qwen3-MoE and Qwen2-MoE (frozen experts); Qwen3.5 hybrid linear attention (Gated DeltaNet + gated attention, dense; [details](docs/LINEAR_ATTENTION.md)) |
+| Architectures | Llama, Llama 4 (`llama4` Scout / Maverick MoE, [contract](docs/FP_CONTRACT_LLAMA4.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3 (dense); Qwen3-MoE and Qwen2-MoE (sparse MoE); Qwen3.5 hybrid linear attention (Gated DeltaNet + gated attention, dense safetensors/GGUF and `qwen35moe` MoE GGUF; [details](docs/LINEAR_ATTENTION.md)); Qwen4-35B-A3B (`qwen4exp` split/single GGUF: 4-stream hyper-connections, QSA lightning-indexer sparse attention, N-gram `per_layer_token_embd`, [contract](docs/FP_CONTRACT_QWEN4.md)) |
 | MLX safetensors | dense f32/f16/bf16, MLX affine 4/8-bit |
 | RoPE | split-half and partial; scaling `linear`, `dynamic` (NTK), `llama3` and `yarn` from `config.json` |
-| GGUF | Llama, Qwen2/3, Qwen3-MoE and Qwen2-MoE (block-quantised experts), Qwen3.5 (`qwen35`); F32/F16/BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0/1, Q4_0/1, IQ4_NL, IQ4_XS (standard `_K_M`/`_K_S`/legacy files); other types are refused with a clear error. A quantiser writes Q8_0/Q4_K/Q6_K/Q4_K_M byte-identical to `llama-quantize` |
+| GGUF | Single-file and multi-shard (`*-00001-of-0000N.gguf`); Llama, Llama 4 (`llama4`), Qwen2/3, DeepSeek-R1-Distill-Qwen, Qwen3-MoE and Qwen2-MoE, Qwen3.5 (`qwen35`), Qwen3.5-MoE (`qwen35moe`), and Qwen4 (`qwen4exp`), with `qwen2`/`qwen35`/`qwen4`/`deepseek-r1-qwen`/`llama3`/`llama4` pre-tokenizers; F32/F16/BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0/1, Q4_0/1, IQ4_NL, IQ4_XS; unsupported architectures and quant types are refused early by name. A quantiser writes Q8_0/Q4_K/Q6_K/Q4_K_M byte-identical to `llama-quantize` |
 | Generation | greedy and seeded sampling (temperature, top-k, top-p), identical on GPU and CPU |
 | Long context | KV cache in bf16 for f32 (GGUF) models by default (f32 opt-in); opt-in modes, each its own exact model: sliding-window KV cache with attention sinks, 8-bit KV cache, chunked prefill ([inference.md](docs/inference.md#long-context)) |
-| Training | LoRA/QLoRA on frozen dense or quantised weights, batching, gradient accumulation; PEFT/Unsloth adapter files |
+| Training | LoRA/QLoRA on frozen dense or quantised weights (including hybrid Gated DeltaNet and packed MoE experts), batching, gradient accumulation, PEFT/Unsloth adapter files; full dense fine-tuning and crash-safe safetensors export (`DeepSeek-R1-Distill-Qwen 7B/14B`, `Llama`, `Qwen2/2.5/3`, dense `Qwen3.5`) |
 | Steering | Frozen orthogonal Procrustes residual-stream steering (dense or factored, opt-in hook, zero cost when `steer: None`; [contract](docs/FP_CONTRACT_STEER.md), [results](docs/STEER_RESULTS.md)) |
 
 ## Residual-stream steering

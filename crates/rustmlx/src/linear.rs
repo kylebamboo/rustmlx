@@ -166,6 +166,8 @@ pub struct HybridConfig {
     pub attn_output_gate: bool,
     /// Decoder RMSNorm weights are stored zero-centred (applied as `1 + w`, in f32).
     pub zero_centred_norms: bool,
+    /// Post-recurrence `ssm_norm` output gate is `sigmoid(z)` (`qwen4exp`) rather than `silu(z)` (`qwen35`).
+    pub sigmoid_gate: bool,
 }
 
 /// The hybrid part of a text config: `None` for a config without linear layers; errors for
@@ -222,7 +224,7 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
     // the config's value (null = absent), else the table's for qwen3_5 (0.25); shared validator
     let rotary_dim = crate::rope::rotary_dim(head_dim, crate::rope::resolve_partial_factor(t)?)?;
     let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
-    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true }))
+    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true, sigmoid_gate: false }))
 }
 
 /// Gated DeltaNet hyper-parameters (`linear_*` keys of a Qwen3.5 text config).
@@ -280,6 +282,8 @@ pub struct GatedDeltaNet {
     /// block-quantised GGUF `ssm_out`, whose columns cannot be moved), so the heads are put in
     /// that order before it (a bit copy). `None`: Hugging Face order.
     pub out_tiled: Option<usize>,
+    /// Post-recurrence gated RMSNorm uses `sigmoid(z)` (`qwen4exp`) instead of `silu(z)` (`qwen35`).
+    pub sigmoid_gate: bool,
 }
 
 /// `x / (1 + exp(-x))` on an f32 array (each op rounded once).
@@ -334,7 +338,7 @@ pub(crate) fn conv_taps(w: &Array) -> Result<Vec<Array>> {
 
 /// `causal_conv` given the K input windows (`rows[j]` = rows j..j+T of `[window | new rows]`,
 /// [B, T, C]) and the f32 taps: the same ops in the same order.
-fn conv_of_rows(rows: &[Array], taps: &[Array], dt: Dtype) -> Result<Array> {
+pub(crate) fn conv_of_rows(rows: &[Array], taps: &[Array], dt: Dtype) -> Result<Array> {
     let mut acc: Option<Array> = None;
     for (x, wj) in rows.iter().zip(taps) {
         let p = x.try_astype(Dtype::F32)?.try_binary(wj, BinaryOp::Mul)?;
@@ -414,6 +418,7 @@ impl GatedDeltaNet {
             cfg: cfg.clone(),
             eps,
             out_tiled: None,
+            sigmoid_gate: false,
         })
     }
 
@@ -500,7 +505,8 @@ impl GatedDeltaNet {
             n.try_binary(&self.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
         };
         let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
-        let g = m.try_binary(&silu_f32(&zf)?, BinaryOp::Mul)?.try_astype(dt)?;
+        let gate = if self.sigmoid_gate { sigmoid_f32(&zf)? } else { silu_f32(&zf)? };
+        let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
         let mut gt = g.clone();
         if let Some(hk) = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
             // grouped head g * R + r -> tiled position r * Hk + g
@@ -583,6 +589,11 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     let dt = activation_dtype(m.embed.linear());
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
     let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
+    if let Some(q4) = &m.qwen4 {
+        let extra = crate::qwen4::extra_kv_bytes(q4, dt, context, config);
+        est.bytes = est.bytes.saturating_add(extra);
+        est.peak_bytes = est.peak_bytes.saturating_add(extra);
+    }
     let Some((b, ck, tr)) = state_estimate(m, dt, prompt, context, config, usage) else { return est };
     // a later unchunked multi-token call is atomic on a hybrid too: on the CPU stream in window
     // mode its checkpoint holds the whole KV stores (at most what they store), not only a

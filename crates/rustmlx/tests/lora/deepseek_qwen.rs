@@ -139,6 +139,125 @@ fn deepseek_and_qwen25_configs_parse_and_validate() {
     assert!(matches!(parse(&gelu), Err(Error::Unsupported(_))));
 }
 
+/// Verifies the full DeepSeek-R1-Distill-Qwen-14B checkpoint lifecycle on disk:
+/// verbatim 14B `config.json` semantics (`rope_theta = 1_000_000.0`, `rms_norm_eps = 1e-5`,
+/// 5:1 GQA ratio `40:8 -> 10:2`, `sliding_window = 131072` with `use_sliding_window = false`,
+/// untied `lm_head`, `q/k/v` biases, multi-shard `model.safetensors.index.json`) through
+/// `LlamaModel::load`, GPU == CPU inference, `LoraTrainer` + PEFT round-trip, and
+/// `FullTrainer` + `save_checkpoint` round-trip.
+#[test]
+fn deepseek_14b_indexed_checkpoint_load_lora_full_finetune_and_export() {
+    use rustmlx::finetune::{FullTrainConfig, FullTrainer, save_checkpoint};
+
+    let (d, h, hkv, hd, f, l) = (80usize, 10usize, 2usize, 8usize, 96usize, 2usize);
+    let cfg_text = DEEPSEEK_R1_QWEN_14B_CFG
+        .replace("\"hidden_size\": 5120", &format!("\"hidden_size\": {d}"))
+        .replace("\"intermediate_size\": 13824", &format!("\"intermediate_size\": {f}"))
+        .replace("\"max_window_layers\": 48", &format!("\"max_window_layers\": {l}"))
+        .replace("\"num_attention_heads\": 40", &format!("\"num_attention_heads\": {h}"))
+        .replace("\"num_hidden_layers\": 48", &format!("\"num_hidden_layers\": {l}"))
+        .replace("\"num_key_value_heads\": 8", &format!("\"num_key_value_heads\": {hkv}"))
+        .replace("\"vocab_size\": 152064", &format!("\"vocab_size\": {V}"));
+
+    let dir = files::tmp_dir("deepseek-14b-indexed");
+    std::fs::write(dir.join("config.json"), &cfg_text).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+
+    let mut r = Rng::new(1414);
+    let mut shard1: Vec<(String, Array)> = vec![];
+    let mut shard2: Vec<(String, Array)> = vec![];
+    let mut mk = |shape: &[usize], scale: f32, center: f32| -> Array {
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+        Array::from_slice(&vals, shape, Device::Cpu).unwrap().astype(Dtype::BF16)
+    };
+    shard1.push(("model.embed_tokens.weight".into(), mk(&[V, d], 1.0, 0.0)));
+    for i in 0..l {
+        let dst = if i == 0 { &mut shard1 } else { &mut shard2 };
+        let p = format!("model.layers.{i}");
+        for (n, o, kk) in [("q_proj", h * hd, d), ("k_proj", hkv * hd, d), ("v_proj", hkv * hd, d), ("o_proj", d, h * hd)] {
+            dst.push((format!("{p}.self_attn.{n}.weight"), mk(&[o, kk], 1.0 / (kk as f32).sqrt(), 0.0)));
+            if n != "o_proj" {
+                dst.push((format!("{p}.self_attn.{n}.bias"), mk(&[o], 0.15, 0.0)));
+            }
+        }
+        dst.push((format!("{p}.mlp.gate_proj.weight"), mk(&[f, d], 1.0 / (d as f32).sqrt(), 0.0)));
+        dst.push((format!("{p}.mlp.up_proj.weight"), mk(&[f, d], 1.0 / (d as f32).sqrt(), 0.0)));
+        dst.push((format!("{p}.mlp.down_proj.weight"), mk(&[d, f], 1.0 / (f as f32).sqrt(), 0.0)));
+        dst.push((format!("{p}.input_layernorm.weight"), mk(&[d], 0.3, 1.0)));
+        dst.push((format!("{p}.post_attention_layernorm.weight"), mk(&[d], 0.3, 1.0)));
+    }
+    shard2.push(("model.norm.weight".into(), mk(&[d], 0.3, 1.0)));
+    shard2.push(("lm_head.weight".into(), mk(&[V, d], 1.0 / (d as f32).sqrt(), 0.0)));
+
+    let s1_name = "model-00001-of-00002.safetensors";
+    let s2_name = "model-00002-of-00002.safetensors";
+    let s1_refs: Vec<(&str, &Array)> = shard1.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let s2_refs: Vec<(&str, &Array)> = shard2.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    rustmlx::safetensors::save(dir.join(s1_name), &s1_refs, &[]).unwrap();
+    rustmlx::safetensors::save(dir.join(s2_name), &s2_refs, &[]).unwrap();
+
+    let mut entries: Vec<String> = shard1
+        .iter()
+        .map(|(k, _)| format!("\"{k}\": \"{s1_name}\""))
+        .chain(shard2.iter().map(|(k, _)| format!("\"{k}\": \"{s2_name}\"")))
+        .collect();
+    entries.sort();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        format!("{{\"metadata\":{{\"total_size\":0}},\"weight_map\":{{{}}}}}", entries.join(",")),
+    )
+    .unwrap();
+
+    // 1. Load from indexed shards: GPU == CPU bit-exact logits & 14B config parameters preserved
+    let mut mg = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let mc = LlamaModel::load(&dir, Device::Cpu).unwrap();
+    assert_eq!((mg.config.rope_theta, mg.config.rms_norm_eps, mg.config.tie_word_embeddings), (1_000_000.0, 1e-5, Some(false)));
+    let base_logits = logits(&mg, &TOKENS);
+    assert_eq!(base_logits, logits(&mc, &TOKENS), "14B indexed load: GPU != CPU");
+
+    // 2. LoRA train + PEFT save/load_into round-trip
+    let mut lcfg = LoraConfig::for_model(&mg.config);
+    lcfg.r = 4;
+    lcfg.alpha = 8.0;
+    lcfg.seed = 23;
+    mg.adapter = Some(LoraAdapter::new(&mg, lcfg).unwrap());
+    assert_eq!(logits(&mg, &TOKENS), base_logits, "14B B=0 adapter changed logits");
+    let seq: Vec<u32> = (0..12).map(|i| ((i * 7 + 5) % V) as u32).collect();
+    let mask = lora::completion_mask(4, seq.len());
+    let mut ltr = LoraTrainer::new(&mg, 1e-2, 0.0).unwrap();
+    let l0 = ltr.step(&mut mg, &seq, &mask).unwrap().loss;
+    let mut l_last = l0;
+    for _ in 1..6 {
+        l_last = ltr.step(&mut mg, &seq, &mask).unwrap().loss;
+    }
+    assert!(l_last < l0, "14B LoRA loss did not drop ({l0} -> {l_last})");
+    let peft_dir = files::tmp_dir("deepseek-14b-peft");
+    mg.adapter.as_ref().unwrap().save(&peft_dir).unwrap();
+    let lora_logits = logits(&mg, &TOKENS);
+    LoraAdapter::detach_from(&mut mg).unwrap();
+    assert_eq!(logits(&mg, &TOKENS), base_logits);
+    LoraAdapter::load_into(&peft_dir, &mut mg).unwrap();
+    assert_eq!(logits(&mg, &TOKENS), lora_logits, "14B PEFT reload changed logits");
+    LoraAdapter::detach_from(&mut mg).unwrap();
+
+    // 3. Full fine-tune + save_checkpoint export & reload parity
+    let mut ftr = FullTrainer::new(&mg, FullTrainConfig { lr: 5e-3, weight_decay: 0.0, ..FullTrainConfig::default() }).unwrap();
+    let f0 = ftr.step(&mut mg, &seq, &mask).unwrap().loss;
+    let mut f_last = f0;
+    for _ in 1..6 {
+        f_last = ftr.step(&mut mg, &seq, &mask).unwrap().loss;
+    }
+    assert!(f_last < f0, "14B full fine-tune loss did not drop ({f0} -> {f_last})");
+    let ft_logits = logits(&mg, &TOKENS);
+    let out_dir = files::tmp_dir("deepseek-14b-export").join("ckpt");
+    save_checkpoint(&mg, &dir, &out_dir).unwrap();
+    let reloaded_gpu = LlamaModel::load(&out_dir, Device::Gpu).unwrap();
+    let reloaded_cpu = LlamaModel::load(&out_dir, Device::Cpu).unwrap();
+    assert_eq!(logits(&reloaded_gpu, &TOKENS), ft_logits, "14B exported checkpoint GPU logits mismatch");
+    assert_eq!(logits(&reloaded_cpu, &TOKENS), ft_logits, "14B exported checkpoint CPU logits mismatch");
+}
+
 // ---- synthetic DeepSeek-R1-Distill-Qwen (dense bf16 + MLX 4-bit + GGUF QLoRA) ---------------
 
 const DS_THETA: f64 = 10_000.0;

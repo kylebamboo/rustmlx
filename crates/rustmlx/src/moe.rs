@@ -679,11 +679,12 @@ impl Experts {
     }
 }
 
-/// Qwen2-MoE's shared expert: `sigmoid(gate(x)) * mlp(x)`, added once after the routed combine.
+/// Shared expert added once after the routed combine: `sigmoid(gate(x)) * mlp(x)` on Qwen2-MoE
+/// / Qwen3.5-MoE / Qwen4, or ungated `mlp(x)` when `gate` is `None` (Llama 4).
 pub struct SharedExpert {
     pub mlp: Mlp,
-    /// `shared_expert_gate`, [1, D].
-    pub gate: Linear,
+    /// Optional `shared_expert_gate`, `[1, D]`.
+    pub gate: Option<Linear>,
 }
 
 /// MoE hyper-parameters (`config.json`, or its `text_config`).
@@ -696,6 +697,9 @@ pub struct MoeConfig {
     /// Layer i is sparse iff i is not in `mlp_only_layers` and (i + 1) % step == 0 (HF).
     pub decoder_sparse_step: usize,
     pub mlp_only_layers: Vec<usize>,
+    /// Llama 4 routing: `top_k` on raw logits, `sigmoid` weight applied to the expert input before
+    /// `gate_proj`/`up_proj` rather than after `down_proj` (docs/FP_CONTRACT_LLAMA4.md §2).
+    pub sigmoid_pre_input: bool,
 }
 
 impl MoeConfig {
@@ -728,6 +732,7 @@ impl MoeConfig {
             },
             decoder_sparse_step: int("decoder_sparse_step").unwrap_or(1).max(1),
             mlp_only_layers: only,
+            sigmoid_pre_input: false,
         }))
     }
 
@@ -746,6 +751,7 @@ pub struct SparseMoe {
     pub down: Experts,
     pub top_k: usize,
     pub norm_topk_prob: bool,
+    pub sigmoid_pre_input: bool,
     pub shared: Option<SharedExpert>,
 }
 
@@ -766,19 +772,34 @@ impl SparseMoe {
         let lin = |n: &str| Linear::load(w, n, quant);
         let ex = |n: &str| Experts::load(w, &format!("{p}.switch_mlp.{n}"), quant);
         let shared = if w.contains(&format!("{p}.shared_expert.gate_proj.weight")) {
-            let (gp, up, dn, g) = (lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?, lin(&format!("{p}.shared_expert.down_proj"))?, lin(&format!("{p}.shared_expert_gate"))?);
+            let (gp, up, dn) = (lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?, lin(&format!("{p}.shared_expert.down_proj"))?);
+            let g = if w.contains(&format!("{p}.shared_expert_gate.weight")) {
+                Some(lin(&format!("{p}.shared_expert_gate"))?)
+            } else {
+                None
+            };
             // shapes against the router's input width D, checked here rather than at the
             // first forward
             let d = lin(&format!("{p}.gate"))?.in_features();
             let si = gp.out_features();
-            if gp.in_features() != d || up.in_features() != d || up.out_features() != si || dn.in_features() != si || dn.out_features() != d || g.in_features() != d || g.out_features() != 1 {
+            let g_ok = g.as_ref().is_none_or(|gl| gl.in_features() == d && gl.out_features() == 1);
+            if gp.in_features() != d || up.in_features() != d || up.out_features() != si || dn.in_features() != si || dn.out_features() != d || !g_ok {
                 return Err(Error::Format(format!("{p}: shared expert shapes do not match hidden size {d}")));
             }
             Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
         } else {
             None
         };
-        let m = SparseMoe { router: lin(&format!("{p}.gate"))?, gate: ex("gate_proj")?, up: ex("up_proj")?, down: ex("down_proj")?, top_k: cfg.num_experts_per_tok, norm_topk_prob: cfg.norm_topk_prob, shared };
+        let m = SparseMoe {
+            router: lin(&format!("{p}.gate"))?,
+            gate: ex("gate_proj")?,
+            up: ex("up_proj")?,
+            down: ex("down_proj")?,
+            top_k: cfg.num_experts_per_tok,
+            norm_topk_prob: cfg.norm_topk_prob,
+            sigmoid_pre_input: cfg.sigmoid_pre_input,
+            shared,
+        };
         let e = m.router.out_features();
         let (i, d) = m.gate.dims();
         let ok = e == cfg.num_experts
@@ -804,16 +825,37 @@ impl SparseMoe {
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let (idx, w) = route(&self.router.forward(&h)?, self.top_k, self.norm_topk_prob, dt)?;
-        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
+        let logits = self.router.forward(&h)?;
+        let (idx, w, hb) = if self.sigmoid_pre_input {
+            let l32 = logits.try_astype(Dtype::F32)?;
+            let idx = l32.try_top_k(self.top_k)?;
+            let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
+            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?.try_binary(&w.try_reshape(&[t, self.top_k, 1])?, BinaryOp::Mul)?;
+            (idx, w, hb)
+        } else {
+            let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
+            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
+            (idx, w, hb)
+        };
         let a = match (&self.gate, &self.up) {
             (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
             _ => Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?,
         };
         let y = self.down.forward(&a, &idx)?;
-        let mut out = combine(&w, &y)?;
+        let mut out = if self.sigmoid_pre_input {
+            let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+            for s in 1..self.top_k {
+                acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+            }
+            acc
+        } else {
+            combine(&w, &y)?
+        };
         if let Some(s) = &self.shared {
-            let sh = sigmoid(&s.gate.forward(&h)?, dt)?.try_binary(&s.mlp.forward(&h)?, BinaryOp::Mul)?;
+            let mut sh = s.mlp.forward(&h)?;
+            if let Some(g) = &s.gate {
+                sh = sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+            }
             out = out.try_binary(&sh, BinaryOp::Add)?;
         }
         Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })

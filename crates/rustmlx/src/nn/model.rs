@@ -28,6 +28,10 @@ pub struct LlamaModel {
     pub(crate) decoder_prefix: String,
     /// Loaded untied `lm_head` tensor prefix (e.g. `"lm_head"` or `"language_model.lm_head"`).
     pub(crate) lm_head_prefix: String,
+    /// Qwen4 (`qwen4exp`) 4-stream hyper-connections, QSA indexer, and N-gram PLE modules.
+    pub qwen4: Option<Box<crate::qwen4::Qwen4Extra>>,
+    /// Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and optional `rope_freqs`.
+    pub llama4: Option<Box<crate::llama4::Llama4Extra>>,
 }
 
 impl LlamaModel {
@@ -82,7 +86,9 @@ impl LlamaModel {
             let mixer = match kind {
                 LayerKind::Linear => {
                     let hy = config.hybrid.as_ref().ok_or_else(|| Error::Internal("linear layer without a hybrid config".into()))?;
-                    Mixer::Linear(Box::new(crate::linear::GatedDeltaNet::load(w, &format!("{l}.linear_attn"), &hy.linear, config.rms_norm_eps, g)?))
+                    let mut gdn = crate::linear::GatedDeltaNet::load(w, &format!("{l}.linear_attn"), &hy.linear, config.rms_norm_eps, g)?;
+                    gdn.sigmoid_gate = hy.sigmoid_gate;
+                    Mixer::Linear(Box::new(gdn))
                 }
                 LayerKind::Full => {
                     let output_gate = config.hybrid.as_ref().is_some_and(|h| h.attn_output_gate);
@@ -145,6 +151,8 @@ impl LlamaModel {
             steer: None,
             decoder_prefix: p,
             lm_head_prefix,
+            qwen4: None,
+            llama4: None,
         })
     }
 
@@ -252,7 +260,7 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        let x = self.norm.forward(x)?;
+        let x = if self.qwen4.is_some() { x.clone() } else { self.norm.forward(x)? };
         match &self.lm_head {
             Some(h) => h.forward(&x),
             None => self.embed.0.forward(&x),
@@ -280,6 +288,12 @@ impl LlamaModel {
         };
         if let Some(ad) = &self.adapter {
             ad.check_model(self)?;
+        }
+        if let Some(q4) = &self.qwen4 {
+            return crate::qwen4::forward_hidden(self, q4, tokens, b, cache, rope_len);
+        }
+        if let Some(l4) = &self.llama4 {
+            return crate::llama4::forward_hidden(self, l4, tokens, b, cache, rope_len);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

@@ -23,12 +23,29 @@ pub enum Arch {
     Qwen2Moe,
     /// Qwen3.5 hybrid: Gated DeltaNet and gated attention layers (`gguf::hybrid`).
     Qwen35,
+    /// Qwen3.5 hybrid with sparse MoE layers and a gated shared expert (`gguf::hybrid` + `gguf::moe`).
+    Qwen35Moe,
+    /// Qwen4 (`qwen4exp`): 4-stream hyper-connections, QSA lightning-indexer sparse attention,
+    /// N-gram PLE, Gated DeltaNet (`sigmoid` gate), and sparse MoE (`gguf::qwen4`).
+    Qwen4Exp,
+    /// Llama 4 (`llama4` Scout / Maverick): iRoPE (`3` chunked RoPE + `1` NoPE), sigmoid pre-input
+    /// MoE routing, and ungated shared expert (`crate::llama4`).
+    Llama4,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 6] =
-    [("llama", Arch::Llama), ("qwen2", Arch::Qwen2), ("qwen3", Arch::Qwen3), ("qwen3moe", Arch::Qwen3Moe), ("qwen2moe", Arch::Qwen2Moe), ("qwen35", Arch::Qwen35)];
+const ARCH_NAMES: [(&str, Arch); 9] = [
+    ("llama", Arch::Llama),
+    ("qwen2", Arch::Qwen2),
+    ("qwen3", Arch::Qwen3),
+    ("qwen3moe", Arch::Qwen3Moe),
+    ("qwen2moe", Arch::Qwen2Moe),
+    ("qwen35", Arch::Qwen35),
+    ("qwen35moe", Arch::Qwen35Moe),
+    ("qwen4exp", Arch::Qwen4Exp),
+    ("llama4", Arch::Llama4),
+];
 
 impl Arch {
     fn from_name(name: &str) -> Option<Arch> {
@@ -37,7 +54,12 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4)
+    }
+
+    /// Whether the architecture has Qwen3.5/Qwen4 Gated DeltaNet + gated partial-RoPE attention layers.
+    pub fn is_hybrid(self) -> bool {
+        matches!(self, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4Exp)
     }
 }
 
@@ -81,6 +103,10 @@ pub struct ModelConfig {
     /// Multi-token-prediction blocks stored after the decoder (`{arch}.nextn_predict_layers`):
     /// not loaded.
     pub mtp_layers: usize,
+    /// Qwen4 (`qwen4exp`) hyper-connection, QSA indexer, and PLE hyper-parameters.
+    pub qwen4: Option<crate::qwen4::Qwen4Config>,
+    /// Llama 4 (`llama4`) iRoPE and attention temperature hyper-parameters.
+    pub llama4: Option<crate::llama4::Llama4Config>,
 }
 
 pub(super) fn md_err(m: impl std::fmt::Display) -> Error {
@@ -115,6 +141,11 @@ impl Gguf {
     pub fn model_config(&self) -> Result<ModelConfig> {
         let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
         let known: Vec<&str> = ARCH_NAMES.iter().map(|a| a.0).collect();
+        if name == "qwen4" {
+            return Err(Error::Unsupported(format!(
+                "GGUF architecture {name:?}: expected llama.cpp's \"qwen4exp\" architecture tag (supported: {known:?})"
+            )));
+        }
         let arch = Arch::from_name(name).ok_or_else(|| Error::Unsupported(format!("GGUF architecture {name:?} (supported: {known:?})")))?;
         let k = |s: &str| format!("{name}.{s}");
         let need = |s: &str| self.usize_key(&k(s))?.ok_or_else(|| md_err(format!("missing {}", k(s))));
@@ -141,7 +172,7 @@ impl Gguf {
         let rotary = self.usize_key(&k("rope.dimension_count"))?;
         if let Some(rd) = rotary
             && rd != head_dim
-            && arch != Arch::Qwen35
+            && !arch.is_hybrid()
         {
             return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dimensions)")));
         }
@@ -152,8 +183,40 @@ impl Gguf {
         let mtp_layers = self.usize_key(&k("nextn_predict_layers"))?.unwrap_or(0);
         let num_layers = need("block_count")?.checked_sub(mtp_layers).filter(|&l| l > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
         let ff = self.usize_key(&k("feed_forward_length"))?;
-        let moe = if arch.is_moe() { Some(self.moe_config(arch, name, num_layers, ff)?) } else { None };
-        let hybrid = if arch == Arch::Qwen35 { Some(self.hybrid_config(name, num_layers, head_dim, rotary)?) } else { None };
+        let moe = if arch == Arch::Qwen4Exp {
+            if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
+                Some(self.moe_config(arch, name, num_layers, ff)?)
+            } else {
+                None
+            }
+        } else if arch.is_moe() {
+            Some(self.moe_config(arch, name, num_layers, ff)?)
+        } else {
+            None
+        };
+        let hybrid = if arch.is_hybrid() { Some(self.hybrid_config(name, num_layers, head_dim, rotary)?) } else { None };
+        let qwen4 = match (arch, &hybrid) {
+            (Arch::Qwen4Exp, Some(hy)) => Some(self.qwen4_config(name, hidden_size, num_layers, hy.rotary_dim, &hy.layer_types)?),
+            _ => None,
+        };
+        let llama4 = if arch == Arch::Llama4 {
+            let swa = self.usize_key(&k("attention.sliding_window"))?;
+            let (no_rope_layer_step, attn_chunk_size) = match swa {
+                Some(0) => (0, 0),
+                Some(w) => (4, w),
+                None => (4, 8192),
+            };
+            let ne = moe.as_ref().map_or(0, |m| m.num_experts);
+            Some(crate::llama4::Llama4Config {
+                no_rope_layer_step,
+                attn_chunk_size,
+                use_qk_norm: ne != 128,
+                attn_temp_floor_scale: 8192,
+                attn_temp_scale: 0.1,
+            })
+        } else {
+            None
+        };
         let vocab_size = match self.usize_key(&k("vocab_size"))? {
             Some(v) => v,
             None => match self.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
@@ -194,10 +257,10 @@ impl Gguf {
             quantization: None,
             moe,
             // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
-            language_model_prefix: hybrid.is_some(),
+            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4,
             hybrid,
         };
-        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers })
+        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4 })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -215,7 +278,12 @@ impl Gguf {
     /// RoPE scaling other than the identity are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
         let mc = self.model_config()?;
-        if !mc.rope_scaling.is_identity() {
+        let rs_check = if mc.arch == Arch::Llama4 {
+            RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
+        } else {
+            mc.rope_scaling.clone()
+        };
+        if !rs_check.is_identity() {
             return Err(Error::Unsupported(format!("GGUF RoPE scaling {:?}", mc.rope_scaling)));
         }
         let c = &mc.config;
@@ -234,6 +302,12 @@ impl Gguf {
             let (layer, part) = layer_part(&t.name);
             if layer.is_some_and(|i| i >= c.num_layers) && mc.mtp_layers > 0 {
                 continue; // multi-token-prediction blocks after the decoder (not run)
+            }
+            if mc.arch == Arch::Qwen4Exp && super::qwen4::is_qwen4_tensor(&t.name, c.num_layers) {
+                continue; // loaded and validated in `load_qwen4_extra`
+            }
+            if mc.arch == Arch::Llama4 && (t.name == "rope_freqs.weight" || (part == "rope_freqs" && t.name.ends_with(".rope_freqs.weight"))) {
+                continue; // loaded into `Llama4Extra::rope_freqs`
             }
             // the newer converter stacks some Qwen3.5 projections: split them back (whole rows)
             let rows = t.shape().first().copied().unwrap_or(0);
@@ -257,7 +331,7 @@ impl Gguf {
                         return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));
                     }
                     let rb = t.nbytes / rows.max(1); // bytes per leading-axis row
-                    let mut raw = self.image.bytes(t.offset + lo * rb, t.offset + hi * rb)?;
+                    let mut raw = self.tensor_bytes(&t.name, t.offset + lo * rb, t.offset + hi * rb)?;
                     shape[0] = hi - lo;
                     if mc.arch == Arch::Llama {
                         if t.name.ends_with("attn_q.weight") {
@@ -279,9 +353,9 @@ impl Gguf {
                 }
                 let a = self.array(&t.name)?;
                 let a = if whole { a } else { a.try_slice(0, lo, hi)? };
-                // Qwen3.5: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias) and the conv
-                // keep their stored dtype, as the safetensors path computes them in f32
-                let keep = mc.arch == Arch::Qwen35 && (a.ndim() <= 1 || part == "ssm_conv1d");
+                // Qwen3.5 / Qwen3.5-MoE: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias)
+                // and the conv keep their stored dtype, as the safetensors path computes them in f32
+                let keep = mc.arch.is_hybrid() && (a.ndim() <= 1 || part == "ssm_conv1d");
                 let mut a = if keep { a } else { a.try_astype(act)? };
                 if mc.arch == Arch::Llama {
                     if t.name.ends_with("attn_q.weight") || t.name.ends_with("attn_q.bias") {
@@ -299,7 +373,48 @@ impl Gguf {
                 arrays.insert(hf, a);
             }
         }
+        // When quantised weights have been repacked into their own buffers, detach the small
+        // float tensors (norms, routers, biases) from the multi-GB raw GGUF file mapping so
+        // dropping `Gguf` unmaps the raw file buffers.
+        if !quantised.is_empty() && !arrays.is_empty() {
+            for a in arrays.values_mut() {
+                *a = a.try_copy()?;
+            }
+            let refs: Vec<&Array> = arrays.values().collect();
+            crate::eval(&refs)?;
+        }
+        let q4_extra = match &mc.qwen4 {
+            Some(q4) => {
+                let extra = self.load_qwen4_extra(c, q4, act)?;
+                let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;
+                crate::eval(&[&unit])?;
+                arrays.insert("model.norm.weight".into(), unit.clone());
+                for i in 0..c.num_layers {
+                    arrays.insert(format!("model.layers.{i}.input_layernorm.weight"), unit.clone());
+                    arrays.insert(format!("model.layers.{i}.post_attention_layernorm.weight"), unit.clone());
+                }
+                Some(Box::new(extra))
+            }
+            None => None,
+        };
+        let l4_extra = match &mc.llama4 {
+            Some(l4) => {
+                let rope_freqs = match self.info("rope_freqs.weight") {
+                    Some(rt) => {
+                        if rt.ty != super::GgmlType::F32 || rt.shape() != [c.head_dim / 2] {
+                            return Err(Error::Format(format!("rope_freqs.weight must be F32 [{}], got {:?} {}", c.head_dim / 2, rt.shape(), rt.ty.name())));
+                        }
+                        Some(self.array("rope_freqs.weight")?.to_vec()?)
+                    }
+                    None => None,
+                };
+                Some(Box::new(crate::llama4::Llama4Extra { config: l4.clone(), rope_freqs }))
+            }
+            None => None,
+        };
         let mut m = LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)?;
+        m.qwen4 = q4_extra;
+        m.llama4 = l4_extra;
         if let Some(l) = lin {
             for (i, b) in m.layers.iter_mut().enumerate() {
                 if let crate::nn::Mixer::Linear(g) = &mut b.mixer
@@ -351,15 +466,17 @@ pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
         return hf_name(gguf, layers);
     };
     let (base, suffix) = p.split_once('.').map_or((p, None), |(b, s)| (b, Some(s)));
+    let moe_mod = || super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight"));
     let module = match arch {
-        Arch::Qwen3Moe | Arch::Qwen2Moe => super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight")),
+        Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 => moe_mod(),
         Arch::Qwen35 => super::hybrid::hf_module(base, suffix),
+        Arch::Qwen35Moe | Arch::Qwen4Exp => moe_mod().or_else(|| super::hybrid::hf_module(base, suffix)),
         _ => None,
     };
     match module {
         Some(m) => Some(format!("model.layers.{i}.{m}")),
-        // qwen35 names post_attention_layernorm `post_attention_norm`, never `ffn_norm`
-        None if arch == Arch::Qwen35 && base == "ffn_norm" => None,
+        // qwen35 / qwen35moe name post_attention_layernorm `post_attention_norm`, never `ffn_norm`
+        None if arch.is_hybrid() && base == "ffn_norm" => None,
         None => hf_name(gguf, layers),
     }
 }

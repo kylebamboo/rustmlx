@@ -69,7 +69,7 @@ impl Gguf {
         };
         // the attention output gate is part of the architecture (q rows = 2 * heads * head_dim,
         // checked at load); the norms are stored as applied (w + 1)
-        Ok(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate: true, zero_centred_norms: false })
+        Ok(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate: true, zero_centred_norms: false, sigmoid_gate: arch == "qwen4exp" })
     }
 }
 

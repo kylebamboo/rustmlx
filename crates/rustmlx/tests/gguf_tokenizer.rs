@@ -54,6 +54,32 @@ fn qwen2_gguf_tokenizer_matches_llama_cpp() {
 }
 
 #[test]
+fn qwen35_and_qwen4_gguf_tokenizers_match_llama_cpp() {
+    let g35 = Gguf::open(fixture("gguf_tok_qwen35.gguf"), Device::Cpu).unwrap();
+    let tok35 = Tokenizer::from_gguf(&g35).unwrap();
+    assert!(check_cases(&tok35, &fixture("gguf_tok_qwen35_cases.json")) > 1400);
+    assert_eq!(tok35.adds_bos(), None);
+
+    // `tokenizer.ggml.pre = "qwen4"` uses the exact same `[\p{L}\p{M}]+` rule and BOS default,
+    // plus `ignore_merges = true` (whole pre-tokens present in vocab bypass pairwise merges).
+    let mut hdr4 = g35.header().clone();
+    for (k, v) in &mut hdr4.metadata {
+        if k == "tokenizer.ggml.pre" {
+            *v = gguf::Value::String("qwen4".into());
+        }
+    }
+    let tok4 = Tokenizer::from_gguf_header(&hdr4).unwrap();
+    assert_eq!(tok4.adds_bos(), None);
+
+    // Mutation guard: combining marks (`cafe\u{0301}`) join the preceding letter run under
+    // qwen35/qwen4, unlike qwen2
+    let g2 = Gguf::open(fixture("gguf_tok_qwen2.gguf"), Device::Cpu).unwrap();
+    let tok2 = Tokenizer::from_gguf(&g2).unwrap();
+    assert_ne!(tok35.pre_tokenize("cafe\u{0301}"), tok2.pre_tokenize("cafe\u{0301}"));
+    assert_eq!(tok35.pre_tokenize("cafe\u{0301}"), tok4.pre_tokenize("cafe\u{0301}"));
+}
+
+#[test]
 fn llama3_gguf_tokenizer_matches_llama_cpp() {
     let g = Gguf::open(fixture("gguf_tok_llama3.gguf"), Device::Cpu).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -231,4 +257,34 @@ fn real_gguf() {
     let raw = g.raw_bytes("blk.0.attn_q.weight").unwrap();
     assert_eq!(raw.len(), t.dims[1] * t.row_bytes());
     assert_eq!(g.raw_words("blk.0.attn_q.weight").unwrap().shape(), &[raw.len() / 4]);
+}
+
+/// Real 2-shard split Qwen4 (`qwen4exp`) GGUF check (`RUSTMLX_QWEN4_GGUF`):
+/// opens both shards zero-copy, builds the 248,320-token `"qwen4"` tokenizer, parses `Arch::Qwen4Exp`
+/// metadata (4-stream HC, QSA indexer, layer-1 N-gram PLE), and verifies shard 2's 160M-row PLE table.
+#[test]
+#[ignore]
+fn real_qwen4_split_gguf_tokenizer_and_config() {
+    let Ok(p) = std::env::var("RUSTMLX_QWEN4_GGUF") else {
+        eprintln!("RUSTMLX_QWEN4_GGUF not set; skipped");
+        return;
+    };
+    let g = Gguf::open(&p, Device::Gpu).unwrap();
+    assert_eq!(g.shard_count(), 2);
+    assert!(g.is_mapped());
+    assert_eq!(g.tensors().len(), 912);
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    assert_eq!(tok.vocab_size(), 248320);
+    assert_eq!(tok.adds_bos(), None);
+    let ids = tok.encode("<|im_start|>user\nHello café\u{0301} 123!<|im_end|>\n<|im_start|>assistant\n", false).unwrap();
+    assert!(!ids.is_empty());
+    let ple = g.info("per_layer_token_embd.weight").unwrap();
+    assert_eq!((ple.ty, ple.dims.as_slice(), ple.nbytes), (GgmlType::Q8_0, &[128usize, 160_003_584][..], 21_760_487_424));
+    assert!(matches!(g.raw_words("per_layer_token_embd.weight"), Err(Error::InvalidArgument(_))));
+    let mc = g.model_config().unwrap();
+    assert_eq!(mc.arch, gguf::Arch::Qwen4Exp);
+    assert_eq!(mc.config.num_layers, 40);
+    let q4 = mc.qwen4.as_ref().unwrap();
+    assert_eq!((q4.hc_count, q4.hc_low_rank, q4.indexer_top_k), (4, 256, 2048));
+    assert_eq!(q4.ple.as_ref().unwrap().layer, 1);
 }

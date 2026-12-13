@@ -146,6 +146,9 @@ fn main() -> Result<()> {
         let bos = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜>" } else { "" };
         let think = if tok.token_to_id("<think>").is_some() { "<think>\n" } else { "" };
         format!("{bos}<｜User｜>{prompt}<｜Assistant｜>{think}")
+    } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
+        let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
+        format!("{bos}<|header_start|>user<|header_end|>\n\n{prompt}<|eot|><|header_start|>assistant<|header_end|>\n\n")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
     } else {
@@ -161,7 +164,7 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let ids = tok.encode(&text, add_special)?;
-    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
+    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;

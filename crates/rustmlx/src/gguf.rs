@@ -19,8 +19,10 @@
 //! other ggml type is available as raw blocks ([`Gguf::raw_bytes`], [`Gguf::raw_words`]).
 //!
 //! Model loading ([`Gguf::load_model`]) supports the `llama`, `qwen2` and `qwen3`
-//! architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`) and the Qwen3.5 hybrid
-//! `qwen35` (`gguf/hybrid.rs`), with float or block-quantised weights. llama.cpp's converter permutes the Q and K
+//! architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`), the Qwen3.5 hybrid
+//! `qwen35` (`gguf/hybrid.rs`), the hybrid MoE `qwen35moe`, and Qwen4 `qwen4exp`
+//! (`gguf/qwen4.rs`), from single-file or `llama-gguf-split` multi-shard
+//! (`*-00001-of-0000N.gguf`) GGUF files, with float or block-quantised weights. llama.cpp's converter permutes the Q and K
 //! projection rows of `llama` checkpoints so that its interleaved ("normal") RoPE equals
 //! the Hugging Face split-half rotation; `qwen2`/`qwen3` use llama.cpp's NeoX RoPE (split
 //! half) and are stored unpermuted. The loader undoes the `llama` permutation (an exact
@@ -38,6 +40,7 @@ mod hybrid;
 mod model;
 mod moe;
 mod parse;
+mod qwen4;
 
 pub use model::{Arch, ModelConfig, RopeScaling, hf_name, hf_name_for, unpermute_rows};
 use parse::parse;
@@ -305,6 +308,21 @@ impl ArrayValue {
             _ => None,
         }
     }
+
+    /// Non-negative integer array elements widened to `u64`.
+    pub fn to_u64s(&self) -> Option<Vec<u64>> {
+        match self {
+            ArrayValue::U8(v) => Some(v.iter().map(|&x| u64::from(x)).collect()),
+            ArrayValue::U16(v) => Some(v.iter().map(|&x| u64::from(x)).collect()),
+            ArrayValue::U32(v) => Some(v.iter().map(|&x| u64::from(x)).collect()),
+            ArrayValue::U64(v) => Some(v.clone()),
+            ArrayValue::I8(v) => v.iter().map(|&x| u64::try_from(x).ok()).collect(),
+            ArrayValue::I16(v) => v.iter().map(|&x| u64::try_from(x).ok()).collect(),
+            ArrayValue::I32(v) => v.iter().map(|&x| u64::try_from(x).ok()).collect(),
+            ArrayValue::I64(v) => v.iter().map(|&x| u64::try_from(x).ok()).collect(),
+            _ => None,
+        }
+    }
 }
 
 /// One tensor's directory entry.
@@ -351,19 +369,46 @@ pub fn parse_header(file: &[u8]) -> Result<Header> {
     parse(file).map_err(Error::Format)
 }
 
-/// An opened GGUF file.
+fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
+    match h.metadata.iter().find(|(k, _)| k == key) {
+        None => Ok(None),
+        Some((_, v)) => v
+            .as_u64()
+            .and_then(|x| usize::try_from(x).ok())
+            .map(Some)
+            .ok_or_else(|| Error::Format(format!("GGUF metadata: {key} must be a non-negative integer, got {}", v.type_name()))),
+    }
+}
+
+/// Parse `<stem>-00001-of-<count:05>.<ext>` on shard 1 of a split GGUF, returning `(dir, stem, ext)`.
+fn split_shard1_parts(path: &Path, count: usize) -> Result<(std::path::PathBuf, String, String)> {
+    let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Format(format!("non-UTF-8 GGUF filename: {}", path.display())))?;
+    let (base, ext) = fname.rsplit_once('.').filter(|(_, e)| e.eq_ignore_ascii_case("gguf")).ok_or_else(|| {
+        Error::Format(format!("GGUF split.count is {count}, expected shard 1 filename ending with -00001-of-{count:05}.gguf: {}", path.display()))
+    })?;
+    let suffix = format!("-00001-of-{count:05}");
+    let stem = base.strip_suffix(&suffix).filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::Format(format!("GGUF split.count is {count}, expected shard 1 filename ending with {suffix}.{ext}: {}", path.display()))
+    })?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    Ok((dir, stem.to_string(), ext.to_string()))
+}
+
+/// An opened GGUF file (or multi-shard `*-00001-of-0000N.gguf` split set).
 pub struct Gguf {
     header: Header,
-    image: FileImage,
+    images: Vec<FileImage>,
+    shard_files: Vec<(std::path::PathBuf, usize)>,
+    tensor_shard: Vec<usize>,
     by_key: HashMap<String, usize>,
     by_name: HashMap<String, usize>,
     device: Device,
 }
 
 impl Gguf {
-    /// Open `path` and parse its header. Arrays from it are on `device`. As for safetensors,
-    /// a mapped file must not be modified or truncated while it (or an array from it) is
-    /// alive.
+    /// Open `path` and parse its header (and any sibling shards when `split.count > 1` on
+    /// `*-00001-of-0000N.gguf`). Arrays from it are on `device`. As for safetensors, a mapped
+    /// file must not be modified or truncated while it (or an array from it) is alive.
     pub fn open(path: impl AsRef<Path>, device: Device) -> Result<Gguf> {
         let max = crate::context()?.device.max_buffer_length();
         Gguf::open_with_buffer_limit(path, device, max)
@@ -372,13 +417,79 @@ impl Gguf {
     /// [`Gguf::open`] as if the device's largest buffer were `max` bytes.
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<Gguf> {
-        let (image, header) = FileImage::open(path.as_ref(), max, |file| {
+        let path = path.as_ref();
+        let (image0, mut header) = FileImage::open(path, max, |file| {
             let h = parse(file)?;
             Ok((h.data_start, h))
         })?;
+        let split_no = header_usize(&header, "split.no")?;
+        let split_count = header_usize(&header, "split.count")?;
+        let split_total = header_usize(&header, "split.tensors.count")?;
+        if split_count == Some(0) {
+            return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
+        }
+        if let Some(no) = split_no.filter(|&n| n > 0) {
+            let msg = match split_count {
+                Some(c) if no < c => format!("GGUF split shard {} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead", no + 1),
+                Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
+                None => format!("GGUF split shard {}: open shard 1 instead", no + 1),
+            };
+            return Err(Error::InvalidArgument(msg));
+        }
+        let mut images = vec![image0];
+        let mut shard_files = vec![(path.to_path_buf(), header.data_start)];
+        let mut tensor_shard = vec![0usize; header.tensors.len()];
         let by_key = header.metadata.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
-        let by_name = header.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Gguf { header, image, by_key, by_name, device })
+        let mut by_name: HashMap<String, usize> = header.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        if let Some(count) = split_count.filter(|&c| c > 1) {
+            let (dir, stem, ext) = split_shard1_parts(path, count)?;
+            for s in 1..count {
+                let sib_path = dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1));
+                if !sib_path.is_file() {
+                    return Err(Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, sib_path.display())));
+                }
+                let (sib_img, sib_hdr) = FileImage::open(&sib_path, max, |file| {
+                    let h = parse(file)?;
+                    Ok((h.data_start, h))
+                })?;
+                if let Some(no) = header_usize(&sib_hdr, "split.no")?
+                    && no != s
+                {
+                    return Err(Error::Format(format!("GGUF shard {} has split.no {no} (expected {s})", sib_path.display())));
+                }
+                if let Some(c) = header_usize(&sib_hdr, "split.count")?
+                    && c != count
+                {
+                    return Err(Error::Format(format!("GGUF shard {} has split.count {c} (expected {count})", sib_path.display())));
+                }
+                if let (Some(want), Some(got)) = (split_total, header_usize(&sib_hdr, "split.tensors.count")?)
+                    && got != want
+                {
+                    return Err(Error::Format(format!("GGUF shard {} has split.tensors.count {got} (expected {want})", sib_path.display())));
+                }
+                let sib_data_start = sib_hdr.data_start;
+                images.push(sib_img);
+                shard_files.push((sib_path, sib_data_start));
+                for t in sib_hdr.tensors {
+                    let idx = header.tensors.len();
+                    if by_name.insert(t.name.clone(), idx).is_some() {
+                        return Err(Error::Format(format!("duplicate tensor {:?} across GGUF split shards", t.name)));
+                    }
+                    header.tensors.push(t);
+                    tensor_shard.push(s);
+                }
+            }
+        }
+        if let Some(want) = split_total
+            && header.tensors.len() != want
+        {
+            return Err(Error::Format(format!(
+                "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)",
+                header.tensors.len(),
+                images.len()
+            )));
+        }
+        Ok(Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device })
     }
 
     pub fn header(&self) -> &Header {
@@ -389,9 +500,14 @@ impl Gguf {
         self.device
     }
 
-    /// `true` if tensor arrays are views of the file mapping itself (zero-copy).
+    /// Number of GGUF shards opened (`1` for a single file, `split.count` for a split GGUF).
+    pub fn shard_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// `true` if tensor arrays are views of the file mapping(s) themselves (zero-copy).
     pub fn is_mapped(&self) -> bool {
-        self.image.is_mapped()
+        self.images.iter().all(FileImage::is_mapped)
     }
 
     /// Metadata value of `key`.
@@ -407,42 +523,65 @@ impl Gguf {
         self.by_name.get(name).map(|&i| &self.header.tensors[i])
     }
 
+    fn lookup(&self, name: &str) -> Result<(&TensorInfo, &FileImage)> {
+        let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
+        Ok((&self.header.tensors[i], &self.images[self.tensor_shard[i]]))
+    }
+
     fn need(&self, name: &str) -> Result<&TensorInfo> {
-        self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))
+        self.lookup(name).map(|(t, _)| t)
+    }
+
+    pub(super) fn tensor_bytes(&self, name: &str, begin: usize, end: usize) -> Result<Vec<u8>> {
+        let (_, img) = self.lookup(name)?;
+        img.bytes(begin, end)
+    }
+
+    pub(super) fn tensor_file_offset(&self, name: &str) -> Result<(&TensorInfo, &Path, usize)> {
+        let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
+        let t = &self.header.tensors[i];
+        let (path, data_start) = &self.shard_files[self.tensor_shard[i]];
+        Ok((t, path.as_path(), data_start + t.offset))
     }
 
     /// An F32, F16 or BF16 tensor as an array of its row-major [`TensorInfo::shape`]: a view
     /// of the file's storage when aligned (always for the default alignment), else a copy.
     /// Other types are `Error::Unsupported` (use [`Gguf::raw_bytes`] / [`Gguf::raw_words`]).
     pub fn array(&self, name: &str) -> Result<Array> {
-        let t = self.need(name)?;
+        let (t, img) = self.lookup(name)?;
         let dt = t.ty.dtype().ok_or_else(|| Error::Unsupported(format!("GGUF tensor {name:?} is {}: only F32, F16 and BF16 tensors become arrays", t.ty.name())))?;
-        self.image.array(dt, &t.shape(), t.offset, t.offset + t.nbytes, self.device)
+        img.array(dt, &t.shape(), t.offset, t.offset + t.nbytes, self.device)
     }
 
     /// Whether [`Gguf::array`] shares the file's storage for `name` (no per-tensor copy).
     pub fn is_shared(&self, name: &str) -> bool {
-        self.info(name).and_then(|t| t.ty.dtype().map(|dt| (t, dt))).is_some_and(|(t, dt)| self.image.is_shared(t.offset, t.offset + t.nbytes, dt.size()))
+        self.by_name
+            .get(name)
+            .and_then(|&i| {
+                let t = &self.header.tensors[i];
+                t.ty.dtype().map(|dt| (t, dt, &self.images[self.tensor_shard[i]]))
+            })
+            .is_some_and(|(t, dt, img)| img.is_shared(t.offset, t.offset + t.nbytes, dt.size()))
     }
 
     /// A copy of the tensor's bytes exactly as stored: ggml blocks, little-endian, rows of
     /// `dims[0]` elements (`dims[0] / block_size` blocks of `type_size` bytes each), rows
     /// ordered by `dims[1]`, then `dims[2]`, then `dims[3]`.
     pub fn raw_bytes(&self, name: &str) -> Result<Vec<u8>> {
-        let t = self.need(name)?;
-        self.image.bytes(t.offset, t.offset + t.nbytes)
+        let (t, img) = self.lookup(name)?;
+        img.bytes(t.offset, t.offset + t.nbytes)
     }
 
     /// The tensor's bytes (as [`Gguf::raw_bytes`]) as a U32 array of `ceil(nbytes / 4)`
     /// little-endian words for kernels: a view of the file's storage when the bytes start on
     /// a 4-byte boundary and fill whole words, else a copy zero-padded to a whole word.
     pub fn raw_words(&self, name: &str) -> Result<Array> {
-        let t = self.need(name)?;
+        let (t, img) = self.lookup(name)?;
         let (begin, end) = (t.offset, t.offset + t.nbytes);
         if t.nbytes.is_multiple_of(4) {
-            return self.image.array(Dtype::U32, &[t.nbytes / 4], begin, end, self.device);
+            return img.array(Dtype::U32, &[t.nbytes / 4], begin, end, self.device);
         }
-        let mut b = self.image.bytes(begin, end)?;
+        let mut b = img.bytes(begin, end)?;
         b.resize(t.nbytes.div_ceil(4) * 4, 0);
         let words: Vec<u32> = b.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
         Array::from_indices(&words, &[words.len()], self.device)

@@ -378,3 +378,8 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     `attn+experts`. Verified GPU == CPU == rerun on dense, MLX 4-bit, and GGUF Q8_0 MoE models with
     dropout, batching, accumulation, `modules_to_save` norms, save/load round-trips, host-oracle
     and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustmlx/tests/moe_lora.rs`).
+- **Model support matrix additions:**
+  - `DeepSeek-R1-Distill-Qwen (7B/14B)` — LoRA, QLoRA, full fine-tune, export.
+  - `Qwen35-MoE GGUF` (`qwen35moe`, single-file and multi-shard `*-00001-of-0000N.gguf`, `qwen35`/`qwen4` GGUF pre-tokenizer) — supported (inference, LoRA/QLoRA, `SparseMoe` + packed expert LoRA).
+  - `Qwen4-35B-A3B` (`qwen4exp` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`) — supported: 4-stream low-rank hyper-connections (`hc_*`, `output_hc_*`), QSA lightning-indexer sparse attention (`indexer.*`), demand-paged sliced 160M-row N-gram `per_layer_token_embd` (`ple_*`), `sigmoid`-gated Gated DeltaNet, `SparseMoe`, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_QWEN4.md`, `crates/rustmlx/tests/qwen4.rs`).
+  - `Llama-4-Scout-17B-16E` (`llama4` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`, `"llama4"` GPT-4o pre-tokenizer) — supported: iRoPE (`3` interleaved-RoPE + post-RoPE Q/K RMSNorm + 8192-chunk local attention + `1` NoPE with temperature scaling), `rope_freqs.weight`, sigmoid pre-input MoE routing (`weight_before_ffn`), ungated shared expert, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_LLAMA4.md`, `crates/rustmlx/tests/llama4.rs`).

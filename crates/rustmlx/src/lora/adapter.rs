@@ -774,8 +774,18 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
     let t = x.size().checked_div(d).unwrap_or(0);
     let h = x.try_reshape(&[t, d])?;
     let dt = h.dtype();
-    let (idx, w) = crate::moe::route(&moe.router.forward(&h)?, moe.top_k, moe.norm_topk_prob, dt)?;
-    let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
+    let logits = moe.router.forward(&h)?;
+    let (idx, w, hb) = if moe.sigmoid_pre_input {
+        let l32 = logits.try_astype(Dtype::F32)?;
+        let idx = l32.try_top_k(moe.top_k)?;
+        let w = crate::moe::sigmoid(&l32.try_gather_last(&idx)?, dt)?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?.try_binary(&w.try_reshape(&[t, moe.top_k, 1])?, BinaryOp::Mul)?;
+        (idx, w, hb)
+    } else {
+        let (idx, w) = crate::moe::route(&logits, moe.top_k, moe.norm_topk_prob, dt)?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
+        (idx, w, hb)
+    };
     let a = if gate_l.is_none() && up_l.is_none() {
         match (&moe.gate, &moe.up) {
             (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
@@ -790,9 +800,20 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
     };
     let y_base = moe.down.forward(&a, &idx)?;
     let [y] = adapt_gathered_all(vec![y_base], &a, &idx, &[down_l])?.try_into().map_err(|_| Error::Internal("expert down yields one output".into()))?;
-    let mut out = crate::moe::combine(&w, &y)?;
+    let mut out = if moe.sigmoid_pre_input {
+        let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+        for s in 1..moe.top_k {
+            acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+        }
+        acc
+    } else {
+        crate::moe::combine(&w, &y)?
+    };
     if let Some(s) = &moe.shared {
-        let sh = crate::moe::sigmoid(&s.gate.forward(&h)?, dt)?.try_binary(&s.mlp.forward(&h)?, BinaryOp::Mul)?;
+        let mut sh = s.mlp.forward(&h)?;
+        if let Some(g) = &s.gate {
+            sh = crate::moe::sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+        }
         out = out.try_binary(&sh, BinaryOp::Add)?;
     }
     out.try_reshape(x.shape())
@@ -846,7 +867,9 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 if let Some(sh) = &m.shared {
                     proj(&sh.mlp.gate_up, &mut v);
                     lin(&sh.mlp.down, &mut v);
-                    lin(&sh.gate, &mut v);
+                    if let Some(g) = &sh.gate {
+                        lin(g, &mut v);
+                    }
                 }
             }
         }

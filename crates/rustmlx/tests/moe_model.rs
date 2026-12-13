@@ -103,9 +103,10 @@ fn dense_layer(r: &mut Rng, e: usize, k: usize, i: usize, shared: bool, norm: bo
         down: Experts::Dense { w: rand(r, &[e, D, i], 1.0 / (i as f32).sqrt(), d, dt) },
         top_k: k,
         norm_topk_prob: norm,
+        sigmoid_pre_input: false,
         shared: shared.then(|| rustmlx::moe::SharedExpert {
             mlp: Mlp { gate_up: Projections::Separate(vec![lin(r, SI, D), lin(r, SI, D)]), down: lin(r, D, SI) },
-            gate: lin(r, 1, D),
+            gate: Some(lin(r, 1, D)),
         }),
     }
 }
@@ -140,7 +141,7 @@ fn shared_expert_is_added_once() {
         let with = m.forward(&h).unwrap();
         let sh = m.shared.take().unwrap();
         let routed = m.forward(&h).unwrap();
-        let expect = &routed + &(&rustmlx::moe::sigmoid(&sh.gate.forward(&h).unwrap(), Dtype::BF16).unwrap() * &sh.mlp.forward(&h).unwrap());
+        let expect = &routed + &(&rustmlx::moe::sigmoid(&sh.gate.as_ref().unwrap().forward(&h).unwrap(), Dtype::BF16).unwrap() * &sh.mlp.forward(&h).unwrap());
         assert_eq!(with.to_bits().unwrap(), expect.to_bits().unwrap(), "{d:?}");
         assert_ne!(with.to_bits().unwrap(), routed.to_bits().unwrap());
     }
@@ -312,7 +313,7 @@ fn take_q(m: &SparseMoe) -> SparseMoe {
             _ => unreachable!(),
         };
         let Projections::Separate(v) = &s.mlp.gate_up else { unreachable!() };
-        rustmlx::moe::SharedExpert { mlp: Mlp { gate_up: Projections::Separate(v.iter().map(lin).collect()), down: lin(&s.mlp.down) }, gate: lin(&s.gate) }
+        rustmlx::moe::SharedExpert { mlp: Mlp { gate_up: Projections::Separate(v.iter().map(lin).collect()), down: lin(&s.mlp.down) }, gate: s.gate.as_ref().map(lin) }
     });
     c
 }
@@ -328,7 +329,7 @@ fn take(m: &SparseMoe) -> SparseMoe {
         Experts::Quantized { wq, scales, biases, group, bits } => Experts::Quantized { wq: wq.clone(), scales: scales.clone(), biases: biases.clone(), group: *group, bits: *bits },
         Experts::Gguf { w } => Experts::Gguf { w: w.clone() },
     };
-    SparseMoe { router: lin(&m.router), gate: ex(&m.gate), up: ex(&m.up), down: ex(&m.down), top_k: m.top_k, norm_topk_prob: m.norm_topk_prob, shared: None }
+    SparseMoe { router: lin(&m.router), gate: ex(&m.gate), up: ex(&m.up), down: ex(&m.down), top_k: m.top_k, norm_topk_prob: m.norm_topk_prob, sigmoid_pre_input: m.sigmoid_pre_input, shared: None }
 }
 
 /// Expert weights are frozen (no gradient is produced for them, as for quantised weights),

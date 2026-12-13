@@ -147,10 +147,13 @@ def ranges(s):
 
 def write_tables(tmp, ver):
     letter = probe(tmp, "qwen2", "a")
+    mark = probe(tmp, "qwen35", "a") - letter
+    assert probe(tmp, "qwen4", "a") == (letter | mark)
     number = probe(tmp, "llama-bpe", "1")
     other = probe(tmp, "qwen2", "!")
+    assert probe(tmp, "qwen35", "!") == (other - mark) and probe(tmp, "qwen4", "!") == (other - mark)
     allcp = set(c for c in range(0x80, 0x110000) if not 0xD800 <= c <= 0xDFFF)
-    assert not (letter & number) and not (letter & other) and not (number & other)
+    assert not (letter & number) and not (letter & other) and not (number & other) and mark <= other
     space = allcp - letter - number - other
 
     def table(name, doc, s):
@@ -168,11 +171,12 @@ def write_tables(tmp, ver):
            "/// The llama.cpp build these tables were measured from.\n"
            f"pub const LLAMA_CPP_VERSION: &str = {json.dumps(ver)};\n\n"
            + table("LETTER", "Non-ASCII code points llama.cpp's pre-tokenizer treats as `\\p{L}`.", letter) + "\n"
+           + table("MARK", "Non-ASCII code points llama.cpp's `qwen35` / `qwen4` pre-tokenizers treat as `\\p{M}`.", mark) + "\n"
            + table("NUMBER", "Non-ASCII code points llama.cpp's pre-tokenizer treats as `\\p{N}`.", number) + "\n"
            + table("SPACE", "Non-ASCII code points llama.cpp's pre-tokenizer treats as `\\s`.", space))
     with open(TABLES, "w") as f:
         f.write(src)
-    print(f"tables: {len(letter)} letters, {len(number)} numbers, {len(space)} spaces (non-ASCII)")
+    print(f"tables: {len(letter)} letters, {len(mark)} marks, {len(number)} numbers, {len(space)} spaces (non-ASCII)")
 
 # ---- 2. fixture tokenizers -----------------------------------------------------------
 def from_hf(name, pre, add_bos):
@@ -272,9 +276,10 @@ def run_corpus(model, sep, all_texts, out_name, meta, nps_sep):
     # BOS and EOS are added only for models that add BOS
     add_special = tokenize(model, "a", True) != tokenize(model, "a", False)
     special = [{"text": t, "ids": tokenize(model, t, True)} for t in texts[:8] + [""]]
+    payload = {"llama_cpp": meta, "add_special": add_special, "cases": cases, "with_special": special,
+               "no_parse_special": no_parse_special(model, nps_sep, all_texts)}
     with open(os.path.join(FIX, out_name), "w") as f:
-        json.dump({"llama_cpp": meta, "add_special": add_special, "cases": cases, "with_special": special,
-                   "no_parse_special": no_parse_special(model, nps_sep, all_texts)}, f, ensure_ascii=False, indent=0)
+        json.dump(payload, f, ensure_ascii=False, indent=0)
     print(f"{out_name}: {len(cases)} cases")
 
 def main():
@@ -286,6 +291,8 @@ def main():
     # --no-parse-special separators: user-defined tokens ("Ġfoo" in the Qwen2 fixture,
     # "<tool_response>" in Qwen3); the Llama-3 fixture has none, so one call per text
     run_corpus(q, "<|endoftext|>", texts, "gguf_tok_qwen2_cases.json", ver, "Ġfoo")
+    q35, _, _ = from_hf("qwen", "qwen35", False)
+    run_corpus(q35, "<|endoftext|>", texts, "gguf_tok_qwen35_cases.json", ver, "Ġfoo")
     l, _, _ = from_hf("llama3", "llama-bpe", True)
     run_corpus(l, "<|eot_id|>", texts, "gguf_tok_llama3_cases.json", ver, None)
     if len(sys.argv) > 1:

@@ -27,6 +27,9 @@ pub(super) enum Pattern {
     Llama3,
     /// Qwen3.5: as Qwen, with `\p{M}` joined to the letter runs.
     Qwen35,
+    /// GPT-4o / Llama 4 (`LLAMA_VOCAB_PRE_TYPE_GPT4O`): camelCase-aware `[\p{L}\p{M}]` runs,
+    /// attached contractions, 1..=3 digits, and `[\r\n/]*` punctuation tails.
+    Gpt4o,
     /// GPT-2 (ByteLevel `use_regex`).
     Gpt2,
 }
@@ -88,9 +91,13 @@ impl Classes {
     fn other(self, c: char) -> bool {
         !self.s(c) && !self.l(c) && !self.n(c)
     }
-    /// `\p{M}` (HF's table; only the Qwen3.5 pattern, read from tokenizer.json, uses it).
+    /// `\p{M}` (Qwen3.5 / Qwen4 pattern).
     fn m(self, c: char) -> bool {
-        !c.is_ascii() && in_table(unicode_tables::MARK, c)
+        match (c.is_ascii(), self) {
+            (true, _) => false,
+            (false, Classes::Hf) => in_table(unicode_tables::MARK, c),
+            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::MARK, c),
+        }
     }
     /// Whether `c` matches the contraction letter `want` (ASCII lowercase) case-insensitively.
     fn fold_eq(self, c: char, want: char) -> bool {
@@ -130,7 +137,7 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
     // folding, where only U+017F LONG S folds onto one of these ASCII letters; llama.cpp:
     // ASCII case only)
     let contraction = |i: usize, fold: bool| -> Option<usize> {
-        if at(i) != '\'' {
+        if i >= n || at(i) != '\'' {
             return None;
         }
         let eq = |j: usize, want: char| {
@@ -181,6 +188,60 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                     return run(run(i, &is_other), &is_crlf);
                 }
                 // whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+                let r = run(i, &is_s);
+                if let Some(p) = (i..r).rev().find(|&p| is_crlf(at(p))) {
+                    return p + 1;
+                }
+                if r == n || r - i < 2 { r } else { r - 1 }
+            })(),
+            Pattern::Gpt4o => (|| {
+                let is_lm4 = |ch: char| cl.l(ch) || cl.m(ch);
+                let is_up = |ch: char| is_lm4(ch) && !ch.is_ascii_lowercase();
+                let is_lo = |ch: char| is_lm4(ch) && !ch.is_ascii_uppercase();
+                let has_pref = !is_crlf(c) && !is_l(c) && !is_n(c);
+                // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
+                for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
+                    let s = i + p;
+                    if s >= n {
+                        continue;
+                    }
+                    let u_max = run(s, &is_up);
+                    for u_end in (s..=u_max).rev() {
+                        let l_end = run(u_end, &is_lo);
+                        if l_end > u_end {
+                            return contraction(l_end, true).unwrap_or(l_end);
+                        }
+                    }
+                }
+                // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
+                for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
+                    let s = i + p;
+                    if s >= n {
+                        continue;
+                    }
+                    let u_max = run(s, &is_up);
+                    if u_max > s {
+                        let l_end = run(u_max, &is_lo);
+                        return contraction(l_end, true).unwrap_or(l_end);
+                    }
+                }
+                // Branch 3: \p{N}{1,3}
+                if is_n(c) {
+                    let mut j = i + 1;
+                    while j < n && j - i < 3 && is_n(at(j)) {
+                        j += 1;
+                    }
+                    return j;
+                }
+                // Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+                let is_crlf_slash = |ch: char| is_crlf(ch) || ch == '/';
+                if c == ' ' && i + 1 < n && cl.other(at(i + 1)) {
+                    return run(run(i + 1, &|ch| cl.other(ch)), &is_crlf_slash);
+                }
+                if cl.other(c) {
+                    return run(run(i, &|ch| cl.other(ch)), &is_crlf_slash);
+                }
+                // Branches 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
                 let r = run(i, &is_s);
                 if let Some(p) = (i..r).rev().find(|&p| is_crlf(at(p))) {
                     return p + 1;

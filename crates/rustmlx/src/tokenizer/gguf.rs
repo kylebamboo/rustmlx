@@ -1,7 +1,8 @@
 //! Tokenizers from GGUF metadata, tokenized as llama.cpp does.
 //!
 //! Supported: `tokenizer.ggml.model = "gpt2"` (byte-level BPE) with the pre-tokenizer
-//! `tokenizer.ggml.pre` of the Qwen2 family (`qwen2`, `deepseek-r1-qwen`) or Llama 3
+//! `tokenizer.ggml.pre` of the Qwen2/3/3.5 family (`qwen2`, `qwen35`, `deepseek-r1-qwen`),
+//! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), or Llama 3
 //! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary).
 //! Everything else is refused. The semantics follow llama.cpp, the format's reference,
 //! where it differs from Hugging Face `tokenizers`:
@@ -45,7 +46,7 @@ fn unsupported(m: impl std::fmt::Display) -> Error {
 const PROMOTED_BY_ROLE: [(&str, &[&str]); 8] = [
     (
         "tokenizer.ggml.eot_token_id",
-        &["<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>"],
+        &["<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>"],
     ),
     ("tokenizer.ggml.eom_token_id", &["<|eom_id|>"]),
     ("tokenizer.ggml.fim_pre_token_id", &["<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>", "▁<PRE>", "<|code_prefix|>", "<|prefix|>"]),
@@ -63,6 +64,7 @@ const ROLE_ALIASES: [(&str, &str); 3] =
 /// End-of-generation texts llama.cpp always marks as control tokens.
 const PROMOTED_EOG: &[&str] = &[
     "<|eot_id|>",
+    "<|eot|>",
     "<|im_end|>",
     "<|end|>",
     "<|return|>",
@@ -91,9 +93,12 @@ fn can_overlap(a: &[u8], b: &[u8]) -> bool {
     (1..n).any(|k| a[a.len() - k..] == b[..k] || b[b.len() - k..] == a[..k])
 }
 
-/// Pre-tokenizer names of the Qwen2 family (no BOS by default) and of Llama 3 (BOS by default).
+/// Pre-tokenizer names of the Qwen2 family, Qwen3.5/Qwen4 (`\p{M}` joined to letters; no BOS
+/// by default), and Llama 3 (BOS by default).
 const QWEN2_PRES: [&str; 2] = ["qwen2", "deepseek-r1-qwen"];
+const QWEN35_PRES: [&str; 2] = ["qwen35", "qwen4"];
 const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
+const LLAMA4_PRES: [&str; 1] = ["llama4"];
 
 impl Tokenizer {
     /// llama.cpp's BOS decision for the vocabulary in GGUF metadata (`llama_vocab_get_add_bos`
@@ -115,7 +120,7 @@ impl Tokenizer {
         let add_bos = match get("tokenizer.ggml.add_bos_token") {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
-                Some(p) if model == "gpt2" && QWEN2_PRES.contains(&p) => false,
+                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p)) => false,
                 Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
             },
@@ -159,8 +164,11 @@ impl Tokenizer {
         let pre = string("tokenizer.ggml.pre")?.ok_or_else(|| unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)"))?;
         let (pattern, ignore_merges) = match pre {
             _ if QWEN2_PRES.contains(&pre) => (Pattern::Qwen, false),
+            "qwen35" => (Pattern::Qwen35, false),
+            "qwen4" => (Pattern::Qwen35, true),
             _ if LLAMA3_PRES.contains(&pre) => (Pattern::Llama3, true),
-            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, deepseek-r1-qwen, llama3, llama-v3, llama-bpe)"))),
+            _ if LLAMA4_PRES.contains(&pre) => (Pattern::Gpt4o, false),
+            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4)"))),
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
         let name = string("general.name")?.unwrap_or("").to_lowercase();

@@ -1,0 +1,346 @@
+//! Qwen4 (`general.architecture = "qwen4exp"`) GGUF metadata parser and subsystem loader
+//! (docs/FP_CONTRACT_QWEN4.md): Hyper-Connections (`hc_*`, `output_hc_*`), Lightning-Indexer
+//! Sparse Attention (`indexer.*`), and N-gram Per-Layer Embeddings (`ple_*`, `per_layer_token_embd`).
+
+use super::model::md_err;
+use super::{GgmlType, Gguf, SUPPORTED_QUANT};
+use crate::linear::LayerKind;
+use crate::nn::{Config, Linear};
+use crate::qwen4::{HcMixer, PleConfig, PleLayer, PleTable, QsaIndexer, Qwen4Config, Qwen4Extra, Qwen4Layer};
+use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
+
+/// Whether `gguf` is a `qwen4exp`-only tensor (handled by [`Gguf::load_qwen4_extra`] rather than
+/// [`LlamaModel::from_weights`]).
+pub(super) fn is_qwen4_tensor(gguf: &str, layers: usize) -> bool {
+    if matches!(
+        gguf,
+        "output_hc_norm.weight"
+            | "output_hc_down.weight"
+            | "output_hc_up.weight"
+            | "per_layer_token_embd.weight"
+            | "per_layer_token_embd.scale"
+    ) {
+        return true;
+    }
+    let Some((l, rest)) = gguf.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+        return false;
+    };
+    let Ok(i) = l.parse::<usize>() else { return false };
+    if i >= layers || l != i.to_string() {
+        return false;
+    }
+    matches!(
+        rest,
+        "hc_attn_norm.weight"
+            | "hc_attn_up.weight"
+            | "hc_attn_down_inject.weight"
+            | "hc_attn_down.weight"
+            | "hc_attn_inject.weight"
+            | "hc_ffn_norm.weight"
+            | "hc_ffn_up.weight"
+            | "hc_ffn_down_inject.weight"
+            | "hc_ffn_down.weight"
+            | "hc_ffn_inject.weight"
+            | "indexer.q_proj.weight"
+            | "indexer.k_proj.weight"
+            | "indexer.q_norm.weight"
+            | "indexer.k_norm.weight"
+            | "ple_key.weight"
+            | "ple_value.weight"
+            | "ple_norm_key.weight"
+            | "ple_norm_query.weight"
+            | "ple_norm_conv.weight"
+            | "ple_conv1d.weight"
+    )
+}
+
+impl Gguf {
+    fn u64_array_key(&self, key: &str, min_len: usize) -> Result<Option<Vec<u64>>> {
+        let Some(v) = self.get(key) else { return Ok(None) };
+        let arr = v.as_array().and_then(|a| a.to_u64s()).ok_or_else(|| md_err(format!("{key} must be a non-negative integer array")))?;
+        if arr.len() < min_len {
+            return Err(md_err(format!("{key} has {} entries, need at least {min_len}", arr.len())));
+        }
+        Ok(Some(arr))
+    }
+
+    pub(super) fn qwen4_config(&self, arch: &str, hidden_size: usize, layers: usize, rotary_dim: usize, layer_types: &[LayerKind]) -> Result<Qwen4Config> {
+        let k = |s: &str| format!("{arch}.{s}");
+        let need_pos = |s: &str| -> Result<usize> {
+            let key = k(s);
+            self.usize_key(&key)?.filter(|&v| v > 0).ok_or_else(|| md_err(format!("missing or zero {key}")))
+        };
+        let hc_count = need_pos("hyper_connection.count")?;
+        if hc_count <= 1 {
+            return Err(md_err(format!("{} must be > 1, got {hc_count}", k("hyper_connection.count"))));
+        }
+        let hc_low_rank = need_pos("hyper_connection.low_rank")?;
+        let indexer_head_count = need_pos("attention.indexer.head_count")?;
+        let indexer_key_length = need_pos("attention.indexer.key_length")?;
+        if indexer_key_length < rotary_dim {
+            return Err(md_err(format!("{} ({indexer_key_length}) < rotary_dim ({rotary_dim})", k("attention.indexer.key_length"))));
+        }
+        let indexer_top_k = need_pos("attention.indexer.top_k")?;
+
+        let compress_ratios = match self.get(&k("attention.compress_ratios")) {
+            Some(v) if v.as_array().is_some() => {
+                let raw = self.u64_array_key(&k("attention.compress_ratios"), layers)?.unwrap_or_default();
+                raw[..layers].iter().map(|&x| usize::try_from(x).map_err(|_| md_err("compress_ratio overflow"))).collect::<Result<Vec<_>>>()?
+            }
+            Some(v) => {
+                let r = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or_else(|| md_err(format!("{} must be a non-negative integer or array", k("attention.compress_ratios"))))?;
+                layer_types.iter().map(|&lt| if lt == LayerKind::Full { r } else { 0 }).collect()
+            }
+            None => vec![0; layers],
+        };
+        let mut common_r = 0usize;
+        for (i, (&r, &lt)) in compress_ratios.iter().zip(layer_types).enumerate() {
+            if lt == LayerKind::Linear && r != 0 {
+                return Err(md_err(format!("layer {i} is linear attention but has compress_ratio {r}")));
+            }
+            if r == 0 {
+                continue;
+            }
+            if r == 1 || !indexer_top_k.is_multiple_of(r) {
+                return Err(md_err(format!("QSA compress_ratio {r} must be > 1 and divide indexer.top_k {indexer_top_k}")));
+            }
+            if common_r != 0 && common_r != r {
+                return Err(md_err(format!("QSA layers must share one compress_ratio, got {common_r} and {r}")));
+            }
+            common_r = r;
+        }
+
+        let ple = match self.get(&k("ple.layers")) {
+            Some(v) => {
+                let pls = v.as_array().and_then(|a| a.to_u64s()).ok_or_else(|| md_err(format!("{} must be an integer array", k("ple.layers"))))?;
+                if pls.is_empty() {
+                    None
+                } else {
+                    if pls.len() != 1 {
+                        return Err(Error::Unsupported(format!("{} lists {} layers (only one PLE layer is supported)", k("ple.layers"), pls.len())));
+                    }
+                    let layer = usize::try_from(pls[0]).ok().filter(|&l| l < layers).ok_or_else(|| md_err(format!("PLE layer {} out of range 0..{layers}", pls[0])))?;
+                    if layer_types[layer] != LayerKind::Linear {
+                        return Err(md_err(format!("PLE layer {layer} must be a linear-attention layer")));
+                    }
+                    let ngram_size = need_pos("ple.ngram_size")?;
+                    if ngram_size < 2 {
+                        return Err(md_err(format!("{} must be >= 2, got {ngram_size}", k("ple.ngram_size"))));
+                    }
+                    let heads_per_ngram = need_pos("ple.heads_per_ngram")?;
+                    let conv_kernel = need_pos("ple.conv_kernel")?;
+                    let head_dim = need_pos("embedding_length_per_layer_input")?;
+                    let n_heads = (ngram_size - 1) * heads_per_ngram;
+                    if n_heads * head_dim != hidden_size {
+                        return Err(md_err(format!("PLE width {n_heads} * {head_dim} != embedding_length {hidden_size}")));
+                    }
+                    let eos_u = self.usize_key(&k("ple.eos_token_id"))?.ok_or_else(|| md_err(format!("missing {}", k("ple.eos_token_id"))))?;
+                    let eos_token_id = u32::try_from(eos_u).map_err(|_| md_err("ple.eos_token_id exceeds u32"))?;
+                    let image_token_id = match self.usize_key(&k("ple.image_token_id"))? {
+                        Some(x) => Some(u32::try_from(x).map_err(|_| md_err("ple.image_token_id exceeds u32"))?),
+                        None => None,
+                    };
+                    let mut mults = self.u64_array_key(&k("ple.layer_multipliers"), ngram_size)?.ok_or_else(|| md_err(format!("missing {}", k("ple.layer_multipliers"))))?;
+                    mults.truncate(ngram_size);
+                    let mut offsets = self.u64_array_key(&k("ple.head_offsets"), n_heads)?.ok_or_else(|| md_err(format!("missing {}", k("ple.head_offsets"))))?;
+                    offsets.truncate(n_heads);
+                    let mut vocabs = self.u64_array_key(&k("ple.head_vocab_sizes"), n_heads)?.ok_or_else(|| md_err(format!("missing {}", k("ple.head_vocab_sizes"))))?;
+                    vocabs.truncate(n_heads);
+                    for h in 0..n_heads {
+                        let (off, vs) = (offsets[h], vocabs[h]);
+                        if vs == 0 || off.checked_add(vs).is_none_or(|end| end > i32::MAX as u64) {
+                            return Err(md_err(format!("PLE head {h} range ({off}, +{vs}) invalid or exceeds i32::MAX")));
+                        }
+                    }
+                    Some(PleConfig {
+                        layer,
+                        ngram_size,
+                        heads_per_ngram,
+                        head_dim,
+                        conv_kernel,
+                        eos_token_id,
+                        image_token_id,
+                        layer_multipliers: mults,
+                        head_offsets: offsets,
+                        head_vocab_sizes: vocabs,
+                    })
+                }
+            }
+            None => None,
+        };
+
+        Ok(Qwen4Config {
+            hc_count,
+            hc_low_rank,
+            indexer_head_count,
+            indexer_key_length,
+            indexer_top_k,
+            compress_ratios,
+            ple,
+        })
+    }
+
+    pub(super) fn load_qwen4_extra(&self, c: &Config, q4: &Qwen4Config, act: Dtype) -> Result<Qwen4Extra> {
+        let (d, hc, lr, eps) = (c.hidden_size, q4.hc_count, q4.hc_low_rank, c.rms_norm_eps);
+        let hc_dim = hc * d;
+
+        if self.info("output_norm.weight").is_some() {
+            return Err(Error::Format("qwen4exp model has both output_norm.weight and output_hc_*".into()));
+        }
+        for i in 0..c.num_layers {
+            for legacy in ["attn_norm", "ffn_norm", "post_attention_norm"] {
+                let name = format!("blk.{i}.{legacy}.weight");
+                if self.info(&name).is_some() {
+                    return Err(Error::Format(format!("qwen4exp layer {i} has unexpected single-stream norm {name:?}")));
+                }
+            }
+        }
+
+        let lin_2d = |name: &str, out_f: usize, in_f: usize| -> Result<Linear> {
+            let t = self.info(name).ok_or_else(|| Error::Format(format!("missing Qwen4 tensor {name:?}")))?;
+            if t.shape() != [out_f, in_f] {
+                return Err(Error::Format(format!("GGUF tensor {name:?} has shape {:?}, expected [{out_f}, {in_f}]", t.shape())));
+            }
+            if t.ty.dtype().is_some() {
+                let w = self.array(name)?.try_astype(act)?.try_copy()?;
+                crate::eval(&[&w])?;
+                return Ok(Linear::Dense { w, bias: None });
+            }
+            let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
+                Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
+            })?;
+            let raw = self.raw_bytes(name)?;
+            Ok(Linear::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &[out_f, in_f], self.device)?, bias: None })
+        };
+
+        let norm_f32 = |name: &str, shape: &[usize]| -> Result<Array> {
+            let t = self.info(name).ok_or_else(|| Error::Format(format!("missing Qwen4 norm tensor {name:?}")))?;
+            let want: usize = shape.iter().product();
+            if t.ty.dtype().is_none() || t.shape().iter().product::<usize>() != want || !(t.shape() == shape || t.shape() == [want]) {
+                return Err(Error::Format(format!("GGUF norm {name:?} is {:?} {}, expected {shape:?} float", t.shape(), t.ty.name())));
+            }
+            let w = self.array(name)?.try_astype(Dtype::F32)?.try_reshape(shape)?.try_copy()?;
+            crate::eval(&[&w])?;
+            Ok(w)
+        };
+
+        let load_hc = |prefix: &str, need_inject: bool| -> Result<HcMixer> {
+            let norm_w = norm_f32(&format!("{prefix}_norm.weight"), &[hc, d])?;
+            let up = lin_2d(&format!("{prefix}_up.weight"), hc_dim, lr)?;
+            if !need_inject {
+                let down = lin_2d(&format!("{prefix}_down.weight"), lr, hc_dim)?;
+                return Ok(HcMixer { norm_w, down_inject: None, down: Some(down), inject: None, up, hc_count: hc, low_rank: lr, eps });
+            }
+            let merged_name = format!("{prefix}_down_inject.weight");
+            let down_name = format!("{prefix}_down.weight");
+            let inj_name = format!("{prefix}_inject.weight");
+            if self.info(&merged_name).is_some() {
+                if self.info(&down_name).is_some() || self.info(&inj_name).is_some() {
+                    return Err(Error::Format(format!("ambiguous Qwen4 HC projections: both {merged_name:?} and separate down/inject exist")));
+                }
+                let di = lin_2d(&merged_name, lr + hc, hc_dim)?;
+                Ok(HcMixer { norm_w, down_inject: Some(di), down: None, inject: None, up, hc_count: hc, low_rank: lr, eps })
+            } else {
+                let down = lin_2d(&down_name, lr, hc_dim)?;
+                let inj = lin_2d(&inj_name, hc, hc_dim)?;
+                Ok(HcMixer { norm_w, down_inject: None, down: Some(down), inject: Some(inj), up, hc_count: hc, low_rank: lr, eps })
+            }
+        };
+
+        let head_hc = load_hc("output_hc", false)?;
+
+        let ple_table = match &q4.ple {
+            Some(pc) => {
+                let (t, shard_path, abs_off) = self
+                    .tensor_file_offset("per_layer_token_embd.weight")
+                    .map_err(|_| Error::Format("missing Qwen4 PLE table tensor \"per_layer_token_embd.weight\"".into()))?;
+                let min_rows = pc.head_offsets.iter().zip(&pc.head_vocab_sizes).map(|(&o, &v)| (o + v) as usize).max().unwrap_or(0);
+                if t.dims.len() != 2 || t.dims[0] != pc.head_dim || t.dims[1] < min_rows {
+                    return Err(Error::Format(format!(
+                        "per_layer_token_embd.weight has ggml dims {:?}, need [{}, >= {min_rows}]",
+                        t.dims, pc.head_dim
+                    )));
+                }
+                let scale = match self.info("per_layer_token_embd.scale") {
+                    Some(st) => {
+                        if st.ty != GgmlType::F32 || st.shape() != [1] {
+                            return Err(Error::Format(format!("per_layer_token_embd.scale must be F32 [1], got {:?} {}", st.shape(), st.ty.name())));
+                        }
+                        Some(self.array("per_layer_token_embd.scale")?.to_vec()?[0])
+                    }
+                    None => None,
+                };
+                Some(PleTable::from_mapped_file(shard_path, abs_off, t.dims[1], pc.head_dim, t.ty, scale)?)
+            }
+            None => {
+                if self.info("per_layer_token_embd.weight").is_some() || self.info("per_layer_token_embd.scale").is_some() {
+                    return Err(Error::Format("per_layer_token_embd tensor present without qwen4exp.ple.layers metadata".into()));
+                }
+                None
+            }
+        };
+
+        let mut layers = Vec::with_capacity(c.num_layers);
+        for i in 0..c.num_layers {
+            let hc_attn = load_hc(&format!("blk.{i}.hc_attn"), true)?;
+            let hc_ffn = load_hc(&format!("blk.{i}.hc_ffn"), true)?;
+
+            let r = q4.compress_ratios[i];
+            let indexer = if r > 0 {
+                let (nh, kd) = (q4.indexer_head_count, q4.indexer_key_length);
+                Some(QsaIndexer {
+                    q_proj: lin_2d(&format!("blk.{i}.indexer.q_proj.weight"), nh * kd, d)?,
+                    k_proj: lin_2d(&format!("blk.{i}.indexer.k_proj.weight"), kd, d)?,
+                    q_norm: norm_f32(&format!("blk.{i}.indexer.q_norm.weight"), &[kd])?,
+                    k_norm: norm_f32(&format!("blk.{i}.indexer.k_norm.weight"), &[kd])?,
+                    num_heads: nh,
+                    head_dim: kd,
+                    top_k: q4.indexer_top_k,
+                    kpool: r,
+                    eps,
+                })
+            } else {
+                for sub in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+                    let name = format!("blk.{i}.indexer.{sub}.weight");
+                    if self.info(&name).is_some() {
+                        return Err(Error::Format(format!("unexpected indexer tensor {name:?} on layer {i} with compress_ratio 0")));
+                    }
+                }
+                None
+            };
+
+            let ple = match &q4.ple {
+                Some(pc) if pc.layer == i => {
+                    let key = lin_2d(&format!("blk.{i}.ple_key.weight"), hc_dim, d)?;
+                    let value = lin_2d(&format!("blk.{i}.ple_value.weight"), d, d)?;
+                    let norm_key = norm_f32(&format!("blk.{i}.ple_norm_key.weight"), &[hc, d])?;
+                    let norm_query = norm_f32(&format!("blk.{i}.ple_norm_query.weight"), &[hc, d])?;
+                    let norm_conv = norm_f32(&format!("blk.{i}.ple_norm_conv.weight"), &[hc, d])?;
+                    let cname = format!("blk.{i}.ple_conv1d.weight");
+                    let ct = self.info(&cname).ok_or_else(|| Error::Format(format!("missing Qwen4 PLE tensor {cname:?}")))?;
+                    let kk = pc.conv_kernel;
+                    if ct.ty.dtype().is_none() || ct.shape().first() != Some(&hc_dim) || !(ct.shape() == [hc_dim, kk] || ct.shape() == [hc_dim, 1, kk]) {
+                        return Err(Error::Format(format!("GGUF tensor {cname:?} is {:?} {}, expected [{hc_dim}, {kk}] float", ct.shape(), ct.ty.name())));
+                    }
+                    let cw = self.array(&cname)?.try_reshape(&[hc_dim, kk])?.try_contiguous()?;
+                    let conv_taps = crate::linear::conv_taps(&cw)?;
+                    crate::eval(&conv_taps.iter().collect::<Vec<_>>())?;
+                    Some(PleLayer { key, value, norm_key, norm_query, norm_conv, conv_taps, ngram_size: pc.ngram_size, conv_kernel: kk, eps })
+                }
+                _ => {
+                    for sub in ["ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d"] {
+                        let name = format!("blk.{i}.{sub}.weight");
+                        if self.info(&name).is_some() {
+                            return Err(Error::Format(format!("unexpected PLE tensor {name:?} on non-PLE layer {i}")));
+                        }
+                    }
+                    None
+                }
+            };
+
+            layers.push(Qwen4Layer { hc_attn, hc_ffn, indexer, ple });
+        }
+
+        Ok(Qwen4Extra { config: q4.clone(), layers, head_hc, ple_table })
+    }
+}

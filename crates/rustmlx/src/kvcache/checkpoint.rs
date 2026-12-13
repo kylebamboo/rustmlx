@@ -37,6 +37,10 @@ pub(crate) struct Checkpoint {
     /// `arrays()`, the states included) and never written in place (the recurrence always
     /// writes a new buffer), so these handles stay intact through the call.
     linear: super::NewLinear,
+    qwen4_idx_empty: Vec<bool>,
+    qwen4_idx_pre: Vec<Option<Pre>>,
+    qwen4_ple_conv: Vec<Option<Array>>,
+    qwen4_prev_tokens: Vec<u32>,
 }
 
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
@@ -85,7 +89,18 @@ impl KvCache {
         let n = self.layers.len();
         let cpu = |l: &&(Array, Array)| self.config.window.is_some() && l.0.device() == Device::Cpu;
         let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
-        Ok(Checkpoint { len: self.len, empty: self.layers.iter().map(Option::is_none).collect(), pre: vec![None; n], saved: vec![vec![]; n], whole, linear: self.linear.clone() })
+        Ok(Checkpoint {
+            len: self.len,
+            empty: self.layers.iter().map(Option::is_none).collect(),
+            pre: vec![None; n],
+            saved: vec![vec![]; n],
+            whole,
+            linear: self.linear.clone(),
+            qwen4_idx_empty: self.qwen4_idx_k.iter().map(Option::is_none).collect(),
+            qwen4_idx_pre: vec![None; n],
+            qwen4_ple_conv: self.qwen4_ple_conv.clone(),
+            qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
+        })
     }
 
     /// The checkpoint of a call that runs as one chunk of `t` tokens: [`KvCache::checkpoint`]
@@ -105,6 +120,7 @@ impl KvCache {
     /// save nothing here: the checkpoint holds them whole.
     pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
         ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
+        ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         let layout = self.config.layout();
         let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
         let a = s.max((ck.len + 1).saturating_sub(w)).max(self.len.saturating_sub(r));
@@ -142,6 +158,16 @@ impl KvCache {
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
         self.len = ck.len;
         self.linear = ck.linear;
+        self.qwen4_ple_conv = ck.qwen4_ple_conv;
+        self.qwen4_prev_tokens = ck.qwen4_prev_tokens;
+        let idx_bases: Vec<Option<Option<Array>>> = self
+            .qwen4_idx_k
+            .iter()
+            .zip(ck.qwen4_idx_empty)
+            .zip(ck.qwen4_idx_pre)
+            .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
+            .collect();
+        self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
         let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
@@ -170,6 +196,11 @@ impl KvCache {
                     }
                 }
                 *layer = Some((k, v));
+            }
+            for (slot, base) in self.qwen4_idx_k.iter_mut().zip(idx_bases) {
+                if let Some(base) = base {
+                    *slot = Some(base.ok_or_else(|| Error::Internal("no evaluated Qwen4 indexer store to roll back to".into()))?);
+                }
             }
             Ok(())
         })();

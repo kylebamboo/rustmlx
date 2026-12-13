@@ -5,13 +5,13 @@
 - **Model directory** (Hugging Face / MLX layout): `config.json`, `tokenizer.json`, `*.safetensors`.
   Weights may be dense (f32/f16/bf16) or MLX affine-quantised (4/8-bit).
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
-- **GGUF file:** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
-  `Tokenizer::from_gguf(&g)`. Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
+- **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
+  `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
   Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, so standard `_K_M`, `_K_S` and legacy files load. Each
   dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2/IQ3, TQ, MXFP4) is
   refused at load with an error naming the tensor and its type.
-- **Architectures:** Llama, Qwen2, Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), and the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration`: Qwen3.5-0.8B ... 27B, Qwen3.8-27B; see below).
+- **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), and Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -71,8 +71,7 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
   rolled back, states included. `kv_estimate` counts the states.
 - Prefill runs the exact recurrence token by token (no chunked approximation of the sum order); it is
   parallel over heads and state columns.
-- Not supported: the MoE variants (Qwen3.5-A3B/A17B, Qwen3-Next), Qwen3.5 GGUF files, LoRA adapters on
-  hybrid models. These are refused with a clear error.
+- Supported on GGUF too (`qwen35` dense, `qwen35moe` MoE, and `qwen4exp` Qwen4-35B-A3B with 4-stream hyper-connections, QSA lightning-indexer sparse attention, and sliced memory-mapped N-gram `per_layer_token_embd`, single-file or multi-shard `*-00001-of-0000N.gguf`, including the `"qwen35"` and `"qwen4"` GGUF pre-tokenizers) and with LoRA / QLoRA ([lora.md](lora.md#hybrid-models-qwen35)). Not supported: `qwen3_5_moe` / `qwen4` HF v5 safetensors (fused `gate_up_proj` experts) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). These are refused early with a clear error.
 - Speed and agreement with Hugging Face transformers: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Dense bf16
   decode is slow (9B: 5.3 tok/s) because dense matmuls have no matrix-vector schedule yet.
 

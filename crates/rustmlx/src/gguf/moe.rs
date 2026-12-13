@@ -36,11 +36,12 @@ impl Gguf {
         if used == 0 || used > num_experts {
             return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
         }
-        if let Some(g) = self.usize_key(&k("expert_gating_func"))?
-            && g != 1
-        {
-            return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} (only softmax, 1, is supported)")));
-        }
+        let sigmoid_pre_input = match self.usize_key(&k("expert_gating_func"))? {
+            Some(1) => arch == Arch::Llama4,
+            Some(2) if arch == Arch::Llama4 => true,
+            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} (only softmax=1, or sigmoid=2 on llama4, is supported)"))),
+            None => arch == Arch::Llama4,
+        };
         if let Some(s) = self.f64_key(&k("expert_weights_scale"))?
             && s != 0.0
             && s != 1.0
@@ -56,10 +57,11 @@ impl Gguf {
         };
         let norm = match self.get(&k("expert_weights_norm")) {
             Some(v) => v.as_bool().ok_or_else(|| md_err("expert_weights_norm must be a bool"))?,
-            None => arch == Arch::Qwen3Moe,
+            None => matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp),
         };
+        let decoder_sparse_step = self.usize_key(&k("interleave_moe_layer_step"))?.unwrap_or(1).max(1);
         let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();
-        Ok(MoeConfig { num_experts, num_experts_per_tok: used, moe_intermediate_size: width, norm_topk_prob: norm, decoder_sparse_step: 1, mlp_only_layers })
+        Ok(MoeConfig { num_experts, num_experts_per_tok: used, moe_intermediate_size: width, norm_topk_prob: norm, decoder_sparse_step, mlp_only_layers, sigmoid_pre_input })
     }
 }
 

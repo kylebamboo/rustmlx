@@ -124,6 +124,11 @@ impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
+        if m.qwen4.is_some() && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "Qwen4 lightning-indexer sparse attention (QSA) does not support sliding-window or quantised KV cache modes".into(),
+            ));
+        }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
         Ok(KvCache::new(m.layers.len(), config))

@@ -353,8 +353,7 @@ stacked layout and the MTP block):
   order is not its own inverse) == the safetensors checkpoint bit for bit; each of these loader mutants
   fails them: `ssm_a` read as `A_log`, conv taps reversed, conv v channels not un-tiled, the un-tiling
   inverted, norms + 1 applied twice, norms rounded to bf16, a quantised `ssm_out`'s input not tiled.
-- Not supported: the `qwen35` GGUF tokenizer (`tokenizer.ggml.pre = "qwen35"`, whose regex adds
-  `\p{M}` to Qwen2's); load the tokenizer from `tokenizer.json`. `qwen35moe` files are refused.
+- Supported alongside this: the `"qwen35"` and `"qwen4"` GGUF pre-tokenizers (`tokenizer.ggml.pre`, `\p{M}` probed from `llama-tokenize`), multi-shard `*-00001-of-0000N.gguf` split files, `qwen35moe` GGUF files, and `qwen4exp` (`Qwen4-35B-A3B`) GGUF files (4-stream hyper-connections, QSA lightning-indexer sparse attention, demand-paged sliced 160M-row N-gram `per_layer_token_embd`, `sigmoid`-gated Gated DeltaNet, and `SparseMoe` + packed expert LoRA; [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)).
 
 ### Open issues (v1)
 - **Dense bf16 decode.** Done (`matvec.metal`, one chain per output, a fusion head): 9B 5.3 -> 26.6
@@ -364,27 +363,18 @@ stacked layout and the MTP block):
   threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
   8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
   about 40 small nodes per layer (fused into a few dispatches).
-- **Not supported:** MoE hybrids (Qwen3.5-MoE A3B/A17B, Qwen3-Next): refused at load (`qwen35moe` GGUF
-  files too). Second-order gradients through the recurrence: refused (`Error::Unsupported`). LoRA and
+- **Not supported:** `qwen3_5_moe` / `qwen4` HF v5 safetensors (fused `gate_up_proj` expert tensors; `qwen35moe` and `qwen4exp` GGUF files are supported) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). Second-order gradients through the recurrence: refused (`Error::Unsupported`). LoRA and
   first-order autodiff are supported ([lora.md](lora.md#hybrid-models-qwen35),
   [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md)). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
-  Qwen3.5 checkpoint was tried. Qwen4 (hyper-connections, indexed attention, n-gram embeddings): notes
-  in LINEAR_ATTENTION.md.
+  Qwen3.5 checkpoint was tried.
 - **bf16 agreement.** Our bf16 logits are about 2x further from HF f32 than HF's own bf16 run (KL 8e-4
   vs 4e-4), most of it at the first token. The f32 comparison shows the definitions agree; which
   rounding points account for the rest is not yet traced.
 
 ## Not supported (notes)
 
-- **Qwen3.5-MoE** (A3B/A17B): MoE MLP with 256 experts, top-8, normalised, plus a shared expert
-  with a sigmoid gate (Qwen3-Next's `SparseMoeBlock`). Our MoE layer covers this shape (Qwen2-MoE
-  shared expert), but the checkpoint layout (fused `gate_up_proj` expert tensors in HF v5
-  format) and the interaction with linear layers are untested: refused with a clear error.
+- **Qwen3.5-MoE HF safetensors** (A3B/A17B, `Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe_text`): `qwen35moe` GGUF files are supported (llama.cpp splits the experts into `ffn_{gate,up,down}_exps`), whereas HF v5 safetensors checkpoints fuse `gate_up_proj` expert tensors and remain refused with a clear error.
 - **Qwen3-Next** (`qwen3_next`): same gated delta rule, but `in_proj_qkvz`/`in_proj_ba` are
   grouped per key head and every MLP is MoE: refused.
-- **Qwen4** (`qwen4_text`, transformers `models/qwen4`): keeps Gated DeltaNet layers but adds
-  hyper-connections (several residual streams mixed by learned gates, `Qwen4TextGatedResidual`),
-  an indexed sparse attention (`Qwen4TextQSAIndexer`: a token indexer selects a top-k budget of
-  keys for the attention layers, `layer_types` `indexed_attention`), and in the experimental
-  variant (`qwen4_exp`) n-gram/per-layer embeddings. Each needs its own contract section first.
+- **Qwen4 (`qwen4exp` GGUF vs HF safetensors):** `qwen4exp` GGUF files (`Qwen4-35B-A3B`, single-file or multi-shard split) are supported for inference and LoRA / packed-expert QLoRA ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)); HF safetensors `qwen4_text` / `qwen4_exp` checkpoints remain unsupported until split/un-fused expert loading is added.

@@ -228,6 +228,12 @@ pub struct KvCache {
     /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
     /// and before the first token). Constant size, whatever the mode or context.
     linear: NewLinear,
+    /// Qwen4 QSA raw indexer keys per layer (`[1, cap, idx_dim]` f32 on QSA layers).
+    pub(crate) qwen4_idx_k: Vec<Option<Array>>,
+    /// Qwen4 PLE dilated conv history per layer (`[1, hist, hc_dim]` on the PLE layer).
+    pub(crate) qwen4_ple_conv: Vec<Option<Array>>,
+    /// Up to `ngram_size - 1` most recent cached token IDs for Qwen4 PLE hashing.
+    pub(crate) qwen4_prev_tokens: Vec<u32>,
     len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
@@ -242,7 +248,16 @@ pub(crate) type NewLinear = Vec<Option<crate::linear::LinearState>>;
 impl KvCache {
     /// An empty cache for `layers` layers (checked against the model in `LlamaModel::new_cache_with`).
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
-        KvCache { config, layers: (0..layers).map(|_| None).collect(), linear: (0..layers).map(|_| None).collect(), len: 0, poisoned: false }
+        KvCache {
+            config,
+            layers: (0..layers).map(|_| None).collect(),
+            linear: (0..layers).map(|_| None).collect(),
+            qwen4_idx_k: (0..layers).map(|_| None).collect(),
+            qwen4_ple_conv: (0..layers).map(|_| None).collect(),
+            qwen4_prev_tokens: Vec::new(),
+            len: 0,
+            poisoned: false,
+        }
     }
 
     pub fn config(&self) -> &KvCacheConfig {
@@ -293,7 +308,8 @@ impl KvCache {
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).collect()
+        let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_ple_conv.iter().flatten());
+        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -307,6 +323,29 @@ impl KvCache {
         self.layers = new;
         self.linear = linear;
         self.len += t;
+    }
+
+    pub(crate) fn commit_qwen4(
+        &mut self,
+        new: NewKv,
+        linear: NewLinear,
+        idx_k: Vec<Option<Array>>,
+        ple_conv: Vec<Option<Array>>,
+        tokens: &[u32],
+        ngram_hist: usize,
+    ) {
+        self.layers = new;
+        self.linear = linear;
+        self.qwen4_idx_k = idx_k;
+        self.qwen4_ple_conv = ple_conv;
+        if ngram_hist > 0 {
+            self.qwen4_prev_tokens.extend_from_slice(tokens);
+            if self.qwen4_prev_tokens.len() > ngram_hist {
+                let drop_n = self.qwen4_prev_tokens.len() - ngram_hist;
+                self.qwen4_prev_tokens.drain(..drop_n);
+            }
+        }
+        self.len += tokens.len();
     }
 
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions

@@ -331,3 +331,191 @@ fn qwen35_odd_half_rotary_forward_equals_safetensors() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `qwen35moe` 2-shard split GGUF (Gated DeltaNet + gated partial-RoPE attention + `SparseMoe`
+/// with shared expert and sigmoid `ffn_gate_inp_shexp` + `Q8_0` packed experts):
+/// - single-file GGUF == 2-shard split GGUF (`*-00001-of-00002.gguf` + `*-00002-of-00002.gguf`),
+///   GPU == CPU bit-exact on forward and cached decode;
+/// - reuses `SparseMoe` + packed 3-D expert LoRA (`LoraConfig::all_linear()`: attention +
+///   linear-attention + `switch_mlp.{gate,up,down}_proj` over `GatherGgufMatmulT`), bit-exact
+///   GPU == CPU == rerun and PEFT save/load round-trip.
+#[test]
+fn qwen35moe_split_gguf_inference_and_expert_qlora_gpu_eq_cpu() {
+    use rustmlx::gguf_write::{GgufWriter, TensorSpec};
+    use rustmlx::lora::{self, LoraAdapter, LoraConfig, LoraTrainer};
+
+    const E: usize = 4;
+    const TOPK: usize = 2;
+    const SI: usize = 64;
+    let (dt, sc) = (Dtype::BF16, 1.0 / (D as f32).sqrt());
+    let mut s = Synth::new(0x3b);
+    s.add("model.embed_tokens.weight", &[V, D], 1.0, 0.0, dt);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        if i % 4 != 3 {
+            let l = format!("{p}.linear_attn");
+            s.add(&format!("{l}.in_proj_qkv.weight"), &[C, D], sc, 0.0, dt);
+            s.add(&format!("{l}.in_proj_z.weight"), &[HV * DV, D], sc, 0.0, dt);
+            s.add(&format!("{l}.in_proj_b.weight"), &[HV, D], sc, 0.0, dt);
+            s.add(&format!("{l}.in_proj_a.weight"), &[HV, D], sc, 0.0, dt);
+            s.add(&format!("{l}.conv1d.weight"), &[C, 1, KC], 0.5, 0.0, dt);
+            s.add(&format!("{l}.dt_bias"), &[HV], 0.5, 0.0, dt);
+            s.add(&format!("{l}.A_log"), &[HV], 1.0, 0.0, Dtype::F32);
+            s.add(&format!("{l}.norm.weight"), &[DV], 0.3, 1.0, Dtype::F32);
+            s.add(&format!("{l}.out_proj.weight"), &[D, HV * DV], 1.0 / ((HV * DV) as f32).sqrt(), 0.0, dt);
+        } else {
+            s.add(&format!("{p}.self_attn.q_proj.weight"), &[H * HD * 2, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.k_proj.weight"), &[HKV * HD, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.v_proj.weight"), &[HKV * HD, D], sc, 0.0, dt);
+            s.add(&format!("{p}.self_attn.o_proj.weight"), &[D, H * HD], 1.0 / ((H * HD) as f32).sqrt(), 0.0, dt);
+            s.add(&format!("{p}.self_attn.q_norm.weight"), &[HD], 0.3, 0.0, dt);
+            s.add(&format!("{p}.self_attn.k_norm.weight"), &[HD], 0.3, 0.0, dt);
+        }
+        s.add(&format!("{p}.mlp.gate.weight"), &[E, D], 2.0 * sc, 0.0, dt);
+        s.add(&format!("{p}.mlp.switch_mlp.gate_proj.weight"), &[E, I, D], sc, 0.0, dt);
+        s.add(&format!("{p}.mlp.switch_mlp.up_proj.weight"), &[E, I, D], sc, 0.0, dt);
+        s.add(&format!("{p}.mlp.switch_mlp.down_proj.weight"), &[E, D, I], 1.0 / (I as f32).sqrt(), 0.0, dt);
+        s.add(&format!("{p}.mlp.shared_expert.gate_proj.weight"), &[SI, D], sc, 0.0, dt);
+        s.add(&format!("{p}.mlp.shared_expert.up_proj.weight"), &[SI, D], sc, 0.0, dt);
+        s.add(&format!("{p}.mlp.shared_expert.down_proj.weight"), &[D, SI], 1.0 / (SI as f32).sqrt(), 0.0, dt);
+        s.add(&format!("{p}.mlp.shared_expert_gate.weight"), &[D], sc, 0.0, dt);
+        s.add(&format!("{p}.input_layernorm.weight"), &[D], 0.3, 0.0, dt);
+        s.add(&format!("{p}.post_attention_layernorm.weight"), &[D], 0.3, 0.0, dt);
+    }
+    s.add("model.norm.weight", &[D], 0.3, 0.0, dt);
+
+    let a = "qwen35moe";
+    let mut md = base_md(a, LAYERS, D, I);
+    md.retain(|(k, _)| k != "qwen35moe.feed_forward_length" && k != "qwen35moe.rope.freq_base");
+    md.push((format!("{a}.rope.freq_base"), Value::F32(1e7)));
+    md.push((format!("{a}.rope.dimension_count"), u(HD / 2)));
+    for (k, v) in [
+        ("ssm.conv_kernel", KC),
+        ("ssm.state_size", DK),
+        ("ssm.group_count", HK),
+        ("ssm.time_step_rank", HV),
+        ("ssm.inner_size", HV * DV),
+        ("full_attention_interval", 4),
+        ("expert_count", E),
+        ("expert_used_count", TOPK),
+        ("expert_feed_forward_length", I),
+        ("expert_shared_feed_forward_length", SI),
+    ] {
+        md.push((format!("{a}.{k}"), u(v)));
+    }
+    let mut gts: Vec<GTensor> = vec![];
+    for t in &s.ts {
+        let g = gguf_name(&t.name, "post_attention_norm");
+        let (mut v, mut shape) = (t.v.clone(), t.shape.clone());
+        if t.name.ends_with("norm.weight") && !t.name.ends_with("linear_attn.norm.weight") {
+            v = v.iter().map(|&x| reference::ops::add(x, 1.0)).collect();
+        }
+        if t.name.ends_with("A_log") {
+            v = v.iter().map(|&x| -exp_f32(x)).collect();
+        }
+        if t.name.ends_with("conv1d.weight") {
+            shape = vec![C, KC];
+        }
+        let part = g.split('.').nth(2).filter(|_| g.starts_with("blk.")).unwrap_or("");
+        v = match part {
+            "attn_qkv" | "ssm_conv1d" => tile(&v, &shape, 0, 2 * HK * DK, DV),
+            "attn_gate" => tile(&v, &shape, 0, 0, DV),
+            "ssm_beta" | "ssm_alpha" => tile(&v, &shape, 0, 0, 1),
+            "ssm_a" | "ssm_dt" => tile(&v, &[shape[0], 1], 0, 0, 1),
+            "ssm_out" => tile(&v, &shape, 1, 0, DV),
+            _ => v,
+        };
+        let ty = if shape.len() == 1 || part == "ssm_conv1d" || g.ends_with("_norm.weight") || g.contains("ffn_gate_inp") {
+            GgmlType::F32
+        } else {
+            GgmlType::Q8_0
+        };
+        gts.push(gt(&g, &v, &shape, ty));
+    }
+
+    let dir = std::env::temp_dir().join(format!("rustmlx-q35moe-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_at = |path: &std::path::Path, m: &[(String, Value)], slice: &[GTensor]| {
+        let specs = slice.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
+        let f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut w = GgufWriter::new(f, m, specs).unwrap();
+        for t in slice {
+            w.write_tensor(&t.data).unwrap();
+        }
+        w.finish().unwrap();
+    };
+    let single = dir.join("single.gguf");
+    write_at(&single, &md, &gts);
+
+    let mid = gts.len() / 2;
+    let mut md1 = md.clone();
+    md1.extend([("split.no".into(), u(0)), ("split.count".into(), u(2)), ("split.tensors.count".into(), u(gts.len()))]);
+    let md2 = vec![("split.no".into(), u(1)), ("split.count".into(), u(2)), ("split.tensors.count".into(), u(gts.len()))];
+    let shard1 = dir.join("q35moe-00001-of-00002.gguf");
+    let shard2 = dir.join("q35moe-00002-of-00002.gguf");
+    write_at(&shard1, &md1, &gts[..mid]);
+    write_at(&shard2, &md2, &gts[mid..]);
+
+    let toks = tokens(9, 41);
+    let m_single = Gguf::open(&single, Device::Gpu).unwrap().load_model().unwrap();
+    let base_logits = logits(&m_single, &toks);
+
+    // 1. Split 2-shard load == single-file load, GPU == CPU, cached decode == prefill
+    for dev in [Device::Gpu, Device::Cpu] {
+        let g = Gguf::open(&shard1, dev).unwrap();
+        assert_eq!((g.shard_count(), g.tensors().len()), (2, gts.len()));
+        let mut m = g.load_model().unwrap();
+        assert!(m.config.moe.as_ref().unwrap().norm_topk_prob);
+        assert_eq!(logits(&m, &toks), base_logits, "{dev:?}: split qwen35moe != single");
+        let mut cache = m.new_cache();
+        let mut rows = m.forward(&toks[..4], &mut cache, false).unwrap().to_bits().unwrap();
+        for &tok in &toks[4..] {
+            rows.extend(m.forward(&[tok], &mut cache, false).unwrap().to_bits().unwrap());
+        }
+        assert_eq!(rows, base_logits, "{dev:?}: qwen35moe cached decode != prefill");
+
+        // B = 0 identity with all-linear (attention + linear-attention + packed 3-D MoE experts)
+        let mut lcfg = LoraConfig::all_linear();
+        lcfg.r = 4;
+        lcfg.alpha = 8.0;
+        lcfg.seed = 17;
+        m.adapter = Some(LoraAdapter::new(&m, lcfg).unwrap());
+        assert!(m.adapter.as_ref().unwrap().has_moe_experts());
+        assert_eq!(logits(&m, &toks), base_logits, "{dev:?}: qwen35moe B=0 changed logits");
+    }
+
+    // 2. QLoRA training with packed 3-D MoE experts + GatedDeltaNet: GPU == CPU == rerun
+    let train_run = |dev: Device| {
+        let mut m = Gguf::open(&shard1, dev).unwrap().load_model().unwrap();
+        let mut lcfg = LoraConfig::all_linear();
+        lcfg.r = 4;
+        lcfg.alpha = 8.0;
+        lcfg.seed = 17;
+        m.adapter = Some(LoraAdapter::new(&m, lcfg).unwrap());
+        let mask = lora::completion_mask(3, toks.len());
+        let mut tr = LoraTrainer::new(&m, 1e-2, 0.0).unwrap();
+        let (mut ls, mut ns) = (vec![], vec![]);
+        for _ in 0..4 {
+            let st = tr.step(&mut m, &toks, &mask).unwrap();
+            ls.push(st.loss.to_bits());
+            ns.push(st.grad_norm.to_bits());
+        }
+        let ps: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
+        (m, ls, ns, ps)
+    };
+    let (mg, lg, ng, pg) = train_run(Device::Gpu);
+    assert!(f32::from_bits(*lg.last().unwrap()) < f32::from_bits(lg[0]), "qwen35moe QLoRA loss did not drop");
+    let (_, lg2, ng2, pg2) = train_run(Device::Gpu);
+    assert_eq!((&lg, &ng, &pg), (&lg2, &ng2, &pg2), "qwen35moe GPU rerun differed");
+    let (_, lc, nc, pc) = train_run(Device::Cpu);
+    assert_eq!((&lg, &ng, &pg), (&lc, &nc, &pc), "qwen35moe GPU != CPU");
+
+    let peft_dir = dir.join("peft");
+    mg.adapter.as_ref().unwrap().save(&peft_dir).unwrap();
+    let trained_logits = logits(&mg, &toks);
+    let mut reloaded = Gguf::open(&shard1, Device::Gpu).unwrap().load_model().unwrap();
+    LoraAdapter::load_into(&peft_dir, &mut reloaded).unwrap();
+    assert_eq!(logits(&reloaded, &toks), trained_logits, "qwen35moe expert LoRA reload changed logits");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -437,6 +437,9 @@ pub(crate) fn check_dense_model(model: &LlamaModel, allow_vl_prefix: bool) -> Re
     if model.adapter.is_some() {
         return Err(Error::InvalidArgument("model has a LoRA adapter attached: detach it for full fine-tuning or use LoraTrainer".into()));
     }
+    if model.qwen4.is_some() || model.llama4.is_some() {
+        return Err(Error::Unsupported("full fine-tuning does not support Qwen4 or Llama 4 MoE models".into()));
+    }
     if model.steer.is_some() {
         return Err(Error::InvalidArgument("model has residual steering attached: detach it for full fine-tuning or checkpoint export".into()));
     }

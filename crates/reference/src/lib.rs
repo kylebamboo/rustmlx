@@ -25,6 +25,7 @@ pub mod norm;
 pub mod ops;
 pub mod procrustes;
 pub mod quant;
+pub mod qwen4;
 pub mod random;
 pub mod reduce;
 pub mod rng;

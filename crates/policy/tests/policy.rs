@@ -451,8 +451,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // (LoRA on hybrids); +298 B, +3 lines: the KV store dtype in "KV cache modes" (bf16 by
     // default under f32 activations, FP_CONTRACT_KV_DTYPE.md); -9 B merged with the
     // DeepSeek-Qwen / full fine-tuning / MoE LoRA branch; +295 B, +2 lines: links to
-    // FP_CONTRACT_ATTENTION_SCRATCH.md (the decode scratch cap); ceiling = the merged file's measured size
-    ("docs/FP_CONTRACT.md", 1334, 115_204),
+    // FP_CONTRACT_ATTENTION_SCRATCH.md (the decode scratch cap); +314 B, +3 lines: links to
+    // FP_CONTRACT_QWEN4.md and FP_CONTRACT_LLAMA4.md
+    ("docs/FP_CONTRACT.md", 1337, 115_518),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),
@@ -594,7 +595,7 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     let known = quoted(table);
     assert!(known.contains(&"qwen3".to_string()) && known.contains(&"qwen3_5_text".to_string()), "table parse: {known:?}");
     // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
-    let refused = ["qwen3_next", "qwen3_5_moe"];
+    let refused = ["qwen3_next", "qwen3_5_moe", "qwen4"];
     let mut v = vec![];
     for f in ["nn.rs", "moe.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs"] {
         let p = root().join("crates/rustmlx/src").join(f);
