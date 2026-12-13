@@ -222,6 +222,9 @@ impl LoraAdapter {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
         }
+        if model.inkling2.is_some() {
+            return Err(Error::Unsupported("LoRA fine-tuning is not yet supported on Inkling 2 looped models".into()));
+        }
         let c = &model.config;
         config.validate(c)?;
         let dev = model.device;
@@ -527,6 +530,9 @@ impl LoraAdapter {
     pub(super) fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
+        }
+        if model.inkling2.is_some() {
+            return Err(Error::Unsupported("LoRA adapters are not yet supported on Inkling 2 looped models".into()));
         }
         if self.layers.len() != model.config.num_layers {
             return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), model.config.num_layers)));

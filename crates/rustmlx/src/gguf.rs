@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 mod hybrid;
+mod inkling2;
 mod model;
 mod moe;
 mod parse;
@@ -88,13 +89,14 @@ pub enum GgmlType {
     TQ1_0,
     TQ2_0,
     MXFP4,
+    NVFP4,
 }
 
 /// The block-quantised ggml types that [`Gguf::load_model`] loads (as [`crate::GgufFormat`]).
 pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS";
 
 /// (type, id, elements per block, bytes per block), as ggml defines them.
-const GGML_TYPES: [(GgmlType, u32, usize, usize); 32] = [
+const GGML_TYPES: [(GgmlType, u32, usize, usize); 33] = [
     (GgmlType::F32, 0, 1, 4),
     (GgmlType::F16, 1, 1, 2),
     (GgmlType::Q4_0, 2, 32, 18),
@@ -127,6 +129,7 @@ const GGML_TYPES: [(GgmlType, u32, usize, usize); 32] = [
     (GgmlType::TQ1_0, 34, 256, 54),
     (GgmlType::TQ2_0, 35, 256, 66),
     (GgmlType::MXFP4, 39, 32, 17),
+    (GgmlType::NVFP4, 40, 64, 36),
 ];
 
 impl GgmlType {
@@ -305,6 +308,13 @@ impl ArrayValue {
     pub fn as_i32s(&self) -> Option<&[i32]> {
         match self {
             ArrayValue::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_bools(&self) -> Option<&[bool]> {
+        match self {
+            ArrayValue::Bool(v) => Some(v),
             _ => None,
         }
     }

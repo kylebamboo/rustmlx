@@ -696,6 +696,9 @@ impl LlamaModel {
         if self.qwen4.is_some() {
             return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Qwen4 multi-stream hyper-connection models".into()));
         }
+        if self.inkling2.is_some() {
+            return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Inkling 2 looped models".into()));
+        }
         let offset = match &cache {
             Some(c) if c.num_layers() != self.layers.len() => return Err(inv(format!("cache has {} layers, model {}", c.num_layers(), self.layers.len()))),
             Some(c) => c.len(),

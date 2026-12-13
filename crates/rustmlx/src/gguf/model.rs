@@ -31,11 +31,17 @@ pub enum Arch {
     /// Llama 4 (`llama4` Scout / Maverick): iRoPE (`3` chunked RoPE + `1` NoPE), sigmoid pre-input
     /// MoE routing, and ungated shared expert (`crate::llama4`).
     Llama4,
+    /// Inkling 2 (`inkling2`): NoPE relative-position + dynamic-sink attention, 4-tap shortconv,
+    /// block attention residuals, and `SiTU` sparse MoE (`gguf::inkling2`).
+    Inkling2,
+    /// Inkling 2 Loop (`inkling2_loop`, e.g. Inkling-2-Mini): looped middle core with prelude
+    /// resets and rank-`R` cross-pass message controllers (`gguf::inkling2`).
+    Inkling2Loop,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 9] = [
+const ARCH_NAMES: [(&str, Arch); 11] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -45,6 +51,8 @@ const ARCH_NAMES: [(&str, Arch); 9] = [
     ("qwen35moe", Arch::Qwen35Moe),
     ("qwen4exp", Arch::Qwen4Exp),
     ("llama4", Arch::Llama4),
+    ("inkling2", Arch::Inkling2),
+    ("inkling2_loop", Arch::Inkling2Loop),
 ];
 
 impl Arch {
@@ -54,7 +62,12 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop)
+    }
+
+    /// Whether the architecture is `inkling2` or `inkling2_loop`.
+    pub fn is_inkling2(self) -> bool {
+        matches!(self, Arch::Inkling2 | Arch::Inkling2Loop)
     }
 
     /// Whether the architecture has Qwen3.5/Qwen4 Gated DeltaNet + gated partial-RoPE attention layers.
@@ -107,6 +120,8 @@ pub struct ModelConfig {
     pub qwen4: Option<crate::qwen4::Qwen4Config>,
     /// Llama 4 (`llama4`) iRoPE and attention temperature hyper-parameters.
     pub llama4: Option<crate::llama4::Llama4Config>,
+    /// Inkling 2 (`inkling2` / `inkling2_loop`) relative-attention, shortconv, and loop schedule.
+    pub inkling2: Option<crate::inkling2::Inkling2Config>,
 }
 
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -158,11 +173,22 @@ impl Gguf {
         let k = |s: &str| format!("{name}.{s}");
         let need = |s: &str| self.usize_key(&k(s))?.ok_or_else(|| md_err(format!("missing {}", k(s))));
         let hidden_size = need("embedding_length")?;
-        let num_heads = need("attention.head_count")?;
+        let mtp_layers = self.usize_key(&k("nextn_predict_layers"))?.unwrap_or(0);
+        let num_layers = need("block_count")?.checked_sub(mtp_layers).filter(|&l| l > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
+        let num_heads = if arch.is_inkling2() {
+            self.uniform_usize_key(&k("attention.head_count"), Some(num_layers))?
+                .ok_or_else(|| md_err(format!("missing {}", k("attention.head_count"))))?
+        } else {
+            need("attention.head_count")?
+        };
         if num_heads == 0 || hidden_size == 0 {
             return Err(md_err("embedding_length and attention.head_count must be positive"));
         }
-        let num_kv_heads = self.usize_key(&k("attention.head_count_kv"))?.unwrap_or(num_heads);
+        let num_kv_heads = if arch.is_inkling2() {
+            self.uniform_usize_key(&k("attention.head_count_kv"), Some(num_layers))?.unwrap_or(num_heads)
+        } else {
+            self.usize_key(&k("attention.head_count_kv"))?.unwrap_or(num_heads)
+        };
         if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
             return Err(md_err(format!("attention.head_count_kv {num_kv_heads} must be positive and divide head_count {num_heads}")));
         }
@@ -181,15 +207,13 @@ impl Gguf {
         if let Some(rd) = rotary
             && rd != head_dim
             && !arch.is_hybrid()
+            && !(arch.is_inkling2() && rd == 0)
         {
             return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dimensions)")));
         }
         if !arch.is_moe() && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
             return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
-        // multi-token-prediction blocks (`nextn_predict_layers`) come after the decoder's layers
-        let mtp_layers = self.usize_key(&k("nextn_predict_layers"))?.unwrap_or(0);
-        let num_layers = need("block_count")?.checked_sub(mtp_layers).filter(|&l| l > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
         let ff = self.usize_key(&k("feed_forward_length"))?;
         let moe = if arch == Arch::Qwen4Exp {
             if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
@@ -232,6 +256,11 @@ impl Gguf {
                 None => self.info("token_embd.weight").and_then(|t| t.dims.get(1).copied()).ok_or_else(|| md_err("cannot tell the vocabulary size"))?,
             },
         };
+        let inkling2 = if arch.is_inkling2() {
+            Some(self.inkling2_config(arch, name, hidden_size, num_layers, num_heads, num_kv_heads, head_dim, vocab_size)?)
+        } else {
+            None
+        };
         let eps = self.f64_key(&k("attention.layer_norm_rms_epsilon"))?.ok_or_else(|| md_err(format!("missing {}", k("attention.layer_norm_rms_epsilon"))))?;
         let rope_theta = self.f64_key(&k("rope.freq_base"))?.unwrap_or(10000.0);
         let rope_scaling = RopeScaling {
@@ -266,10 +295,10 @@ impl Gguf {
             quantization: None,
             moe,
             // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
-            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4,
+            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2(),
             hybrid,
         };
-        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4 })
+        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4, inkling2 })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -299,6 +328,9 @@ impl Gguf {
         };
         if !rs_check.is_identity() {
             return Err(Error::Unsupported(format!("GGUF RoPE scaling {:?}", mc.rope_scaling)));
+        }
+        if mc.arch.is_inkling2() {
+            return self.load_inkling2_model(&mc, opts);
         }
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;

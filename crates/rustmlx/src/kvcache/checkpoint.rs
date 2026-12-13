@@ -41,6 +41,7 @@ pub(crate) struct Checkpoint {
     qwen4_idx_pre: Vec<Option<Pre>>,
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
+    inkling2_conv: Vec<Option<Array>>,
 }
 
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
@@ -100,6 +101,7 @@ impl KvCache {
             qwen4_idx_pre: vec![None; n],
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
+            inkling2_conv: self.inkling2_conv.clone(),
         })
     }
 
@@ -160,6 +162,7 @@ impl KvCache {
         self.linear = ck.linear;
         self.qwen4_ple_conv = ck.qwen4_ple_conv;
         self.qwen4_prev_tokens = ck.qwen4_prev_tokens;
+        self.inkling2_conv = ck.inkling2_conv;
         let idx_bases: Vec<Option<Option<Array>>> = self
             .qwen4_idx_k
             .iter()

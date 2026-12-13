@@ -198,6 +198,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         format!("{bos}<|header_start|>user<|header_end|>\n\n{prompt}<|eot|><|header_start|>assistant<|header_end|>\n\n")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+    } else if tok.token_to_id("<|message_user|>").is_some()
+        && tok.token_to_id("<|message_model|>").is_some()
+        && tok.token_to_id("<|content_text|>").is_some()
+        && tok.token_to_id("<|end_message|>").is_some()
+    {
+        format!("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>{prompt}<|end_message|>")
     } else {
         eprintln!("unknown chat format: pass --raw");
         std::process::exit(2);
@@ -211,7 +217,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     }
     let ids = tok.encode(&text, add_special)?;
-    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
+    let stop: Vec<u32> = [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+        "<|eot|>",
+        "<|end_of_text|>",
+        "<｜end▁of▁sentence｜>",
+        "<|content_model_end_sampling|>",
+    ]
+    .iter()
+    .filter_map(|s| tok.token_to_id(s))
+    .collect();
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;

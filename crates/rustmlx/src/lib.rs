@@ -27,6 +27,7 @@ pub mod gguf_write;
 pub mod grad;
 pub mod hf_to_gguf;
 pub mod imatrix;
+pub mod inkling2;
 pub mod json;
 pub mod kvcache;
 pub mod linear;

@@ -134,9 +134,14 @@ impl KvCache {
                 "Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into(),
             ));
         }
+        if m.inkling2.is_some() && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "Inkling 2 hybrid local/global relative attention does not support external sliding-window or quantised KV cache modes".into(),
+            ));
+        }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
-        Ok(KvCache::new(m.layers.len(), config))
+        Ok(KvCache::new(m.cache_layers(), config))
     }
 
     /// A call's new K or V rows as the cache stores them: rounded to a 16-bit store dtype

@@ -35,6 +35,8 @@ pub struct LlamaModel {
     pub qwen4: Option<Box<crate::qwen4::Qwen4Extra>>,
     /// Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and optional `rope_freqs`.
     pub llama4: Option<Box<crate::llama4::Llama4Extra>>,
+    /// Inkling 2 (`inkling2` / `inkling2_loop`) looped relative-attention + shortconv decoder.
+    pub inkling2: Option<Box<crate::inkling2::Inkling2Extra>>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
 }
@@ -174,6 +176,7 @@ impl LlamaModel {
             lm_head_prefix,
             qwen4: None,
             llama4: None,
+            inkling2: None,
             f32_residual: false,
         })
     }
@@ -183,9 +186,14 @@ impl LlamaModel {
         self.f32_residual
     }
 
+    /// Logical KV cache slots (`config.num_layers`, or `cache_slots()` on `inkling2_loop`).
+    pub(crate) fn cache_layers(&self) -> usize {
+        self.inkling2.as_ref().map_or(self.layers.len(), |ink| ink.config.cache_slots())
+    }
+
     /// An empty cache in the default (full) mode.
     pub fn new_cache(&self) -> KvCache {
-        KvCache::new(self.layers.len(), KvCacheConfig::default())
+        KvCache::new(self.cache_layers(), KvCacheConfig::default())
     }
 
     /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other
@@ -255,7 +263,7 @@ impl LlamaModel {
             }
             return out;
         }
-        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some()) && matches!(call, Call::Own);
+        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some()) && matches!(call, Call::Own);
         crate::linear::atomic_call(cache, atomic.then_some(t), |cache| {
             let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
@@ -297,7 +305,19 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.matmul_impl)
+        let raw = self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.matmul_impl)?;
+        let Some(ink) = &self.inkling2 else { return Ok(raw) };
+        let dt = raw.dtype();
+        let mut out = if ink.config.final_logit_softcapping > 0.0 {
+            crate::inkling2::softcap_f32(&raw.try_astype(crate::Dtype::F32)?, ink.config.final_logit_softcapping)?.try_astype(dt)?
+        } else {
+            raw
+        };
+        let v_unpad = ink.config.vocab_size_unpadded;
+        if v_unpad < self.config.vocab_size {
+            out = out.try_slice(-1, 0, v_unpad)?;
+        }
+        Ok(out)
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
@@ -311,7 +331,7 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
-        let n = self.layers.len();
+        let n = self.cache_layers();
         let offset = match &cache {
             Some(cache) if cache.num_layers() != n => {
                 return Err(Error::InvalidArgument(format!("cache has {} layers, model {n}", cache.num_layers())));
@@ -327,6 +347,9 @@ impl LlamaModel {
         }
         if let Some(l4) = &self.llama4 {
             return crate::llama4::forward_hidden(self, l4, tokens, b, cache, rope_len);
+        }
+        if let Some(ink) = &self.inkling2 {
+            return crate::inkling2::forward_hidden(self, ink, tokens, b, cache);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

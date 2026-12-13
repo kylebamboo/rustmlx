@@ -1294,7 +1294,9 @@ zero-centred norms, and the recurrent states in the KV cache). Its gradient and 
 [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). Qwen4 (`qwen4exp` / `qwen4_moe`)
 multi-stream hyper-connections, lightning-indexer sparse attention, and N-gram per-layer embeddings:
 [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and
-sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md).
+sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). Inkling 2 (`inkling2` /
+`inkling2_loop`) looped MoE, relative-position + dynamic-sink attention, shortconv, and block attention
+residuals: [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

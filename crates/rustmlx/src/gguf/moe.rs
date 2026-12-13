@@ -37,12 +37,14 @@ impl Gguf {
             return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
         }
         let sigmoid_pre_input = match self.usize_key(&k("expert_gating_func"))? {
-            Some(1) if arch != Arch::Llama4 => false,
+            Some(1) if arch != Arch::Llama4 && !arch.is_inkling2() => false,
             Some(2) if arch == Arch::Llama4 => true,
-            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, or sigmoid=2 on llama4)"))),
+            Some(2) if arch.is_inkling2() => false,
+            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, or sigmoid=2 on llama4/inkling2)"))),
             None => arch == Arch::Llama4,
         };
         if let Some(s) = self.f64_key(&k("expert_weights_scale"))?
+            && !arch.is_inkling2()
             && s != 0.0
             && s != 1.0
         {
@@ -51,13 +53,19 @@ impl Gguf {
         if self.usize_key(&k("expert_group_count"))?.is_some_and(|g| g > 1) {
             return Err(Error::Unsupported("GGUF grouped expert selection (expert_group_count > 1)".into()));
         }
-        let width = match self.usize_key(&k("expert_feed_forward_length"))? {
-            Some(w) => w,
+        let width_val = if arch.is_inkling2() {
+            self.uniform_usize_key(&k("expert_feed_forward_length"), Some(layers))?
+        } else {
+            self.usize_key(&k("expert_feed_forward_length"))?
+        };
+        let width = match width_val {
+            Some(w) if w > 0 => w,
+            Some(_) => return Err(md_err(format!("{} must be positive", k("expert_feed_forward_length")))),
             None => ff.map(|f| f / used).filter(|&w| w > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_feed_forward_length"))))?,
         };
         let norm = match self.get(&k("expert_weights_norm")) {
             Some(v) => v.as_bool().ok_or_else(|| md_err("expert_weights_norm must be a bool"))?,
-            None => matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp),
+            None => matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Inkling2 | Arch::Inkling2Loop),
         };
         let decoder_sparse_step = self.usize_key(&k("interleave_moe_layer_step"))?.unwrap_or(1).max(1);
         let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();

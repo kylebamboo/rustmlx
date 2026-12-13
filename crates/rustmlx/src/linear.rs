@@ -598,12 +598,15 @@ pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Re
 /// embedding's dtype), plus the linear layers' states ([`state_estimate`]).
 pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
     let c = &m.config;
-    let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
+    let layers = m.inkling2.as_ref().map_or_else(|| m.layers.iter().filter(|l| l.attn().is_some()).count(), |ink| ink.config.cache_slots());
     let dt = m.activation_dtype();
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
     let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
     if let Some(q4) = &m.qwen4 {
         crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
+    }
+    if let Some(ink) = &m.inkling2 {
+        crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, prompt, context, config, usage);
     }
     if let Some(l4) = &m.llama4
         && l4.config.attn_chunk_size > 0

@@ -234,6 +234,8 @@ pub struct KvCache {
     pub(crate) qwen4_ple_conv: Vec<Option<Array>>,
     /// Up to `ngram_size - 1` most recent cached token IDs for Qwen4 PLE hashing.
     pub(crate) qwen4_prev_tokens: Vec<u32>,
+    /// Inkling 2 per-slot shortconv histories (`[1, K_conv - 1, C_total]` in `f32`).
+    pub(crate) inkling2_conv: Vec<Option<Array>>,
     len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
@@ -255,6 +257,7 @@ impl KvCache {
             qwen4_idx_k: (0..layers).map(|_| None).collect(),
             qwen4_ple_conv: (0..layers).map(|_| None).collect(),
             qwen4_prev_tokens: Vec::new(),
+            inkling2_conv: (0..layers).map(|_| None).collect(),
             len: 0,
             poisoned: false,
         }
@@ -309,7 +312,8 @@ impl KvCache {
     pub(crate) fn arrays(&self) -> Vec<&Array> {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
         let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_ple_conv.iter().flatten());
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).collect()
+        let ink = self.inkling2_conv.iter().flatten();
+        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -346,6 +350,12 @@ impl KvCache {
             }
         }
         self.len += tokens.len();
+    }
+
+    pub(crate) fn commit_inkling2(&mut self, new: NewKv, conv: Vec<Option<Array>>, t: usize) {
+        self.layers = new;
+        self.inkling2_conv = conv;
+        self.len += t;
     }
 
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions

@@ -4,7 +4,8 @@
 //! `tokenizer.ggml.pre` of the Qwen2/3/3.5 family (`qwen2`, `qwen35`, `deepseek-r1-qwen`),
 //! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), Llama 3
 //! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary),
-//! or Llama 4 (`llama4`; llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` splitter).
+//! Llama 4 (`llama4`; llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` splitter), or Inkling 2
+//! (`inkling2`; `LLAMA_VOCAB_PRE_TYPE_GPT4O` with `ignore_merges = true` and no default BOS).
 //! Everything else is refused. The semantics follow llama.cpp, the format's reference,
 //! where it differs from Hugging Face `tokenizers`:
 //! - no normalisation (HF's Qwen tokenizers apply NFC; llama.cpp does not);
@@ -101,6 +102,7 @@ const QWEN2_PRES: [&str; 2] = ["qwen2", "deepseek-r1-qwen"];
 const QWEN35_PRES: [&str; 2] = ["qwen35", "qwen4"];
 const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
 const LLAMA4_PRES: [&str; 1] = ["llama4"];
+const INKLING2_PRES: [&str; 1] = ["inkling2"];
 
 impl Tokenizer {
     /// llama.cpp's BOS decision for the vocabulary in GGUF metadata (`llama_vocab_get_add_bos`
@@ -122,7 +124,7 @@ impl Tokenizer {
         let add_bos = match get("tokenizer.ggml.add_bos_token") {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
-                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p)) => false,
+                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p)) => false,
                 Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
             },
@@ -135,9 +137,11 @@ impl Tokenizer {
             return Ok(None);
         }
         let n = get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()).ok_or_else(|| ferr("tokenizer.ggml.tokens must be an array"))?;
-        // an id outside the vocabulary is ignored by llama.cpp (it keeps its default)
+        // an id outside the vocabulary is ignored by llama.cpp (it keeps its default;
+        // inkling2 sets special_bos_id = LLAMA_TOKEN_NULL when no valid id is given)
         let bos = match id.filter(|&i| (i as usize) < n) {
             Some(i) => i,
+            None if pre.is_some_and(|p| INKLING2_PRES.contains(&p)) => return Ok(None),
             None if model == "gpt2" => 11,
             None => return Err(unsupported(format!("no usable tokenizer.ggml.bos_token_id, and llama.cpp's default for model {model:?} is not modelled"))),
         };
@@ -170,7 +174,8 @@ impl Tokenizer {
             "qwen4" => (Pattern::Qwen35, true),
             _ if LLAMA3_PRES.contains(&pre) => (Pattern::Llama3, true),
             _ if LLAMA4_PRES.contains(&pre) => (Pattern::Gpt4o, false),
-            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4)"))),
+            _ if INKLING2_PRES.contains(&pre) => (Pattern::Gpt4o, true),
+            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2)"))),
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
         let name = string("general.name")?.unwrap_or("").to_lowercase();

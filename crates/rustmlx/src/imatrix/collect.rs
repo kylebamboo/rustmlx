@@ -72,6 +72,9 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.qwen4.is_some() {
         return Err(Error::Unsupported("imatrix: Qwen4 4-stream hyper-connection models are not supported".into()));
     }
+    if model.inkling2.is_some() {
+        return Err(Error::Unsupported("imatrix: Inkling 2 looped MoE models are not supported".into()));
+    }
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
     }
