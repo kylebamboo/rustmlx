@@ -377,16 +377,25 @@ fn expert_path_gradient_equals_hand_built_graph() {
             let a = Array::try_swiglu(&m.gate.forward(&hb, &idx)?, &m.up.forward(&hb, &idx)?)?;
             Ok(vec![rustmlx::moe::combine(&w, &m.down.forward(&a, &idx)?)?])
         };
-        // primals: h and the experts (dense twins for the quantised case are not in the graph;
-        // for the dense case they are the very arrays the layer uses)
+        // primals: h and the dense experts (which now receive deterministic GatherMatmul dW,
+        // docs/FP_CONTRACT_MOE_LORA.md) or quantised expert planes (which remain frozen / zero grad)
         let mut primals = vec![h.clone()];
         if !quant {
             primals.extend(expert_w.iter().cloned());
+        } else if let Experts::Quantized { scales, biases, .. } = &m.gate {
+            primals.push(scales.clone());
+            primals.push(biases.clone());
         }
         let (_, grads) = vjp(path, &primals, std::slice::from_ref(&g)).unwrap();
         let dh = grads[0].to_bits().unwrap();
-        for ge in &grads[1..] {
-            assert!(ge.to_bits().unwrap().iter().all(|&b| b == 0), "frozen experts get no gradient");
+        if !quant {
+            for ge in &grads[1..] {
+                assert!(ge.to_bits().unwrap().iter().any(|&b| Dtype::BF16.load(b) != 0.0), "dense expert primal should receive nonzero dW");
+            }
+        } else {
+            for ge in &grads[1..] {
+                assert!(ge.to_bits().unwrap().iter().all(|&b| b == 0), "quantised experts get no gradient");
+            }
         }
         assert!(dh.iter().any(|&b| Dtype::BF16.load(b) != 0.0), "gradient through the experts is nonzero");
         // the hand-built graph of the rules: combine (matmul) -> down^T -> swiglu -> gate^T, up^T

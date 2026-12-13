@@ -1,0 +1,413 @@
+//! Streaming, atomic Hugging Face safetensors checkpoint export for dense `LlamaModel`
+//! checkpoints (docs/FP_CONTRACT_FULL_FINETUNE.md).
+
+use super::check_dense_model;
+use crate::json;
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
+use crate::{Array, Dtype, Error, Result};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+/// Default maximum shard size for [`save_safetensors`] (4 GiB, under Hugging Face's 5 GB default).
+pub const DEFAULT_SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+fn push_linear_export(out: &mut Vec<(String, Array)>, name: &str, l: &Linear) -> Result<()> {
+    let Linear::Dense { w, bias } = l else {
+        return Err(Error::Unsupported(format!("checkpoint export requires dense weights ({name} is quantised or GGUF)")));
+    };
+    out.push((format!("{name}.weight"), w.try_contiguous()?));
+    if let Some(b) = bias {
+        out.push((format!("{name}.bias"), b.try_contiguous()?));
+    }
+    Ok(())
+}
+
+fn push_proj_export(out: &mut Vec<(String, Array)>, names: &[String], p: &Projections) -> Result<()> {
+    match p {
+        Projections::Separate(ps) => {
+            if ps.len() != names.len() {
+                return Err(Error::Internal(format!("projection count {} != names {}", ps.len(), names.len())));
+            }
+            for (name, l) in names.iter().zip(ps) {
+                push_linear_export(out, name, l)?;
+            }
+        }
+        Projections::Fused { layer, sizes } => {
+            if sizes.len() != names.len() {
+                return Err(Error::Internal(format!("fused sizes {} != names {}", sizes.len(), names.len())));
+            }
+            let Linear::Dense { w, bias } = layer else {
+                return Err(Error::Unsupported("checkpoint export requires dense fused weights".into()));
+            };
+            let total: usize = sizes.iter().sum();
+            if w.shape().first().copied() != Some(total) {
+                return Err(Error::Internal(format!("fused weight rows {:?} != sum {total}", w.shape())));
+            }
+            if let Some(b) = bias
+                && b.shape() != [total]
+            {
+                return Err(Error::Internal(format!("fused bias shape {:?} != [{total}]", b.shape())));
+            }
+            let mut start = 0usize;
+            for (name, &n) in names.iter().zip(sizes) {
+                out.push((format!("{name}.weight"), w.try_slice(0, start, start + n)?.try_contiguous()?));
+                if let Some(b) = bias {
+                    out.push((format!("{name}.bias"), b.try_slice(0, start, start + n)?.try_contiguous()?));
+                }
+                start += n;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn export_tensors(model: &LlamaModel) -> Result<Vec<(String, Array)>> {
+    check_dense_model(model)?;
+    let prefix = "model.";
+    let mut out = vec![];
+    push_linear_export(&mut out, &format!("{prefix}embed_tokens"), &model.embed.0)?;
+    for (i, b) in model.layers.iter().enumerate() {
+        let lp = format!("{prefix}layers.{i}");
+        out.push((format!("{lp}.input_layernorm.weight"), b.input_norm.weight.try_contiguous()?));
+        let Mixer::Attention(a) = &b.mixer else {
+            return Err(Error::Unsupported(format!("checkpoint export does not support linear-attention layer {i}")));
+        };
+        let qkv_names = [format!("{lp}.self_attn.q_proj"), format!("{lp}.self_attn.k_proj"), format!("{lp}.self_attn.v_proj")];
+        push_proj_export(&mut out, &qkv_names, &a.qkv)?;
+        if let Some(n) = &a.q_norm {
+            out.push((format!("{lp}.self_attn.q_norm.weight"), n.weight.try_contiguous()?));
+        }
+        if let Some(n) = &a.k_norm {
+            out.push((format!("{lp}.self_attn.k_norm.weight"), n.weight.try_contiguous()?));
+        }
+        push_linear_export(&mut out, &format!("{lp}.self_attn.o_proj"), &a.o)?;
+        out.push((format!("{lp}.post_attention_layernorm.weight"), b.post_attn_norm.weight.try_contiguous()?));
+        let FeedForward::Dense(mlp) = &b.mlp else {
+            return Err(Error::Unsupported(format!("checkpoint export does not support MoE layer {i}")));
+        };
+        let gu_names = [format!("{lp}.mlp.gate_proj"), format!("{lp}.mlp.up_proj")];
+        push_proj_export(&mut out, &gu_names, &mlp.gate_up)?;
+        push_linear_export(&mut out, &format!("{lp}.mlp.down_proj"), &mlp.down)?;
+    }
+    out.push((format!("{prefix}norm.weight"), model.norm.weight.try_contiguous()?));
+    if let Some(h) = &model.lm_head {
+        push_linear_export(&mut out, "lm_head", h)?;
+    }
+    Ok(out)
+}
+
+fn dtype_st_name(dt: Dtype) -> &'static str {
+    match dt {
+        Dtype::F32 => "F32",
+        Dtype::F16 => "F16",
+        Dtype::BF16 => "BF16",
+        Dtype::U32 => "U32",
+    }
+}
+
+/// Stream `tensors` into `tmp_path` one tensor at a time (header first from metadata, then each
+/// tensor evaluated and written directly to `BufWriter<File>` so peak RAM is ~1 tensor rather than
+/// 4x the shard size).
+fn write_safetensors_stream(tmp_path: &Path, tensors: &[(&str, &Array)], metadata: &[(&str, &str)]) -> Result<()> {
+    let mut header = String::from("{");
+    let mut first = true;
+    if !metadata.is_empty() {
+        first = false;
+        header.push_str("\"__metadata__\":{");
+        for (i, (k, v)) in metadata.iter().enumerate() {
+            if i > 0 {
+                header.push(',');
+            }
+            json::write_string(k, &mut header);
+            header.push(':');
+            json::write_string(v, &mut header);
+        }
+        header.push('}');
+    }
+    let mut offset = 0u64;
+    for (name, a) in tensors {
+        if *name == "__metadata__" {
+            return Err(Error::InvalidArgument("tensor name __metadata__ is reserved".into()));
+        }
+        if !first {
+            header.push(',');
+        }
+        first = false;
+        let nbytes = (a.size() as u64).checked_mul(a.dtype().size() as u64).ok_or_else(|| Error::InvalidArgument(format!("tensor {name:?} byte length overflow")))?;
+        let end = offset.checked_add(nbytes).ok_or_else(|| Error::InvalidArgument(format!("shard byte offset overflow at {name:?}")))?;
+        json::write_string(name, &mut header);
+        header.push_str(":{\"dtype\":\"");
+        header.push_str(dtype_st_name(a.dtype()));
+        header.push_str("\",\"shape\":[");
+        for (si, d) in a.shape().iter().enumerate() {
+            if si > 0 {
+                header.push(',');
+            }
+            header.push_str(&d.to_string());
+        }
+        header.push_str("],\"data_offsets\":[");
+        header.push_str(&offset.to_string());
+        header.push(',');
+        header.push_str(&end.to_string());
+        header.push_str("]}");
+        offset = end;
+    }
+    header.push('}');
+    let mut hbytes = header.into_bytes();
+    // Reject duplicate tensor names before writing any bytes
+    json::parse_bytes(&hbytes).map_err(|e| Error::InvalidArgument(format!("tensor names: {e}")))?;
+    hbytes.resize(hbytes.len().div_ceil(8) * 8, b' ');
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp_path.display()));
+    let file = std::fs::File::create(tmp_path).map_err(io)?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    w.write_all(&(hbytes.len() as u64).to_le_bytes()).map_err(io)?;
+    w.write_all(&hbytes).map_err(io)?;
+    for (_, a) in tensors {
+        crate::eval(&[*a])?;
+        let bits = a.to_bits()?;
+        match a.dtype().size() {
+            4 => {
+                for b in bits {
+                    w.write_all(&b.to_le_bytes()).map_err(io)?;
+                }
+            }
+            _ => {
+                for b in bits {
+                    w.write_all(&(b as u16).to_le_bytes()).map_err(io)?;
+                }
+            }
+        }
+    }
+    w.flush().map_err(io)?;
+    Ok(())
+}
+
+/// Verify no existing `model*.safetensors` file in `out_dir` contains tensors outside `exported`
+/// (e.g., vision or MTP weights), so stale-shard cleanup can never drop un-rewritten tensors.
+fn ensure_no_unwritten_tensors(out_dir: &Path, exported: &[(String, Array)], device: crate::Device) -> Result<()> {
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    let keep_names: std::collections::HashSet<&str> = exported.iter().map(|(n, _)| n.as_str()).collect();
+    for entry in std::fs::read_dir(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))? {
+        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let p = entry.path();
+        if s.starts_with("model") && s.ends_with(".safetensors") && p.is_file() {
+            let st = crate::safetensors::SafeTensors::open(&p, device)?;
+            if let Some(extra) = st.names().find(|n| !keep_names.contains(*n)) {
+                return Err(Error::Unsupported(format!(
+                    "{}: existing shard contains un-exported tensor {extra:?}; refusing to overwrite directory (save to a new directory instead)",
+                    p.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove stale `model*.safetensors` shards (not in `written`) and, for single-file saves, any
+/// stale `model.safetensors.index.json`, so `LlamaModel::load` never reads old shards.
+fn cleanup_stale_weights(out_dir: &Path, written: &[PathBuf], sharded: bool) -> Result<()> {
+    let keep: std::collections::HashSet<&std::ffi::OsStr> = written.iter().filter_map(|p| p.file_name()).collect();
+    if !sharded {
+        let idx = out_dir.join("model.safetensors.index.json");
+        if idx.exists() {
+            std::fs::remove_file(&idx).map_err(|e| Error::Io(format!("{}: {e}", idx.display())))?;
+        }
+    }
+    for entry in std::fs::read_dir(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))? {
+        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.starts_with("model") && s.ends_with(".safetensors") && !keep.contains(name.as_os_str()) {
+            let p = entry.path();
+            if p.is_file() {
+                std::fs::remove_file(&p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write every dense weight of `model` to `out_dir` in Hugging Face safetensors layout (splitting
+/// fused `qkv` / `gate_up` back into separate tensors), sharding at [`DEFAULT_SHARD_BYTES`] (4 GiB)
+/// if needed. Writes all files to temporary names first and commits only after every file succeeds
+/// (sharded saves commit with the index rename; see [`save_safetensors_sharded`]).
+/// Returns the written `.safetensors` file paths.
+pub fn save_safetensors(model: &LlamaModel, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+    save_safetensors_sharded(model, out_dir, DEFAULT_SHARD_BYTES)
+}
+
+/// Like [`save_safetensors`], with an explicit shard size cap in bytes.
+pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, max_shard_bytes: usize) -> Result<Vec<PathBuf>> {
+    if max_shard_bytes == 0 {
+        return Err(Error::InvalidArgument("max_shard_bytes must be > 0".into()));
+    }
+    let tensors = export_tensors(model)?;
+    let out_dir = out_dir.as_ref();
+    ensure_no_unwritten_tensors(out_dir, &tensors, model.device)?;
+    std::fs::create_dir_all(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
+    let tensor_bytes = |a: &Array| a.size().saturating_mul(a.dtype().size());
+    let mut shards: Vec<Vec<usize>> = vec![];
+    let mut cur: Vec<usize> = vec![];
+    let mut cur_bytes = 0usize;
+    let mut total_size = 0u64;
+    for (idx, (_, a)) in tensors.iter().enumerate() {
+        let nb = tensor_bytes(a);
+        total_size = total_size.saturating_add(nb as u64);
+        if !cur.is_empty() && cur_bytes.saturating_add(nb) > max_shard_bytes {
+            shards.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(idx);
+        cur_bytes = cur_bytes.saturating_add(nb);
+    }
+    if !cur.is_empty() {
+        shards.push(cur);
+    }
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = vec![];
+    let cleanup_staged = |staged: &[(PathBuf, PathBuf)]| {
+        for (tmp, _) in staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
+    let mut written = Vec::with_capacity(shards.len());
+    if shards.len() == 1 {
+        let final_path = out_dir.join("model.safetensors");
+        let tmp_path = out_dir.join(format!(".model.safetensors.tmp-{pid}"));
+        let refs: Vec<(&str, &Array)> = tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+        if let Err(e) = write_safetensors_stream(&tmp_path, &refs, &[("format", "pt")]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            Error::Io(format!("{}: {e}", final_path.display()))
+        })?;
+        written.push(final_path);
+        cleanup_stale_weights(out_dir, &written, false)?;
+        return Ok(written);
+    }
+    let n_shards = shards.len();
+    let fnames = shard_file_names(out_dir, n_shards)?;
+    let mut weight_map: Vec<(String, String)> = Vec::with_capacity(tensors.len());
+    for (si, idxs) in shards.iter().enumerate() {
+        let fname = fnames[si].clone();
+        let final_path = out_dir.join(&fname);
+        let tmp_path = out_dir.join(format!(".{fname}.tmp-{pid}"));
+        let refs: Vec<(&str, &Array)> = idxs.iter().map(|&i| (tensors[i].0.as_str(), &tensors[i].1)).collect();
+        if let Err(e) = write_safetensors_stream(&tmp_path, &refs, &[("format", "pt")]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            cleanup_staged(&staged);
+            return Err(e);
+        }
+        staged.push((tmp_path, final_path.clone()));
+        for &i in idxs {
+            weight_map.push((tensors[i].0.clone(), fname.clone()));
+        }
+        written.push(final_path);
+    }
+    weight_map.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut idx_text = String::from("{\n  \"metadata\": {\n    \"total_size\": ");
+    idx_text.push_str(&total_size.to_string());
+    idx_text.push_str("\n  },\n  \"weight_map\": {\n");
+    for (i, (k, v)) in weight_map.iter().enumerate() {
+        idx_text.push_str("    ");
+        json::write_string(k, &mut idx_text);
+        idx_text.push_str(": ");
+        json::write_string(v, &mut idx_text);
+        idx_text.push_str(if i + 1 < weight_map.len() { ",\n" } else { "\n" });
+    }
+    idx_text.push_str("  }\n}\n");
+    let idx_path = out_dir.join("model.safetensors.index.json");
+    let idx_tmp = out_dir.join(format!(".model.safetensors.index.json.tmp-{pid}"));
+    if let Err(e) = std::fs::write(&idx_tmp, idx_text) {
+        let _ = std::fs::remove_file(&idx_tmp);
+        cleanup_staged(&staged);
+        return Err(Error::Io(format!("{}: {e}", idx_path.display())));
+    }
+    // Shards land under names no existing file uses, so renaming them never touches the old
+    // checkpoint; the single index rename is the commit point (the loader resolves shards through
+    // the index), and old shards are deleted only after the new index is in place.
+    for (k, (tmp, dst)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, dst) {
+            for (_, done) in &staged[..k] {
+                let _ = std::fs::remove_file(done);
+            }
+            cleanup_staged(&staged);
+            let _ = std::fs::remove_file(&idx_tmp);
+            return Err(Error::Io(format!("{}: {e}", dst.display())));
+        }
+    }
+    if let Err(e) = std::fs::rename(&idx_tmp, &idx_path) {
+        for (_, done) in &staged {
+            let _ = std::fs::remove_file(done);
+        }
+        let _ = std::fs::remove_file(&idx_tmp);
+        return Err(Error::Io(format!("{}: {e}", idx_path.display())));
+    }
+    cleanup_stale_weights(out_dir, &written, true)?;
+    Ok(written)
+}
+
+/// Shard file names for an `n`-shard save: the standard `model-0000i-of-0000n.safetensors` when
+/// none of them exists in `out_dir`, else the same names with a fresh generation suffix
+/// (`model-0000i-of-0000n-g<id>.safetensors`) so no existing file is ever overwritten.
+fn shard_file_names(out_dir: &Path, n: usize) -> Result<Vec<String>> {
+    let names = |suffix: &str| -> Vec<String> { (1..=n).map(|i| format!("model-{i:05}-of-{n:05}{suffix}.safetensors")).collect() };
+    let free = |v: &[String]| v.iter().all(|f| !out_dir.join(f).exists());
+    let plain = names("");
+    if free(&plain) {
+        return Ok(plain);
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    for attempt in 0u32..1000 {
+        let v = names(&format!("-g{:x}{nanos:x}{attempt:x}", std::process::id()));
+        if free(&v) {
+            return Ok(v);
+        }
+    }
+    Err(Error::Io(format!("{}: no free shard file names", out_dir.display())))
+}
+
+/// Write `model`'s weights to `out_dir` via [`save_safetensors`] and copy `config.json` plus any
+/// tokenizer/generation metadata files from `src_dir` so `out_dir` loads directly with
+/// `LlamaModel::load` and `examples/generate`.
+pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+    let src_dir = src_dir.as_ref();
+    let out_dir = out_dir.as_ref();
+    if !src_dir.is_dir() {
+        return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
+    }
+    let src_cfg = src_dir.join("config.json");
+    if !src_cfg.is_file() {
+        return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
+    }
+    let written = save_safetensors(model, out_dir)?;
+    let same_dir = std::fs::canonicalize(src_dir).ok().zip(std::fs::canonicalize(out_dir).ok()).is_some_and(|(a, b)| a == b);
+    if !same_dir {
+        const FILES: [&str; 10] = [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "tokenizer.model",
+            "vocab.json",
+            "merges.txt",
+            "chat_template.jinja",
+        ];
+        for name in FILES {
+            let src = src_dir.join(name);
+            if src.is_file() {
+                let dst = out_dir.join(name);
+                std::fs::copy(&src, &dst).map_err(|e| Error::Io(format!("{} -> {}: {e}", src.display(), dst.display())))?;
+            }
+        }
+    }
+    Ok(written)
+}

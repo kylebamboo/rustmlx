@@ -23,7 +23,7 @@ The README becomes a landing page; usage moves to focused guides, one source of 
 - `docs/unsloth.md`: using an Unsloth-trained adapter in rustmlx and the reverse, through PEFT
   files. It makes no claim that Unsloth calls rustmlx, and links to `docs/LORA_INTEROP.md` for the
   facts rather than repeating them.
-- `docs/moe.md`: MoE loading, memory, attention-only LoRA.
+- `docs/moe.md`: MoE loading, memory, attention + packed-expert LoRA.
 - `docs/contract.md`: a short version of the T2 rules, linking to the full FP_CONTRACT.md.
 - Examples referenced from each guide: `generate.rs` (exists), a LoRA training example, and a
   PEFT-adapter loading example.
@@ -306,3 +306,75 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    Follow-up (16-bit KV store): f16 flash decode is 17% slower than f32 (likely the f16 widen
    path, e.g. subnormal handling in RxF16::load); investigate. bf16 is the default and fast.
 Then decision 4 above (opt-in f32-residual mode for F16/BF16 GGUF).
+
+## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen LoRA / QLoRA (done)
+
+Verified `DeepSeek-R1-Distill-Qwen-7B` (real checkpoint + synthetic), `DeepSeek-R1-Distill-Qwen-14B`
+(verbatim config + tokenizer), and Qwen2.5-family dense checkpoints (`Qwen2ForCausalLM`,
+`model_type: "qwen2"`, q/k/v biases, no q/k norms, untied `lm_head`) on the existing `rustmlx::lora`
+path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoRA paths.
+
+**Differences from base Qwen2.5-7B:**
+- **Config:** `DeepSeek-R1-Distill-Qwen-7B` is distilled from `Qwen2.5-Math-7B`, so `rope_theta = 10000`
+  (vs `1000000.0` in base `Qwen2.5-7B` and `DeepSeek-R1-Distill-Qwen-14B`), `max_position_embeddings = 131072`,
+  `sliding_window = 4096` with `use_sliding_window = false`, `rms_norm_eps = 1e-6` (`1e-5` on 14B),
+  and `config.json` lists `bos_token_id = eos_token_id = 151643` while `tokenizer_config.json` uses
+  `151646` (`<｜begin▁of▁sentence｜>`) for BOS and `151643` (`<｜end▁of▁sentence｜>`) for EOS.
+  Safetensors keys are identical to Qwen2.5 (zero renames). Added fail-closed `hidden_act` and
+  sliding-window checks (`crates/rustmlx/src/nn_config_checks.rs`, covering Qwen2/3 `max_window_layers`
+  default 28, Mistral's absent `use_sliding_window`, and `transformers >= 4.53` `layer_types`).
+- **Tokenizer & chat format:** Official 7B and 14B `tokenizer.json` are identical: `NFC` normalizer,
+  exact Qwen `Split` + `ByteLevel` pre-tokenizer, `ByteLevel` post-processor/decoder, and 22 remapped
+  added tokens (`151643` `<｜end▁of▁sentence｜>`, `151644` `<｜User｜>`, `151645` `<｜Assistant｜>`,
+  `151646` `<｜begin▁of▁sentence｜>`, `151648` `<think>`, `151649` `</think>`). Because `tokenizer.json`
+  uses a `ByteLevel` post-processor (no `TemplateProcessing`), `Tokenizer::from_file` does not
+  auto-prepend BOS on `--raw --add-special` (whereas GGUF honours `tokenizer.ggml.add_bos_token = true`);
+  both `generate` and `lora_train` wrap DeepSeek chat turns identically with
+  `<｜begin▁of▁sentence｜><｜User｜>{prompt}<｜Assistant｜><think>\n` and stop/terminate on
+  `<｜end▁of▁sentence｜>`.
+- **Measured on real `DeepSeek-R1-Distill-Qwen-7B` (M3 Ultra):**
+  - Load + greedy generate (`examples/generate`, 28 layers bf16): 8.8 s load, 15.5 tok/s prefill,
+    5.6 tok/s decode, coherent R1 chain-of-thought.
+  - Full 28-layer GPU LoRA (5 AdamW steps, q/k/v/o, r = 8): loss `14.3876 -> 4.5647`, `B = 0`
+    identity, rerun bit-identical, frozen base unchanged, PEFT save/load bit-identical.
+  - Real 7B 2-layer slice (`3584 / 18944 / 28 / 4 / 128`, 2 AdamW steps, q/k/v/o + MLP): GPU == CPU
+    bit-exact on logits, losses, gradient norms, and updated adapters for both dense bf16
+    (`14.712321 -> 14.317348`) and existing MLX 4-bit affine QLoRA (`14.820312 -> 14.423204`).
+  - Synthetic DeepSeek-Qwen2 dense bf16, MLX 4-bit, and GGUF Q8_0/Q4_K/Q6_K QLoRA plus order,
+    rounding, `-0`, config, and 4-bit fold (M1–M6) mutation tests run in `make check`
+    (`crates/rustmlx/tests/lora/deepseek_qwen.rs`, `docs/MUTATION.md`).
+- **User-facing LoRA targets, defaults & dropout (Stages 1–2 done):**
+  - `LoraConfig::all_linear()`, `LoraConfig::for_model(&Config)` (defaults to `all-linear` on dense
+    and non-MoE hybrid models, and PEFT-interoperable attention-only on MoE models), and
+    `LoraConfig::parse_targets` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`,
+    `linear-attn`, or comma-separated names); `lora_train` exposes `--targets`, `--dropout`,
+    `--rank-pattern`, `--alpha-pattern`, and `--layers`.
+  - Bit-exact Philox-4x32-10 training-time `lora_dropout` (`docs/FP_CONTRACT_LORA_DROPOUT.md`),
+    with PEFT `adapter_config.json` round-trip, inference-off guarantee, and GPU == CPU == rerun
+    + finite-difference + mutation tests (`crates/rustmlx/tests/lora/dropout_targets.rs`).
+- **`modules_to_save` alongside LoRA (Stage 4a done):**
+  - Full-rank training of decoder RMSNorms (`input_layernorm`, `post_attention_layernorm`, `q_norm`,
+    `k_norm`, final `norm`) and untied dense `lm_head` with f32 master weights
+    (`docs/FP_CONTRACT_MODULES_TO_SAVE.md`), PEFT 0.22.0 save / fail-closed `LoraAdapter::load_into`,
+    and CLI flags (`--train-norms`, `--train-lm-head`, `--modules-to-save`) in `lora_train` and
+    `generate --adapter`. Verified GPU == CPU == rerun, explicit `Cast(F32 -> BF16)` hand-graph
+    gradient parity, T3 finite differences, and mutation tests
+    (`crates/rustmlx/tests/lora/modules_to_save.rs`).
+- **Full dense fine-tuning & checkpoint export (Stage 4b done):**
+  - `rustmlx::finetune` (`FullTrainer`, `FullTrainConfig`, `save_safetensors`,
+    `save_safetensors_sharded`, `save_checkpoint`) and `examples/full_train` for dense `F32`/`BF16`/
+    `F16` checkpoints (tied or untied, with or without biases and `q/k` norms, optional
+    `--freeze-embed`), with f32 master weights (`docs/FP_CONTRACT_FULL_FINETUNE.md`).
+  - Splits fused `qkv`/`gate_up` back into Hugging Face safetensors layout (single file or 4 GiB
+    shards + `model.safetensors.index.json`). Verified GPU == CPU == rerun, explicit
+    `Cast(F32 -> BF16)` hand-graph gradient parity (tied & untied), T3 finite differences,
+    single/sharded reload parity, and f32-master truncation mutation (`crates/rustmlx/tests/finetune.rs`).
+- **MoE expert LoRA (Stage 3 done):**
+  - Deterministic chunked `Prim::GatherMatmul` weight gradient `dW` (`crates/rustmlx/src/moe/vjp.rs`,
+    active-primal gated in `grad.rs` so frozen experts build zero `ScatterAddRows` nodes) and opt-in
+    rustmlx-only packed 3-D expert LoRA adapters (`[E, r, in]` / `[E, out, r]` on
+    `mlp.switch_mlp.{gate,up,down}_proj`, `docs/FP_CONTRACT_MOE_LORA.md`). `LoraConfig::for_model`
+    keeps attention-only as the PEFT-interoperable MoE default; `--targets` adds `experts` and
+    `attn+experts`. Verified GPU == CPU == rerun on dense, MLX 4-bit, and GGUF Q8_0 MoE models with
+    dropout, batching, accumulation, `modules_to_save` norms, save/load round-trips, host-oracle
+    and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustmlx/tests/moe_lora.rs`).

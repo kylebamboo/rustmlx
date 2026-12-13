@@ -1106,8 +1106,8 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   every y except y = -0 (gives +0; y is a stored chain result, so never subnormal). So the layer equals the
   dense MLP bit for bit except that a -0 output becomes +0, which changes the residual sum only when the
   residual is also -0.
-- **Autodiff.** Expert weights are frozen: `gather_matmul` differentiates w.r.t. x only (like
-  `quantized_matmul`), `dx[t, j, :] = g[t, j, :] @ W_e` with W the dense (or `dequantize`d, rounded to dt) experts, each output
+- **Autodiff.** Quantised experts stay frozen; dense `gather_matmul` also has a deterministic `dW`
+  VJP (`FP_CONTRACT_MOE_LORA.md`). `dx[t, j, :] = g[t, j, :] @ W_e` (W dense or `dequantize`d to dt), each output
   one FMA chain over N in order from +0; the broadcast of h over the k axis sums the slot gradients with the
   fixed tree (`sum_to_shape`). The combine's gradient is the matmul VJP (to w and to y). `gather_last`
   differentiates as a per-slot scatter of the gradient into its row position, summed over slots with the fixed

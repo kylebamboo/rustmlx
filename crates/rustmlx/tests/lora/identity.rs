@@ -48,7 +48,7 @@ fn zero_b_preserves_negative_zero() {
                 // f16 cannot hold 1e-20: the row is a zero input instead
                 assert!(bb[0] == 0x8000_0000 || bb[0] == 0x8000, "{dt:?}: the base output has a -0: {:#x}", bb[0]);
             }
-            let layer = LoraLayer { a: Array::from_slice(&a, &[r, n_in], dev).unwrap(), b: Array::scalar(0.0, dev).unwrap().broadcast_to(&[n_out, r]).contiguous(), scale: 2.0 };
+            let layer = LoraLayer::new(Array::from_slice(&a, &[r, n_in], dev).unwrap(), Array::scalar(0.0, dev).unwrap().broadcast_to(&[n_out, r]).contiguous(), 2.0);
             let y = layer.apply(&xa.astype(Dtype::F32), &base).unwrap();
             assert_eq!(y.dtype(), dt);
             assert_eq!(bits(&y), bb, "{dt:?} {dev:?}: adapted output differs from the base");

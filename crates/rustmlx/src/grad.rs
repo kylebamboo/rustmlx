@@ -89,6 +89,14 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
             }
         }
     }
+    // Nodes that depend on at least one primal (post-order: inputs precede consumers).
+    let mut active: HashSet<Id> = HashSet::new();
+    for node in &order {
+        let id = node.ptr_id();
+        if primal_ids.contains(&id) || node.pending().is_some_and(|(_, ins)| ins.iter().any(|i| active.contains(&i.ptr_id()))) {
+            active.insert(id);
+        }
+    }
     let mut grads: HashMap<Id, Array> = HashMap::new();
     let add = |grads: &mut HashMap<Id, Array>, a: &Array, c: Array| -> Result<()> {
         let c = if c.dtype() == a.dtype() { c } else { c.try_astype(a.dtype())? };
@@ -114,7 +122,7 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
         }
         let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
         let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
-        let contribs = rule(prim, node, &inputs, &g)?;
+        let contribs = rule(prim, node, &inputs, &g, &active)?;
         for (inp, c) in inputs.iter().zip(contribs) {
             if let Some(c) = c
                 && inp.dtype().is_float()
@@ -136,7 +144,7 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array]) -> Result<V
 }
 
 /// Input cotangents of one node (None: no gradient flows to that input).
-fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Option<Array>>> {
+fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<Id>) -> Result<Vec<Option<Array>>> {
     let dev = node.device();
     let dt = node.dtype();
     let c = |v: f32| constant(v, dt, dev);
@@ -218,7 +226,11 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
             vec![Some(gx), None]
         }
-        Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => crate::moe::vjp(prim, inputs, g)?,
+        Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => {
+            let need_x = inputs.first().is_some_and(|a| active.contains(&a.ptr_id()));
+            let need_w = inputs.get(2).is_some_and(|a| active.contains(&a.ptr_id()));
+            crate::moe::vjp(prim, inputs, g, need_x, need_w)?
+        }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }

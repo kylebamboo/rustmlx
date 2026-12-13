@@ -77,9 +77,25 @@ impl Module {
         }
     }
 
+    /// Whether `self` at block `layer` of `c` is a packed MoE expert projection
+    /// (`mlp.switch_mlp.{gate,up,down}_proj`).
+    pub fn is_moe_expert(self, c: &Config, layer: usize) -> bool {
+        matches!(self, Module::Gate | Module::Up | Module::Down) && c.moe.as_ref().is_some_and(|mc| mc.is_sparse(layer))
+    }
+
     /// Module path in a Hugging Face causal LM: `model.layers.{layer}.self_attn.q_proj`.
     pub fn path(self, layer: usize) -> String {
         format!("model.layers.{layer}.{}.{}", self.parent(), self.name())
+    }
+
+    /// Module path at block `layer` of `c`: `model.layers.{layer}.mlp.switch_mlp.{name}` for
+    /// packed MoE experts, otherwise [`Module::path`].
+    pub fn path_at(self, c: &Config, layer: usize) -> String {
+        if self.is_moe_expert(c, layer) {
+            format!("model.layers.{layer}.mlp.switch_mlp.{}", self.name())
+        } else {
+            self.path(layer)
+        }
     }
 
     /// The path under the decoder prefix `prefix` (`"model."`, or `"model.language_model."`
@@ -88,9 +104,18 @@ impl Module {
         format!("{prefix}layers.{layer}.{}.{}", self.parent(), self.name())
     }
 
+    /// Like [`Module::path_in`], using `mlp.switch_mlp.{name}` for packed MoE experts.
+    pub fn path_in_at(self, c: &Config, prefix: &str, layer: usize) -> String {
+        if self.is_moe_expert(c, layer) {
+            format!("{prefix}layers.{layer}.mlp.switch_mlp.{}", self.name())
+        } else {
+            self.path_in(prefix, layer)
+        }
+    }
+
     /// Does block `layer` of a model with `c` have this projection? q/k/v/o: full-attention
     /// layers; the linear-attention projections: linear-attention layers; gate/up/down: every
-    /// layer (an MoE layer's are refused separately).
+    /// layer (dense MLP or packed MoE experts).
     pub fn exists(self, c: &Config, layer: usize) -> bool {
         let linear = crate::linear::layer_kind(c, layer).is_ok_and(|k| k == crate::nn::LayerKind::Linear);
         match self.parent() {
@@ -121,13 +146,30 @@ impl Module {
             Module::OutProj => (nv, din),
         }
     }
+
+    /// `(in, out)` features at block `layer` of `c` (uses `moe_intermediate_size` on sparse MoE
+    /// layers, otherwise [`Module::dims`]).
+    pub fn dims_at(self, c: &Config, layer: usize) -> (usize, usize) {
+        if let Some(mc) = c.moe.as_ref().filter(|mc| mc.is_sparse(layer)) {
+            let (d, i) = (c.hidden_size, mc.moe_intermediate_size);
+            match self {
+                Module::Gate | Module::Up => return (d, i),
+                Module::Down => return (i, d),
+                _ => {}
+            }
+        }
+        self.dims(c)
+    }
 }
 
 /// Read a path, target or pattern key written for a checkpoint whose decoder lives under
 /// `model.language_model.` (Qwen3.5) in our canonical `model.layers.` form (every match on
 /// targets and pattern keys goes through this, wherever the configuration came from).
 pub(crate) fn canonical_path(s: &str) -> String {
-    s.replace("model.language_model.", "model.").replace("language_model.layers.", "layers.").replace("language_model.embed_tokens", "embed_tokens")
+    s.replace("model.language_model.", "model.")
+        .replace("language_model.layers.", "layers.")
+        .replace("language_model.norm", "norm")
+        .replace("language_model.embed_tokens", "embed_tokens")
 }
 
 /// A canonical full path or anchored key (`model.layers.…`, `^model.layers.…`) under the decoder
@@ -146,7 +188,8 @@ pub enum Targets {
     /// Module names: a layer is targeted if its path equals an entry or ends with
     /// `"." + entry` (e.g. `"q_proj"`, or `"model.layers.0.self_attn.q_proj"` for one layer).
     Modules(Vec<String>),
-    /// PEFT's `"all-linear"`: all seven projections of every block (never the output head).
+    /// PEFT's `"all-linear"`: every linear projection of every block (q/k/v/o and gate/up/down,
+    /// plus linear-attention projections on hybrids; never the embedding or output head).
     AllLinear,
 }
 
@@ -161,6 +204,10 @@ pub struct LoraConfig {
     pub target_modules: Targets,
     /// Rank-stabilised LoRA: scale `alpha / sqrt(r)` instead of `alpha / r`.
     pub use_rslora: bool,
+    /// Training-time input dropout probability in `[0, 1)` (PEFT `lora_dropout`; default `0.0`).
+    /// Bit-exact Philox-4x32-10 during training; never applied during inference
+    /// (docs/FP_CONTRACT_LORA_DROPOUT.md).
+    pub dropout: f64,
     /// Per-module rank: `(key, r)`, first match wins (PEFT `rank_pattern`; see
     /// [`LoraConfig::rank_alpha`]).
     pub rank_pattern: Vec<(String, usize)>,
@@ -169,6 +216,10 @@ pub struct LoraConfig {
     /// PEFT `layers_to_transform`: only these blocks (for `target_modules` entries matched as
     /// suffixes; `None` or empty: all blocks).
     pub layers_to_transform: Option<Vec<usize>>,
+    /// PEFT `modules_to_save`: full-rank decoder modules trained alongside the LoRA adapters
+    /// (supported: `input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`, `norm`,
+    /// and untied dense `lm_head`; docs/FP_CONTRACT_MODULES_TO_SAVE.md).
+    pub modules_to_save: Vec<String>,
     /// Seed of the A initialisation (not saved).
     pub seed: u64,
     /// Written to `adapter_config.json` as `base_model_name_or_path` (`None`: null).
@@ -182,9 +233,11 @@ impl Default for LoraConfig {
             alpha: 16.0,
             target_modules: Targets::Modules(["q_proj", "k_proj", "v_proj", "o_proj"].iter().map(|s| s.to_string()).collect()),
             use_rslora: false,
+            dropout: 0.0,
             rank_pattern: vec![],
             alpha_pattern: vec![],
             layers_to_transform: None,
+            modules_to_save: vec![],
             seed: 0,
             base_model_name_or_path: None,
         }
@@ -219,6 +272,117 @@ fn check_pattern_key(key: &str) -> Result<()> {
 const UNSUPPORTED_PATHS: [&str; 2] = ["model.embed_tokens", "lm_head"];
 
 impl LoraConfig {
+    /// Adapt every linear projection of every decoder block (`"all-linear"`): attention + FFN
+    /// on dense models, plus linear-attention projections on hybrids.
+    pub fn all_linear() -> Self {
+        LoraConfig { target_modules: Targets::AllLinear, ..LoraConfig::default() }
+    }
+
+    /// Recommended default for `c`: attention + FFN (`all-linear`) on dense and hybrid models,
+    /// and attention-only (`q/k/v/o`, plus linear-attention on hybrids) on MoE models so default
+    /// adapters stay PEFT/Unsloth-interoperable and low-memory. Opt in to packed MoE expert LoRA
+    /// with `LoraConfig::all_linear()` or `parse_targets("attn+experts")` / `"experts"`.
+    pub fn for_model(c: &Config) -> Self {
+        if c.moe.is_some() {
+            let d = LoraConfig::default();
+            if c.hybrid.is_some() { d.with_linear_attn() } else { d }
+        } else {
+            LoraConfig::all_linear()
+        }
+    }
+
+    /// Parse a user-facing target specification: `"all-linear"`, `"attn"`, `"mlp"`, `"attn+mlp"`,
+    /// `"experts"`, `"attn+experts"`, `"linear-attn"`, or a comma-separated list of module names
+    /// or paths.
+    pub fn parse_targets(spec: &str) -> Result<Targets> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return Err(Error::InvalidArgument("empty target_modules specification".into()));
+        }
+        if s.eq_ignore_ascii_case("all-linear") {
+            return Ok(Targets::AllLinear);
+        }
+        let mut out = vec![];
+        let mut push = |name: &str| {
+            let n = name.to_string();
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        };
+        for part in s.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                return Err(Error::InvalidArgument(format!("empty entry in target_modules {spec:?}")));
+            }
+            if p.eq_ignore_ascii_case("all-linear") {
+                return Err(Error::InvalidArgument("all-linear cannot be combined with other entries in --targets".into()));
+            }
+            match p.to_ascii_lowercase().as_str() {
+                "attn" => ["q_proj", "k_proj", "v_proj", "o_proj"].into_iter().for_each(&mut push),
+                "mlp" => ["gate_proj", "up_proj", "down_proj"].into_iter().for_each(&mut push),
+                "attn+mlp" => ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"].into_iter().for_each(&mut push),
+                "experts" => ["switch_mlp.gate_proj", "switch_mlp.up_proj", "switch_mlp.down_proj"].into_iter().for_each(&mut push),
+                "attn+experts" => ["q_proj", "k_proj", "v_proj", "o_proj", "switch_mlp.gate_proj", "switch_mlp.up_proj", "switch_mlp.down_proj"].into_iter().for_each(&mut push),
+                "linear-attn" => Module::LINEAR_ATTN.iter().for_each(|m| push(m.name())),
+                _ => push(p),
+            }
+        }
+        Ok(Targets::Modules(out))
+    }
+
+    /// Validated `(p, inv_keep)` in f32 (docs/FP_CONTRACT_LORA_DROPOUT.md), or `None` when
+    /// `f32(dropout)` is `0.0` or subnormal (exact no-dropout identity).
+    pub fn dropout_params(&self) -> Result<Option<(f32, f32)>> {
+        if !self.dropout.is_finite() || self.dropout < 0.0 || self.dropout >= 1.0 {
+            return Err(Error::InvalidArgument(format!("lora_dropout {} must be finite and in [0, 1)", self.dropout)));
+        }
+        let p = self.dropout as f32;
+        if p >= 1.0 {
+            return Err(Error::InvalidArgument(format!("lora_dropout {} rounds to 1.0 in f32 (would drop every element)", self.dropout)));
+        }
+        if p == 0.0 || p.is_subnormal() {
+            return Ok(None);
+        }
+        let inv_keep = (1.0f64 / (1.0f64 - self.dropout)) as f32;
+        if !(inv_keep.is_normal() && inv_keep > 0.0) {
+            return Err(Error::InvalidArgument(format!("lora_dropout {} produces non-normal inv_keep {inv_keep}", self.dropout)));
+        }
+        Ok(Some((p, inv_keep)))
+    }
+
+    /// Also train the layer and final RMSNorms (`input_layernorm`, `post_attention_layernorm`,
+    /// `model.norm`) full-rank alongside LoRA adapters via `modules_to_save`.
+    pub fn with_norms(mut self) -> Self {
+        for n in ["input_layernorm", "post_attention_layernorm", "model.norm"] {
+            if !self.modules_to_save.iter().any(|s| canonical_path(s) == n || (n == "model.norm" && canonical_path(s) == "norm")) {
+                self.modules_to_save.push(n.to_string());
+            }
+        }
+        self
+    }
+
+    /// Like [`LoraConfig::with_norms`], also adding `q_norm` and `k_norm` when `model` has them.
+    pub fn with_all_norms(mut self, model: &crate::nn::LlamaModel) -> Self {
+        self = self.with_norms();
+        let has_q = model.layers.iter().any(|b| b.attn().and_then(|a| a.q_norm.as_ref()).is_some());
+        let has_k = model.layers.iter().any(|b| b.attn().and_then(|a| a.k_norm.as_ref()).is_some());
+        if has_q && !self.modules_to_save.iter().any(|s| s == "q_norm") {
+            self.modules_to_save.push("q_norm".into());
+        }
+        if has_k && !self.modules_to_save.iter().any(|s| s == "k_norm") {
+            self.modules_to_save.push("k_norm".into());
+        }
+        self
+    }
+
+    /// Also train an untied dense `lm_head` full-rank alongside LoRA adapters via `modules_to_save`.
+    pub fn with_lm_head(mut self) -> Self {
+        if !self.modules_to_save.iter().any(|s| s == "lm_head") {
+            self.modules_to_save.push("lm_head".into());
+        }
+        self
+    }
+
     /// Also the MLP (gate/up/down), and q/k/v/o if missing: adds to the list (with
     /// [`LoraConfig::with_linear_attn`], in either order); `"all-linear"` stays as it is.
     pub fn with_mlp(mut self) -> Self {
@@ -237,12 +401,22 @@ impl LoraConfig {
         self
     }
 
-    /// Is `module` of block `layer` adapted? (PEFT's `check_target_module_exists`.)
+    /// Is `module` of block `layer` adapted? (PEFT's `check_target_module_exists`, dense path).
     pub fn targets(&self, layer: usize, module: Module) -> bool {
+        self.targets_path(layer, &module.path(layer))
+    }
+
+    /// Is `module` of block `layer` of `c` adapted? (Uses `mlp.switch_mlp.{name}` on sparse MoE
+    /// layers, matching leaf names like `"gate_proj"`, `"switch_mlp.gate_proj"`, or full paths.)
+    pub fn targets_at(&self, c: &Config, layer: usize, module: Module) -> bool {
+        self.targets_path(layer, &module.path_at(c, layer))
+    }
+
+    fn targets_path(&self, layer: usize, path: &str) -> bool {
         match &self.target_modules {
             // PEFT expands "all-linear" to suffix names, so the layer filter applies
             Targets::AllLinear => self.layer_selected(layer),
-            Targets::Modules(list) => list.iter().any(|t| self.target_hits(t, layer, module)),
+            Targets::Modules(list) => list.iter().any(|t| self.target_hits_path(t, layer, path)),
         }
     }
 
@@ -252,13 +426,12 @@ impl LoraConfig {
         self.layers_to_transform.as_ref().is_none_or(|ls| ls.contains(&layer))
     }
 
-    /// One `target_modules` entry against one projection, as PEFT: an exact path matches
+    /// One `target_modules` entry against one projection path, as PEFT: an exact path matches
     /// regardless of `layers_to_transform`; a `"." + entry` suffix match must also pass the
     /// layer filter (if any).
-    fn target_hits(&self, target: &str, layer: usize, module: Module) -> bool {
+    fn target_hits_path(&self, target: &str, layer: usize, path: &str) -> bool {
         let target = canonical_path(target);
         let target = target.as_str();
-        let path = module.path(layer);
         if path == target {
             return true;
         }
@@ -289,8 +462,20 @@ impl LoraConfig {
 
     /// Check the configuration against a model with config `c`: ranks >= 1, scales valid,
     /// pattern keys supported (and distinct in canonical form), every target naming at least one
-    /// projection the model has, and none naming an unsupported module.
+    /// projection the model has, and none naming an unsupported module. Full `modules_to_save`
+    /// resolution (tied/quantised `lm_head`, present `q_norm`/`k_norm`) runs against `&LlamaModel`
+    /// in [`super::LoraAdapter::new`] / [`super::LoraAdapter::load_into`].
     pub fn validate(&self, c: &Config) -> Result<()> {
+        self.dropout_params()?;
+        for raw in &self.modules_to_save {
+            let e = canonical_path(raw);
+            if e.is_empty() {
+                return Err(Error::InvalidArgument("empty entry in modules_to_save".into()));
+            }
+            if target_matches(&e, "model.embed_tokens") || e == "embed_tokens" {
+                return Err(Error::Unsupported(format!("modules_to_save {e:?}: training embed_tokens is not supported")));
+            }
+        }
         let num_layers = c.num_layers;
         let modules = |i: usize| Module::ALL.into_iter().filter(move |m| m.exists(c, i));
         for (k, _) in &self.rank_pattern {
@@ -316,27 +501,33 @@ impl LoraConfig {
                     return Err(Error::Unsupported(format!("target module {t:?}: adapters on the embedding or the output head are not supported")));
                 }
                 let parts: Vec<&str> = t.split('.').collect();
-                if parts.last() == Some(&"conv1d") || parts.iter().any(|p| ["visual", "mtp"].contains(p)) {
-                    return Err(Error::Unsupported(format!("target module {t:?}: only linear projections of the text decoder can carry adapters (not conv1d, the vision tower or the MTP head)")));
+                if parts.last() == Some(&"conv1d")
+                    || parts.iter().any(|p| ["visual", "mtp", "shared_expert", "shared_experts", "shared_expert_gate", "experts"].contains(p))
+                    || parts.ends_with(&["mlp", "gate"])
+                    || *t == "gate"
+                {
+                    return Err(Error::Unsupported(format!(
+                        "target module {t:?}: only attention, MLP/packed switch_mlp experts, and linear-attention projections of the text decoder can carry adapters (not conv1d, router gate, per-expert experts.N.*, shared_expert, vision tower, or MTP head)"
+                    )));
                 }
                 // a full path naming a projection its layer does not have (e.g. self_attn.q_proj of a linear-attention layer)
-                if let Some((i, m)) = (0..num_layers).flat_map(|i| Module::ALL.into_iter().map(move |m| (i, m))).find(|(i, m)| m.path(*i) == *t && !m.exists(c, *i)) {
+                if let Some((i, m)) = (0..num_layers).flat_map(|i| Module::ALL.into_iter().map(move |m| (i, m))).find(|(i, m)| m.path_at(c, *i) == *t && !m.exists(c, *i)) {
                     return Err(Error::Unsupported(format!("target module {t:?}: layer {i} has no {}.{} (a {} layer)", m.parent(), m.name(), if m.parent() == "linear_attn" { "full-attention" } else { "linear-attention" })));
                 }
-                let hit = (0..num_layers).any(|i| modules(i).any(|m| target_matches(t, &m.path(i))));
+                let hit = (0..num_layers).any(|i| modules(i).any(|m| target_matches(t, &m.path_at(c, i))));
                 if !hit {
-                    return Err(Error::InvalidArgument(format!("target module {t:?} matches no projection (q/k/v/o/gate/up/down_proj, or in_proj_qkv/z/b/a and out_proj of a linear-attention layer) of this {num_layers}-layer model")));
+                    return Err(Error::InvalidArgument(format!("target module {t:?} matches no projection (q/k/v/o/gate/up/down_proj, switch_mlp.{{gate,up,down}}_proj, or in_proj_qkv/z/b/a and out_proj of a linear-attention layer) of this {num_layers}-layer model")));
                 }
             }
         }
-        if !(0..num_layers).any(|i| modules(i).any(|m| self.targets(i, m))) {
+        if !(0..num_layers).any(|i| modules(i).any(|m| self.targets_at(c, i, m))) {
             return Err(Error::InvalidArgument("the configuration adapts no layer".into()));
         }
         for i in 0..num_layers {
             for m in modules(i) {
-                if self.targets(i, m) {
-                    let (r, a) = self.rank_alpha(&m.path(i));
-                    LoraConfig::scale(r, a, self.use_rslora).map_err(|e| Error::InvalidArgument(format!("{}: {e}", m.path(i))))?;
+                if self.targets_at(c, i, m) {
+                    let (r, a) = self.rank_alpha(&m.path_at(c, i));
+                    LoraConfig::scale(r, a, self.use_rslora).map_err(|e| Error::InvalidArgument(format!("{}: {e}", m.path_at(c, i))))?;
                 }
             }
         }
@@ -368,8 +559,15 @@ impl LoraConfig {
             ("layers_pattern".into(), Json::Null),
             ("layers_to_transform".into(), self.layers_to_transform.as_ref().map_or(Json::Null, |l| Json::Array(l.iter().map(|&i| Json::from_u64(i as u64)).collect()))),
             ("lora_alpha".into(), num(self.alpha, "lora_alpha")?),
-            ("lora_dropout".into(), Json::from_u64(0)),
-            ("modules_to_save".into(), Json::Null),
+            ("lora_dropout".into(), if self.dropout == 0.0 { Json::from_u64(0) } else { num(self.dropout, "lora_dropout")? }),
+            (
+                "modules_to_save".into(),
+                if self.modules_to_save.is_empty() {
+                    Json::Null
+                } else {
+                    Json::Array(self.modules_to_save.iter().map(|s| str_(&super::saved::prefixed_saved_entry(s, prefix))).collect())
+                },
+            ),
             ("peft_type".into(), str_("LORA")),
             ("r".into(), Json::from_u64(self.r as u64)),
             ("rank_pattern".into(), Json::Object(self.rank_pattern.iter().map(|(k, v)| (path(k), Json::from_u64(*v as u64))).collect())),
@@ -392,12 +590,12 @@ impl LoraConfig {
         Ok(out)
     }
 
-    /// Parse a PEFT `adapter_config.json`. Honoured: `r`, `lora_alpha`, `use_rslora`,
-    /// `target_modules` (a list, or `"all-linear"`), `rank_pattern`, `alpha_pattern`,
-    /// `layers_to_transform` (with `layers_pattern` null or `"layers"`), `bias: "none"`,
-    /// `base_model_name_or_path`. Fields that only affect training-time initialisation or
-    /// bookkeeping are ignored; any other field with a non-default value (DoRA,
-    /// `fan_in_fan_out`, `modules_to_save`, ...) is `Unsupported`.
+    /// Parse a PEFT `adapter_config.json`. Honoured: `r`, `lora_alpha`, `lora_dropout`,
+    /// `use_rslora`, `target_modules` (a list, or `"all-linear"`), `rank_pattern`, `alpha_pattern`,
+    /// `layers_to_transform` (with `layers_pattern` null or `"layers"`), `modules_to_save`,
+    /// `bias: "none"`, `base_model_name_or_path`. Fields that only affect training-time
+    /// initialisation or bookkeeping are ignored; any other field with a non-default value (DoRA,
+    /// `fan_in_fan_out`, ...) is `Unsupported`.
     pub fn from_json(j: &Json) -> Result<LoraConfig> {
         let fmt = |m: String| Error::Format(format!("{CONFIG_FILE}: {m}"));
         let obj = j.as_object().ok_or_else(|| fmt("not a JSON object".into()))?;
@@ -411,11 +609,12 @@ impl LoraConfig {
             Some(b) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: bias {b:?} (only \"none\")"))),
         }
         // fields that change nothing at inference, or are honoured below
-        const KNOWN: [&str; 25] = [
+        const KNOWN: [&str; 26] = [
             "peft_type", "bias", "r", "lora_alpha", "use_rslora", "target_modules", "rank_pattern", "alpha_pattern",
             "base_model_name_or_path", "revision", "task_type", "inference_mode", "lora_dropout", "init_lora_weights",
             "auto_mapping", "layers_pattern", "megatron_core", "loftq_config", "eva_config", "corda_config",
             "runtime_config", "peft_version", "qalora_group_size", "exclude_modules", "layers_to_transform",
+            "modules_to_save",
         ];
         for (k, v) in obj {
             let default_like = match v {
@@ -458,6 +657,10 @@ impl LoraConfig {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| fmt("use_rslora must be a boolean".into()))?,
         };
+        let dropout = match get("lora_dropout") {
+            None => 0.0,
+            Some(v) => v.as_f64().ok_or_else(|| fmt("lora_dropout must be a number".into()))?,
+        };
         let target_modules = match get("target_modules") {
             Some(Json::String(s)) if s.eq_ignore_ascii_case("all-linear") => Targets::AllLinear,
             Some(Json::String(s)) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: target_modules regex {s:?} (use a list of names or \"all-linear\")"))),
@@ -480,14 +683,21 @@ impl LoraConfig {
             .into_iter()
             .map(|(k, v)| Ok((k, v.as_f64().ok_or_else(|| fmt("alpha_pattern values must be numbers".into()))?)))
             .collect::<Result<_>>()?;
+        let modules_to_save = match get("modules_to_save") {
+            None => vec![],
+            Some(Json::Array(a)) => a.iter().map(|v| v.as_str().map(canonical_path).ok_or_else(|| fmt("modules_to_save entries must be strings".into()))).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(fmt("modules_to_save must be a list of strings".into())),
+        };
         Ok(LoraConfig {
             r,
             alpha,
             target_modules,
             use_rslora,
+            dropout,
             rank_pattern,
             alpha_pattern,
             layers_to_transform,
+            modules_to_save,
             seed: 0,
             base_model_name_or_path: get("base_model_name_or_path").and_then(Json::as_str).map(str::to_string),
         })

@@ -4,15 +4,26 @@
 //! data, seed and flags give the same losses and adapter bits on every run, on GPU or `--cpu`.
 //!
 //! cargo run --release -p rustmlx --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
-//!     [--alpha A] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
+//!     [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...]
+//!     [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp]
+//!     [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
 //!     --out <adapter-dir> <model>
 //!
-//! `--linear-attn` also adapts the linear-attention projections (in_proj_qkv/z/b/a, out_proj) of
-//! a hybrid model's Gated DeltaNet layers (Qwen3.5); q/k/v/o adapt its full-attention layers.
+//! By default adapts attention and FFN (`all-linear`) on dense and hybrid models, and
+//! attention-only on MoE models (PEFT/Unsloth-interoperable). Override with `--targets`
+//! (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `linear-attn`, or a
+//! comma-separated list such as `q_proj,v_proj,gate_proj,up_proj,down_proj`). Note that packed
+//! 3-D MoE expert adapters (`switch_mlp.*`) are rustmlx-only and not loadable by Hugging Face PEFT.
+//! Legacy `--mlp` / `--linear-attn` flags select `q/k/v/o` plus those projections (mutually
+//! exclusive with `--targets`). `--dropout P` enables bit-exact Philox-4x32-10 LoRA dropout
+//! during training (never applied at inference). `--train-norms`, `--train-lm-head`, and
+//! `--modules-to-save LIST` train decoder RMSNorms and/or an untied dense `lm_head` full-rank
+//! alongside LoRA adapters with f32 master weights (saved under PEFT's `modules_to_save` layout).
 //!
 //! `--data`: one JSON object per line, `{"prompt": "...", "response": "..."}`; without it a
-//! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML or
-//! Llama 3 headers) and only the response tokens (and the end-of-turn token) are trained on.
+//! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML,
+//! Llama 3 headers, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` + `<think>\n`) and only
+//! the response tokens (and the end-of-turn token) are trained on.
 //! Each step trains on `--accum N` micro-batches (default 1) of `--batch B` sequences
 //! (default 1), right-padded to the longest sequence of the micro-batch, taken from the pairs
 //! in file order, cycling (no sorting or bucketing). The loss is the mean over all response
@@ -34,15 +45,53 @@ const BUILTIN: [(&str, &str); 3] = [
 ];
 
 fn usage() -> ! {
-    eprintln!("usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>");
+    eprintln!(
+        "usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
+    );
     std::process::exit(2)
+}
+
+fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(format!("empty entry in --layers {spec:?}"));
+        }
+        if let Some((a, b)) = p.split_once("..") {
+            let lo: usize = a.trim().parse().map_err(|_| format!("invalid layer start {a:?}"))?;
+            let hi: usize = b.trim().parse().map_err(|_| format!("invalid layer end {b:?}"))?;
+            if lo >= hi {
+                return Err(format!("empty layer range {p:?}"));
+            }
+            if hi > num_layers {
+                return Err(format!("layer range {p:?} exceeds model's {num_layers} layers"));
+            }
+            for i in lo..hi {
+                if seen.insert(i) {
+                    out.push(i);
+                }
+            }
+        } else {
+            let i: usize = p.parse().map_err(|_| format!("invalid layer index {p:?}"))?;
+            if i >= num_layers {
+                return Err(format!("layer index {i} >= model's {num_layers} layers"));
+            }
+            if seen.insert(i) {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn main() -> Result<()> {
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
-    let mut linear_attn = false;
+    let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
+    let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
@@ -72,6 +121,41 @@ fn main() -> Result<()> {
             "--lr" => lr = num(val("a number")) as f32,
             "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
             "--alpha" => cfg.alpha = num(val("a number")),
+            "--dropout" => cfg.dropout = num(val("a probability in [0, 1)")),
+            "--targets" => targets_spec = Some(val("a target spec")),
+            "--rank-pattern" => {
+                for entry in val("K:R,...").split(',') {
+                    let Some((k, v)) = entry.split_once(':') else {
+                        eprintln!("--rank-pattern entry {entry:?} must be KEY:RANK");
+                        usage();
+                    };
+                    let r = usize::try_from(int(v.trim().to_string())).unwrap_or_else(|_| usage());
+                    cfg.rank_pattern.push((k.trim().to_string(), r));
+                }
+            }
+            "--alpha-pattern" => {
+                for entry in val("K:A,...").split(',') {
+                    let Some((k, v)) = entry.split_once(':') else {
+                        eprintln!("--alpha-pattern entry {entry:?} must be KEY:ALPHA");
+                        usage();
+                    };
+                    let al = num(v.trim().to_string());
+                    cfg.alpha_pattern.push((k.trim().to_string(), al));
+                }
+            }
+            "--layers" => layers_spec = Some(val("layer indices or start..end")),
+            "--train-norms" => train_norms = true,
+            "--train-lm-head" => train_lm_head = true,
+            "--modules-to-save" => {
+                for entry in val("a comma-separated module list").split(',') {
+                    let e = entry.trim();
+                    if e.is_empty() {
+                        eprintln!("empty entry in --modules-to-save");
+                        usage();
+                    }
+                    extra_saved.push(e.to_string());
+                }
+            }
             "--seed" => cfg.seed = int(val("an integer")),
             "--batch" => batch = usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage()),
             "--accum" => accum = usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
@@ -83,11 +167,9 @@ fn main() -> Result<()> {
         }
     }
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
-    if mlp {
-        cfg = cfg.with_mlp();
-    }
-    if linear_attn {
-        cfg = cfg.with_linear_attn();
+    if targets_spec.is_some() && (mlp || linear_attn) {
+        eprintln!("--targets cannot be combined with --mlp or --linear-attn");
+        usage();
     }
     // PEFT tools resolve the base model from the adapter config: record what was trained on
     cfg.base_model_name_or_path = Some(model_path.clone());
@@ -100,6 +182,39 @@ fn main() -> Result<()> {
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    if let Some(spec) = &layers_spec {
+        let ls = parse_layers(spec, model.config.num_layers).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            usage()
+        });
+        cfg.layers_to_transform = Some(ls);
+    }
+    if let Some(spec) = &targets_spec {
+        cfg.target_modules = LoraConfig::parse_targets(spec)?;
+    } else if !mlp && !linear_attn {
+        // Default: attention + FFN / packed MoE experts (`all-linear`).
+        cfg.target_modules = LoraConfig::for_model(&model.config).target_modules;
+    } else {
+        if mlp {
+            cfg = cfg.with_mlp();
+        }
+        if linear_attn {
+            cfg = cfg.with_linear_attn();
+        }
+    }
+    if train_norms {
+        cfg = cfg.with_all_norms(&model);
+    }
+    if train_lm_head {
+        cfg = cfg.with_lm_head();
+    }
+    for entry in &extra_saved {
+        if entry.eq_ignore_ascii_case("norms") {
+            cfg = cfg.with_all_norms(&model);
+        } else if !cfg.modules_to_save.iter().any(|s| s == entry) {
+            cfg.modules_to_save.push(entry.clone());
+        }
+    }
     eprintln!("loaded in {:.2?} ({} layers, {device:?})", t0.elapsed(), model.config.num_layers);
 
     let pairs: Vec<(String, String)> = match &data {
@@ -118,10 +233,14 @@ fn main() -> Result<()> {
     };
     let (open, close) = if tok.token_to_id("<|im_start|>").is_some() {
         (("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n"), "<|im_end|>")
+    } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
+        let user = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜><｜User｜>" } else { "<｜User｜>" };
+        let asst = if tok.token_to_id("<think>").is_some() { "<｜Assistant｜><think>\n" } else { "<｜Assistant｜>" };
+        ((user, asst), "<｜end▁of▁sentence｜>")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         (("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n", "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"), "<|eot_id|>")
     } else {
-        eprintln!("unknown chat format (no ChatML or Llama 3 special tokens)");
+        eprintln!("unknown chat format (no ChatML, Llama 3, or DeepSeek special tokens)");
         std::process::exit(2);
     };
     let mut examples = vec![];
@@ -140,12 +259,19 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
 
-    model.adapter = Some(LoraAdapter::new(&model, cfg)?);
+    let adapter = LoraAdapter::new(&model, cfg)?;
+    let n_params: usize = adapter.params().iter().map(|p| p.size()).sum();
+    let est_mb = (n_params as f64 * 12.0) / (1u64 << 20) as f64; // f32 params + AdamW m/v
+    eprintln!("trainable: {:.2}M params (~{est_mb:.1} MiB f32 params + AdamW state)", n_params as f64 / 1e6);
+    if adapter.has_moe_experts() {
+        eprintln!("note: packed switch_mlp MoE expert adapters are rustmlx-only (use --targets attn for PEFT/Unsloth interop)");
+    }
+    model.adapter = Some(adapter);
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
     // never attended by real tokens and never targets)
     // (only if it is a row of the model's embedding: some tokenizers list added tokens beyond it)
-    let pad = ["<|endoftext|>", "<|end_of_text|>"].iter().find_map(|t| tok.token_to_id(t)).filter(|&id| (id as usize) < model.config.vocab_size).unwrap_or(0);
+    let pad = ["<|endoftext|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().find_map(|t| tok.token_to_id(t)).filter(|&id| (id as usize) < model.config.vocab_size).unwrap_or(0);
     rustmlx::alloc::reset_peak();
     let t1 = Instant::now();
     // throughput counts computed positions (forward rows: B x W per micro-batch, pads included);

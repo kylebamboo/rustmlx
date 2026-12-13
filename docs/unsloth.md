@@ -18,20 +18,27 @@ The facts behind this, with PEFT and Unsloth versions and source references, are
 1. Use the **same base model** the adapter was trained on: the same Hugging Face checkpoint as a model
    directory, or a GGUF made from it.
 2. Run: `generate --adapter my-adapter <model> "<prompt>"`, or in code
-   `model.adapter = Some(rustmlx::lora::LoraAdapter::load("my-adapter", &model)?)`.
+   `rustmlx::lora::LoraAdapter::load_into("my-adapter", &mut model)?` (handles both plain LoRA
+   and supported `modules_to_save`; plain `LoraAdapter::load` loads LoRA-only adapters).
 
 What loads:
 - plain LoRA, rsLoRA, `rank_pattern` / `alpha_pattern`;
 - `layers_to_transform`, which Unsloth often sets;
-- `target_modules` as leaf names, full paths, or `"all-linear"`.
+- `target_modules` as leaf names, full paths, or `"all-linear"`;
+- `modules_to_save` for decoder RMSNorms (`input_layernorm`, `post_attention_layernorm`, `q_norm`,
+  `k_norm`, `norm`) and untied dense `lm_head` via `LoraAdapter::load_into`.
 
 What is refused, with a clear error rather than wrong output:
 - DoRA;
-- `modules_to_save`, i.e. trained full embedding or head copies, which Unsloth writes when you train
-  `embed_tokens`/`lm_head`;
+- unsupported `modules_to_save` entries (`embed_tokens`, tied or quantised `lm_head`, Qwen3.5
+  zero-centred norms);
 - `fan_in_fan_out`;
 - adapters whose initialisation needs a modified base (PiSSA, OLoRA, CorDA, LoftQ);
-- adapters on MoE experts.
+- per-expert HF `experts.N.*` adapters, router (`mlp.gate`), and `shared_expert` adapters.
+  (rustmlx's opt-in 3-D packed `switch_mlp.{gate,up,down}_proj` expert adapters are **rustmlx-only**
+  and not loadable by PEFT/Unsloth, which would silently ignore `switch_mlp.*` keys; use
+  attention-only `--targets attn`, the MoE default, for PEFT/Unsloth interop — see
+  [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md).)
 
 ## A rustmlx adapter in Unsloth or PEFT
 

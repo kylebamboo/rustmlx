@@ -44,11 +44,17 @@ for example `base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight`. De
 - **`.weight` suffix.** `lora_A`/`lora_B` are `nn.Linear` modules (`tuners/lora/layer.py:267-268`:
   `nn.Linear(in_features, r, bias=False)`, `nn.Linear(r, out_features, bias=lora_bias)`), so
   their keys end in `.weight`. With `lora_bias=True` there is also `lora_B.bias`.
-- **Embedding targets differ.** A LoRA on `embed_tokens` saves `...embed_tokens.lora_embedding_A`
-  [r, vocab] and `...lora_embedding_B` [hidden, r] with **no** `.weight` suffix (checked by
-  saving one). `modules_to_save=["embed_tokens", "lm_head"]` saves full copies as
-  `base_model.model.model.embed_tokens.weight` and `base_model.model.lm_head.weight`.
-  rustmlx does not support either; a loader should refuse them by name rather than ignore them.
+- **Embedding and `modules_to_save` targets.** A LoRA on `embed_tokens` saves
+  `...embed_tokens.lora_embedding_A` [r, vocab] and `...lora_embedding_B` [hidden, r] with **no**
+  `.weight` suffix (checked by saving one); rustmlx refuses it by name.
+  `modules_to_save` saves full copies as `base_model.model.<path>.weight` (e.g.
+  `base_model.model.model.norm.weight`, `base_model.model.lm_head.weight`). Note a subtle matching
+  difference: PEFT checks `key.endswith(target)` without a dot boundary (so bare `"norm"` would also
+  match `input_layernorm`, `q_norm`, etc.), whereas rustmlx matches on dot boundaries (`== target`
+  or `endswith("." + target)`) and always writes `"{prefix}norm"` (never bare `"norm"`) to
+  `adapter_config.json` so PEFT and rustmlx select the same modules. rustmlx supports decoder
+  RMSNorms and untied dense `lm_head` via `LoraAdapter::load_into`, and refuses `embed_tokens`,
+  tied/quantised `lm_head`, and hybrid-model norms.
 - **File metadata** is `{"format": "pt"}` (`peft_model.py:422`). Tensors keep the dtype of the
   adapter parameters. PEFT's `get_peft_model(..., autocast_adapter_dtype=True)` (the default,
   `tuners/tuners_utils.py:667`) upcasts fp16/bf16 adapter weights to f32, so most adapters

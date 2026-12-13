@@ -81,8 +81,8 @@ impl Array {
     /// Gathered matmul over dense packed experts: `y[t, j, :] = x[t, j, :] @ w[idx[t, j]]^T`
     /// with x [T, slots, K], idx U32 [T, slots], w [E, N, K] (any strided view of one dtype
     /// with x) -> [T, slots, N]. Each output is one FMA chain over K from +0 (as `matmul`);
-    /// an index >= E gives a row of canonical NaN. Differentiable w.r.t. x only (experts are
-    /// frozen).
+    /// an index >= E gives a row of canonical NaN. Differentiable w.r.t. x and w
+    /// (docs/FP_CONTRACT_MOE_LORA.md).
     pub fn try_gather_matmul(&self, idx: &Array, w: &Array) -> Result<Array> {
         if w.ndim() != 3 || w.dtype() != self.dtype() || w.device() != self.device() {
             return Err(invalid(format!("gather_matmul: experts {:?} {:?} must be [E, N, K] of x's dtype {:?}", w.shape(), w.dtype(), self.dtype())));
@@ -518,52 +518,8 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
     }
 }
 
-/// Input cotangents of the MoE prims. Expert weights are frozen and `idx` is an index:
-/// neither gets a gradient. `dx[t, j, :] = g[t, j, :] @ W_e` (the transposed gathered
-/// matmul over the dense or dequantised experts).
-pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array) -> Result<Vec<Option<Array>>> {
-    match prim {
-        Prim::TopK { .. } | Prim::RouteTopK { .. } => Ok(vec![None]),
-        Prim::GatherGgufSwiGlu(fmt) => {
-            // the unfused graph's VJP (both gathered matmuls, then swiglu)
-            let (x, idx) = (&inputs[0], &inputs[1]);
-            let mk = |p: &Array, j: usize| Array::op(Prim::GatherGgufMatmul(fmt), g.dtype(), g.shape().to_vec(), g.device(), vec![p.clone(), idx.clone(), inputs[j].clone(), inputs[j + 1].clone()]);
-            let f = |p: &[Array]| Ok(vec![Array::try_swiglu(&mk(&p[0], 2)?, &mk(&p[0], 4)?)?]);
-            let (_, gx) = crate::grad::vjp(f, std::slice::from_ref(x), std::slice::from_ref(g))?;
-            Ok(vec![gx.into_iter().next(), None, None, None, None, None])
-        }
-        Prim::RouteWeights { norm } => {
-            // the unfused graph's VJP, with the forward's selection node
-            let idx = &inputs[1];
-            let f = |p: &[Array]| Ok(vec![route_weights_ops(&p[0], idx, norm, g.dtype())?]);
-            let (_, gl) = crate::grad::vjp(f, &inputs[..1], std::slice::from_ref(g))?;
-            Ok(vec![gl.into_iter().next(), None])
-        }
-        Prim::GatherMatmul => {
-            let wt = inputs[2].try_transpose(&[0, 2, 1])?;
-            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None])
-        }
-        Prim::GatherQMatmul { group, bits } => {
-            let (wq, sc, bi) = (&inputs[2], &inputs[3], &inputs[4]);
-            let (e, n) = (wq.shape()[0], wq.shape()[1]);
-            let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
-            let w = Array::try_dequantize(&flat(wq)?, &flat(sc)?, &flat(bi)?, group as usize, bits)?;
-            let k = w.shape()[1];
-            let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
-            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None, None])
-        }
-        Prim::GatherGgufMatmul(fmt) => {
-            // the stored dequantised experts in g's dtype (as gguf_matmul's VJP), transposed
-            let (qs, meta) = (&inputs[2], &inputs[3]);
-            let (e, n, k) = (qs.shape()[0], qs.shape()[1], qs.shape()[2] * fmt.per_word());
-            let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
-            let w = Array::op(Prim::GgufDequantize(fmt), g.dtype(), vec![e * n, k], g.device(), vec![flat(qs)?, flat(meta)?])?;
-            let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
-            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None])
-        }
-        p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
-    }
-}
+mod vjp;
+pub(crate) use vjp::vjp;
 
 // ---- routing ----------------------------------------------------------------------------
 

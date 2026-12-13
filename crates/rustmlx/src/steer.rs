@@ -7,7 +7,7 @@
 
 use crate::kvcache::KvCache;
 use crate::linear::Call;
-use crate::nn::{FeedForward, LlamaModel, Mixer, RmsNorm};
+use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::safetensors::{self, SafeTensors};
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, Result};
 use std::collections::HashMap;
@@ -751,21 +751,7 @@ impl LlamaModel {
                     let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
                     let x = add(&x, &yo)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
-                    let yd = match &layer.mlp {
-                        FeedForward::Dense(mlp) => {
-                            let gu = crate::lora::adapt_all(mlp.gate_up.forward(&hm)?, &hm, &[lora(M::Gate), lora(M::Up)])?;
-                            let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-                            let s = Array::try_swiglu(g, u)?;
-                            let [yd] = crate::lora::adapt_all(vec![mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
-                            yd
-                        }
-                        FeedForward::Moe(moe) => {
-                            if [M::Gate, M::Up, M::Down].into_iter().any(|m| lora(m).is_some()) {
-                                return Err(Error::Unsupported(format!("LoRA on the experts of MoE layer {i}")));
-                            }
-                            moe.forward(&hm)?
-                        }
-                    };
+                    let yd = crate::lora::feed_forward(self, i, layer, &hm)?;
                     add(&x, &yd)?
                 }
             };

@@ -118,6 +118,7 @@ impl Config {
         let causal_35 = root.get("model_type").and_then(Json::as_str) == Some("qwen3_5_text") || arch(&|a| a == "Qwen3_5ForCausalLM");
         let language_model_prefix = root.get("text_config").is_some_and(|x| !x.is_null()) || arch(&|a| a.ends_with("ForConditionalGeneration")) || (hybrid.is_some() && !causal_35);
         crate::rope::check_config(t, head_dim, hybrid.as_ref().map(|h| h.rotary_dim), &rope_scaling)?;
+        crate::nn_config_checks::check(t, num_layers)?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
@@ -373,7 +374,7 @@ impl Linear {
 }
 
 /// Token embedding table (dense or quantised); can serve as a tied output projection.
-pub struct Embedding(Linear);
+pub struct Embedding(pub(crate) Linear);
 
 impl Embedding {
     /// The table as a layer (also the tied output projection).

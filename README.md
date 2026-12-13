@@ -99,7 +99,7 @@ recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when
 - [Quantising models](docs/quantize-guide.md): GGUF Q4_K_M/Q6_K/Q8_0 from GGUF or Hugging Face directories, imatrix
 - [LoRA / QLoRA](docs/lora.md): training and loading adapters, choosing r and alpha
 - [Unsloth and PEFT adapters](docs/unsloth.md): moving adapters between rustmlx and PEFT/Unsloth
-- [Mixture of experts](docs/moe.md): MoE models, memory, attention-only LoRA
+- [Mixture of experts](docs/moe.md): MoE models, memory, LoRA / QLoRA (attention + opt-in packed experts, [contract](docs/FP_CONTRACT_MOE_LORA.md))
 - [Residual-stream steering](docs/STEER_RESULTS.md): Procrustes alignment PoC results, scaling curves, latency, and [contract](docs/FP_CONTRACT_STEER.md)
 - [Output quality vs llama.cpp](docs/EVAL.md): perplexity and KL divergence, measured with llama-perplexity's own method
 - [The bit-exact contract](docs/contract.md): what "identical bits" means and how it is enforced

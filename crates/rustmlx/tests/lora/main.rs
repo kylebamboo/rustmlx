@@ -15,10 +15,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 mod batching;
+mod deepseek_qwen;
+mod dropout_targets;
 mod files;
 mod hybrid;
 mod identity;
 mod loss_grad;
+mod modules_to_save;
 mod real;
 mod training;
 

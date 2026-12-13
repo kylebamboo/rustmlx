@@ -6,7 +6,8 @@
 //! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
-//! Qwen, header tokens for Llama 3, chosen by which special tokens the tokenizer has);
+//! Qwen, header tokens for Llama 3, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
+//! `<think>\n`, chosen by which special tokens the tokenizer has);
 //! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
 //! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
 //! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
@@ -124,7 +125,7 @@ fn main() -> Result<()> {
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
     if let Some(a) = &adapter {
-        model.adapter = Some(rustmlx::lora::LoraAdapter::load(a, &model)?);
+        rustmlx::lora::LoraAdapter::load_into(a, &mut model)?;
     }
     model.attn_impl = attn;
     eprintln!(
@@ -141,6 +142,10 @@ fn main() -> Result<()> {
         prompt.to_string()
     } else if tok.token_to_id("<|im_start|>").is_some() {
         format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+    } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
+        let bos = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜>" } else { "" };
+        let think = if tok.token_to_id("<think>").is_some() { "<think>\n" } else { "" };
+        format!("{bos}<｜User｜>{prompt}<｜Assistant｜>{think}")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
     } else {
@@ -156,7 +161,7 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let ids = tok.encode(&text, add_special)?;
-    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
+    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<｜end▁of▁sentence｜>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;

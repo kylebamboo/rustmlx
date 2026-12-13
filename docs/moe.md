@@ -159,11 +159,15 @@ stands.
 
 ## Fine-tuning MoE models
 
-LoRA on MoE models adapts **attention only** in v1: `q_proj`, `k_proj`, `v_proj`, `o_proj`. The
-router, the packed experts and any shared expert stay frozen, and are not adaptable. Configurations
-that target `gate_proj`/`up_proj`/`down_proj` on MoE layers are refused. Gradients flow through the
-frozen experts to the adapters, and training is bit-identical on GPU and CPU (`tests/moe_lora.rs`).
-Batching and gradient accumulation work as for dense models (see [lora.md](lora.md)).
+By default, `lora_train` on MoE models adapts **attention only** (`q_proj`, `k_proj`, `v_proj`,
+`o_proj`) so saved adapters stay low-memory and Hugging Face PEFT/Unsloth-interoperable. Opt in to
+packed MoE expert LoRA with `--targets attn+experts`, `--targets experts`, or `--targets all-linear`
+(`mlp.switch_mlp.{gate,up,down}_proj` as 3-D `[E, r, in]` / `[E, out, r]` f32 adapters;
+[FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)). Packed 3-D `switch_mlp` expert adapters are
+**rustmlx-only** (Hugging Face PEFT expects per-expert 2-D `experts.N.*` keys and silently ignores
+`switch_mlp.*`). Expert base weights (dense, MLX 4/8-bit, or GGUF Q8_0/Q4_K/Q6_K), the router
+(`mlp.gate`), and any `shared_expert` stay frozen; training (including dropout, batching, gradient
+accumulation, and `modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora.rs`).
 
-Not supported yet: adapters on experts, router training (with its load-balancing loss), and GGUF
+Not supported yet: router training (with load-balancing loss), `shared_expert` LoRA, and GGUF
 `qwen35moe` (Qwen3.5-MoE) files.

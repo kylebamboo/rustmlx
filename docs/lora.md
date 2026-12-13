@@ -14,13 +14,23 @@ cargo run --release -p rustmlx --example generate -- --adapter my-adapter <model
 ```
 
 `lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
-pair is wrapped in the model's chat format, and only the response tokens (plus the end-of-turn token)
-are trained on. Other flags: `--batch B` (sequences per micro-batch), `--accum N` (micro-batches per
-update), `--rank R`, `--alpha A`, `--mlp` (also adapt gate/up/down), `--linear-attn` (also adapt a hybrid's
-linear-attention projections), `--rslora`, `--lr X`, `--seed S`,
-`--cpu`. Pairs are taken in file order, cycling; nothing is sorted or bucketed, so a run is
-reproducible from the file alone. Each step prints its tokens, target count, loss, gradient norm, time
-and tokens/s.
+pair is wrapped in the model's chat format (ChatML, Llama 3 headers, or DeepSeek-R1-Distill
+`<｜begin▁of▁sentence｜><｜User｜>...<｜Assistant｜><think>\n...<｜end▁of▁sentence｜>`), and only the response tokens (plus the end-of-turn token)
+are trained on. By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
+hybrid models, and **attention only** on MoE models (opt in to packed MoE experts via `--targets attn+experts`,
+`--targets experts`, or `--targets all-linear`; note 3-D `switch_mlp` expert adapters are rustmlx-only).
+Flags: `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
+`attn+experts`, `linear-attn`, or comma-separated names like `q_proj,v_proj,gate_proj,up_proj,down_proj`),
+`--rank R`, `--alpha A`, `--dropout P` (bit-exact Philox-4x32-10 training dropout,
+[FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)), `--rank-pattern K:R,...`,
+`--alpha-pattern K:A,...`, `--layers SPEC` (e.g. `0,1` or `12..28`), `--train-norms`,
+`--train-lm-head`, `--modules-to-save LIST` (train decoder RMSNorms and/or untied dense `lm_head`
+full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)),
+`--batch B`, `--accum N`,
+`--rslora`, `--lr X`, `--seed S`, `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
+plus those projections and are mutually exclusive with `--targets`). Pairs
+are taken in file order, cycling; nothing is sorted or bucketed, so a run is reproducible from the
+file alone. Each step prints its tokens, target count, loss, gradient norm, time and tokens/s.
 
 **GPU is required for real-model training.** The CPU stream (`--cpu`, `Device::Cpu`) is the exact
 reference: it gives the same bits as the GPU and is what the tests compare against, on small models.
@@ -33,8 +43,21 @@ let mut trainer = LoraTrainer::new(&model, 1e-3, 0.0)?;                  // Adam
 let stats = trainer.step(&mut model, &tokens, &completion_mask(prompt_len, tokens.len()))?;
 println!("loss {} grad norm {}", stats.loss, stats.grad_norm);
 model.adapter.as_ref().unwrap().save("my-adapter")?;                    // PEFT layout
-model.adapter = Some(LoraAdapter::load("my-adapter", &model)?);          // or a PEFT/Unsloth adapter
+LoraAdapter::load_into("my-adapter", &mut model)?;                      // loads LoRA + modules_to_save
 ```
+
+### Training norms and `lm_head` (`modules_to_save`)
+
+Add `with_norms()`, `with_all_norms(&model)` (includes `q_norm`/`k_norm` when present), or
+`with_lm_head()` to `LoraConfig` (or pass `--train-norms` / `--train-lm-head` /
+`--modules-to-save norms,lm_head` to `lora_train`) to train decoder RMSNorms and/or an untied dense
+`lm_head` full-rank with f32 master weights alongside LoRA adapters
+([FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)). Use
+`LoraAdapter::load_into(dir, &mut model)` (used automatically by `generate --adapter`) restores any
+previously attached `modules_to_save` base weights and installs the new saved weights; use
+`LoraAdapter::detach_from(&mut model)` to detach and restore the base model cleanly. Plain
+`LoraAdapter::load(dir, &model)` refuses adapters with `modules_to_save`. `embed_tokens`, tied or
+quantised `lm_head`, and hybrid-model norms are refused (`Unsupported`).
 
 ## Batches and gradient accumulation
 
@@ -73,21 +96,27 @@ A freshly created adapter has B = 0 and leaves the model's logits unchanged bit 
 ## Files (Hugging Face PEFT layout)
 
 - `adapter_model.safetensors`: f32 tensors `base_model.model.model.layers.{i}.self_attn.{q,k,v,o}_proj.lora_A.weight`
-  `[r, in]` and `...lora_B.weight` `[out, r]` (and `mlp.{gate,up,down}_proj`), metadata `{"format": "pt"}`.
-- `adapter_config.json`: `peft_type: "LORA"`, `r`, `lora_alpha`, `target_modules`, `use_rslora`,
-  `rank_pattern`, `alpha_pattern`, `layers_to_transform`, `bias: "none"`, `task_type: "CAUSAL_LM"`, and
+  `[r, in]` and `...lora_B.weight` `[out, r]` (and `mlp.{gate,up,down}_proj`), plus PEFT 0.22.0
+  `modules_to_save` weights (`base_model.model.model.layers.{i}.input_layernorm.weight`,
+  `...post_attention_layernorm.weight`, `...self_attn.{q,k}_norm.weight`,
+  `base_model.model.model.norm.weight`, `base_model.model.lm_head.weight`), metadata `{"format": "pt"}`.
+- `adapter_config.json`: `peft_type: "LORA"`, `r`, `lora_alpha`, `lora_dropout`, `target_modules`, `use_rslora`,
+  `rank_pattern`, `alpha_pattern`, `layers_to_transform`, `modules_to_save`, `bias: "none"`, `task_type: "CAUSAL_LM"`, and
   PEFT's other fields at their defaults.
 
 Loading accepts adapters written by PEFT or Unsloth: f32, f16 or bf16 tensors; `target_modules` as leaf
 names, full module paths or `"all-linear"`; `rank_pattern`/`alpha_pattern` keys that are module names
-(PEFT treats them as regexes; other regex syntax is refused); `layers_to_transform`. These are refused with
-`Unsupported`: DoRA, `fan_in_fan_out`, `modules_to_save`, adapters on the embedding or `lm_head`, bias
-modes other than `"none"`, and any other non-default PEFT field. Unknown tensors, missing A/B pairs and
-shape mismatches are `Format` errors.
+(PEFT treats them as regexes; other regex syntax is refused); `layers_to_transform`; and supported
+`modules_to_save` via `LoraAdapter::load_into`. These are refused with
+`Unsupported`: DoRA, `fan_in_fan_out`, unsupported `modules_to_save` (`embed_tokens`, tied/quantised
+`lm_head`, zero-centred norms), adapters on the embedding or `lm_head`, bias
+modes other than `"none"`, and any other non-default PEFT field. Unknown tensors, missing A/B or
+saved-module tensors, and shape mismatches are `Format` errors.
 
 Moving adapters between rustmlx and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
 underlying PEFT and Unsloth facts, with sources, are in [LORA_INTEROP.md](LORA_INTEROP.md). On MoE
-models adapters attach to attention only: see [moe.md](moe.md).
+models adapters attach to attention and packed experts (`mlp.switch_mlp.{gate,up,down}_proj`,
+[FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)): see [moe.md](moe.md).
 
 ## Hybrid models (Qwen3.5)
 
@@ -120,10 +149,25 @@ recurrence's gradient is pinned in
   changes bits).
 - Not supported: LoRA with residual steering on a hybrid (the steering forward refuses it).
 
+## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen models
+
+`DeepSeek-R1-Distill-Qwen-7B`, `DeepSeek-R1-Distill-Qwen-14B`, and base Qwen2.5 dense checkpoints
+(`Qwen2ForCausalLM`, `model_type: "qwen2"`, q/k/v biases, no q/k norms, untied `lm_head`) load
+directly onto `LlamaModel` with no safetensors key renames and use the existing `rustmlx::lora`
+path: frozen bf16 dense base weights (or existing MLX 4-bit affine / GGUF Q8_0, Q4_K, Q6_K QLoRA
+weights) with f32 adapters (`base_model.model.model.layers.{i}...`). Both `generate` and
+`lora_train` wrap prompts identically with `<｜begin▁of▁sentence｜><｜User｜>{prompt}<｜Assistant｜><think>\n`
+(and terminate/stop on `<｜end▁of▁sentence｜>`), so adapters train on the exact prefix `generate`
+feeds. Note that official DeepSeek-R1-Distill `tokenizer.json` has a `ByteLevel` post-processor
+(no `TemplateProcessing`), whereas `tokenizer_config.json` sets `add_bos_token: true`: chat-wrapped
+prompts write `<｜begin▁of▁sentence｜>` explicitly, while `--raw --add-special` adds BOS on a GGUF
+file (`tokenizer.ggml.add_bos_token = true`) but not on `tokenizer.json`.
+
 ## Choosing r and alpha
 
-- Start with r = 8 or 16 on q/k/v/o. Adding the MLP (`--mlp`) gives more capacity for new knowledge or
-  style, at about 2x the adapter size.
+- Start with r = 8 or 16 on all linear layers (the `lora_train` default: attention + FFN). If
+  memory is short or the model overfits, narrow targets (e.g. `--targets attn` or `--targets q_proj,v_proj`)
+  or add `--dropout 0.05`.
 - If the loss plateaus and memory allows, double r.
 - If the model overfits (training loss falls but outputs degrade), or memory is short, halve r or adapt
   only q and v.
@@ -133,9 +177,24 @@ recurrence's gradient is pinned in
   update's scale stable as r grows.
 - Per-module ranks: `rank_pattern` (e.g. `{"mlp.down_proj": 4}`) and `alpha_pattern`, as in PEFT.
 
+## Full dense fine-tuning (`rustmlx::finetune`)
+
+For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
+Qwen3), `rustmlx::finetune::FullTrainer` and `examples/full_train` train every parameter full-rank
+with f32 master weights and export a Hugging Face safetensors checkpoint (single-file or 4 GiB
+sharded) that loads directly into `generate`
+([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)):
+
+```
+cargo run --release -p rustmlx --example full_train -- --steps 20 --lr 1e-5 --out my-model <model-dir>
+cargo run --release -p rustmlx --example generate -- my-model "<prompt>"
+```
+
 ## Limits (v1)
 
-- Training computes in f32 (adapters, gradients, optimizer); no reduced-precision compute path.
-- No dropout (PEFT's `lora_dropout` is written as 0 and ignored on load).
-- No AdaLoRA, DoRA or dynamic rank. Adapters are never merged into the base weights (a merged
-  quantised weight would no longer be the frozen base).
+- Training computes in f32 (adapters, master weights, gradients, optimizer); no reduced-precision compute path.
+- Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
+- No AdaLoRA or DoRA yet (attention + FFN + packed MoE expert LoRA, Philox dropout,
+  `modules_to_save` for decoder RMSNorms and untied dense `lm_head`, and `rustmlx::finetune` full
+  dense fine-tuning are all supported). Adapters are never merged
+  into the base weights (a merged quantised weight would no longer be the frozen base).

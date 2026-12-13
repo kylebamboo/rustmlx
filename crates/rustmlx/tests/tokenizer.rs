@@ -154,3 +154,107 @@ fn real_qwen3_tokenizer() {
     let chat = tok.encode("<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n", false).unwrap();
     assert_eq!(chat[0], tok.token_to_id("<|im_start|>").unwrap());
 }
+
+/// DeepSeek-R1-Distill-Qwen replaces Qwen's added tokens with fullwidth-bar chat/BOS/EOS tokens
+/// (`special: true` on BOS/EOS, `special: false` on `<｜User｜>`, `<｜Assistant｜>`, `<think>`,
+/// `</think>`) and keeps the Qwen pre-tokenizer and `ByteLevel` post-processor (no automatic BOS).
+#[test]
+fn deepseek_r1_distill_special_tokens_and_chat_format() {
+    let mut j = json::parse_bytes(&std::fs::read(fixture("tokenizer_qwen.json")).unwrap()).unwrap();
+    let max_id = j.get("model").unwrap().get("vocab").unwrap().as_object().unwrap().iter().map(|(_, v)| v.as_u64().unwrap()).max().unwrap();
+    let base = max_id + 1;
+    let added = format!(
+        r#"[
+          {{"id":{},"content":"<｜end▁of▁sentence｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}},
+          {{"id":{},"content":"<｜User｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}},
+          {{"id":{},"content":"<｜Assistant｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}},
+          {{"id":{},"content":"<｜begin▁of▁sentence｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}},
+          {{"id":{},"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}},
+          {{"id":{},"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}}
+        ]"#,
+        base,
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 4,
+        base + 5
+    );
+    let Json::Object(fields) = &mut j else { panic!() };
+    let pos = fields.iter().position(|(k, _)| k == "added_tokens").unwrap();
+    fields[pos].1 = json::parse(&added).unwrap();
+    let tok = Tokenizer::from_json(&j).unwrap();
+    // Chat-wrapped prompt (`encode(_, false)`): BOS is written explicitly in the template.
+    // Note: official DeepSeek-R1-Distill `tokenizer.json` has a `ByteLevel` post-processor
+    // (no `TemplateProcessing`), while `tokenizer_config.json` sets `add_bos_token: true`
+    // (honoured by GGUF tokenizers, not by `Tokenizer::from_file`).
+    let prompt = "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜><think>\n4</think>4<｜end▁of▁sentence｜>";
+    let ids = tok.encode(prompt, false).unwrap();
+    assert_eq!(ids[0], tok.token_to_id("<｜begin▁of▁sentence｜>").unwrap());
+    assert_eq!(ids[1], tok.token_to_id("<｜User｜>").unwrap());
+    assert!(ids.contains(&tok.token_to_id("<｜Assistant｜>").unwrap()));
+    assert!(ids.contains(&tok.token_to_id("<think>").unwrap()));
+    assert!(ids.contains(&tok.token_to_id("</think>").unwrap()));
+    assert_eq!(*ids.last().unwrap(), tok.token_to_id("<｜end▁of▁sentence｜>").unwrap());
+    assert_eq!(tok.decode(&ids, false).unwrap(), prompt);
+    // skip_special_tokens strips BOS/EOS (special: true) while keeping role and think tags (special: false)
+    assert_eq!(tok.decode(&ids, true).unwrap(), "<｜User｜>What is 2+2?<｜Assistant｜><think>\n4</think>4");
+
+    // DeepSeek-R1-Distill-Llama keeps Llama-3 `<|start_header_id|>` alongside DeepSeek
+    // `<｜User｜>`/`<｜Assistant｜>` and renames BOS to `<｜begin▁of▁sentence｜>`: DeepSeek tokens
+    // must take precedence over `<|start_header_id|>`.
+    let added_llama = format!(
+        r#"[
+            {{"id": {}, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": {}, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": {}, "content": "<|start_header_id|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": {}, "content": "<|end_header_id|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": {}, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}},
+            {{"id": {}, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}},
+            {{"id": {}, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}},
+            {{"id": {}, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}}
+        ]"#,
+        base,
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 4,
+        base + 5,
+        base + 6,
+        base + 7
+    );
+    let Json::Object(fields) = &mut j else { panic!() };
+    fields[pos].1 = json::parse(&added_llama).unwrap();
+    let tok_dl = Tokenizer::from_json(&j).unwrap();
+    assert!(tok_dl.token_to_id("<|start_header_id|>").is_some());
+    assert!(tok_dl.token_to_id("<｜User｜>").is_some() && tok_dl.token_to_id("<｜Assistant｜>").is_some());
+    assert!(tok_dl.token_to_id("<|begin_of_text|>").is_none());
+    let dl_prompt = "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜><think>\n";
+    let dl_ids = tok_dl.encode(dl_prompt, false).unwrap();
+    assert_eq!(dl_ids[0], tok_dl.token_to_id("<｜begin▁of▁sentence｜>").unwrap());
+    assert_eq!(dl_ids[1], tok_dl.token_to_id("<｜User｜>").unwrap());
+    assert_eq!(tok_dl.decode(&dl_ids, false).unwrap(), dl_prompt);
+}
+
+/// Real DeepSeek-R1-Distill-Qwen tokenizer:
+/// `RUSTMLX_DEEPSEEK_R1_QWEN_7B=<dir> cargo test -p rustmlx --test tokenizer real_deepseek -- --ignored`
+#[test]
+#[ignore]
+fn real_deepseek_r1_qwen_tokenizer() {
+    let Ok(dir) = std::env::var("RUSTMLX_DEEPSEEK_R1_QWEN_7B").or_else(|_| std::env::var("RUSTMLX_DEEPSEEK_R1_QWEN_14B")) else {
+        eprintln!("RUSTMLX_DEEPSEEK_R1_QWEN_7B / _14B not set; skipped");
+        return;
+    };
+    let tok = Tokenizer::from_file(PathBuf::from(dir).join("tokenizer.json")).unwrap();
+    assert_eq!(tok.token_to_id("<｜end▁of▁sentence｜>"), Some(151643));
+    assert_eq!(tok.token_to_id("<｜User｜>"), Some(151644));
+    assert_eq!(tok.token_to_id("<｜Assistant｜>"), Some(151645));
+    assert_eq!(tok.token_to_id("<｜begin▁of▁sentence｜>"), Some(151646));
+    assert_eq!(tok.token_to_id("<think>"), Some(151648));
+    assert_eq!(tok.token_to_id("</think>"), Some(151649));
+    let prompt = "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜><think>\n";
+    let ids = tok.encode(prompt, false).unwrap();
+    assert_eq!(&ids[..2], &[151646, 151644]);
+    assert_eq!(*ids.last().unwrap(), tok.encode("\n", false).unwrap()[0]);
+    assert_eq!(tok.decode(&ids, false).unwrap(), prompt);
+    assert_eq!(tok.decode(&ids, true).unwrap(), "<｜User｜>What is 2+2?<｜Assistant｜><think>\n");
+}

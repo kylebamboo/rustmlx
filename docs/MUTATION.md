@@ -218,3 +218,61 @@ Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax
 | every block reads row 0 | 4 tests (rows are independent) |
 | the last element of each block skipped | 4 tests |
 | block stage without the bit flush | **survives: equivalent on this GPU**, which flushes subnormal compare operands itself (as for the comparison ops, FP_CONTRACT.md); the flush keeps the result chip-independent |
+
+## DeepSeek-R1-Distill-Qwen dense LoRA & QLoRA
+
+Automated order, rounding, and architecture mutants run on every `make check` in
+`crates/rustmlx/tests/lora/deepseek_qwen.rs` (`deepseek_qwen_order_rounding_and_config_mutations_fail`,
+`deepseek_qwen_zero_b_preserves_negative_zero`):
+reversing adapter K-axis FMA order, replacing the fixed 256-lane loss reduction tree with a
+sequential left fold, rounding intermediate `h = x32 @ A^T` or delta `d` to bf16, unsharing `x32`
+across `q/k/v` (changing backward bf16 cotangent rounding), naive `base + s * (h @ B^T)` breaking
+`-0` preservation, swapping `rope_theta` (`10000` vs `1000000`), dropping `q/k/v` biases, tying
+`lm_head`, and `eval_with_fold_mutant` (M1–M6 decode at K = 3072, M2–M6 prefill) on a 4-bit MLX
+affine `q_proj` with bias and f32 adapter.
+
+Hand-applied source mutants (applied one at a time in the worktree, verified to fail, then
+reverted; measured 2026-12, M3 Ultra):
+
+| Mutant | Caught by |
+|---|---|
+| `reference::linalg::dot_chain`: reverse FMA loop `(0..k).rev()` | `deepseek_qwen::deepseek_qwen_dense_bf16_inference_and_lora_training_bit_exact` (GPU != CPU) |
+| `LoraLayer::apply`: round intermediate `h` to `bf16` before `@ neg(B)^T` | `deepseek_qwen::deepseek_qwen_order_rounding_and_config_mutations_fail` |
+| `nn_config_checks::check`: skip active `use_sliding_window` refusal | `deepseek_qwen::deepseek_and_qwen25_configs_parse_and_validate` |
+
+## LoRA dropout (`FP_CONTRACT_LORA_DROPOUT.md`)
+
+Automated mutants in `crates/rustmlx/tests/lora/dropout_targets.rs` (`dropout_matches_hand_graph_mutants_and_finite_differences`):
+omitting `1 / (1 - p)` scaling (`NoScale`), shifting the step key (`WrongStep`), inverting the
+keep mask (`InvertedMask`), and dropping the seed domain-separation XOR (`WrongSeed`). Every
+mutant changes loss/gradient bits on GPU and CPU.
+
+## `modules_to_save` (`FP_CONTRACT_MODULES_TO_SAVE.md`)
+
+Automated mutants and fail-closed guards in `crates/rustmlx/tests/lora/modules_to_save.rs`:
+truncating f32 master weights back to bf16 after each step (stalling small `lr` updates vs f32
+masters), attaching a trained/cloned `modules_to_save` adapter without `install_into` (caught by
+`check_model`), mutating an installed model weight mid-accumulation (caught by `apply()`), and
+missing/wrong-shape/non-float saved tensors in `adapter_model.safetensors` (`Error::Format`).
+Differentiation w.r.t. storage-dtype weights + exact widening `f32(g_w)` is checked bit-for-bit
+against an independent graph with explicit `Cast(F32 -> BF16)` master leaves on GPU and CPU.
+
+## Full dense fine-tuning (`FP_CONTRACT_FULL_FINETUNE.md`)
+
+Automated mutants and parity gates in `crates/rustmlx/tests/finetune.rs`:
+truncating f32 master weights back to bf16 after each step while keeping AdamW moments intact
+(diverges from persistent f32 masters), external weight replacement mid-training (caught by
+ABA-free installed handles), explicit `Cast(F32 -> BF16)` hand-graph gradient parity on both tied
+(dual `TakeRows` + `Matmul` cotangents) and untied (with `q/k/v` biases) models on GPU and CPU, T3
+central finite differences, and single-file + sharded safetensors checkpoint round-trips.
+
+## MoE expert LoRA (`FP_CONTRACT_MOE_LORA.md`)
+
+Automated mutants and parity gates in `crates/rustmlx/tests/moe_lora.rs` and `crates/rustmlx/src/moe/vjp.rs`:
+`GatherMatmul` `dW` row-order permutation (`(1e8 + 1.0) - 1e8` vs `(1e8 - 1e8) + 1.0`), chunked vs
+unchunked `dW` bit-identity (`chunk = 1, 2, 3, 5, 13` vs `M` across `F32`/`BF16`/`F16`),
+active-primal pruning asserting zero `ScatterAddRows` nodes in `graph_stats` when experts are frozen,
+naive `base + ((x @ A) @ B) * s` breaking `-0` preservation in `LoraLayer::apply_gathered`,
+host-oracle `dW` verification (including unused experts and out-of-range indices across
+`F32`/`BF16`/`F16`) plus T3 finite differences, dense-vs-expert tensor name mismatch (`Error::Format`),
+and GPU == CPU == rerun training parity on dense, MLX 4-bit, and GGUF Q8_0 MoE models.

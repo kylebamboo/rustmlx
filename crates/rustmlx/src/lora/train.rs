@@ -47,6 +47,14 @@ pub fn loss(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<Array> 
     nll.try_sum(-1)?.try_binary(&Array::scalar(n as f32, dev)?, BinaryOp::Div)
 }
 
+/// [`loss`] with deterministic LoRA dropout active for `(step, micro_batch)`
+/// (docs/FP_CONTRACT_LORA_DROPOUT.md). When `config.dropout == 0.0` this is bit-identical to
+/// [`loss`].
+pub fn loss_with_dropout(model: &LlamaModel, tokens: &[u32], mask: &[bool], step: u32, micro_batch: u32) -> Result<Array> {
+    let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(step, micro_batch)).transpose()?;
+    loss(model, tokens, mask)
+}
+
 /// A right-padded micro-batch of training sequences (docs/FP_CONTRACT.md "LoRA", padded
 /// batch): each sequence with its target mask, and the pad id filling every row of the
 /// forward input up to the longest sequence. Pads are never targets.
@@ -201,26 +209,57 @@ struct Accum {
     nll_sum: Array,
     targets: usize,
     micro_batches: usize,
-    /// Identities of the adapter parameters the gradients were taken at: every micro-batch
-    /// of one accumulation must use the same weights (checked in `accumulate` and `apply`).
+    /// Identities of the trainable parameters and installed weights the gradients were taken at:
+    /// every micro-batch of one accumulation must use the same weights (checked in `accumulate`
+    /// and `apply`).
     params: Vec<usize>,
 }
 
-fn param_ids(params: &[Array]) -> Vec<usize> {
-    params.iter().map(|p| p.ptr_id() as usize).collect()
-}
-
-/// AdamW over the adapter parameters only, with one sequence ([`LoraTrainer::step`]), one
+/// AdamW over the adapter parameters (and any `modules_to_save` f32 masters), with one sequence ([`LoraTrainer::step`]), one
 /// padded batch ([`LoraTrainer::step_batch`]) or several accumulated micro-batches
 /// ([`LoraTrainer::accumulate`] then [`LoraTrainer::apply`], or [`LoraTrainer::step_accum`])
 /// per update. All state lives in the trainer.
 pub struct LoraTrainer {
     pub opt: AdamW,
     accum: Option<Accum>,
+    /// Completed optimizer steps (key component for deterministic LoRA dropout).
+    dropout_step: u32,
 }
 
-fn adapter_params(model: &LlamaModel) -> Result<Vec<Array>> {
-    Ok(model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?.params())
+struct Trainable {
+    /// f32 master parameters (LoRA A/B then saved f32 masters) — updated by AdamW.
+    masters: Vec<Array>,
+    /// Differentiation leaves in `LlamaModel` (LoRA A/B then saved model weights in their storage dtype).
+    leaves: Vec<Array>,
+    /// Number of LoRA A/B tensors preceding any `modules_to_save` tensors.
+    n_lora: usize,
+    /// Storage dtypes of the saved modules (`leaves[n_lora..]`).
+    saved_dtypes: Vec<Dtype>,
+}
+
+fn trainable(model: &LlamaModel) -> Result<Trainable> {
+    let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+    ad.check_model(model)?;
+    let masters = ad.params();
+    let n_lora = ad.lora_param_count();
+    let mut leaves = masters[..n_lora].to_vec();
+    leaves.extend(ad.saved_model_weights(model)?);
+    Ok(Trainable { masters, leaves, n_lora, saved_dtypes: ad.saved_dtypes() })
+}
+
+fn leaf_ids(t: &Trainable) -> Vec<usize> {
+    t.masters.iter().chain(&t.leaves[t.n_lora..]).map(|p| p.ptr_id() as usize).collect()
+}
+
+/// Exact widening of `modules_to_save` gradients from their storage dtype `dt` to f32: bit-identical
+/// to the VJP of `Cast(F32 -> dt)` (docs/FP_CONTRACT_MODULES_TO_SAVE.md).
+fn widen_saved_grads(mut grads: Vec<Array>, n_lora: usize) -> Result<Vec<Array>> {
+    for g in &mut grads[n_lora..] {
+        if g.dtype() != Dtype::F32 {
+            *g = g.try_astype(Dtype::F32)?;
+        }
+    }
+    Ok(grads)
 }
 
 fn scalar_value(a: &Array) -> Result<f32> {
@@ -228,9 +267,10 @@ fn scalar_value(a: &Array) -> Result<f32> {
 }
 
 impl LoraTrainer {
-    /// AdamW state for `model`'s adapter (which must be attached).
+    /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
-        Ok(LoraTrainer { opt: AdamW::new(&adapter_params(model)?, lr, weight_decay)?, accum: None })
+        let t = trainable(model)?;
+        Ok(LoraTrainer { opt: AdamW::new(&t.masters, lr, weight_decay)?, accum: None, dropout_step: 0 })
     }
 
     fn no_pending(&self) -> Result<()> {
@@ -243,32 +283,46 @@ impl LoraTrainer {
     /// The gradient norm and one AdamW update, evaluated together with `loss` (fused,
     /// plan-cached `eval`). The optimizer advances on a copy that replaces the trainer's only
     /// after the evaluation succeeded, so a failed step leaves no trace; then the model's
-    /// adapter parameters are replaced. (A gradient clip would go between the norm and the
-    /// AdamW step, on these final gradients.)
-    fn update(&mut self, model: &mut LlamaModel, params: &[Array], loss: &Array, grads: &[Array], targets: usize) -> Result<StepStats> {
+    /// adapter parameters (and any `modules_to_save` weights) are replaced atomically.
+    fn update(&mut self, model: &mut LlamaModel, t: &Trainable, loss: &Array, grads: &[Array], targets: usize) -> Result<StepStats> {
+        let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
         let norm = crate::optim::grad_norm(grads)?;
         let mut opt = self.opt.clone();
-        let new = opt.step(params, grads)?;
-        let mut all: Vec<&Array> = new.iter().collect();
+        let mut new_masters = opt.step(&t.masters, grads)?;
+        let new_saved_masters = new_masters.split_off(t.n_lora);
+        let new_lora = new_masters;
+        let new_model_ws: Vec<Array> = new_saved_masters
+            .iter()
+            .zip(&t.saved_dtypes)
+            .map(|(m, &dt)| if dt == Dtype::F32 { Ok(m.clone()) } else { m.try_astype(dt)?.try_contiguous() })
+            .collect::<Result<_>>()?;
+        let mut all: Vec<&Array> = new_lora.iter().chain(&new_saved_masters).chain(&new_model_ws).collect();
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
         let stats = StepStats { loss: scalar_value(loss)?, grad_norm: scalar_value(&norm)?, targets };
-        let ad = model.adapter.as_mut().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        ad.set_params(new)?;
+        let mut ad = model.adapter.take().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let res = ad.apply_updated_params(new_lora, new_saved_masters, new_model_ws, model);
+        model.adapter = Some(ad);
+        res?;
         self.opt = opt;
+        self.dropout_step = next_step;
         Ok(stats)
     }
 
     /// One step on `tokens` with target `mask`: forward without a KV cache, the loss, the
-    /// adapter gradients and their norm, an AdamW update; all evaluated together (fused,
-    /// plan-cached `eval`). Replaces the model's adapter parameters.
+    /// adapter (and `modules_to_save`) gradients and their norm, an AdamW update; all evaluated
+    /// together (fused, plan-cached `eval`). Replaces the model's trainable parameters.
     pub fn step(&mut self, model: &mut LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<StepStats> {
         self.no_pending()?;
-        let params = adapter_params(model)?;
-        let (l, grads) = value_and_grad(|_| loss(model, tokens, mask), &params)?;
+        let t = trainable(model)?;
+        let (l, grads) = {
+            let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, 0)).transpose()?;
+            value_and_grad(|_| loss(model, tokens, mask), &t.leaves)?
+        };
+        let grads = widen_saved_grads(grads, t.n_lora)?;
         let n = mask.iter().skip(1).filter(|&&b| b).count();
-        self.update(model, &params, &l, &grads, n)
+        self.update(model, &t, &l, &grads, n)
     }
 
     /// One step on a padded batch: the gradient of [`batch_loss`] (the mean over all of the
@@ -276,32 +330,43 @@ impl LoraTrainer {
     /// sequence gives exactly [`LoraTrainer::step`]'s losses, norms and parameters.
     pub fn step_batch(&mut self, model: &mut LlamaModel, batch: &Batch) -> Result<StepStats> {
         self.no_pending()?;
-        let params = adapter_params(model)?;
-        let (l, grads) = value_and_grad(|_| batch_loss(model, batch), &params)?;
-        self.update(model, &params, &l, &grads, batch.targets())
+        let t = trainable(model)?;
+        let (l, grads) = {
+            let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, 0)).transpose()?;
+            value_and_grad(|_| batch_loss(model, batch), &t.leaves)?
+        };
+        let grads = widen_saved_grads(grads, t.n_lora)?;
+        self.update(model, &t, &l, &grads, batch.targets())
     }
 
     /// Add one micro-batch to the pending accumulation: the gradient of its NLL sum (no
     /// division) is added to the running sum, in call order, and evaluated now (only the
     /// running sum stays in memory). The model is not changed. On error nothing is added.
     pub fn accumulate(&mut self, model: &LlamaModel, batch: &Batch) -> Result<()> {
-        let params = adapter_params(model)?;
-        let (s, g) = value_and_grad(|_| batch_nll_sum(model, batch), &params)?;
+        let t = trainable(model)?;
+        let ids = leaf_ids(&t);
+        if let Some(a) = &self.accum {
+            if a.params != ids {
+                return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
+            }
+            if a.targets + batch.targets() >= 1 << 24 {
+                return Err(Error::Unsupported("more than 2^24 accumulated target tokens".into()));
+            }
+        }
+        let mb = u32::try_from(self.accum.as_ref().map_or(0, |a| a.micro_batches)).map_err(|_| Error::Unsupported("more than 2^32 accumulated micro-batches".into()))?;
+        let (s, g) = {
+            let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, mb)).transpose()?;
+            value_and_grad(|_| batch_nll_sum(model, batch), &t.leaves)?
+        };
+        let g = widen_saved_grads(g, t.n_lora)?;
         let next = match &self.accum {
-            None => Accum { grads: g, nll_sum: s, targets: batch.targets(), micro_batches: 1, params: param_ids(&params) },
+            None => Accum { grads: g, nll_sum: s, targets: batch.targets(), micro_batches: 1, params: ids },
             Some(a) => {
-                if a.params != param_ids(&params) {
-                    return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
-                }
-                let targets = a.targets + batch.targets();
-                if targets >= 1 << 24 {
-                    return Err(Error::Unsupported("more than 2^24 accumulated target tokens".into()));
-                }
                 if a.grads.len() != g.len() || a.grads.iter().zip(&g).any(|(x, y)| x.shape() != y.shape() || x.device() != y.device()) {
                     return Err(Error::InvalidArgument("the adapter changed during accumulation".into()));
                 }
                 let grads = a.grads.iter().zip(&g).map(|(x, y)| x.try_binary(y, BinaryOp::Add)).collect::<Result<Vec<_>>>()?;
-                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets, micro_batches: a.micro_batches + 1, params: a.params.clone() }
+                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets: a.targets + batch.targets(), micro_batches: a.micro_batches + 1, params: a.params.clone() }
             }
         };
         let mut all: Vec<&Array> = next.grads.iter().collect();
@@ -326,12 +391,12 @@ impl LoraTrainer {
     /// success the accumulation is cleared; on error the optimizer and adapter are unchanged
     /// and the accumulation stays pending (retry, or [`LoraTrainer::discard`]).
     pub fn apply(&mut self, model: &mut LlamaModel) -> Result<StepStats> {
-        let params = adapter_params(model)?;
-        if self.accum.as_ref().is_some_and(|a| a.params != param_ids(&params)) {
+        let t = trainable(model)?;
+        if self.accum.as_ref().is_some_and(|a| a.params != leaf_ids(&t)) {
             return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
         }
         let (grads, l, targets) = self.accumulated()?;
-        let stats = self.update(model, &params, &l, &grads, targets)?;
+        let stats = self.update(model, &t, &l, &grads, targets)?;
         self.accum = None;
         Ok(stats)
     }
