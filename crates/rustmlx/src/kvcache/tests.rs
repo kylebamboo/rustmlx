@@ -11,11 +11,11 @@ use crate::{Array, Device};
 fn window_prefill_scores_are_split_within_the_scratch_budget() {
     let keys = 4 + 32_768 + 512 - 1;
     let row_bytes = 8 * 4 * keys * 2;
-    let rows = prefill_block_rows(row_bytes, 512);
+    let rows = block_rows(row_bytes, 512); // the rule (prefill_block_rows also reads a test knob)
     assert!(rows > 1 && rows < 512 && rows * row_bytes <= KV_PREFILL_SCRATCH, "{rows} rows of {row_bytes} bytes");
     assert!(512 * row_bytes > 1_000_000_000, "the unsplit block is over 1 GB");
-    assert_eq!(prefill_block_rows(100, 7), 7);
-    assert_eq!(prefill_block_rows(usize::MAX, 7), 1);
+    assert_eq!(block_rows(100, 7), 7);
+    assert_eq!(block_rows(usize::MAX, 7), 1);
 }
 
 #[test]
@@ -210,6 +210,15 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
 #[test]
 fn kv_attention_never_writes_past_its_rows() {
     let _g = fault::GPU_COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Restores the process-wide schedule knobs when dropped, also when a check panics (they never
+    /// change a bit, and the estimate and the pure rule functions ignore them).
+    struct Knobs;
+    impl Drop for Knobs {
+        fn drop(&mut self) {
+            QUERY_CHUNK_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+            crate::eval::SCRATCH_CAP_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // 36 heads (G = 9), 3 query rows, d = 200, f32: 86400 output bytes in a 98304-byte buffer
     let (h, hkv, tq, d, rows) = (36, 4, 3, 200, 603);
     let dev = Device::Gpu;
@@ -225,6 +234,7 @@ fn kv_attention_never_writes_past_its_rows() {
     assert!(size > out + 2 * d * 4, "padding past the output");
     let row_bytes = rows * 4; // visible keys of the last row: positions 0 ..= 602
     // query chunks of 2 (the last holds 1 row of each head), passes of 2 * h rows
+    let _knobs = Knobs;
     QUERY_CHUNK_ROWS.store(2, std::sync::atomic::Ordering::Relaxed);
     crate::eval::SCRATCH_CAP_FORCE.store(2 * h * row_bytes, std::sync::atomic::Ordering::Relaxed);
     let mut checked = false;
@@ -246,7 +256,5 @@ fn kv_attention_never_writes_past_its_rows() {
         checked = true;
         break;
     }
-    QUERY_CHUNK_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
-    crate::eval::SCRATCH_CAP_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
     assert!(checked, "the sentinel buffer was never the output's");
 }

@@ -126,7 +126,8 @@ state is refused with `Error::Unsupported` before anything is created or written
 without an index (mlx-lm style shards, or several files), an unreadable or stale index, an index
 that names `model.safetensors` or an invalid file name, and weight files the index does not name.
 Save into a new directory instead. A crash can leave unreferenced shards or hidden temporaries
-beside the checkpoint that loads; the next save refuses such a directory until they are removed.
+beside the checkpoint that loads; the next save ignores hidden temporaries, and only unreferenced shards make
+it refuse the directory until they are removed.
 Removing old shards after the commit is best-effort.
 
 `save_checkpoint` validates the model, `out_dir` and that its metadata sources are readable

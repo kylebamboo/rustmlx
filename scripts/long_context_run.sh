@@ -36,8 +36,17 @@ take_lock() {
 	fi
 	holder=$(cat "$lock/pid" 2>/dev/null || true)
 	if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-		echo "breaking a stale lock of dead PID $holder" >&2
-		rm -rf "$lock"
+		# rename it away atomically, then check it is still the dead holder's: another waiter may
+		# have broken it and taken a fresh lock since we read the PID (then put that one back)
+		stale="$lock.stale.$$"
+		if mv "$lock" "$stale" 2>/dev/null; then
+			if [ "$(cat "$stale/pid" 2>/dev/null || true)" = "$holder" ]; then
+				echo "breaking a stale lock of dead PID $holder" >&2
+				rm -rf "$stale"
+			else
+				mv "$stale" "$lock" 2>/dev/null || echo "lock moved to $stale: a newer lock exists, leaving both" >&2
+			fi
+		fi
 	fi
 	return 1
 }

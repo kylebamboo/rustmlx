@@ -87,12 +87,18 @@ pub(crate) fn pass_rows(heads: usize, tq: usize, tk: usize, es: usize, max_buffe
     by_budget.max(MIN_PASS_ROWS).min((fits / row).max(1)).clamp(1, tq.max(1))
 }
 
-/// The decode cap: SCRATCH_CAP (or the test override), at most the largest buffer
-/// (`max_buffer`, the device's `maxBufferLength`, rounded down to a page).
+/// A decode cap of `cap` bytes on a device whose largest buffer is `max_buffer` (its
+/// `maxBufferLength`): at most that, rounded down to a page. Pure.
+pub(crate) fn decode_cap_with(cap: usize, max_buffer: usize) -> usize {
+    cap.min(max_buffer - max_buffer % PAGE_SIZE)
+}
+
+/// The decode cap the encoders use: SCRATCH_CAP, or the test override (a schedule knob: it
+/// never changes a bit; [`scratch_bound`] ignores it, a smaller override only lowering the
+/// scratch it bounds).
 pub(crate) fn decode_cap(max_buffer: usize) -> usize {
     let forced = super::SCRATCH_CAP_FORCE.load(std::sync::atomic::Ordering::Relaxed);
-    let cap = if forced > 0 { forced } else { super::SCRATCH_CAP };
-    cap.min(max_buffer - max_buffer % PAGE_SIZE)
+    decode_cap_with(if forced > 0 { forced } else { super::SCRATCH_CAP }, max_buffer)
 }
 
 /// Head rows per decode pass: as many of `rows` as keep `row_bytes` each within `cap`, at least
@@ -108,12 +114,13 @@ pub(crate) fn decode_pass_rows(rows: usize, row_bytes: usize, cap: usize) -> Opt
 /// most ATTN_PREFILL_SCRATCH bytes or `min(MIN_PASS_ROWS, tq)` rows, whichever is larger, at
 /// most `tq` rows, and at most `max_buffer` bytes (or one row, if that is larger), plus a page
 /// of causal-skip flags; the decode schedule (Tq <= ATTN_DECODE_MAX_TQ) holds at most all its
-/// rows and at most [`decode_cap`] bytes (none when one row is past it). Nondecreasing in `tk`
-/// and in `tq` (also from the decode to the prefill schedule: `decode_cap <= max_buffer`).
+/// rows and at most the rule's decode cap (`decode_cap_with(SCRATCH_CAP, max_buffer)`; none when
+/// one row is past it). Nondecreasing in `tk` and in `tq` (also from the decode to the prefill
+/// schedule: the cap <= `max_buffer`). Pure: no test knob changes it.
 pub(crate) fn scratch_bound(heads: usize, tq: usize, tk: usize, es: usize, max_buffer: usize) -> usize {
     let row = heads.saturating_mul(tk).saturating_mul(es);
     if tq <= super::ATTN_DECODE_MAX_TQ {
-        return crate::alloc::bucket(row.saturating_mul(tq).min(decode_cap(max_buffer)));
+        return crate::alloc::bucket(row.saturating_mul(tq).min(decode_cap_with(super::SCRATCH_CAP, max_buffer)));
     }
     let floor = row.saturating_mul(MIN_PASS_ROWS.min(tq));
     let fits = max_buffer - max_buffer % PAGE_SIZE;
@@ -339,8 +346,8 @@ mod tests {
     fn decode_pass_rows_rule() {
         let cap = super::super::SCRATCH_CAP;
         assert_eq!(cap, 128 << 20);
-        assert_eq!(decode_cap(usize::MAX), cap);
-        assert_eq!(decode_cap(60_100), 49_152); // the largest buffer, a whole number of pages
+        assert_eq!(decode_cap_with(cap, usize::MAX), cap);
+        assert_eq!(decode_cap_with(cap, 60_100), 49_152); // the largest buffer, a whole number of pages
         assert_eq!(decode_pass_rows(32, 131_072 * 4, cap), Some(32)); // 128k keys: one pass
         assert_eq!(decode_pass_rows(32, (1 << 20) * 4, cap), Some(32)); // 1M: exactly the cap
         assert_eq!(decode_pass_rows(32, (1 << 21) * 4, cap), Some(16)); // 2M: two passes
@@ -375,7 +382,7 @@ mod tests {
                     }
                     for (tq, tk) in [(1, 1 << 20), (4, 1 << 22), (3, 1000), (2, 1 << 24)] {
                         let (rows, row) = (heads * tq, tk * es);
-                        let pass = decode_pass_rows(rows, row, decode_cap(max)).map_or(0, |n| n * row);
+                        let pass = decode_pass_rows(rows, row, decode_cap_with(super::super::SCRATCH_CAP, max)).map_or(0, |n| n * row);
                         assert!(crate::alloc::bucket(pass) <= b(tq, tk), "tq {tq} tk {tk}");
                     }
                 }
