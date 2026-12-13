@@ -1,0 +1,284 @@
+use super::{Quantization, Weights};
+use crate::{Array, Device, Error, GgufWeight, Result};
+
+/// `y = x @ W^T (+ b)`: dense `W` [out, in], MLX-quantised, or GGUF block-quantised.
+pub enum Linear {
+    Dense { w: Array, bias: Option<Array> },
+    Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32, bias: Option<Array> },
+    Gguf { w: GgufWeight, bias: Option<Array> },
+}
+
+impl Linear {
+    /// `{name}.weight` (+ `{name}.scales`/`{name}.biases` if quantised, `{name}.bias` if any).
+    /// A quantised layer must match its configured (group, bits) exactly.
+    pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Linear> {
+        let bias = if w.contains(&format!("{name}.bias")) { Some(w.get(&format!("{name}.bias"))?) } else { None };
+        if let Some(gw) = w.gguf(&format!("{name}.weight")) {
+            if gw.shape().len() != 2 {
+                return Err(Error::Format(format!("{name}: GGUF weight of shape {:?}", gw.shape())));
+            }
+            return Ok(Linear::Gguf { w: gw.clone(), bias });
+        }
+        let weight = w.get(&format!("{name}.weight"))?;
+        if !w.contains(&format!("{name}.scales")) {
+            return Ok(Linear::Dense { w: weight, bias });
+        }
+        let q = quant.ok_or_else(|| Error::Format(format!("{name} is quantised but config.json has no quantization")))?;
+        let (group, bits) = q.for_module(name).ok_or_else(|| Error::Format(format!("{name} is quantised but configured unquantised")))?;
+        let (scales, biases) = (w.get(&format!("{name}.scales"))?, w.get(&format!("{name}.biases"))?);
+        // the packed width must agree: words = K * bits / 32 with K = groups * group
+        let k = scales.shape().get(1).copied().unwrap_or(0).checked_mul(group).ok_or_else(|| Error::Format(format!("{name}: size overflow")))?;
+        let words = weight.shape().get(1).copied().unwrap_or(0);
+        reference::quant::check(k, group, bits).map_err(|m| Error::Format(format!("{name}: {m}")))?;
+        if words != reference::quant::words_per_row(k, bits) {
+            return Err(Error::Format(format!("{name}: {words} packed words per row, but group {group} / {bits} bits needs {}", reference::quant::words_per_row(k, bits))));
+        }
+        Ok(Linear::Quantized { wq: weight, scales, biases, group, bits, bias })
+    }
+
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        let (y, bias) = match self {
+            Linear::Dense { w, bias } => (x.try_matmul(&w.t())?, bias),
+            Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
+            Linear::Gguf { w, bias } => (x.try_gguf_matmul(w)?, bias),
+        };
+        match bias {
+            Some(b) => y.try_binary(b, crate::BinaryOp::Add),
+            None => Ok(y),
+        }
+    }
+
+    /// One layer computing all of `parts` (same input): their weight rows stacked, outputs
+    /// concatenated along the last axis. Every output keeps its own FMA chain, so this is
+    /// bit-identical to running the parts separately; it only makes fewer, larger
+    /// dispatches. `None` if the parts differ in kind, dtype, quantisation or bias presence.
+    /// The stacked weights are evaluated (materialised) here.
+    pub fn fuse(parts: &[&Linear]) -> Result<Option<Linear>> {
+        // biases must be all absent or all of one dtype and device to be concatenated
+        let same_bias = |a: &Option<Array>, b: &Option<Array>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.dtype() == y.dtype() && x.device() == y.device() && x.ndim() == 1 && y.ndim() == 1,
+            _ => false,
+        };
+        let cat = |xs: Vec<&Array>| Array::try_concatenate(&xs, 0);
+        let fused = match parts {
+            // GGUF weights stay separate (stacking only saves dispatches, never changes bits)
+            [] | [Linear::Gguf { .. }, ..] => return Ok(None),
+            [Linear::Dense { w, bias }, ..] => {
+                let mut ws = vec![w];
+                let mut bs = vec![];
+                for p in parts {
+                    match p {
+                        Linear::Dense { w: w2, bias: b2 }
+                            if w2.dtype() == w.dtype()
+                                && w2.device() == w.device()
+                                && w2.shape()[1..] == w.shape()[1..]
+                                && same_bias(b2, bias) =>
+                        {
+                            ws.push(w2);
+                            bs.extend(b2.iter());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ws.remove(0);
+                Linear::Dense { w: cat(ws)?, bias: if bias.is_some() { Some(cat(bs)?) } else { None } }
+            }
+            [Linear::Quantized { wq, scales, group, bits, bias, .. }, ..] => {
+                let (mut q, mut s, mut b, mut bb) = (vec![], vec![], vec![], vec![]);
+                for p in parts {
+                    match p {
+                        Linear::Quantized { wq: q2, scales: s2, biases: b2, group: g2, bits: n2, bias: bias2 }
+                            if g2 == group
+                                && n2 == bits
+                                && q2.device() == wq.device()
+                                && s2.dtype() == scales.dtype()
+                                && b2.dtype() == scales.dtype()
+                                && s2.device() == wq.device()
+                                && b2.device() == wq.device()
+                                && q2.shape()[1..] == wq.shape()[1..]
+                                && same_bias(bias2, bias) =>
+                        {
+                            q.push(q2);
+                            s.push(s2);
+                            b.push(b2);
+                            bb.extend(bias2.iter());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Linear::Quantized { wq: cat(q)?, scales: cat(s)?, biases: cat(b)?, group: *group, bits: *bits, bias: if bias.is_some() { Some(cat(bb)?) } else { None } }
+            }
+        };
+        match &fused {
+            Linear::Dense { w, bias } => crate::eval(&[w].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
+            Linear::Quantized { wq, scales, biases, bias, .. } => crate::eval(&[wq, scales, biases].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
+            Linear::Gguf { .. } => {}
+        }
+        Ok(Some(fused))
+    }
+
+    /// Input features.
+    pub fn in_features(&self) -> usize {
+        match self {
+            Linear::Dense { w, .. } => w.shape().get(1).copied().unwrap_or(0),
+            Linear::Quantized { scales, group, .. } => scales.shape().get(1).copied().unwrap_or(0) * group,
+            Linear::Gguf { w, .. } => w.cols(),
+        }
+    }
+
+    /// Output features.
+    pub fn out_features(&self) -> usize {
+        match self {
+            Linear::Dense { w, .. } => w.shape()[0],
+            Linear::Quantized { wq, .. } => wq.shape()[0],
+            Linear::Gguf { w, .. } => w.rows(),
+        }
+    }
+}
+
+/// Token embedding table (dense or quantised); can serve as a tied output projection.
+pub struct Embedding(pub(crate) Linear);
+
+impl Embedding {
+    /// The table as a layer (also the tied output projection).
+    pub fn linear(&self) -> &Linear {
+        &self.0
+    }
+
+    /// Rows for `tokens` (all must be < vocab size), shape [T, D].
+    pub fn forward(&self, tokens: &[u32], device: Device) -> Result<Array> {
+        let v = self.0.out_features();
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= v) {
+            return Err(Error::InvalidArgument(format!("token id {t} >= vocabulary size {v}")));
+        }
+        let idx = Array::from_indices(tokens, &[tokens.len()], device)?;
+        match &self.0 {
+            Linear::Dense { w, .. } => w.try_take_rows(&idx),
+            Linear::Quantized { wq, scales, biases, group, bits, .. } => {
+                Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)
+            }
+            // GGUF tables: gather the quantised rows, dequantise to f32 (the activation dtype
+            // of GGUF models with a quantised embedding, as in llama.cpp)
+            Linear::Gguf { w, .. } => w.try_take_rows(&idx)?.try_dequantize(crate::Dtype::F32),
+        }
+    }
+}
+
+pub struct RmsNorm {
+    pub weight: Array,
+    pub eps: f32,
+}
+
+impl RmsNorm {
+    /// `rms_norm(x, w)`; with an f32 weight on a narrower `x` (Qwen3.5's zero-centred norms,
+    /// `w = 1 + stored`), the norm runs in f32 and rounds once: `R(rms_norm(f32(x), w))`.
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        if self.weight.dtype() == crate::Dtype::F32 && x.dtype() != crate::Dtype::F32 {
+            return x.try_astype(crate::Dtype::F32)?.try_rms_norm(&self.weight, self.eps)?.try_astype(x.dtype());
+        }
+        x.try_rms_norm(&self.weight, self.eps)
+    }
+}
+
+pub struct Attention {
+    /// q, k and v projections, stacked into one layer when possible (see [`Linear::fuse`]).
+    pub qkv: Projections,
+    pub o: Linear,
+    /// Qwen3: RMSNorm over head_dim of q and k, before RoPE.
+    pub q_norm: Option<RmsNorm>,
+    pub k_norm: Option<RmsNorm>,
+    /// Qwen3.5: `q_proj` yields [query | gate] per head, and the attention output is
+    /// multiplied by `sigmoid(gate)` before `o_proj`.
+    pub output_gate: bool,
+}
+
+/// A decoder layer's token mixer: softmax attention or Gated DeltaNet.
+pub enum Mixer {
+    Attention(Attention),
+    Linear(Box<crate::linear::GatedDeltaNet>),
+}
+
+pub struct Mlp {
+    /// gate and up projections, stacked when possible.
+    pub gate_up: Projections,
+    pub down: Linear,
+}
+
+/// Several projections of one input: one stacked layer (outputs split as views) or the
+/// separate layers. Both give identical bits.
+pub enum Projections {
+    Fused { layer: Linear, sizes: Vec<usize> },
+    Separate(Vec<Linear>),
+}
+
+impl Projections {
+    pub fn new(parts: Vec<Linear>) -> Result<Projections> {
+        let refs: Vec<&Linear> = parts.iter().collect();
+        Ok(match Linear::fuse(&refs)? {
+            Some(layer) => Projections::Fused { layer, sizes: parts.iter().map(Linear::out_features).collect() },
+            None => Projections::Separate(parts),
+        })
+    }
+
+    /// Each projection of `x`, in order.
+    pub fn forward(&self, x: &Array) -> Result<Vec<Array>> {
+        match self {
+            Projections::Separate(ls) => ls.iter().map(|l| l.forward(x)).collect(),
+            Projections::Fused { layer, sizes } => {
+                // last-axis slices: for one token ([.., 1, N]) they are row-major views, so
+                // the reshape/swiglu that follow copy nothing; with T > 1 (prefill) they do
+                let y = layer.forward(x)?;
+                let mut out = vec![];
+                let mut start = 0;
+                for &n in sizes {
+                    out.push(y.try_slice(-1, start, start + n)?);
+                    start += n;
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+impl Mlp {
+    /// `down(silu(gate(x)) * up(x))`; SiLU and the product in f32 (x / (1 + exp(-x))),
+    /// rounded once to the activation dtype: one fused kernel (`Array::swiglu`).
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        let gu = self.gate_up.forward(x)?;
+        let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
+        self.down.forward(&Array::try_swiglu(g, u)?)
+    }
+}
+
+/// A block's feed-forward layer: the dense MLP, or a sparse mixture of experts.
+pub enum FeedForward {
+    Dense(Mlp),
+    Moe(Box<crate::moe::SparseMoe>),
+}
+
+impl FeedForward {
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        match self {
+            FeedForward::Dense(m) => m.forward(x),
+            FeedForward::Moe(m) => m.forward(x),
+        }
+    }
+}
+
+pub struct Block {
+    pub mixer: Mixer,
+    pub mlp: FeedForward,
+    pub input_norm: RmsNorm,
+    pub post_attn_norm: RmsNorm,
+}
+
+impl Block {
+    /// The softmax attention of a full-attention layer.
+    pub fn attn(&self) -> Option<&Attention> {
+        if let Mixer::Attention(a) = &self.mixer { Some(a) } else { None }
+    }
+    pub fn attn_mut(&mut self) -> Option<&mut Attention> {
+        if let Mixer::Attention(a) = &mut self.mixer { Some(a) } else { None }
+    }
+}

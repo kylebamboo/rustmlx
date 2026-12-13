@@ -376,7 +376,10 @@ Done: `mod.rs` 385 lines / 17.2 KB, `pretokenize.rs` 198 / 7.1 KB, `load.rs` 213
 - `tokenizer/load.rs` (~200): `from_json`, `post_processor`.
 Effort: 30 min.
 
-### 14. `crates/rustmlx/src/nn.rs` (805 lines) and `moe.rs` (608 lines, 29 KB): after the agents
+### 14. `crates/rustmlx/src/nn.rs` (805 lines) and `moe.rs` (608 lines, 29 KB): `nn.rs` done
+
+Done (`nn`): root 149 lines / 6.7 KB, `weights.rs` 99 / 4.5 KB, `layers.rs` 284 / 12.5 KB,
+`model.rs` 412 / 21.8 KB.
 
 Re-measure first: the KV-cache agent may move `KvCache` out and the hybrid agent adds layers.
 `nn.rs` → root (`Config`, `Quantization`, re-exports), `nn/weights.rs`, `nn/layers.rs`
