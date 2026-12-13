@@ -129,6 +129,11 @@ impl KvCache {
                 "Qwen4 lightning-indexer sparse attention (QSA) does not support sliding-window or quantised KV cache modes".into(),
             ));
         }
+        if m.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0) && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into(),
+            ));
+        }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
         Ok(KvCache::new(m.layers.len(), config))

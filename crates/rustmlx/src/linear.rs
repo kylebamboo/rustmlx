@@ -590,9 +590,17 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
     let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
     if let Some(q4) = &m.qwen4 {
-        let extra = crate::qwen4::extra_kv_bytes(q4, dt, context, config);
-        est.bytes = est.bytes.saturating_add(extra);
-        est.peak_bytes = est.peak_bytes.saturating_add(extra);
+        crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
+    }
+    if let Some(l4) = &m.llama4
+        && l4.config.attn_chunk_size > 0
+        && context > l4.config.attn_chunk_size
+        && config.store_dt(dt) != dt
+    {
+        let span = l4.config.attn_chunk_size;
+        let widen = 2usize.saturating_mul(crate::alloc::bucket(c.num_kv_heads.saturating_mul(span).saturating_mul(c.head_dim).saturating_mul(dt.size())));
+        est.transient_bytes = est.transient_bytes.saturating_add(widen);
+        est.peak_bytes = est.peak_bytes.saturating_add(widen);
     }
     let Some((b, ck, tr)) = state_estimate(m, dt, prompt, context, config, usage) else { return est };
     // a later unchunked multi-token call is atomic on a hybrid too: on the CPU stream in window

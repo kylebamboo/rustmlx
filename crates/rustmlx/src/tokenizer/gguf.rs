@@ -2,8 +2,9 @@
 //!
 //! Supported: `tokenizer.ggml.model = "gpt2"` (byte-level BPE) with the pre-tokenizer
 //! `tokenizer.ggml.pre` of the Qwen2/3/3.5 family (`qwen2`, `qwen35`, `deepseek-r1-qwen`),
-//! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), or Llama 3
-//! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary).
+//! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), Llama 3
+//! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary),
+//! or Llama 4 (`llama4`; llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` splitter).
 //! Everything else is refused. The semantics follow llama.cpp, the format's reference,
 //! where it differs from Hugging Face `tokenizers`:
 //! - no normalisation (HF's Qwen tokenizers apply NFC; llama.cpp does not);
@@ -80,6 +81,7 @@ const PROMOTED_EOG: &[&str] = &[
     "[EOT]",
     "[EOS]",
     "<|end_of_text|>",
+    "<｜end▁of▁sentence｜>",
     "<end_of_utterance>",
 ];
 

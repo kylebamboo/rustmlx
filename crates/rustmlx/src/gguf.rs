@@ -18,15 +18,15 @@
 //! copy of the file. F32, F16 and BF16 tensors become arrays ([`Gguf::array`]); every
 //! other ggml type is available as raw blocks ([`Gguf::raw_bytes`], [`Gguf::raw_words`]).
 //!
-//! Model loading ([`Gguf::load_model`]) supports the `llama`, `qwen2` and `qwen3`
-//! architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`), the Qwen3.5 hybrid
-//! `qwen35` (`gguf/hybrid.rs`), the hybrid MoE `qwen35moe`, and Qwen4 `qwen4exp`
+//! Model loading ([`Gguf::load_model`]) supports the `llama`, `llama4` (`llama4.rs`),
+//! `qwen2` and `qwen3` architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`), the
+//! Qwen3.5 hybrid `qwen35` (`gguf/hybrid.rs`), the hybrid MoE `qwen35moe`, and Qwen4 `qwen4exp`
 //! (`gguf/qwen4.rs`), from single-file or `llama-gguf-split` multi-shard
 //! (`*-00001-of-0000N.gguf`) GGUF files, with float or block-quantised weights. llama.cpp's converter permutes the Q and K
 //! projection rows of `llama` checkpoints so that its interleaved ("normal") RoPE equals
 //! the Hugging Face split-half rotation; `qwen2`/`qwen3` use llama.cpp's NeoX RoPE (split
-//! half) and are stored unpermuted. The loader undoes the `llama` permutation (an exact
-//! row reordering), so every architecture runs the split-half RoPE of [`crate::nn`].
+//! half) and are stored unpermuted (`llama4` runs native interleaved RoPE without row permutation). The loader undoes the `llama` permutation (an exact
+//! row reordering).
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("GGUF data is read as little-endian; big-endian targets would need byte swapping");
@@ -452,15 +452,15 @@ impl Gguf {
                     let h = parse(file)?;
                     Ok((h.data_start, h))
                 })?;
-                if let Some(no) = header_usize(&sib_hdr, "split.no")?
-                    && no != s
-                {
-                    return Err(Error::Format(format!("GGUF shard {} has split.no {no} (expected {s})", sib_path.display())));
+                let sib_no = header_usize(&sib_hdr, "split.no")?
+                    .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.no metadata", sib_path.display())))?;
+                if sib_no != s {
+                    return Err(Error::Format(format!("GGUF shard {} has split.no {sib_no} (expected {s})", sib_path.display())));
                 }
-                if let Some(c) = header_usize(&sib_hdr, "split.count")?
-                    && c != count
-                {
-                    return Err(Error::Format(format!("GGUF shard {} has split.count {c} (expected {count})", sib_path.display())));
+                let sib_cnt = header_usize(&sib_hdr, "split.count")?
+                    .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.count metadata", sib_path.display())))?;
+                if sib_cnt != count {
+                    return Err(Error::Format(format!("GGUF shard {} has split.count {sib_cnt} (expected {count})", sib_path.display())));
                 }
                 if let (Some(want), Some(got)) = (split_total, header_usize(&sib_hdr, "split.tensors.count")?)
                     && got != want
@@ -492,6 +492,9 @@ impl Gguf {
         Ok(Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device })
     }
 
+    /// Parsed GGUF header (for multi-shard split GGUFs, `tensors` concatenates all shards'
+    /// tensor entries with their shard-local `offset`s; read data via [`Gguf::array`] or
+    /// [`Gguf::raw_bytes`]).
     pub fn header(&self) -> &Header {
         &self.header
     }

@@ -4,7 +4,7 @@
 
 use super::PEFT_PREFIX;
 use super::config::{canonical_path, prefixed_path};
-use crate::nn::{Linear, LlamaModel};
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
 use crate::{Array, Dtype, Error, Result};
 
 /// A decoder module that can be trained full-rank via `modules_to_save`.
@@ -168,7 +168,7 @@ pub(crate) fn resolve(entries: &[String], model: &LlamaModel) -> Result<Vec<Save
     }
     let canon: Vec<String> = entries.iter().map(|s| canonical_path(s)).collect();
     let all = candidates(model);
-    let is_hybrid = model.config.hybrid.is_some();
+    let is_hybrid = model.config.hybrid.is_some() || model.qwen4.is_some();
     for e in &canon {
         if e.is_empty() {
             return Err(Error::InvalidArgument("empty entry in modules_to_save".into()));
@@ -234,4 +234,83 @@ pub(crate) fn prefixed_saved_entry(entry: &str, prefix: &str) -> String {
     } else {
         prefixed_path(&c, prefix)
     }
+}
+
+/// Every base-model array (frozen weights and derived conv taps): training must not change them
+/// when `modules_to_save` is empty.
+#[doc(hidden)]
+pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
+    let mut v = vec![];
+    let lin = |l: &Linear, v: &mut Vec<Array>| match l {
+        Linear::Dense { w, bias } => v.extend([w.clone()].into_iter().chain(bias.clone())),
+        Linear::Quantized { wq, scales, biases, bias, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone())),
+        Linear::Gguf { w, bias } => {
+            let (a, b) = w.planes();
+            v.extend([a.clone(), b.clone()].into_iter().chain(bias.clone()))
+        }
+    };
+    let proj = |p: &Projections, v: &mut Vec<Array>| match p {
+        Projections::Fused { layer, .. } => lin(layer, v),
+        Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
+    };
+    let hc = |m: &crate::qwen4::HcMixer, v: &mut Vec<Array>| {
+        v.push(m.norm_w.clone());
+        for l in [&m.down_inject, &m.down, &m.inject].into_iter().flatten() {
+            lin(l, v);
+        }
+        lin(&m.up, v);
+    };
+    lin(model.embed.linear(), &mut v);
+    for b in &model.layers {
+        let (p, o, extra) = match &b.mixer {
+            Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
+            Mixer::Linear(la) => (&la.proj, &la.out, [&la.conv_w, &la.dt_bias, &la.neg_a, &la.norm_w, &la.ones].into_iter().chain(&la.conv_taps).cloned().collect::<Vec<_>>()),
+        };
+        proj(p, &mut v);
+        lin(o, &mut v);
+        v.extend(extra);
+        match &b.mlp {
+            FeedForward::Dense(m) => {
+                proj(&m.gate_up, &mut v);
+                lin(&m.down, &mut v);
+            }
+            FeedForward::Moe(m) => {
+                lin(&m.router, &mut v);
+                for e in [&m.gate, &m.up, &m.down] {
+                    v.extend(e.arrays());
+                }
+                if let Some(sh) = &m.shared {
+                    proj(&sh.mlp.gate_up, &mut v);
+                    lin(&sh.mlp.down, &mut v);
+                    if let Some(g) = &sh.gate {
+                        lin(g, &mut v);
+                    }
+                }
+            }
+        }
+        v.extend([b.input_norm.weight.clone(), b.post_attn_norm.weight.clone()]);
+    }
+    v.push(model.norm.weight.clone());
+    if let Some(h) = &model.lm_head {
+        lin(h, &mut v);
+    }
+    if let Some(q4) = &model.qwen4 {
+        hc(&q4.head_hc, &mut v);
+        for ql in &q4.layers {
+            hc(&ql.hc_attn, &mut v);
+            hc(&ql.hc_ffn, &mut v);
+            if let Some(idx) = &ql.indexer {
+                lin(&idx.q_proj, &mut v);
+                lin(&idx.k_proj, &mut v);
+                v.extend([idx.q_norm.clone(), idx.k_norm.clone()]);
+            }
+            if let Some(ple) = &ql.ple {
+                lin(&ple.key, &mut v);
+                lin(&ple.value, &mut v);
+                v.extend([ple.norm_key.clone(), ple.norm_query.clone(), ple.norm_conv.clone()]);
+                v.extend(ple.conv_taps.iter().cloned());
+            }
+        }
+    }
+    v
 }

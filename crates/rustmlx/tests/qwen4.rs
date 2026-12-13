@@ -184,7 +184,6 @@ fn ple_ngram_hash_sliced_mmap_and_dilated_conv_gpu_cpu_bit_exact() {
         head_dim: d_ple,
         conv_kernel: kk,
         eos_token_id: eos,
-        image_token_id: None,
         layer_multipliers: vec![0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb],
         head_offsets: vec![0, 16, 32, 48],
         head_vocab_sizes: vec![16, 16, 16, 16],
@@ -560,6 +559,21 @@ fn qwen4exp_split_gguf_inference_chunked_prefill_and_expert_qlora_gpu_eq_cpu() {
     m_gpu.adapter = None;
     assert!(matches!(LoraAdapter::new(&m_gpu, LoraConfig::default().with_norms()), Err(Error::Unsupported(_))));
     assert!(matches!(FullTrainer::new(&m_gpu, FullTrainConfig::default()), Err(Error::Unsupported(_))));
+    // Review regressions: forward_tapped / hidden_states_at fail-closed on Qwen4 without touching KvCache,
+    // base_arrays includes Qwen4Extra weights, and kv_estimate counts QSA indexer + PLE conv checkpoint bytes.
+    let mut c_tap = m_gpu.new_cache();
+    assert!(matches!(m_gpu.hidden_states_at(prompt, &[0]), Err(Error::Unsupported(_))));
+    assert!(matches!(m_gpu.forward_tapped(prompt, &mut c_tap, true, 0), Err(Error::Unsupported(_))));
+    assert_eq!(c_tap.len(), 0);
+    let ba = rustmlx::lora::base_arrays(&m_gpu);
+    let head_w = &m_gpu.qwen4.as_ref().unwrap().head_hc.norm_w;
+    let head_bits = bits(head_w);
+    assert!(
+        ba.iter().any(|a| a.shape() == head_w.shape() && bits(a) == head_bits),
+        "base_arrays omitted Qwen4Extra weights"
+    );
+    let est = m_gpu.kv_estimate(16, 64, &KvCacheConfig::default(), rustmlx::kvcache::KvUse::MultiTurn);
+    assert!(est.checkpoint_bytes > 0, "kv_estimate omitted Qwen4 PLE conv MultiTurn checkpoint");
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -624,6 +638,45 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         Err(other) => panic!("expected Format error, got {other:?}"),
         Ok(_) => panic!("loaded without hyper_connection.count"),
     }
+
+    // Public-API guard regressions: PleTable::gather(b=0), PleTable::from_mapped_file bad block_size,
+    // sparse_gqa_attention bad shapes & SPARSE_Q_TILE tiling bit-exactness, and split GGUF sibling missing split.no.
+    let tbl = PleTable::from_f32(vec![0.0; 64 * 8], 64, 8).unwrap();
+    let bad_pc = PleConfig {
+        layer: 0,
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        head_dim: 8,
+        conv_kernel: 2,
+        eos_token_id: 0,
+        layer_multipliers: vec![1, 2, 3],
+        head_offsets: vec![0, 16, 32, 48],
+        head_vocab_sizes: vec![16, 16, 16, 16],
+    };
+    assert!(matches!(tbl.gather(&[], &[1, 2], 0, &bad_pc, Dtype::F32, Device::Cpu), Err(Error::InvalidArgument(_))));
+    assert!(matches!(PleTable::from_mapped_file(&single_p, 0, 16, 7, GgmlType::Q8_0, None), Err(Error::Format(_))));
+    let q_bad = Array::from_slice(&[1.0f32; 4], &[2, 2], Device::Cpu).unwrap();
+    assert!(matches!(rustmlx::qwen4::sparse_gqa_attention(&q_bad, &q_bad, &q_bad, 1.0, &q_bad), Err(Error::InvalidArgument(_))));
+    let tq_big = rustmlx::qwen4::SPARSE_Q_TILE + 5;
+    let q_big = Array::from_slice(&vec![0.25f32; 2 * tq_big * 4], &[1, 2, tq_big, 4], Device::Gpu).unwrap();
+    let kv_big = Array::from_slice(&[0.5f32; 8 * 4], &[1, 1, 8, 4], Device::Gpu).unwrap();
+    let m_big = Array::from_slice(&vec![0.0f32; tq_big * 8], &[1, tq_big, 8], Device::Gpu).unwrap();
+    let o_gpu = rustmlx::qwen4::sparse_gqa_attention(&q_big, &kv_big, &kv_big, 0.5, &m_big).unwrap();
+    let o_cpu = rustmlx::qwen4::sparse_gqa_attention(
+        &Array::from_slice(&vec![0.25f32; 2 * tq_big * 4], &[1, 2, tq_big, 4], Device::Cpu).unwrap(),
+        &Array::from_slice(&[0.5f32; 8 * 4], &[1, 1, 8, 4], Device::Cpu).unwrap(),
+        &Array::from_slice(&[0.5f32; 8 * 4], &[1, 1, 8, 4], Device::Cpu).unwrap(),
+        0.5,
+        &Array::from_slice(&vec![0.0f32; tq_big * 8], &[1, tq_big, 8], Device::Cpu).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bits(&o_gpu), bits(&o_cpu));
+
+    let bad_s1 = dir.join("badsplit-00001-of-00002.gguf");
+    let bad_s2 = dir.join("badsplit-00002-of-00002.gguf");
+    write_gguf_at(&bad_s1, &[("split.no".into(), Value::U32(0)), ("split.count".into(), Value::U32(2))], &s1_ts[..1]);
+    write_gguf_at(&bad_s2, &[], &s2_ts[..1]);
+    assert!(matches!(Gguf::open(&bad_s1, Device::Cpu), Err(Error::Format(_))));
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -22,7 +22,7 @@
 //!
 //! `--data`: one JSON object per line, `{"prompt": "...", "response": "..."}`; without it a
 //! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML,
-//! Llama 3 headers, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` + `<think>\n`) and only
+//! Llama 3 / Llama 4 headers, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` + `<think>\n`) and only
 //! the response tokens (and the end-of-turn token) are trained on.
 //! Each step trains on `--accum N` micro-batches (default 1) of `--batch B` sequences
 //! (default 1), right-padded to the longest sequence of the micro-batch, taken from the pairs

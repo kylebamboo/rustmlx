@@ -42,7 +42,7 @@ Given `res_hc` (`[B, T, H_c, D]`), `w_norm` (`[H_c, D]`), `w_down` (`[R_hc, D_hc
    - With separate `w_down` (and optional `w_inject`):
      `lo = linear(w_down, xn) * inv_hc`; `inject = linear(w_inject, xn) * inv_hc` when present, else `None`
      (the final `output_hc` mixer has no `inject`).
-3. `lo_act = silu(lo)` (`R_dt(f32(lo) * sigmoid_f32(f32(lo)))`).
+3. `lo_act = silu(lo)` (`R_dt(f32(lo) / (1.0 + exp(-f32(lo))))`, single `f32` division matching [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md)).
 4. `gate = linear(w_up, lo_act)` (`[B, T, D_hc]`).
 5. `gated = (xn * R_dt(sigmoid_f32(f32(gate)))).reshape([B, T, H_c, D])`.
 6. Collapse streams by a **sequential left fold in ascending stream order** `s = 0, 1, ..., H_c - 1`:
@@ -87,12 +87,12 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
    - `q_norm = rms_norm(q_raw, f32(indexer.q_norm), eps).transpose([0, 2, 1, 3])` (`[B, H_idx, T, D_idx]`).
    - Rotate the first `rotary_dim` features of `q_norm` at query positions `offset .. offset + T` -> `q_idx`.
    - Per head dot products `qk = matmul(q_idx, k_pool^T)` (`[B, H_idx, T, N_pool]`, `f32` FMA chain over `D_idx`),
-     rectified and scaled by `scale_idx = 1.0 / sqrt(D_idx as f32)`: `h_s = relu(qk) * scale_idx`.
+     rectified and scaled by `scale_idx = rsqrt(D_idx as f32)` (`reference::ops::rsqrt`, single rounding from `f64`): `h_s = relu(qk) * scale_idx`.
    - **Sequential left fold across heads** `h = 0, 1, ..., H_idx - 1`: `s_vis = sum_{h=0}^{H_idx-1} h_s[:, h]`.
    - Visibility: for query `i` (`p = offset + i`), `nv(p) = (p + 1) / r` complete blocks are visible;
      `score[b_seq, i, b] = s_vis[b_seq, i, b]` if `b < nv(p)`, else `-inf`.
 4. **Deterministic `top_k` selection and attention mask:**
-   - `K_sel = min(N_pool, B_top)`. `top_pools = top_k(score, K_sel)` (`Prim::TopK`: bit-flushed comparison,
+   - `K_sel = min(N_pool, B_top)`. `top_pools = top_k(score, K_sel)` (rank-based `argsort_ranks(-score) < K_sel`, bit-identical to `Prim::TopK` without `MAX_EXPERTS = 4096`: bit-flushed comparison,
      `-0 == +0`, ties to lower block index `b`).
    - Query `i` (`p = offset + i`) retains key `j in 0..T_k` (`sel_mask = +0.0` in `dt`, else `-inf`) iff:
      - `j < nv(p) * r` and block `b = j / r` is in `top_pools[b_seq, i, :]` with `b < nv(p)`, OR
@@ -110,8 +110,8 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
 ## 4. N-gram Hashed Per-Layer Embeddings (PLE)
 
 Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = ple.ngram_size >= 2`,
-`G = ple.heads_per_ngram >= 1`, `H_ple = (N - 1) * G`, `D_ple = embedding_length_per_layer_input`,
-`K_ple = ple.conv_kernel >= 1`, `eos = ple.eos_token_id`, `multipliers[0..N]` (`u64`),
+`G = ple.heads_per_ngram >= 1`, `H_ple = (N - 1) * G`, `D_ple = embedding_length_per_layer_input`
+(with `H_ple * D_ple == D`), `K_ple = ple.conv_kernel >= 1`, `eos = ple.eos_token_id`, `multipliers[0..N]` (`u64`),
 `head_offsets[0..H_ple]` (`u64`), `head_vocab_sizes[0..H_ple]` (`u64`).
 
 1. **Deterministic 64-bit host N-gram hash:**
@@ -133,7 +133,7 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
    - `key = grouped_rms_norm(linear(ple_key, ple_emb).reshape([B, T, H_c, D]), ple_norm_key, eps)`.
    - `value = linear(ple_value, ple_emb)` (`[B, T, D]`).
    - `query = grouped_rms_norm(res_hc, ple_norm_query, eps)` (`[B, T, H_c, D]`).
-   - `s = sum_last(key * query, keepdims=true) * R_dt(1.0 / sqrt(D as f32))` (`[B, T, H_c, 1]`).
+   - `s = sum_last(key * query, keepdims=true) * R_dt(rsqrt(D as f32))` (`[B, T, H_c, 1]`, `reference::ops::rsqrt`).
    - `mag = sqrt(maximum(abs(s), R_dt(1e-6)))`;
      `sgn = where(s > +0, +1, where(s < +0, -1, +0))` (bit-flushed comparisons);
      `gate = R_dt(sigmoid_f32(f32(sgn * mag)))` (`[B, T, H_c, 1]`).
@@ -142,8 +142,8 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
    - **Dilated causal depthwise conv1d** (dilation `N`, history `hist = (K_ple - 1) * N` rows cached in
      `KvCache`, zero-initialised at sequence start):
      `padded = concat([prev_hist, normed], axis=1)` (`[B, hist + T, D_hc]`);
-     sequential left fold in tap order `k = 0, 1, ..., K_ple - 1`:
-     `conv_raw[:, t, c] = sum_{k=0}^{K_ple-1} (padded[:, t + k * N, c] * ple_conv1d[c, k])`;
+     widened to `f32`, accumulated via sequential left fold in ascending tap order `k = 0, 1, ..., K_ple - 1`, and rounded once via `R_dt`:
+     `conv_raw[:, t, c] = R_dt(sum_{k=0}^{K_ple-1} (f32(padded[:, t + k * N, c]) * f32(ple_conv1d[c, k])))`;
      `conv_out = silu(conv_raw).reshape([B, T, H_c, D])`;
      `new_hist = padded[:, T .. T + hist, :]`.
    - `res_hc' = res_hc + (gated + conv_out)`.

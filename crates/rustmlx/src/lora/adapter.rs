@@ -4,7 +4,7 @@
 use super::saved::{self, SavedKind, SavedModule};
 use super::{CONFIG_FILE, LoraConfig, Module, PEFT_PREFIX, WEIGHTS_FILE};
 use crate::json;
-use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
+use crate::nn::{FeedForward, LlamaModel};
 use crate::random::Key;
 use crate::safetensors::SafeTensors;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
@@ -826,60 +826,6 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
 /// text-only `Qwen3_5ForCausalLM`).
 fn peft_prefix(model: &LlamaModel) -> String {
     if model.config.language_model_prefix { "model.language_model.".into() } else { "model.".into() }
-}
-
-/// Every base-model array (frozen weights and derived conv taps): training must not change them
-/// when `modules_to_save` is empty.
-#[doc(hidden)]
-pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
-    let mut v = vec![];
-    let lin = |l: &Linear, v: &mut Vec<Array>| match l {
-        Linear::Dense { w, bias } => v.extend([w.clone()].into_iter().chain(bias.clone())),
-        Linear::Quantized { wq, scales, biases, bias, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone())),
-        Linear::Gguf { w, bias } => {
-            let (a, b) = w.planes();
-            v.extend([a.clone(), b.clone()].into_iter().chain(bias.clone()))
-        }
-    };
-    let proj = |p: &Projections, v: &mut Vec<Array>| match p {
-        Projections::Fused { layer, .. } => lin(layer, v),
-        Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
-    };
-    lin(model.embed.linear(), &mut v);
-    for b in &model.layers {
-        let (p, o, extra) = match &b.mixer {
-            Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
-            Mixer::Linear(la) => (&la.proj, &la.out, [&la.conv_w, &la.dt_bias, &la.neg_a, &la.norm_w, &la.ones].into_iter().chain(&la.conv_taps).cloned().collect::<Vec<_>>()),
-        };
-        proj(p, &mut v);
-        lin(o, &mut v);
-        v.extend(extra);
-        match &b.mlp {
-            FeedForward::Dense(m) => {
-                proj(&m.gate_up, &mut v);
-                lin(&m.down, &mut v);
-            }
-            FeedForward::Moe(m) => {
-                lin(&m.router, &mut v);
-                for e in [&m.gate, &m.up, &m.down] {
-                    v.extend(e.arrays());
-                }
-                if let Some(sh) = &m.shared {
-                    proj(&sh.mlp.gate_up, &mut v);
-                    lin(&sh.mlp.down, &mut v);
-                    if let Some(g) = &sh.gate {
-                        lin(g, &mut v);
-                    }
-                }
-            }
-        }
-        v.extend([b.input_norm.weight.clone(), b.post_attn_norm.weight.clone()]);
-    }
-    v.push(model.norm.weight.clone());
-    if let Some(h) = &model.lm_head {
-        lin(h, &mut v);
-    }
-    v
 }
 
 /// Whether saved module `s` is installed in `model` (the model holds its installed weight).

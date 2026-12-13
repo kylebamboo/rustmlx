@@ -669,7 +669,7 @@ impl LlamaModel {
             if out.is_err() { cache.rollback(ck); }
             return out;
         }
-        let atomic = t > 1 && self.config.hybrid.is_some() && matches!(call, Call::Own);
+        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some()) && matches!(call, Call::Own);
         let run = |cache: &mut KvCache| -> Result<(Array, Array)> {
             let mut mask = vec![false; self.layers.len()];
             mask[tap_layer] = true;
@@ -693,6 +693,9 @@ impl LlamaModel {
     fn hidden_tapped(&self, tokens: &[u32], cache: Option<&mut KvCache>, rope_len: Option<u64>, stop_at: usize, tap_mask: &[bool]) -> Result<(Array, Vec<Option<Array>>)> {
         let (c, t) = (&self.config, tokens.len());
         if t == 0 { return Err(inv("forward needs at least one token")); }
+        if self.qwen4.is_some() {
+            return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Qwen4 multi-stream hyper-connection models".into()));
+        }
         let offset = match &cache {
             Some(c) if c.num_layers() != self.layers.len() => return Err(inv(format!("cache has {} layers, model {}", c.num_layers(), self.layers.len()))),
             Some(c) => c.len(),
@@ -701,6 +704,9 @@ impl LlamaModel {
         if let Some(ad) = &self.adapter {
             if c.hybrid.is_some() { return Err(Error::Unsupported("LoRA adapters on a hybrid linear-attention model".into())); }
             ad.check_model(self)?;
+        }
+        if let Some(l4) = &self.llama4 {
+            return crate::llama4::forward_hidden_tapped(self, l4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

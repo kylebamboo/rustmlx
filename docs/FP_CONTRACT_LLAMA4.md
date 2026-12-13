@@ -30,9 +30,11 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
    (length `head_dim`) is normalised with unit gamma `1_{head_dim}` and `rms_norm_eps`:
    `Q = rms_norm(Q, 1_{head_dim}, eps)`, `K = rms_norm(K, 1_{head_dim}, eps)`.
 3. **Disjoint chunked local causal mask (`C_swa = 8192`):** Query at absolute position
-   `p = offset + r` attends to key `j` (`0.0` in `dt`, else `-inf`) iff
-   `(p / C_swa) * C_swa <= j <= p`. When `offset + T <= C_swa`, `(p / C_swa) * C_swa == 0` for
-   every query in the call, reducing identically to the standard causal mask.
+   `p = offset + r` lies in chunk `c = p / C_swa` and attends only to keys in its own chunk
+   `c * C_swa <= j <= p` (`0.0` in `dt`, else `-inf`). Each active chunk `c` runs fused exact
+   attention (`AttnImpl::Exact` / `Prim::Attention`) over the chunk's `<= C_swa` K/V rows with a
+   local causal mask (`offset = p_start - c * C_swa`), so positions before and after `C_swa` use
+   the exact same kernel and bounded `<= C_swa` key span.
 
 ### 1.3 Full-context NoPE layers (`use_rope == false`)
 1. RoPE and post-RoPE Q/K RMSNorm are skipped.

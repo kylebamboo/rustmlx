@@ -195,6 +195,10 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 if r == n || r - i < 2 { r } else { r - 1 }
             })(),
             Pattern::Gpt4o => (|| {
+                // Matches llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`llama-vocab.cpp`, used for
+                // `tokenizer.ggml.pre = "llama4"`): `((?=[\p{L}\p{M}])([^a-z]))` for `U` and
+                // `((?=[\p{L}\p{M}])([^A-Z]))` for `L`, where non-ASCII letters/marks belong to
+                // both `U` and `L` and only ASCII `a-z` / `A-Z` exclude `U` / `L`.
                 let is_lm4 = |ch: char| cl.l(ch) || cl.m(ch);
                 let is_up = |ch: char| is_lm4(ch) && !ch.is_ascii_lowercase();
                 let is_lo = |ch: char| is_lm4(ch) && !ch.is_ascii_uppercase();

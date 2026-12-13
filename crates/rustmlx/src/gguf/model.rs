@@ -134,8 +134,8 @@ impl Gguf {
         }
     }
 
-    /// The model hyper-parameters (`general.architecture` one of [`Arch`]'s: `llama`, `qwen2`,
-    /// `qwen3`, `qwen3moe`, `qwen2moe`, `qwen35`). Missing keys follow llama.cpp's defaults where it has one (RoPE base
+    /// The model hyper-parameters (`general.architecture` one of [`Arch`]'s: `llama`, `llama4`,
+    /// `qwen2`, `qwen3`, `qwen3moe`, `qwen2moe`, `qwen35`, `qwen35moe`, `qwen4exp`). Missing keys follow llama.cpp's defaults where it has one (RoPE base
     /// 10000, KV heads = heads, head dim = hidden / heads); scaling is recorded, not
     /// judged (see [`Gguf::load_model`]).
     pub fn model_config(&self) -> Result<ModelConfig> {
@@ -236,7 +236,8 @@ impl Gguf {
             attn_factor: self.f64_key(&k("rope.scaling.attn_factor"))?,
             finetuned: self.get(&k("rope.scaling.finetuned")).and_then(Value::as_bool),
             scale_linear: self.f64_key(&k("rope.scale_linear"))?,
-            freq_factors: self.info("rope_freqs.weight").is_some(),
+            freq_factors: self.info("rope_freqs.weight").is_some()
+                || (0..num_layers).any(|i| self.info(&format!("blk.{i}.rope_freqs.weight")).is_some()),
         };
         let config = Config {
             hidden_size,
@@ -266,8 +267,8 @@ impl Gguf {
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
     /// llama.cpp names (`token_embd`, `blk.N.attn_q`, ...) to the Hugging Face names
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Architectures:
-    /// [`Arch`] (dense, the MoE `qwen3moe` / `qwen2moe` with packed experts, the Qwen3.5
-    /// hybrid `qwen35`). Activations take the embedding's dtype; any F32/F16/BF16 tensor of
+    /// [`Arch`] (dense `llama`/`qwen2`/`qwen3`, MoE `qwen3moe`/`qwen2moe`/`llama4`, Qwen3.5
+    /// hybrid `qwen35`/`qwen35moe`, and Qwen4 `qwen4exp`). Activations take the embedding's dtype; any F32/F16/BF16 tensor of
     /// another dtype (e.g. llama.cpp's F32 norms in an F16 file) is converted to it (exact when
     /// widening, rounded to nearest even when narrowing), except in `qwen35` files, whose 1-D
     /// tensors (the norms stored as w + 1, A, dt_bias) and `ssm_conv1d` keep their stored dtype
@@ -306,8 +307,11 @@ impl Gguf {
             if mc.arch == Arch::Qwen4Exp && super::qwen4::is_qwen4_tensor(&t.name, c.num_layers) {
                 continue; // loaded and validated in `load_qwen4_extra`
             }
-            if mc.arch == Arch::Llama4 && (t.name == "rope_freqs.weight" || (part == "rope_freqs" && t.name.ends_with(".rope_freqs.weight"))) {
-                continue; // loaded into `Llama4Extra::rope_freqs`
+            if mc.arch == Arch::Llama4
+                && (t.name == "rope_freqs.weight"
+                    || layer.is_some_and(|i| i < c.num_layers && t.name == format!("blk.{i}.rope_freqs.weight")))
+            {
+                continue; // validated and loaded into `Llama4Extra::rope_freqs`
             }
             // the newer converter stacks some Qwen3.5 projections: split them back (whole rows)
             let rows = t.shape().first().copied().unwrap_or(0);
@@ -376,7 +380,7 @@ impl Gguf {
         // When quantised weights have been repacked into their own buffers, detach the small
         // float tensors (norms, routers, biases) from the multi-GB raw GGUF file mapping so
         // dropping `Gguf` unmaps the raw file buffers.
-        if !quantised.is_empty() && !arrays.is_empty() {
+        if (!quantised.is_empty() || mc.qwen4.is_some()) && !arrays.is_empty() {
             for a in arrays.values_mut() {
                 *a = a.try_copy()?;
             }
@@ -399,15 +403,27 @@ impl Gguf {
         };
         let l4_extra = match &mc.llama4 {
             Some(l4) => {
-                let rope_freqs = match self.info("rope_freqs.weight") {
-                    Some(rt) => {
-                        if rt.ty != super::GgmlType::F32 || rt.shape() != [c.head_dim / 2] {
-                            return Err(Error::Format(format!("rope_freqs.weight must be F32 [{}], got {:?} {}", c.head_dim / 2, rt.shape(), rt.ty.name())));
-                        }
-                        Some(self.array("rope_freqs.weight")?.to_vec()?)
+                let read_rf = |name: &str| -> Result<Option<Vec<f32>>> {
+                    let Some(rt) = self.info(name) else { return Ok(None) };
+                    if rt.ty != super::GgmlType::F32 || rt.shape() != [c.head_dim / 2] {
+                        return Err(Error::Format(format!("{name} must be F32 [{}], got {:?} {}", c.head_dim / 2, rt.shape(), rt.ty.name())));
                     }
-                    None => None,
+                    Ok(Some(self.array(name)?.to_vec()?))
                 };
+                let mut rope_freqs = read_rf("rope_freqs.weight")?;
+                for i in 0..c.num_layers {
+                    if let Some(v) = read_rf(&format!("blk.{i}.rope_freqs.weight"))? {
+                        match &rope_freqs {
+                            None => rope_freqs = Some(v),
+                            Some(prev) if prev.iter().zip(&v).all(|(a, b)| a.to_bits() == b.to_bits()) => {}
+                            Some(_) => {
+                                return Err(Error::Unsupported(format!(
+                                    "blk.{i}.rope_freqs.weight differs from earlier RoPE frequency factors"
+                                )));
+                            }
+                        }
+                    }
+                }
                 Some(Box::new(crate::llama4::Llama4Extra { config: l4.clone(), rope_freqs }))
             }
             None => None,

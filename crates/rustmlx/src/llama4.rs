@@ -2,7 +2,7 @@
 //! per-frequency RoPE table helper (docs/FP_CONTRACT_LLAMA4.md).
 
 use crate::nn::{KvCache, LlamaModel, Mixer, RmsNorm};
-use crate::qwen4::{append_kv_4d, sparse_gqa_attention};
+use crate::qwen4::append_kv_4d;
 use crate::steer;
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Device, Dtype, Error, Result};
 
@@ -70,16 +70,43 @@ pub fn nope_temp_scale(pos: usize, floor_scale: usize, attn_scale: f32) -> f32 {
     reference::ops::add(1.0, reference::ops::mul(attn_scale, reference::math::log_f32(bucket)))
 }
 
-fn chunked_causal_mask(b: usize, t_q: usize, t_k: usize, offset: usize, chunk: usize, dt: Dtype, dev: Device) -> Result<Array> {
-    let mut m = vec![f32::NEG_INFINITY; t_q * t_k];
-    for r in 0..t_q {
-        let p = offset + r;
-        let lo = (p / chunk) * chunk;
-        for j in lo..=p.min(t_k.saturating_sub(1)) {
-            m[r * t_k + j] = 0.0;
-        }
+/// Exact disjoint-chunked local causal attention over `[offset .. offset + t_q)` with chunk span
+/// `chunk`: each chunk `c` attends only to keys `[c * chunk .. min((c + 1) * chunk, need))` via
+/// fused `AttnImpl::Exact` (zero mask/score tensor explosion, bounded `<= chunk` widened K/V slice;
+/// docs/FP_CONTRACT_LLAMA4.md §1.2).
+fn attend_disjoint_chunks(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    scale: f32,
+    offset: usize,
+    chunk: usize,
+    dt: Dtype,
+) -> Result<Array> {
+    let t_q = q.shape()[2];
+    let need = offset + t_q;
+    let first_c = offset / chunk;
+    let last_c = (need - 1) / chunk;
+    let mut parts = Vec::with_capacity(last_c - first_c + 1);
+    for ch in first_c..=last_c {
+        let c_start = ch * chunk;
+        let c_end = ((ch + 1) * chunk).min(need);
+        let q_lo = c_start.saturating_sub(offset);
+        let q_hi = c_end - offset;
+        let local_off = u32::try_from(offset + q_lo - c_start).map_err(|_| Error::Unsupported("chunk offset beyond 2^32".into()))?;
+        let q_sub = if q_lo == 0 && q_hi == t_q { q.clone() } else { q.try_slice(2, q_lo, q_hi)? };
+        let ks = k_store.try_slice(2, c_start, c_end)?;
+        let vs = v_store.try_slice(2, c_start, c_end)?;
+        let ku = if ks.dtype() == dt { ks } else { crate::kvcache::store::widened(&ks, dt)? };
+        let vu = if vs.dtype() == dt { vs } else { crate::kvcache::store::widened(&vs, dt)? };
+        parts.push(AttnImpl::Exact.attend(&q_sub, &ku, &vu, scale, AttnMask::Causal { offset: local_off, window: 0 })?);
     }
-    Array::from_slice(&m, &[1, t_q, t_k], dev)?.try_astype(dt)?.try_broadcast_to(&[b, t_q, t_k])
+    if parts.len() == 1 {
+        Ok(parts.swap_remove(0))
+    } else {
+        let refs: Vec<&Array> = parts.iter().collect();
+        Array::try_concatenate(&refs, 2)
+    }
 }
 
 /// Llama 4 decoder hidden forward returning pre-final-norm `[b * T, hidden_size]`.
@@ -91,9 +118,35 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
+    Ok(forward_hidden_tapped(model, l4, tokens, b, cache, rope_len, None)?.0)
+}
+
+/// Llama 4 decoder hidden forward with optional `(stop_at, tap_mask)` residual tapping for
+/// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_hidden_tapped(
+    model: &LlamaModel,
+    l4: &Llama4Extra,
+    tokens: &[u32],
+    b: usize,
+    cache: Option<&mut KvCache>,
+    rope_len: Option<u64>,
+    tap: Option<(usize, &[bool])>,
+) -> Result<(Array, Vec<Option<Array>>)> {
+    if l4.config.attn_chunk_size > 0 {
+        if model.attn_impl == AttnImpl::Flash {
+            return Err(Error::Unsupported("Llama 4 chunked iRoPE does not support AttnImpl::Flash".into()));
+        }
+        if let Some(ca) = cache.as_deref()
+            && (ca.config().window.is_some() || ca.config().quant.is_some())
+        {
+            return Err(Error::Unsupported("Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into()));
+        }
+    }
     let c = &model.config;
     let t = tokens.len() / b;
     let n = model.layers.len();
+    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _)| s);
     let offset = cache.as_deref().map_or(0, KvCache::len);
     let need = offset + t;
     let dev = model.device;
@@ -115,10 +168,11 @@ pub(crate) fn forward_hidden(
 
     let mut new_kv = Vec::with_capacity(n);
     let new_lin = vec![None; n];
+    let mut captured: Vec<Option<Array>> = vec![None; n];
     steer::check(&model.steer, n, b)?;
     let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
 
-    for (i, layer) in model.layers.iter().enumerate() {
+    for (i, layer) in model.layers.iter().enumerate().take(stop_at + 1) {
         let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
         use crate::lora::Module as M;
         let Mixer::Attention(a) = &layer.mixer else {
@@ -154,24 +208,19 @@ pub(crate) fn forward_hidden(
 
         let chunk_sz = if use_rope { l4.config.attn_chunk_size } else { 0 };
         let o = if chunk_sz > 0 && need > chunk_sz {
-            let sm = chunked_causal_mask(b, t, need, offset, chunk_sz, dt, dev)?;
             match cache.as_deref() {
-                None => sparse_gqa_attention(&q, &k, &v, scale, &sm)?,
+                None => attend_disjoint_chunks(&q, &k, &v, scale, offset, chunk_sz, dt)?,
                 Some(ca) => {
                     if ca.poisoned {
                         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
-                    }
-                    if ca.config().window.is_some() || ca.config().quant.is_some() || model.attn_impl == AttnImpl::Flash {
-                        return Err(Error::Unsupported("Llama 4 chunked iRoPE past 8192 tokens requires exact unquantised full KV cache".into()));
                     }
                     let target = ca.config().rows_at(need);
                     let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                     let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
-                    let ku = crate::kvcache::store::widened(&kb.try_slice(2, 0, need)?, dt)?;
-                    let vu = crate::kvcache::store::widened(&vb.try_slice(2, 0, need)?, dt)?;
+                    let o = attend_disjoint_chunks(&q, &kb, &vb, scale, offset, chunk_sz, dt)?;
                     new_kv.push(Some((kb, vb)));
-                    sparse_gqa_attention(&q, &ku, &vu, scale, &sm)?
+                    o
                 }
             }
         } else {
@@ -191,9 +240,14 @@ pub(crate) fn forward_hidden(
         let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
         x = add(&x, &yd)?;
         x = steer::hook(&model.steer, i, x, offset, end as usize)?;
+        if let Some((_, mask)) = tap
+            && mask[i]
+        {
+            captured[i] = Some(x.try_reshape(&[b * t, c.hidden_size])?);
+        }
     }
     if let Some(ca) = cache {
         ca.commit(new_kv, new_lin, t);
     }
-    x.try_reshape(&[b * t, c.hidden_size])
+    Ok((x.try_reshape(&[b * t, c.hidden_size])?, captured))
 }

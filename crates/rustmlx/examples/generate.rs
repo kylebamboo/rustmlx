@@ -6,7 +6,7 @@
 //! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
-//! Qwen, header tokens for Llama 3, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
+//! Qwen, header tokens for Llama 3 / Llama 4, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
 //! `<think>\n`, chosen by which special tokens the tokenizer has);
 //! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
 //! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`

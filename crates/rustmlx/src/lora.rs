@@ -42,5 +42,5 @@ mod saved;
 mod train;
 pub use adapter::*;
 pub use config::*;
-pub use saved::SavedKind;
+pub use saved::{SavedKind, base_arrays};
 pub use train::*;

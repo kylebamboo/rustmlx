@@ -130,16 +130,17 @@ impl Gguf {
                     let heads_per_ngram = need_pos("ple.heads_per_ngram")?;
                     let conv_kernel = need_pos("ple.conv_kernel")?;
                     let head_dim = need_pos("embedding_length_per_layer_input")?;
-                    let n_heads = (ngram_size - 1) * heads_per_ngram;
-                    if n_heads * head_dim != hidden_size {
+                    let n_heads = (ngram_size - 1)
+                        .checked_mul(heads_per_ngram)
+                        .ok_or_else(|| md_err("PLE n_heads overflow"))?;
+                    if n_heads.checked_mul(head_dim) != Some(hidden_size) {
                         return Err(md_err(format!("PLE width {n_heads} * {head_dim} != embedding_length {hidden_size}")));
                     }
                     let eos_u = self.usize_key(&k("ple.eos_token_id"))?.ok_or_else(|| md_err(format!("missing {}", k("ple.eos_token_id"))))?;
                     let eos_token_id = u32::try_from(eos_u).map_err(|_| md_err("ple.eos_token_id exceeds u32"))?;
-                    let image_token_id = match self.usize_key(&k("ple.image_token_id"))? {
-                        Some(x) => Some(u32::try_from(x).map_err(|_| md_err("ple.image_token_id exceeds u32"))?),
-                        None => None,
-                    };
+                    if let Some(x) = self.usize_key(&k("ple.image_token_id"))? {
+                        u32::try_from(x).map_err(|_| md_err("ple.image_token_id exceeds u32"))?;
+                    }
                     let mut mults = self.u64_array_key(&k("ple.layer_multipliers"), ngram_size)?.ok_or_else(|| md_err(format!("missing {}", k("ple.layer_multipliers"))))?;
                     mults.truncate(ngram_size);
                     let mut offsets = self.u64_array_key(&k("ple.head_offsets"), n_heads)?.ok_or_else(|| md_err(format!("missing {}", k("ple.head_offsets"))))?;
@@ -159,7 +160,6 @@ impl Gguf {
                         head_dim,
                         conv_kernel,
                         eos_token_id,
-                        image_token_id,
                         layer_multipliers: mults,
                         head_offsets: offsets,
                         head_vocab_sizes: vocabs,
@@ -182,7 +182,8 @@ impl Gguf {
 
     pub(super) fn load_qwen4_extra(&self, c: &Config, q4: &Qwen4Config, act: Dtype) -> Result<Qwen4Extra> {
         let (d, hc, lr, eps) = (c.hidden_size, q4.hc_count, q4.hc_low_rank, c.rms_norm_eps);
-        let hc_dim = hc * d;
+        let hc_dim = hc.checked_mul(d).ok_or_else(|| Error::Format("Qwen4 hc_count * hidden_size overflow".into()))?;
+        let lr_plus_hc = lr.checked_add(hc).ok_or_else(|| Error::Format("Qwen4 hc_low_rank + hc_count overflow".into()))?;
 
         if self.info("output_norm.weight").is_some() {
             return Err(Error::Format("qwen4exp model has both output_norm.weight and output_hc_*".into()));
@@ -215,8 +216,9 @@ impl Gguf {
 
         let norm_f32 = |name: &str, shape: &[usize]| -> Result<Array> {
             let t = self.info(name).ok_or_else(|| Error::Format(format!("missing Qwen4 norm tensor {name:?}")))?;
-            let want: usize = shape.iter().product();
-            if t.ty.dtype().is_none() || t.shape().iter().product::<usize>() != want || !(t.shape() == shape || t.shape() == [want]) {
+            let want = shape.iter().try_fold(1usize, |acc, &x| acc.checked_mul(x)).ok_or_else(|| Error::Format(format!("GGUF norm {name:?} shape overflow")))?;
+            let got_prod = t.shape().iter().try_fold(1usize, |acc, &x| acc.checked_mul(x));
+            if t.ty.dtype().is_none() || got_prod != Some(want) || !(t.shape() == shape || t.shape() == [want]) {
                 return Err(Error::Format(format!("GGUF norm {name:?} is {:?} {}, expected {shape:?} float", t.shape(), t.ty.name())));
             }
             let w = self.array(name)?.try_astype(Dtype::F32)?.try_reshape(shape)?.try_copy()?;
@@ -238,7 +240,7 @@ impl Gguf {
                 if self.info(&down_name).is_some() || self.info(&inj_name).is_some() {
                     return Err(Error::Format(format!("ambiguous Qwen4 HC projections: both {merged_name:?} and separate down/inject exist")));
                 }
-                let di = lin_2d(&merged_name, lr + hc, hc_dim)?;
+                let di = lin_2d(&merged_name, lr_plus_hc, hc_dim)?;
                 Ok(HcMixer { norm_w, down_inject: Some(di), down: None, inject: None, up, hc_count: hc, low_rank: lr, eps })
             } else {
                 let down = lin_2d(&down_name, lr, hc_dim)?;
@@ -288,8 +290,9 @@ impl Gguf {
             let r = q4.compress_ratios[i];
             let indexer = if r > 0 {
                 let (nh, kd) = (q4.indexer_head_count, q4.indexer_key_length);
+                let q_out = nh.checked_mul(kd).ok_or_else(|| Error::Format("Qwen4 indexer head_count * key_length overflow".into()))?;
                 Some(QsaIndexer {
-                    q_proj: lin_2d(&format!("blk.{i}.indexer.q_proj.weight"), nh * kd, d)?,
+                    q_proj: lin_2d(&format!("blk.{i}.indexer.q_proj.weight"), q_out, d)?,
                     k_proj: lin_2d(&format!("blk.{i}.indexer.k_proj.weight"), kd, d)?,
                     q_norm: norm_f32(&format!("blk.{i}.indexer.q_norm.weight"), &[kd])?,
                     k_norm: norm_f32(&format!("blk.{i}.indexer.k_norm.weight"), &[kd])?,
@@ -322,8 +325,8 @@ impl Gguf {
                     if ct.ty.dtype().is_none() || ct.shape().first() != Some(&hc_dim) || !(ct.shape() == [hc_dim, kk] || ct.shape() == [hc_dim, 1, kk]) {
                         return Err(Error::Format(format!("GGUF tensor {cname:?} is {:?} {}, expected [{hc_dim}, {kk}] float", ct.shape(), ct.ty.name())));
                     }
-                    let cw = self.array(&cname)?.try_reshape(&[hc_dim, kk])?.try_contiguous()?;
-                    let conv_taps = crate::linear::conv_taps(&cw)?;
+                    let cw = self.array(&cname)?.try_reshape(&[hc_dim, kk])?.try_copy()?;
+                    let conv_taps: Vec<Array> = crate::linear::conv_taps(&cw)?.into_iter().map(|t| t.try_copy()).collect::<Result<_>>()?;
                     crate::eval(&conv_taps.iter().collect::<Vec<_>>())?;
                     Some(PleLayer { key, value, norm_key, norm_query, norm_conv, conv_taps, ngram_size: pc.ngram_size, conv_kernel: kk, eps })
                 }

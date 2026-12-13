@@ -228,7 +228,7 @@ impl LlamaModel {
             }
             return out;
         }
-        let atomic = t > 1 && self.config.hybrid.is_some() && matches!(call, Call::Own);
+        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some()) && matches!(call, Call::Own);
         crate::linear::atomic_call(cache, atomic.then_some(t), |cache| {
             let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })

@@ -1,16 +1,16 @@
-//! Mixture-of-experts files (llama.cpp architectures `qwen3moe`, `qwen2moe`): the MoE
-//! configuration from llama.cpp's keys and the expert tensor names (docs/moe.md, "GGUF files").
+//! Mixture-of-experts files (llama.cpp architectures `qwen3moe`, `qwen2moe`, `qwen35moe`,
+//! `qwen4exp`, `llama4`): the MoE configuration from llama.cpp's keys and the expert tensor
+//! names (docs/moe.md, "GGUF files").
 //!
 //! Keys (llama.cpp `llama-arch.cpp`, read by `llama_model::load_hparams`):
 //! `{arch}.expert_count` (E), `{arch}.expert_used_count` (k), `{arch}.expert_feed_forward_length`
 //! (the expert width; llama.cpp's fallback when absent: `feed_forward_length / k`),
-//! `{arch}.expert_shared_feed_forward_length` (Qwen2-MoE's shared expert; its tensors decide),
+//! `{arch}.expert_shared_feed_forward_length` (shared expert; its tensors decide),
 //! `{arch}.expert_weights_norm` (renormalise the selected weights; written by the converter for
-//! some architectures only). llama.cpp's `qwen3moe` graph always renormalises and `qwen2moe`
-//! never does (`build_moe_ffn(.., norm_w = true / false, ..)`), whatever the key: we follow the
-//! key where present, else that default, so files from llama.cpp's converter run as there.
-//! Refused: `expert_gating_func` other than softmax (1), `expert_weights_scale` other than 0/1,
-//! `expert_group_count` > 1 (grouped selection).
+//! some architectures only). llama.cpp's `qwen3moe` / `qwen35moe` / `qwen4exp` graphs renormalise
+//! by default and `qwen2moe` / `llama4` do not: we follow the key where present, else that default.
+//! Refused: `expert_gating_func` other than softmax (1) on Qwen-MoE or sigmoid (2) on `llama4`,
+//! `expert_weights_scale` other than 0/1, `expert_group_count` > 1 (grouped selection).
 //!
 //! Tensors: `blk.N.ffn_gate_inp` (router [E, D]), `ffn_{gate,up,down}_exps` ([E, I, D], [E, I,
 //! D], [E, D, I]: one tensor per projection, any supported type; block-quantised ones load as
@@ -37,9 +37,9 @@ impl Gguf {
             return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
         }
         let sigmoid_pre_input = match self.usize_key(&k("expert_gating_func"))? {
-            Some(1) => arch == Arch::Llama4,
+            Some(1) if arch != Arch::Llama4 => false,
             Some(2) if arch == Arch::Llama4 => true,
-            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} (only softmax=1, or sigmoid=2 on llama4, is supported)"))),
+            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, or sigmoid=2 on llama4)"))),
             None => arch == Arch::Llama4,
         };
         if let Some(s) = self.f64_key(&k("expert_weights_scale"))?

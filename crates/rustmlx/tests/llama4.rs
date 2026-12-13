@@ -267,5 +267,60 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
     m_gpu.adapter = Some(LoraAdapter::load(&ad_dir, &m_gpu).unwrap());
     assert_eq!(bits(&m_gpu.logits_from_hidden(&m_gpu.hidden_states(prompt).unwrap()).unwrap()), after_logits);
 
+    // 4. Review regressions:
+    // - forward_tapped & hidden_states_at match LlamaModel::forward bit-for-bit on Llama 4
+    // - KvCache::for_model & AttnImpl::Flash fail-closed upfront on token 0 (not at token > swa)
+    // - per-layer blk.{i}.rope_freqs.weight loads identically (and disagreeing blk.{i}.rope_freqs is refused)
+    // - llama4.expert_gating_func = 1 (softmax) is refused
+    m_gpu.adapter = None;
+    let mut c_ref = m_gpu.new_cache();
+    let mut c_tap = m_gpu.new_cache();
+    let y_ref = m_gpu.forward(&seq, &mut c_ref, false).unwrap();
+    let (y_tap, _) = m_gpu.forward_tapped(&seq, &mut c_tap, false, 1).unwrap();
+    assert_eq!(bits(&y_ref), bits(&y_tap), "Llama 4 forward_tapped != forward (bf16 KV)");
+    let mut c_tap_f32 = m_gpu.new_cache_with(KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() }).unwrap();
+    let (y_tap_f32, tap1) = m_gpu.forward_tapped(&seq, &mut c_tap_f32, false, 1).unwrap();
+    assert_eq!(bits(&y_tap_f32), uncached, "Llama 4 forward_tapped (f32 KV) != uncached");
+    let hs1 = m_gpu.hidden_states_at(&seq, &[1]).unwrap();
+    assert_eq!(bits(&tap1), bits(&hs1[0]), "Llama 4 hidden_states_at != forward_tapped residual (f32 KV)");
+
+    assert!(matches!(m_gpu.new_cache_with(KvCacheConfig { window: Some(2), ..Default::default() }), Err(rustmlx::Error::Unsupported(_))));
+    m_gpu.attn_impl = rustmlx::AttnImpl::Flash;
+    let mut c_fl = m_gpu.new_cache();
+    assert!(matches!(m_gpu.forward(&seq[..2], &mut c_fl, true), Err(rustmlx::Error::Unsupported(_))));
+    m_gpu.attn_impl = rustmlx::AttnImpl::Exact;
+
+    // Per-layer blk.0.rope_freqs.weight (without top-level rope_freqs.weight) loads and matches logits bit-for-bit
+    let mut per_layer_ts: Vec<GTensor> = s1_ts
+        .iter()
+        .chain(&s2_ts)
+        .map(|t| GTensor {
+            name: if t.name == "rope_freqs.weight" { "blk.0.rope_freqs.weight".into() } else { t.name.clone() },
+            ty: t.ty,
+            dims: t.dims.clone(),
+            data: t.data.clone(),
+        })
+        .collect();
+    let single_md: Vec<(String, Value)> = md1.iter().filter(|(k, _)| !k.starts_with("split.")).cloned().collect();
+    let pl_path = dir.join("l4_per_layer_rf.gguf");
+    write_gguf_at(&pl_path, &single_md, &per_layer_ts);
+    let m_pl = Gguf::open(&pl_path, Device::Gpu).unwrap().load_model().unwrap();
+    assert_eq!(bits(&m_pl.logits_from_hidden(&m_pl.hidden_states(&seq).unwrap()).unwrap()), uncached);
+
+    // Disagreeing blk.1.rope_freqs.weight is refused
+    let bad_rf: Vec<f32> = (0..hd / 2).map(|_| 2.0).collect();
+    per_layer_ts.push(gt("blk.1.rope_freqs.weight", &bad_rf, &[hd / 2], GgmlType::F32));
+    let bad_rf_path = dir.join("l4_bad_rf.gguf");
+    write_gguf_at(&bad_rf_path, &single_md, &per_layer_ts);
+    assert!(matches!(Gguf::open(&bad_rf_path, Device::Cpu).unwrap().load_model(), Err(rustmlx::Error::Unsupported(_))));
+
+    // llama4.expert_gating_func = 1 (softmax) is refused instead of silently overridden to sigmoid
+    let mut bad_gate_md = single_md;
+    bad_gate_md.retain(|(k, _)| k != "llama4.expert_gating_func");
+    bad_gate_md.push(("llama4.expert_gating_func".into(), Value::U32(1)));
+    let bad_gate_path = dir.join("l4_bad_gate.gguf");
+    write_gguf_at(&bad_gate_path, &bad_gate_md, &per_layer_ts[..per_layer_ts.len() - 1]);
+    assert!(matches!(Gguf::open(&bad_gate_path, Device::Cpu).unwrap().load_model(), Err(rustmlx::Error::Unsupported(_))));
+
     std::fs::remove_dir_all(&dir).ok();
 }

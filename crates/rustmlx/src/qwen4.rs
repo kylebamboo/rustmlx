@@ -20,7 +20,6 @@ pub struct PleConfig {
     pub head_dim: usize,
     pub conv_kernel: usize,
     pub eos_token_id: u32,
-    pub image_token_id: Option<u32>,
     pub layer_multipliers: Vec<u64>,
     pub head_offsets: Vec<u64>,
     pub head_vocab_sizes: Vec<u64>,
@@ -29,12 +28,39 @@ pub struct PleConfig {
 impl PleConfig {
     /// Total PLE hash heads per token: `(ngram_size - 1) * heads_per_ngram`.
     pub fn n_heads(&self) -> usize {
-        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+        self.ngram_size.saturating_sub(1).saturating_mul(self.heads_per_ngram)
     }
 
     /// Cached dilated-conv history rows: `(conv_kernel - 1) * ngram_size`.
     pub fn hist_rows(&self) -> usize {
-        self.conv_kernel.saturating_sub(1) * self.ngram_size
+        self.conv_kernel.saturating_sub(1).saturating_mul(self.ngram_size)
+    }
+
+    /// Validate PLE dimensions and head slices fail-closed before hashing or gathering.
+    pub fn validate(&self, table_rows: usize) -> Result<usize> {
+        if self.ngram_size < 2 || self.heads_per_ngram == 0 || self.head_dim == 0 || self.conv_kernel == 0 {
+            return Err(Error::InvalidArgument("PleConfig requires ngram_size >= 2 and positive heads_per_ngram, head_dim, conv_kernel".into()));
+        }
+        let nh = (self.ngram_size - 1)
+            .checked_mul(self.heads_per_ngram)
+            .ok_or_else(|| Error::Format("PleConfig n_heads overflow".into()))?;
+        if self.layer_multipliers.len() < self.ngram_size || self.head_offsets.len() != nh || self.head_vocab_sizes.len() != nh {
+            return Err(Error::Format(format!(
+                "PleConfig slice lengths (mults={}, offsets={}, vocabs={}) do not match ngram_size={} / n_heads={nh}",
+                self.layer_multipliers.len(),
+                self.head_offsets.len(),
+                self.head_vocab_sizes.len(),
+                self.ngram_size
+            )));
+        }
+        for h in 0..nh {
+            let (off, vs) = (self.head_offsets[h], self.head_vocab_sizes[h]);
+            let end = off.checked_add(vs).and_then(|e| usize::try_from(e).ok());
+            if vs == 0 || end.is_none_or(|e| e > table_rows) {
+                return Err(Error::Format(format!("PleConfig head {h} range ({off}, +{vs}) invalid or exceeds table rows {table_rows}")));
+            }
+        }
+        Ok(nh)
     }
 }
 
@@ -137,7 +163,7 @@ pub struct QsaIndexer {
 }
 
 fn append_rows_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
-    let (t, d, dt, dev) = (new_rows.shape()[1], new_rows.shape()[2], new_rows.dtype(), new_rows.device());
+    let (b_sz, t, d, dt, dev) = (new_rows.shape()[0], new_rows.shape()[1], new_rows.shape()[2], new_rows.dtype(), new_rows.device());
     let need = offset + t;
     match buf {
         Some(b) if b.shape()[1] >= target => Array::try_write_slice(b, new_rows, 1, offset),
@@ -150,7 +176,7 @@ fn append_rows_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: 
             }
             parts.push(new_rows.clone());
             if target > need {
-                parts.push(zero.try_broadcast_to(&[1, target - need, d])?);
+                parts.push(zero.try_broadcast_to(&[b_sz, target - need, d])?);
             }
             let refs: Vec<&Array> = parts.iter().collect();
             Array::try_concatenate(&refs, 1)
@@ -232,7 +258,13 @@ impl QsaIndexer {
         rope_scaling: &crate::rope::Scaling,
         rope_end: u64,
     ) -> Result<(Array, Option<Array>)> {
-        let (b, t_q, dt, dev) = (cur.shape()[0], cur.shape()[1], cur.dtype(), cur.device());
+        let &[b, t_q, _] = cur.shape() else {
+            return Err(Error::InvalidArgument(format!("QsaIndexer::selection_mask expects [B, T, D], got {:?}", cur.shape())));
+        };
+        if self.kpool == 0 || self.top_k == 0 || self.num_heads == 0 || self.head_dim == 0 {
+            return Err(Error::InvalidArgument("QsaIndexer requires positive kpool, top_k, num_heads, head_dim".into()));
+        }
+        let (dt, dev) = (cur.dtype(), cur.device());
         let (t_k, r) = (offset + t_q, self.kpool);
         let k_new = self.k_proj.forward(cur)?.try_astype(Dtype::F32)?;
         let (k_raw, next_buf) = match cache_cfg {
@@ -277,20 +309,51 @@ impl QsaIndexer {
     }
 }
 
+/// Query-row tile size for [`sparse_gqa_attention`]: rows are independent, so tiling changes
+/// zero bits while keeping `[B, Hkv, Gq, tile, T_k]` score/softmax temporaries bounded and well
+/// below `Array`'s `u32::MAX` element limit on long unchunked prefills.
+pub const SPARSE_Q_TILE: usize = 256;
+
 /// GQA softmax attention over an explicit `[B, T_q, T_k]` additive selection mask
 /// (`0.0` kept, `-inf` masked; docs/FP_CONTRACT_QWEN4.md §3.5).
 pub fn sparse_gqa_attention(q: &Array, k: &Array, v: &Array, scale: f32, sel_mask: &Array) -> Result<Array> {
-    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
-    let (hkv, tk) = (k.shape()[1], k.shape()[2]);
+    let (&[b, h, tq, d], &[bk, hkv, tk, dk]) = (q.shape(), k.shape()) else {
+        return Err(Error::InvalidArgument(format!("sparse_gqa_attention expects 4-D Q/K/V, got Q {:?}, K {:?}", q.shape(), k.shape())));
+    };
+    if bk != b || dk != d || v.shape() != [b, hkv, tk, d] || h == 0 || hkv == 0 || !h.is_multiple_of(hkv) || sel_mask.shape() != [b, tq, tk] {
+        return Err(Error::InvalidArgument(format!(
+            "sparse_gqa_attention shape mismatch: Q {:?}, K {:?}, V {:?}, mask {:?}",
+            q.shape(),
+            k.shape(),
+            v.shape(),
+            sel_mask.shape()
+        )));
+    }
     let gq = h / hkv;
     let (dt, dev) = (q.dtype(), q.device());
-    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
-    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
+    let k5t = k.try_reshape(&[b, hkv, 1, tk, d])?.try_transpose(&[0, 1, 2, 4, 3])?;
     let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
     let sc = Array::scalar(scale, dev)?.try_astype(dt)?;
-    let s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&sc, BinaryOp::Mul)?;
-    let s = s.try_binary(&sel_mask.try_reshape(&[b, 1, 1, tq, tk])?, BinaryOp::Add)?;
-    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+    let run_tile = |q_sub: &Array, m_sub: &Array, sub_q: usize| -> Result<Array> {
+        let q5 = q_sub.try_reshape(&[b, hkv, gq, sub_q, d])?;
+        let s = q5.try_matmul(&k5t)?.try_binary(&sc, BinaryOp::Mul)?;
+        let s = s.try_binary(&m_sub.try_reshape(&[b, 1, 1, sub_q, tk])?, BinaryOp::Add)?;
+        s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, sub_q, d])
+    };
+    if tq <= SPARSE_Q_TILE {
+        return run_tile(q, sel_mask, tq);
+    }
+    let mut tiles = Vec::with_capacity(tq.div_ceil(SPARSE_Q_TILE));
+    let mut start = 0usize;
+    while start < tq {
+        let end = (start + SPARSE_Q_TILE).min(tq);
+        let qs = q.try_slice(2, start, end)?;
+        let ms = sel_mask.try_slice(1, start, end)?;
+        tiles.push(run_tile(&qs, &ms, end - start)?);
+        start = end;
+    }
+    let refs: Vec<&Array> = tiles.iter().collect();
+    Array::try_concatenate(&refs, 2)
 }
 
 enum PleBacking {
@@ -315,19 +378,26 @@ pub struct PleTable {
 impl PleTable {
     /// Open a demand-paged host mapping of `path` pointing at `per_layer_token_embd.weight`.
     pub fn from_mapped_file(path: &Path, offset: usize, rows: usize, cols: usize, ty: GgmlType, scale: Option<f32>) -> Result<PleTable> {
+        let bs = ty.block_size();
+        if rows == 0 || cols == 0 || bs == 0 || !cols.is_multiple_of(bs) {
+            return Err(Error::Format(format!(
+                "per_layer_token_embd dimensions [{rows}, {cols}] invalid for {} (block size {bs})",
+                ty.name()
+            )));
+        }
+        if ty.dtype().is_none() && crate::GgufFormat::from_ggml_type(ty.id()).is_none() {
+            return Err(Error::Unsupported(format!("GGUF per_layer_token_embd type {}", ty.name())));
+        }
         let mut file = std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         let (mem, file_len) = match HostMem::map_file(&file) {
             Ok((m, len)) => (m, len),
             Err(Error::Unsupported(_)) => HostMem::read_file(&mut file, 0)?,
             Err(e) => return Err(e),
         };
-        let rb = cols / ty.block_size() * ty.type_size();
+        let rb = (cols / bs).checked_mul(ty.type_size()).ok_or_else(|| Error::Format("per_layer_token_embd row_bytes overflow".into()))?;
         let end = rows.checked_mul(rb).and_then(|n| offset.checked_add(n)).ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
         if end > file_len {
             return Err(Error::Format(format!("{}: per_layer_token_embd ends at {end} past file size {file_len}", path.display())));
-        }
-        if ty.dtype().is_none() && crate::GgufFormat::from_ggml_type(ty.id()).is_none() {
-            return Err(Error::Unsupported(format!("GGUF per_layer_token_embd type {}", ty.name())));
         }
         Ok(PleTable { backing: PleBacking::HostMap { mem: std::sync::Mutex::new(mem), file_len, offset, ty, scale }, rows, cols })
     }
@@ -351,9 +421,13 @@ impl PleTable {
     /// Hash N-grams and gather/dequantise `[B, T, H_ple * D_ple]` in `dt` on `dev`
     /// (docs/FP_CONTRACT_QWEN4.md §4.1–4.2).
     pub fn gather(&self, prev: &[u32], tokens: &[u32], b: usize, cfg: &PleConfig, dt: Dtype, dev: Device) -> Result<Array> {
+        if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
+            return Err(Error::InvalidArgument(format!("PleTable::gather: tokens len {} must be positive and divisible by batch {b}", tokens.len())));
+        }
         if cfg.head_dim != self.cols {
             return Err(Error::Format(format!("PLE head_dim {} != table cols {}", cfg.head_dim, self.cols)));
         }
+        cfg.validate(self.rows)?;
         let t = tokens.len() / b;
         let row_ids = reference::qwen4::ple_ngram_rows(
             prev,
@@ -518,7 +592,14 @@ pub struct Qwen4Extra {
 }
 
 pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
-    let (hkv, t, d, dt, dev) = (new_rows.shape()[1], new_rows.shape()[2], new_rows.shape()[3], new_rows.dtype(), new_rows.device());
+    let (b_sz, hkv, t, d, dt, dev) = (
+        new_rows.shape()[0],
+        new_rows.shape()[1],
+        new_rows.shape()[2],
+        new_rows.shape()[3],
+        new_rows.dtype(),
+        new_rows.device(),
+    );
     let need = offset + t;
     match buf {
         Some(b) if b.shape()[2] >= target => Array::try_write_slice(b, new_rows, 2, offset),
@@ -531,7 +612,7 @@ pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize,
             }
             parts.push(new_rows.clone());
             if target > need {
-                parts.push(zero.try_broadcast_to(&[1, hkv, target - need, d])?);
+                parts.push(zero.try_broadcast_to(&[b_sz, hkv, target - need, d])?);
             }
             let refs: Vec<&Array> = parts.iter().collect();
             Array::try_concatenate(&refs, 2)
@@ -551,8 +632,11 @@ pub(crate) fn forward_hidden(
     if model.steer.is_some() {
         return Err(Error::Unsupported("residual steering on Qwen4 multi-stream hyper-connection models is not supported".into()));
     }
-    if cache.is_some() && model.attn_impl == AttnImpl::Flash {
+    if model.attn_impl == AttnImpl::Flash {
         return Err(Error::Unsupported("Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash".into()));
+    }
+    if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
+        return Err(Error::InvalidArgument(format!("Qwen4 forward: tokens len {} must be positive and divisible by batch {b}", tokens.len())));
     }
     if let Some(c) = cache.as_deref() {
         if c.poisoned {
@@ -697,21 +781,68 @@ pub(crate) fn forward_hidden(
     head_out.try_reshape(&[b * t, c.hidden_size])
 }
 
-/// Extra KV-cache bytes for Qwen4's cached QSA raw indexer keys and PLE dilated conv window.
-pub(crate) fn extra_kv_bytes(q4: &Qwen4Extra, dt: Dtype, context: usize, config: &KvCacheConfig) -> usize {
+/// Adjust `KvEstimate` for Qwen4's cached QSA raw indexer keys, PLE dilated conv window,
+/// checkpoint rollback clone, and tiled `sparse_gqa_attention` temporaries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adjust_kv_estimate(
+    est: &mut crate::kvcache::KvEstimate,
+    q4: &Qwen4Extra,
+    c: &crate::nn::Config,
+    dt: Dtype,
+    prompt: usize,
+    context: usize,
+    config: &KvCacheConfig,
+    usage: crate::kvcache::KvUse,
+) {
     let bucket = crate::alloc::bucket;
     let rows = config.rows_at(context);
-    let mut bytes = 0usize;
+    let call = if usage == crate::kvcache::KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
+    let t_call = config.chunk().map_or(call, |ch| ch.min(call)).max(1);
+    let tile_q = t_call.min(SPARSE_Q_TILE);
+    let first_rows = config.rows_at(config.chunk().map_or(prompt, |ch| ch.min(prompt)).max(1));
+    let grew = rows > first_rows;
+    let prev_rows = if grew { (rows / 2).max(first_rows) } else { 0 };
+
+    let mut has_qsa = false;
     for (i, ql) in q4.layers.iter().enumerate() {
         if let Some(idx) = &ql.indexer {
-            bytes = bytes.saturating_add(bucket(rows.saturating_mul(idx.head_dim).saturating_mul(4)));
+            has_qsa = true;
+            let row_b = idx.head_dim.saturating_mul(4);
+            est.bytes_per_token = est.bytes_per_token.saturating_add(row_b);
+            est.bytes = est.bytes.saturating_add(bucket(rows.saturating_mul(row_b)));
+            if grew {
+                est.growth_bytes = est.growth_bytes.saturating_add(bucket(prev_rows.saturating_mul(row_b)));
+            }
         }
         if ql.ple.is_some()
             && let Some(pc) = q4.config.ple.as_ref().filter(|p| p.layer == i)
         {
             let hc_dim = ql.hc_attn.norm_w.size();
-            bytes = bytes.saturating_add(bucket(pc.hist_rows().saturating_mul(hc_dim).saturating_mul(dt.size())));
+            let ple_b = bucket(pc.hist_rows().saturating_mul(hc_dim).saturating_mul(dt.size()));
+            est.bytes = est.bytes.saturating_add(ple_b);
+            if usage == crate::kvcache::KvUse::MultiTurn {
+                est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(ple_b);
+            }
         }
     }
-    bytes
+    if has_qsa && context > 0 {
+        let store_dt = config.store_dt(dt);
+        let widen_kv = if store_dt != dt {
+            2usize.saturating_mul(bucket(c.num_kv_heads.saturating_mul(context).saturating_mul(c.head_dim).saturating_mul(dt.size())))
+        } else {
+            0
+        };
+        let mask_b = bucket(tile_q.saturating_mul(context).saturating_mul(dt.size()));
+        let scores_b = 2usize.saturating_mul(bucket(c.num_heads.saturating_mul(tile_q).saturating_mul(context).saturating_mul(dt.size())));
+        let qsa_scratch = widen_kv.saturating_add(mask_b).saturating_add(scores_b);
+        if qsa_scratch > est.attention_scratch_bytes {
+            est.attention_scratch_bytes = qsa_scratch;
+        }
+    }
+    est.peak_bytes = est
+        .bytes
+        .saturating_add(est.growth_bytes)
+        .saturating_add(est.checkpoint_bytes)
+        .saturating_add(est.transient_bytes)
+        .saturating_add(est.attention_scratch_bytes);
 }
