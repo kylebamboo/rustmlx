@@ -177,7 +177,8 @@ fn hybrid_zero_b_adapters_give_the_base_logits_bit_for_bit() {
             // linear layers carry the five linear-attention adapters and the MLP's; full layers q/k/v/o and the MLP's
             for (i, &lin) in KINDS_H.iter().enumerate() {
                 for mo in Module::ALL {
-                    let want = if lin { !matches!(mo, Module::Q | Module::K | Module::V | Module::O) } else { !Module::LINEAR_ATTN.contains(&mo) };
+                    let want = !Module::SHARED_EXPERT.contains(&mo)
+                        && if lin { !matches!(mo, Module::Q | Module::K | Module::V | Module::O) } else { !Module::LINEAR_ATTN.contains(&mo) };
                     assert_eq!(ad.get(i, mo).is_some(), want, "{k:?} layer {i} {mo:?}");
                 }
             }
@@ -712,6 +713,7 @@ fn target_builders_compose() {
     };
     let mut all: Vec<String> = Module::ALL.iter().map(|m| m.name().to_string()).collect();
     all.sort();
+    all.dedup();
     assert_eq!(names(LoraConfig::default().with_linear_attn().with_mlp()), all);
     assert_eq!(names(LoraConfig::default().with_mlp().with_linear_attn()), all);
 }
