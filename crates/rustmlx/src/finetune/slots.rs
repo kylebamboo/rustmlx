@@ -562,6 +562,9 @@ pub(super) fn collect_slots(model: &LlamaModel, freeze_embed: bool) -> Result<Ve
     if model.attn_impl != AttnImpl::Exact {
         return Err(Error::Unsupported("full fine-tuning requires AttnImpl::Exact".into()));
     }
+    if model.matmul_impl != crate::MatmulImpl::Exact {
+        return Err(Error::Unsupported("full fine-tuning requires MatmulImpl::Exact".into()));
+    }
     let mut slots = vec![];
     if !freeze_embed {
         slots.push(Slot::EmbedW);

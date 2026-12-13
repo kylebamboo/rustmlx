@@ -37,12 +37,18 @@ impl Linear {
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        self.forward_with(x, crate::MatmulImpl::Exact)
+    }
+
+    /// As [`Linear::forward`], selecting [`crate::MatmulImpl::Exact`] or [`crate::MatmulImpl::SplitK`]
+    /// for dense weights (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         let (y, bias) = match self {
             Linear::Dense { w, bias } => {
                 let y = if x.dtype() == crate::Dtype::F32 && matches!(w.dtype(), crate::Dtype::F16 | crate::Dtype::BF16) {
-                    x.try_astype(w.dtype())?.try_matmul_f32(&w.t())?
+                    mm.matmul_f32(&x.try_astype(w.dtype())?, &w.t())?
                 } else {
-                    x.try_matmul(&w.t())?
+                    mm.matmul(x, &w.t())?
                 };
                 (y, bias)
             }
@@ -268,12 +274,16 @@ impl Projections {
 
     /// Each projection of `x`, in order.
     pub fn forward(&self, x: &Array) -> Result<Vec<Array>> {
+        self.forward_with(x, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Vec<Array>> {
         match self {
-            Projections::Separate(ls) => ls.iter().map(|l| l.forward(x)).collect(),
+            Projections::Separate(ls) => ls.iter().map(|l| l.forward_with(x, mm)).collect(),
             Projections::Fused { layer, sizes } => {
                 // last-axis slices: for one token ([.., 1, N]) they are row-major views, so
                 // the reshape/swiglu that follow copy nothing; with T > 1 (prefill) they do
-                let y = layer.forward(x)?;
+                let y = layer.forward_with(x, mm)?;
                 let mut out = vec![];
                 let mut start = 0;
                 for &n in sizes {
@@ -290,9 +300,13 @@ impl Mlp {
     /// `down(silu(gate(x)) * up(x))`; SiLU and the product in f32 (x / (1 + exp(-x))),
     /// rounded once to the activation dtype: one fused kernel (`Array::swiglu`).
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let gu = self.gate_up.forward(x)?;
+        self.forward_with(x, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        let gu = self.gate_up.forward_with(x, mm)?;
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-        self.down.forward(&Array::try_swiglu(g, u)?)
+        self.down.forward_with(&Array::try_swiglu(g, u)?, mm)
     }
 }
 
@@ -304,9 +318,13 @@ pub enum FeedForward {
 
 impl FeedForward {
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        self.forward_with(x, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
-            FeedForward::Dense(m) => m.forward(x),
-            FeedForward::Moe(m) => m.forward(x),
+            FeedForward::Dense(m) => m.forward_with(x, mm),
+            FeedForward::Moe(m) => m.forward_with(x, mm),
         }
     }
 }

@@ -249,3 +249,236 @@ RX_INSTANTIATE("matvec1n_f16", matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>)
 RX_INSTANTIATE("matvec1n_bf16", matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>)
 RX_INSTANTIATE("matvec1n_f16_f32", matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>, RxF32)
 RX_INSTANTIATE("matvec1n_bf16_f32", matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>, RxF32)
+
+// ---- Opt-in segmented split-K matrix-vector (docs/FP_CONTRACT_DENSE_SPLIT_K.md) ------------
+// Each output is `reference::linalg::seg_dot` (RX_QSEG = 256-element chains from +0, folded
+// left-to-right in ascending segment order, rounded once to Out). Grid: (ceil(N / 32), 1, batch),
+// threads: 32 * clamp(ceil(K / 256), 1, 8) (<= 256 = THREADGROUP). Each simdgroup sg owns
+// segment s = s0 + sg independently, staging 32 x KT weight sub-tiles via coalesced 16-byte
+// vector loads with register prefetch of sub-tile e0 + KT overlapping `rx_mv_tile` FMAs;
+// simdgroup 0 folds each round's partials.
+#define RX_SEG_MV_COLS 32u
+#define RX_SEG_MV_SG_MAX 8u
+
+template <typename T, uint R_>
+struct RxSegMvCfg {
+    typedef typename T::bits bits;
+    enum : uint {
+        C = 32u, R = R_,
+        V = 16u / sizeof(bits),      // 8 for f16/bf16, 4 for f32
+        KT = 4u * V,                 // 32 for f16/bf16, 16 for f32 (128 16-byte vectors per sub-tile)
+        KP = KT + V,                 // 16-byte aligned padded pitch (80 bytes/row)
+        LX = (R_ * KT + 31u) / 32u,
+    };
+    static_assert(RX_QSEG % KT == 0u && (KP * sizeof(bits)) % 16u == 0u, "seg_matvec sub-tile alignment");
+};
+
+template <typename T, uint R>
+struct RxSegMatvecSmem {
+    typedef RxSegMvCfg<T, R> Cf;
+    alignas(16) typename Cf::bits W[RX_SEG_MV_SG_MAX][Cf::C][Cf::KP];
+    alignas(16) float X[RX_SEG_MV_SG_MAX][R][Cf::KT];
+    float part[RX_SEG_MV_SG_MAX][R][Cf::C];
+};
+
+template <typename T, uint R, typename ASrc, typename Epi, typename Out = T>
+inline void rx_seg_matvec_body_cfg(thread const ASrc& asrc,
+                                   long a0, long a_m, long a_k,
+                                   device const typename T::bits* B,
+                                   long boff, long b_n, long b_k,
+                                   uint M, uint N, uint K,
+                                   uint col0, ulong c_base,
+                                   uint tid, bool first,
+                                   threadgroup RxSegMatvecSmem<T, R>& sm,
+                                   thread const Epi& epi) {
+    typedef RxSegMvCfg<T, R> Cf;
+    typedef vec<typename T::bits, Cf::V> VV;
+    const uint lane = tid % 32u, sg = tid / 32u, col = col0 + lane;
+    const bool live = col < N;
+    const uint nseg = (K + RX_QSEG - 1u) / RX_QSEG;
+    const uint nsg = min(max(nseg, 1u), RX_SEG_MV_SG_MAX);
+    const bool kvec = b_k == 1 && boff >= 0 && (boff % long(Cf::V)) == 0 && b_n >= 0 && (b_n % long(Cf::V)) == 0 && (K % Cf::V) == 0u;
+    const bool nvec = !kvec && b_n == 1 && boff >= 0 && (boff % long(Cf::V)) == 0 && b_k >= 0 && (b_k % long(Cf::V)) == 0 && (N % Cf::V) == 0u;
+    float tot[R];
+    _Pragma("unroll") for (uint i = 0; i < R; ++i) tot[i] = -0.0f;
+#if RX_MUTANT == 6
+    float carry[R];
+    _Pragma("unroll") for (uint i = 0; i < R; ++i) carry[i] = 0.0f;
+#endif
+    for (uint s0 = 0; s0 < nseg; s0 += nsg) {
+        const uint s = s0 + sg;
+        float pp[R];
+        _Pragma("unroll") for (uint i = 0; i < R; ++i) pp[i] = 0.0f;
+        if (s < nseg) { // uniform over the simdgroup
+#if RX_MUTANT == 6
+            _Pragma("unroll") for (uint i = 0; i < R; ++i) pp[i] = carry[i];
+#endif
+            const uint k0 = s * RX_QSEG, len = min(K - k0, RX_QSEG);
+            if (kvec) {
+                VV r[4];
+                float xr[Cf::LX];
+                _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                    const uint x = q * 8u + (lane / 4u), kq = (lane % 4u) * Cf::V;
+                    const uint g = col0 + x, gk = k0 + kq;
+                    r[q] = (g < N && gk < K) ? *(device const VV*)(B + boff + long(g) * b_n + long(gk)) : VV(0);
+                }
+                _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
+                    const uint e = q * 32u + lane, row = e / Cf::KT, kk = e % Cf::KT;
+                    xr[q] = (row < M && kk < len) ? T::load(asrc(a0 + long(row) * a_m + long(k0 + kk) * a_k, first)) : 0.0f;
+                }
+                for (uint e0 = 0; e0 < len; e0 += Cf::KT) {
+                    const uint sub_len = min(len - e0, uint(Cf::KT));
+                    _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                        const uint x = q * 8u + (lane / 4u), kq = (lane % 4u) * Cf::V;
+                        *(threadgroup VV*)&sm.W[sg][x][kq] = r[q];
+                    }
+                    _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
+                        const uint e = q * 32u + lane;
+                        if (e < R * Cf::KT) sm.X[sg][e / Cf::KT][e % Cf::KT] = xr[q];
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (e0 + Cf::KT < len) {
+                        const uint ngk0 = k0 + e0 + Cf::KT, nsub = min(len - (e0 + Cf::KT), uint(Cf::KT));
+                        _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                            const uint x = q * 8u + (lane / 4u), kq = (lane % 4u) * Cf::V;
+                            const uint g = col0 + x, gk = ngk0 + kq;
+                            r[q] = (g < N && gk < K) ? *(device const VV*)(B + boff + long(g) * b_n + long(gk)) : VV(0);
+                        }
+                        _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
+                            const uint e = q * 32u + lane, row = e / Cf::KT, kk = e % Cf::KT;
+                            xr[q] = (row < M && kk < nsub) ? T::load(asrc(a0 + long(row) * a_m + long(ngk0 + kk) * a_k, first)) : 0.0f;
+                        }
+                    }
+                    if (live) rx_mv_tile<T, Cf>(sm.W[sg], sm.X[sg], lane, sub_len, pp);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else {
+                for (uint e0 = 0; e0 < len; e0 += Cf::KT) {
+                    const uint gk0 = k0 + e0, sub_len = min(len - e0, uint(Cf::KT));
+                    if (nvec) {
+                        VV r[4];
+                        constexpr uint NV = Cf::C / Cf::V;
+                        _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                            const uint e = q * 32u + lane, kk = e / NV, xq = (e % NV) * Cf::V;
+                            const uint g = col0 + xq, gk = gk0 + kk;
+                            r[q] = (g < N && gk < K) ? *(device const VV*)(B + boff + long(gk) * b_k + long(g)) : VV(0);
+                        }
+                        _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                            const uint e = q * 32u + lane, kk = e / NV, xq = (e % NV) * Cf::V;
+                            _Pragma("unroll") for (uint c = 0; c < Cf::V; ++c) sm.W[sg][xq + c][kk] = r[q][c];
+                        }
+                    } else {
+                        const bool k_fast = b_k == 1;
+                        typename T::bits r[Cf::KT];
+                        _Pragma("unroll") for (uint q = 0; q < Cf::KT; ++q) {
+                            const uint e = q * 32u + lane;
+                            const uint x = k_fast ? e / Cf::KT : lane, kk = k_fast ? e % Cf::KT : q;
+                            const uint g = col0 + x, gk = gk0 + kk;
+                            r[q] = (g < N && gk < K) ? B[boff + long(g) * b_n + long(gk) * b_k] : typename T::bits(0);
+                        }
+                        _Pragma("unroll") for (uint q = 0; q < Cf::KT; ++q) {
+                            const uint e = q * 32u + lane;
+                            const uint x = k_fast ? e / Cf::KT : lane, kk = k_fast ? e % Cf::KT : q;
+                            sm.W[sg][x][kk] = r[q];
+                        }
+                    }
+                    float xr[Cf::LX];
+                    _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
+                        const uint e = q * 32u + lane, row = e / Cf::KT, kk = e % Cf::KT, gk = gk0 + kk;
+                        xr[q] = (row < M && kk < sub_len) ? T::load(asrc(a0 + long(row) * a_m + long(gk) * a_k, first)) : 0.0f;
+                    }
+                    _Pragma("unroll") for (uint q = 0; q < Cf::LX; ++q) {
+                        const uint e = q * 32u + lane;
+                        if (e < R * Cf::KT) sm.X[sg][e / Cf::KT][e % Cf::KT] = xr[q];
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (live) rx_mv_tile<T, Cf>(sm.W[sg], sm.X[sg], lane, sub_len, pp);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+#if RX_MUTANT == 6
+            if (live) {
+                _Pragma("unroll") for (uint i = 0; i < R; ++i) carry[i] = pp[i];
+            }
+#endif
+        }
+        _Pragma("unroll") for (uint i = 0; i < R; ++i) sm.part[sg][i][lane] = pp[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint ns = min(nsg, nseg - s0);
+            _Pragma("unroll") for (uint i = 0; i < R; ++i) {
+#if RX_MUTANT == 0
+                for (uint j = 0; j < ns; ++j) tot[i] = tot[i] + sm.part[j][i][lane];
+#elif RX_MUTANT == 1
+                for (uint j = ns; j > 0u; --j) tot[i] = tot[i] + sm.part[j - 1u][i][lane];
+#elif RX_MUTANT == 2
+                for (uint j = 0; j < ns; j += 2u) tot[i] = tot[i] + (j + 1u < ns ? sm.part[j][i][lane] + sm.part[j + 1u][i][lane] : sm.part[j][i][lane]);
+#elif RX_MUTANT == 3
+                for (uint j = 0; j < ns; ++j) tot[i] = s0 + j == 1u ? tot[i] : tot[i] + sm.part[j][i][lane];
+#elif RX_MUTANT == 4
+                for (uint j = 0; j < ns; ++j) {
+                    const uint sc = s0 + j, t = nseg < 3u ? sc : sc == 1u ? 2u : sc == 2u ? 1u : sc;
+                    tot[i] = tot[i] + sm.part[t - s0][i][lane];
+                }
+#elif RX_MUTANT == 5
+                for (uint j = 0; j < ns; ++j) tot[i] = T::load(T::store(tot[i] + sm.part[j][i][lane]));
+#elif RX_MUTANT == 6
+                for (uint j = 0; j < ns; ++j) tot[i] = tot[i] + sm.part[j][i][lane];
+#endif
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < 32u && live) {
+        _Pragma("unroll") for (uint i = 0; i < R; ++i)
+            if (i < M) epi(c_base + ulong(i) * N + col, Out::store(K == 0u ? 0.0f : tot[i]));
+    }
+}
+
+template <typename T, uint R, typename ASrc, typename Epi, typename Out = T>
+inline void rx_seg_matvec_src_body(thread const ASrc& asrc,
+                                   device const typename T::bits* B,
+                                   constant RxMatmulParams&       P,
+                                   uint3 tg, uint3 lt,
+                                   threadgroup RxSegMatvecSmem<T, R>& sm,
+                                   thread const Epi& epi) {
+    const uint bz = tg.z;
+    rx_seg_matvec_body_cfg<T, R, ASrc, Epi, Out>(
+        asrc, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs,
+        B, P.b_off + long(bz) * P.b_bs, P.b_cs, P.b_rs,
+        P.m, P.n, P.k, tg.x * RX_SEG_MV_COLS, ulong(bz) * P.m * P.n, lt.x, tg.x == 0u, sm, epi);
+}
+
+template <typename T, uint R, typename Epi, typename Out = T>
+inline void rx_seg_matvec_body(device const typename T::bits* A,
+                               device const typename T::bits* B,
+                               constant RxMatmulParams&       P,
+                               uint3 tg, uint3 lt,
+                               threadgroup RxSegMatvecSmem<T, R>& sm,
+                               thread const Epi& epi) {
+    const RxMvBufSrc<T> asrc{A};
+    rx_seg_matvec_src_body<T, R, RxMvBufSrc<T>, Epi, Out>(asrc, B, P, tg, lt, sm, epi);
+}
+
+template <typename T, uint R, typename Out = T>
+[[kernel]] void seg_matvec(device const typename T::bits* A [[buffer(0)]],
+                           device const typename T::bits* B [[buffer(1)]],
+                           device typename Out::bits*     Y [[buffer(2)]],
+                           constant RxMatmulParams&       P [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxSegMatvecSmem<T, R> sm;
+    RxStoreEpi<Out> epi{Y};
+    rx_seg_matvec_body<T, R, RxStoreEpi<Out>, Out>(A, B, P, tg, lt, sm, epi);
+}
+
+RX_INSTANTIATE("seg_matvec1_f32", seg_matvec, RxF32, 1)
+RX_INSTANTIATE("seg_matvec1_f16", seg_matvec, RxF16, 1)
+RX_INSTANTIATE("seg_matvec1_bf16", seg_matvec, RxBF16, 1)
+RX_INSTANTIATE("seg_matvec1_f16_f32", seg_matvec, RxF16, 1, RxF32)
+RX_INSTANTIATE("seg_matvec1_bf16_f32", seg_matvec, RxBF16, 1, RxF32)
+RX_INSTANTIATE("seg_matvec4_f32", seg_matvec, RxF32, 4)
+RX_INSTANTIATE("seg_matvec4_f16", seg_matvec, RxF16, 4)
+RX_INSTANTIATE("seg_matvec4_bf16", seg_matvec, RxBF16, 4)
+RX_INSTANTIATE("seg_matvec4_f16_f32", seg_matvec, RxF16, 4, RxF32)
+RX_INSTANTIATE("seg_matvec4_bf16_f32", seg_matvec, RxBF16, 4, RxF32)

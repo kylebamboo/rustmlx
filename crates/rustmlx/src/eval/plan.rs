@@ -268,8 +268,9 @@ fn plan_regions(ctx: &kernels::Context, order: &[Array], pos: &super::order::Pos
 /// The matvec head (order index) of a region with a prologue: a matvec head after the
 /// region's first member (the members before a head are its prologue).
 fn matvec_prologue_head(head: Option<(usize, crate::fuse::HeadKind)>, members: &[usize]) -> Option<usize> {
+    use crate::fuse::HeadKind::{Matvec1, Matvec4, SegMatvec1, SegMatvec4};
     match head {
-        Some((j, crate::fuse::HeadKind::Matvec1 | crate::fuse::HeadKind::Matvec4)) if j > 0 => members.get(j).copied(),
+        Some((j, Matvec1 | Matvec4 | SegMatvec1 | SegMatvec4)) if j > 0 => members.get(j).copied(),
         _ => None,
     }
 }

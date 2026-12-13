@@ -580,13 +580,14 @@ impl LoraAdapter {
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA adapters (if any).
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &crate::nn::Block, h: &Array) -> Result<Array> {
     use crate::lora::Module as M;
+    let mm = model.matmul_impl;
     let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
     match &layer.mlp {
         FeedForward::Dense(mlp) => {
-            let gu = crate::lora::adapt_all(mlp.gate_up.forward(h)?, h, &[lora(M::Gate), lora(M::Up)])?;
+            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[lora(M::Gate), lora(M::Up)])?;
             let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
             let s = Array::try_swiglu(g, u)?;
-            let [yd] = crate::lora::adapt_all(vec![mlp.down.forward(&s)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
+            let [yd] = crate::lora::adapt_all(vec![mlp.down.forward_with(&s, mm)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
             Ok(yd)
         }
         FeedForward::Moe(moe) => moe_forward_adapted(
@@ -594,6 +595,7 @@ pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &crate::nn::Bloc
             h,
             [lora(M::Gate), lora(M::Up), lora(M::Down)],
             [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
+            mm,
         ),
     }
 }
@@ -605,15 +607,16 @@ fn moe_forward_adapted(
     x: &Array,
     [gate_l, up_l, down_l]: [Option<&LoraLayer>; 3],
     [sh_gate_l, sh_up_l, sh_down_l]: [Option<&LoraLayer>; 3],
+    mm: crate::MatmulImpl,
 ) -> Result<Array> {
     if gate_l.is_none() && up_l.is_none() && down_l.is_none() && sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
-        return moe.forward(x);
+        return moe.forward_with(x, mm);
     }
     let d = x.shape().last().copied().unwrap_or(0);
     let t = x.size().checked_div(d).unwrap_or(0);
     let h = x.try_reshape(&[t, d])?;
     let dt = h.dtype();
-    let logits = moe.router.forward(&h)?;
+    let logits = moe.router.forward_with(&h, mm)?;
     let (idx, w, hb) = if moe.sigmoid_pre_input {
         let l32 = logits.try_astype(Dtype::F32)?;
         let idx = l32.try_top_k(moe.top_k)?;
@@ -632,16 +635,16 @@ fn moe_forward_adapted(
                 crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
                 crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
             ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&moe.gate.forward(&hb, &idx)?, &moe.up.forward(&hb, &idx)?)?,
+            _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
         }
     } else {
-        let g_base = moe.gate.forward(&hb, &idx)?;
-        let u_base = moe.up.forward(&hb, &idx)?;
+        let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
+        let u_base = moe.up.forward_with(&hb, &idx, mm)?;
         let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("expert gate_up yields two outputs".into())) };
         Array::try_swiglu(g, u)?
     };
-    let y_base = moe.down.forward(&a, &idx)?;
+    let y_base = moe.down.forward_with(&a, &idx, mm)?;
     let [y] = adapt_gathered_all(vec![y_base], &a, &idx, &[down_l])?.try_into().map_err(|_| Error::Internal("expert down yields one output".into()))?;
     let mut out = if moe.sigmoid_pre_input {
         let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
@@ -654,18 +657,18 @@ fn moe_forward_adapted(
     };
     if let Some(s) = &moe.shared {
         let mut sh = if sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
-            s.mlp.forward(&h)?
+            s.mlp.forward_with(&h, mm)?
         } else {
-            let gu = crate::lora::adapt_all(s.mlp.gate_up.forward(&h)?, &h, &[sh_gate_l, sh_up_l])?;
+            let gu = crate::lora::adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
             let [sg, su] = gu.as_slice() else { return Err(Error::Internal("shared gate_up yields two outputs".into())) };
             let sa = Array::try_swiglu(sg, su)?;
-            let [sd] = crate::lora::adapt_all(vec![s.mlp.down.forward(&sa)?], &sa, &[sh_down_l])?
+            let [sd] = crate::lora::adapt_all(vec![s.mlp.down.forward_with(&sa, mm)?], &sa, &[sh_down_l])?
                 .try_into()
                 .map_err(|_| Error::Internal("shared down yields one output".into()))?;
             sd
         };
         if let Some(g) = &s.gate {
-            sh = crate::moe::sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+            sh = crate::moe::sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
         }
         out = out.try_binary(&sh, BinaryOp::Add)?;
     }

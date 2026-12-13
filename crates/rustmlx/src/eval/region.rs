@@ -53,6 +53,15 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
                 enc.set_bytes(2, &p.to_bytes());
                 matmul::dispatch(enc, &p, matmul::generated_max_threads(pso))?; // backstop: planning checked
             }
+            Some((_, HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4)) => {
+                let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
+                if !prologue {
+                    enc.set_buffer(0, head_in(0)?.buffer(), 0);
+                }
+                enc.set_buffer(1, head_in(1)?.buffer(), 0);
+                enc.set_bytes(2, &p.to_bytes());
+                matmul::dispatch_seg(enc, &p, false, matmul::generated_max_threads(pso))?;
+            }
             Some((j, h)) => {
                 // identical to the plain row-kernel dispatch: one threadgroup per row
                 let a = &head_inputs[0];

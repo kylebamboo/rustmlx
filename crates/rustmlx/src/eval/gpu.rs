@@ -363,6 +363,17 @@ pub(super) fn encode_gpu(
             enc.set_bytes(3, &p.to_bytes());
             matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
         }
+        Prim::SegMatmul => {
+            let p = matmul_params(&inputs[0], &inputs[1])?;
+            let tag = matmul::dtype_tag(inputs[0].dtype(), node.dtype());
+            let pso = ctx.pipeline(&format!("{}_{tag}", matmul::seg_kernel(&p, true)))?;
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, ins[1].buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_bytes(3, &p.to_bytes());
+            matmul::dispatch_seg(enc, &p, true, pso.max_total_threads_per_threadgroup())?;
+        }
         Prim::Random { key, uniform } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("random size beyond 2^32-1".into()));
             enc.set_pipeline(&*ctx.pipeline(if uniform { "random_uniform" } else { "random_bits" })?);
@@ -418,6 +429,7 @@ pub(super) fn encode_gpu(
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherQSwiGlu { .. }

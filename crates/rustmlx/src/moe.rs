@@ -54,6 +54,7 @@ pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize,
     let is_gather = matches!(
         prim,
         Prim::GatherMatmul
+            | Prim::GatherSegMatmul
             | Prim::GatherQMatmul { .. }
             | Prim::GatherQMatmulT { .. }
             | Prim::GatherGgufMatmul(_)
@@ -63,7 +64,7 @@ pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize,
         return Ok(None);
     }
     let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
-    if matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_)) && rows <= GATHER_QMV_MAX_ROWS {
+    if matches!(prim, Prim::GatherSegMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_)) && rows <= GATHER_QMV_MAX_ROWS {
         return Ok(None);
     }
     let e = inputs[2].shape()[0];
@@ -123,21 +124,32 @@ impl Array {
     /// an index >= E gives a row of canonical NaN. Differentiable w.r.t. x and w
     /// (docs/FP_CONTRACT_MOE_LORA.md).
     pub fn try_gather_matmul(&self, idx: &Array, w: &Array) -> Result<Array> {
-        self.gather_matmul_out(idx, w, self.dtype())
+        self.gather_matmul_out(idx, w, self.dtype(), Prim::GatherMatmul)
     }
 
     /// Mixed-output gathered matmul `(T_w, U32, T_w) -> F32` (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub fn try_gather_matmul_f32(&self, idx: &Array, w: &Array) -> Result<Array> {
-        self.gather_matmul_out(idx, w, Dtype::F32)
+        self.gather_matmul_out(idx, w, Dtype::F32, Prim::GatherMatmul)
     }
 
-    fn gather_matmul_out(&self, idx: &Array, w: &Array, out_dt: Dtype) -> Result<Array> {
+    /// Opt-in segmented split-K gathered matmul over dense experts (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub fn try_gather_seg_matmul(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, self.dtype(), Prim::GatherSegMatmul)
+    }
+
+    /// Mixed-output segmented split-K gathered matmul `(T_w, U32, T_w) -> F32`
+    /// (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub fn try_gather_seg_matmul_f32(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, Dtype::F32, Prim::GatherSegMatmul)
+    }
+
+    fn gather_matmul_out(&self, idx: &Array, w: &Array, out_dt: Dtype, prim: Prim) -> Result<Array> {
         if w.ndim() != 3 || w.dtype() != self.dtype() || w.device() != self.device() {
             return Err(invalid(format!("gather_matmul: experts {:?} {:?} must be [E, N, K] of x's dtype {:?}", w.shape(), w.dtype(), self.dtype())));
         }
         let (t, s) = self.gather_checks(idx, w.shape()[0], w.shape()[2], "gather_matmul")?;
         let shape = vec![t, s, w.shape()[1]];
-        Array::op(Prim::GatherMatmul, out_dt, shape, self.device(), vec![self.clone(), idx.try_contiguous()?, w.clone()])
+        Array::op(prim, out_dt, shape, self.device(), vec![self.clone(), idx.try_contiguous()?, w.clone()])
     }
 
     /// Gathered matmul over MLX-quantised packed experts: `wq` U32 [E, N, K*bits/32],
@@ -375,6 +387,7 @@ pub(crate) fn encode_gpu(
             Ok(1)
         }
         Prim::GatherMatmul
+        | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
@@ -390,6 +403,23 @@ pub(crate) fn encode_gpu(
                     enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                 }
             };
+            if prim == Prim::GatherSegMatmul && rows <= GATHER_QMV_MAX_ROWS {
+                let w = &inputs[2];
+                let ws = w.strides();
+                (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
+                let tag = crate::eval::matmul::dtype_tag(x.dtype(), node.dtype());
+                enc.set_pipeline(&*ctx.pipeline(&format!("gather_seg_matvec_{tag}"))?);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                enc.set_buffer(1, ins[2].buffer(), 0);
+                enc.set_buffer(4, out.buffer(), 0);
+                enc.set_bytes(5, &p.to_bytes());
+                enc.set_buffer(6, ins[1].buffer(), 0);
+                enc.dispatch_threadgroups(
+                    MTLSize::new(n.div_ceil(crate::eval::matmul::SEG_MV_COLS), rows, 1),
+                    MTLSize::x(crate::eval::matmul::seg_mv_threads(k)),
+                );
+                return Ok(1);
+            }
             if let Prim::GatherGgufMatmul(fmt) = prim
                 && rows <= GATHER_QMV_MAX_ROWS
             {
@@ -463,6 +493,15 @@ pub(crate) fn encode_gpu(
                     let kind = if small { "gather_gguf_qmatmul_t_small" } else { "gather_gguf_qmatmul_t" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
+                }
+                Prim::GatherSegMatmul => {
+                    let w = &inputs[2];
+                    let ws = w.strides();
+                    (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
+                    let tag = crate::eval::matmul::dtype_tag(x.dtype(), node.dtype());
+                    let kind = if small { "gather_seg_matmul_small" } else { "gather_seg_matmul" };
+                    enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{tag}"))?);
+                    enc.set_buffer(1, ins[2].buffer(), 0);
                 }
                 _ => {
                     let w = &inputs[2];
@@ -575,6 +614,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
         }
         Prim::GatherMatmul
+        | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
@@ -641,7 +681,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 }
             };
             let nan = odt.canonical_nan().unwrap_or(0);
-            let segmented = matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_));
+            let segmented = matches!(prim, Prim::GatherSegMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_));
             let rows: Vec<Vec<u32>> = par_map(t * s, |r| {
                 let e = ex[r] as usize;
                 match used.binary_search(&e) {

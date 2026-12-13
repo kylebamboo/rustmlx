@@ -91,6 +91,10 @@ enum Consumer {
     Moe,
     /// GGUF (Q8_0) packed experts: `gather_gguf_matmul`
     GgufMoe,
+    /// Opt-in dense split-K (`seg_matmul` / `seg_matvec*`, `docs/FP_CONTRACT_DENSE_SPLIT_K.md`)
+    DenseSeg,
+    /// Opt-in dense split-K MoE (`gather_seg_matmul` / `gather_seg_matvec`)
+    DenseSegMoe,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -124,40 +128,52 @@ const MATRIX: &[(Mutant, Consumer, Expect, Expect)] = &[
     (Reversed, Q6K, Killed, NoForm),
     (Reversed, Moe, Killed, NoForm),
     (Reversed, GgufMoe, Killed, NoForm),
+    (Reversed, DenseSeg, Killed, NoForm),
+    (Reversed, DenseSegMoe, Killed, NoForm),
     (Pairwise, Affine, Killed, Killed),
     (Pairwise, Q8_0, Killed, Killed),
     (Pairwise, Q4K, Killed, Killed),
     (Pairwise, Q6K, Killed, Killed),
     (Pairwise, Moe, Killed, Killed),
     (Pairwise, GgufMoe, Killed, Killed),
+    (Pairwise, DenseSeg, Killed, Killed),
+    (Pairwise, DenseSegMoe, Killed, Killed),
     (Dropped, Affine, Killed, Killed),
     (Dropped, Q8_0, Killed, Killed),
     (Dropped, Q4K, Killed, Killed),
     (Dropped, Q6K, Killed, Killed),
     (Dropped, Moe, Killed, Killed),
     (Dropped, GgufMoe, Killed, Killed),
+    (Dropped, DenseSeg, Killed, Killed),
+    (Dropped, DenseSegMoe, Killed, Killed),
     (Swapped, Affine, Killed, Killed),
     (Swapped, Q8_0, Killed, Killed),
     (Swapped, Q4K, Killed, Killed),
     (Swapped, Q6K, Killed, Killed),
     (Swapped, Moe, Killed, Killed),
     (Swapped, GgufMoe, Killed, Killed),
+    (Swapped, DenseSeg, Killed, Killed),
+    (Swapped, DenseSegMoe, Killed, Killed),
     (Rounded, Affine, Killed, Killed),
     (Rounded, Q8_0, Killed, Killed),
     (Rounded, Q4K, Killed, Killed),
     (Rounded, Q6K, Killed, Killed),
     (Rounded, Moe, Killed, Killed),
     (Rounded, GgufMoe, Killed, Killed),
+    (Rounded, DenseSeg, Killed, Killed),
+    (Rounded, DenseSegMoe, Killed, Killed),
     (NoRestart, Affine, Killed, Killed),
     (NoRestart, Q8_0, Killed, Killed),
     (NoRestart, Q4K, Killed, Killed),
     (NoRestart, Q6K, Killed, Killed),
     (NoRestart, Moe, Killed, Killed),
     (NoRestart, GgufMoe, Killed, Killed),
+    (NoRestart, DenseSeg, Killed, Killed),
+    (NoRestart, DenseSegMoe, Killed, Killed),
 ];
 
 const MUTANTS: [Mutant; 6] = [Reversed, Pairwise, Dropped, Swapped, Rounded, NoRestart];
-const CONSUMERS: [Consumer; 6] = [Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe];
+const CONSUMERS: [Consumer; 8] = [Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe, DenseSeg, DenseSegMoe];
 
 /// One fold-mutant context per `RX_MUTANT`, built once per process (each compiles the library).
 fn mutant_ctx(n: u32) -> &'static Context {
@@ -234,7 +250,7 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
     let mut r = Rng::new(0x5eed + consumer as u64 * 16 + sched as u64);
     let n = 40; // two 32-column blocks, the second partial
     let ks: &[usize] = match consumer {
-        Affine | Q8_0 | Moe | GgufMoe => &[1024, 800, 2560],
+        Affine | Q8_0 | Moe | GgufMoe | DenseSeg | DenseSegMoe => &[1024, 800, 2560],
         Q4K | Q6K => &[1024, 2560],
     };
     let mut v = vec![];
@@ -245,7 +261,7 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
             let row_counts: &[usize] = match sched {
                 Decode => &[2],
                 Prefill if k == 1024 && dt == Dtype::F32 => {
-                    if matches!(consumer, Moe | GgufMoe) {
+                    if matches!(consumer, Moe | GgufMoe | DenseSegMoe) {
                         &[40, 320]
                     } else {
                         &[40, 200]
@@ -324,6 +340,31 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let p = if d == Device::Gpu { &g } else { &c };
                 let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
                 x_array(&xc, &[t, slots, k], dt, d).try_gather_qmatmul(&ix, &p[0], &p[1], &p[2], group, bits).unwrap()
+            });
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
+        }
+        DenseSeg => {
+            let (x, w) = (activations(r, m, k), weights(r, n, k));
+            let w32 = load(&w);
+            let (xc, wc) = (x.clone(), w.clone());
+            let build = Box::new(move |d: Device| {
+                let wt = x_array(&wc, &[n, k], dt, d).t();
+                x_array(&xc, &[m, k], dt, d).seg_matmul(&wt)
+            });
+            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+        }
+        DenseSegMoe => {
+            let (e, slots, t) = (3usize, 2usize, if m <= 4 { 2 } else { m / 2 });
+            let (x, w) = (activations(r, t * slots, k), weights(r, e * n, k));
+            let w32 = load(&w);
+            let idx: Vec<u32> = (0..t).flat_map(|tt| [(tt % e) as u32, ((tt + 1) % e) as u32]).collect();
+            let idx: Vec<u32> = idx.chunks(2).flat_map(|p| [p[0].min(p[1]), p[0].max(p[1])]).collect();
+            let expert = idx.iter().map(|&i| i as usize).collect();
+            let (xc, wc) = (x.clone(), w.clone());
+            let build = Box::new(move |d: Device| {
+                let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
+                let we = x_array(&wc, &[e, n, k], dt, d);
+                x_array(&xc, &[t, slots, k], dt, d).try_gather_seg_matmul(&ix, &we).unwrap()
             });
             Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
         }
@@ -510,6 +551,16 @@ fn fold_mutants_killed_moe() {
 #[test]
 fn fold_mutants_killed_gguf_moe() {
     run_consumer(GgufMoe);
+}
+
+#[test]
+fn fold_mutants_killed_dense_seg() {
+    run_consumer(DenseSeg);
+}
+
+#[test]
+fn fold_mutants_killed_dense_seg_moe() {
+    run_consumer(DenseSegMoe);
 }
 
 /// The MoE decode gate + up kernel (`gather_gguf_qmatvec_swiglu`: two folds through

@@ -83,6 +83,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             if is_qmm_t_small(g.shape()[g.ndim() - 2]) { "qmatmul_t(small)".into() } else { "qmatmul_t".into() }
         }
         Prim::Matmul => super::matmul::label(ctx, inputs, node.dtype()),
+        Prim::SegMatmul => super::matmul::seg_label(inputs),
         Prim::Attention { .. } => {
             if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }
         }

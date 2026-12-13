@@ -179,7 +179,7 @@ pub(crate) fn forward_hidden_tapped(
             return Err(Error::Internal("Llama 4 layer has non-attention mixer".into()));
         };
         let h = layer.input_norm.forward(&x)?;
-        let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, model.matmul_impl)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
         let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
 
         let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
@@ -235,7 +235,7 @@ pub(crate) fn forward_hidden_tapped(
         };
 
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-        let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+        let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, model.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
         x = add(&x, &yo)?;
         let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
         x = add(&x, &yd)?;

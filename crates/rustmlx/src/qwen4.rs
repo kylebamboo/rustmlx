@@ -101,6 +101,10 @@ pub struct HcMixer {
 impl HcMixer {
     /// Mix `[B, T, H_c, D]` into `([B, T, D], Option<[B, T, H_c]>)` (docs/FP_CONTRACT_QWEN4.md §1).
     pub fn forward(&self, res_hc: &Array) -> Result<(Array, Option<Array>)> {
+        self.forward_with(res_hc, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, res_hc: &Array, mm: crate::MatmulImpl) -> Result<(Array, Option<Array>)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!("HcMixer expects [B, T, Hc, D], got {:?}", res_hc.shape())));
         };
@@ -110,21 +114,21 @@ impl HcMixer {
         let inv_hc = Array::scalar(1.0 / (hc as f32), dev)?.try_astype(dt)?;
         let (lo, inj) = match &self.down_inject {
             Some(di) => {
-                let p = di.forward(&xn)?.try_binary(&inv_hc, BinaryOp::Mul)?;
+                let p = di.forward_with(&xn, mm)?.try_binary(&inv_hc, BinaryOp::Mul)?;
                 (p.try_slice(-1, 0, lr)?, Some(p.try_slice(-1, lr, lr + hc)?))
             }
             None => {
                 let dw = self.down.as_ref().ok_or_else(|| Error::Internal("HcMixer missing down projection".into()))?;
-                let lo = dw.forward(&xn)?.try_binary(&inv_hc, BinaryOp::Mul)?;
+                let lo = dw.forward_with(&xn, mm)?.try_binary(&inv_hc, BinaryOp::Mul)?;
                 let inj = match &self.inject {
-                    Some(iw) => Some(iw.forward(&xn)?.try_binary(&inv_hc, BinaryOp::Mul)?),
+                    Some(iw) => Some(iw.forward_with(&xn, mm)?.try_binary(&inv_hc, BinaryOp::Mul)?),
                     None => None,
                 };
                 (lo, inj)
             }
         };
         let lo_act = silu_f32(&lo.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-        let gate = self.up.forward(&lo_act)?;
+        let gate = self.up.forward_with(&lo_act, mm)?;
         let sig = sigmoid_f32(&gate.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let gated = xn.try_binary(&sig, BinaryOp::Mul)?.try_reshape(&[b, t, hc, d])?;
         let mut acc = gated.try_slice(2, 0, 1)?.try_reshape(&[b, t, d])?;
@@ -258,6 +262,24 @@ impl QsaIndexer {
         rope_scaling: &crate::rope::Scaling,
         rope_end: u64,
     ) -> Result<(Array, Option<Array>)> {
+        self.selection_mask_with(cur, prev_k_buf, cache_cfg, offset, cos_q, sin_q, rotary_dim, rope_theta, rope_scaling, rope_end, crate::MatmulImpl::Exact)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection_mask_with(
+        &self,
+        cur: &Array,
+        prev_k_buf: Option<&Array>,
+        cache_cfg: Option<&KvCacheConfig>,
+        offset: usize,
+        cos_q: &Array,
+        sin_q: &Array,
+        rotary_dim: usize,
+        rope_theta: f64,
+        rope_scaling: &crate::rope::Scaling,
+        rope_end: u64,
+        mm: crate::MatmulImpl,
+    ) -> Result<(Array, Option<Array>)> {
         let &[b, t_q, _] = cur.shape() else {
             return Err(Error::InvalidArgument(format!("QsaIndexer::selection_mask expects [B, T, D], got {:?}", cur.shape())));
         };
@@ -266,7 +288,7 @@ impl QsaIndexer {
         }
         let (dt, dev) = (cur.dtype(), cur.device());
         let (t_k, r) = (offset + t_q, self.kpool);
-        let k_new = self.k_proj.forward(cur)?.try_astype(Dtype::F32)?;
+        let k_new = self.k_proj.forward_with(cur, mm)?.try_astype(Dtype::F32)?;
         let (k_raw, next_buf) = match cache_cfg {
             Some(cfg) => {
                 let buf = append_rows_3d(prev_k_buf, &k_new, offset, cfg.rows_at(t_k))?;
@@ -287,7 +309,7 @@ impl QsaIndexer {
             return Ok((mask, next_buf));
         }
         let k_pool = self.pool_keys(&k_raw, n_pool, rotary_dim, rope_theta, rope_scaling, rope_end)?;
-        let q_raw = self.q_proj.forward(cur)?.try_astype(Dtype::F32)?.try_reshape(&[b, t_q, self.num_heads, self.head_dim])?;
+        let q_raw = self.q_proj.forward_with(cur, mm)?.try_astype(Dtype::F32)?.try_reshape(&[b, t_q, self.num_heads, self.head_dim])?;
         let q_idx = q_raw.try_transpose(&[0, 2, 1, 3])?.try_rms_norm(&self.q_norm, self.eps)?.try_rope(cos_q, sin_q, false)?;
 
         let qk = q_idx.try_matmul(&k_pool.try_transpose(&[0, 1, 3, 2])?)?;
@@ -525,13 +547,17 @@ impl PleLayer {
     /// Inject `ple_emb` (`[B, T, H_ple * D_ple]`) into `res_hc` (`[B, T, H_c, D]`), returning
     /// `(res_hc', next_conv_hist)`.
     pub fn forward(&self, res_hc: &Array, ple_emb: &Array, prev_conv: Option<&Array>) -> Result<(Array, Array)> {
+        self.forward_with(res_hc, ple_emb, prev_conv, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, res_hc: &Array, ple_emb: &Array, prev_conv: Option<&Array>, mm: crate::MatmulImpl) -> Result<(Array, Array)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!("PleLayer expects [B, T, Hc, D], got {:?}", res_hc.shape())));
         };
         let (dt, dev) = (res_hc.dtype(), res_hc.device());
         let hc_dim = hc * d;
-        let key = grouped_rms_norm(&self.key.forward(ple_emb)?.try_reshape(&[b, t, hc, d])?, &self.norm_key, self.eps)?;
-        let val = self.value.forward(ple_emb)?;
+        let key = grouped_rms_norm(&self.key.forward_with(ple_emb, mm)?.try_reshape(&[b, t, hc, d])?, &self.norm_key, self.eps)?;
+        let val = self.value.forward_with(ple_emb, mm)?;
         let query = grouped_rms_norm(res_hc, &self.norm_query, self.eps)?;
         let scale = Array::scalar(reference::ops::rsqrt(d as f32), dev)?.try_astype(dt)?;
         let s = key.try_binary(&query, BinaryOp::Mul)?.try_sum_axes(&[-1], true)?.try_binary(&scale, BinaryOp::Mul)?;
@@ -684,21 +710,21 @@ pub(crate) fn forward_hidden(
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let prev_c = cache.as_deref().and_then(|ca| ca.qwen4_ple_conv.get(i).and_then(Option::as_ref));
-            let (r1, next_c) = ple.forward(&res_hc, pe, prev_c)?;
+            let (r1, next_c) = ple.forward_with(&res_hc, pe, prev_c, model.matmul_impl)?;
             res_hc = r1;
             new_ple_conv.push(Some(next_c));
         } else {
             new_ple_conv.push(None);
         }
 
-        let (h_attn, inj_attn) = ql.hc_attn.forward(&res_hc)?;
+        let (h_attn, inj_attn) = ql.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
         let inj_attn = inj_attn.ok_or_else(|| Error::Internal("layer hc_attn missing inject".into()))?;
 
         let y_attn = match &layer.mixer {
             Mixer::Linear(la) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i)).cloned();
                 let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                let (y, st) = la.forward_adapted(&h_attn, prev.as_ref(), &ads)?;
+                let (y, st) = la.forward_adapted_with(&h_attn, prev.as_ref(), &ads, model.matmul_impl)?;
                 new_kv.push(None);
                 new_lin.push(Some(st));
                 new_idx_k.push(None);
@@ -709,12 +735,12 @@ pub(crate) fn forward_hidden(
                     Some(idx) => {
                         let prev_ik = cache.as_deref().and_then(|ca| ca.qwen4_idx_k.get(i).and_then(Option::as_ref));
                         let ccfg = cache.as_deref().map(KvCache::config);
-                        let (m, ib) = idx.selection_mask(&h_attn, prev_ik, ccfg, offset, &cos, &sin, rotary, c.rope_theta, &c.rope_scaling, end)?;
+                        let (m, ib) = idx.selection_mask_with(&h_attn, prev_ik, ccfg, offset, &cos, &sin, rotary, c.rope_theta, &c.rope_scaling, end, model.matmul_impl)?;
                         (Some(m), ib)
                     }
                     None => (None, None),
                 };
-                let qkv = crate::lora::adapt_all(a.qkv.forward(&h_attn)?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_attn, model.matmul_impl)?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
                 let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                 let (yq, gate) = if a.output_gate {
                     let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
@@ -760,19 +786,19 @@ pub(crate) fn forward_hidden(
                     Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                     None => o,
                 };
-                let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+                let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, model.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
                 yo
             }
         };
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
 
-        let (h_ffn, inj_ffn) = ql.hc_ffn.forward(&res_hc)?;
+        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with(&res_hc, model.matmul_impl)?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
         let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
         res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
     }
 
-    let (head_out, _) = q4.head_hc.forward(&res_hc)?;
+    let (head_out, _) = q4.head_hc.forward_with(&res_hc, model.matmul_impl)?;
     if let Some(ca) = cache {
         let hist_toks = q4.config.ple.as_ref().map_or(0, |p| p.ngram_size.saturating_sub(1));
         ca.commit_qwen4(new_kv, new_lin, new_idx_k, new_ple_conv, tokens, hist_toks);

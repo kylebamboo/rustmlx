@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod elementwise;
 mod index;
+pub use layers::MatmulImpl;
 mod layers;
 mod quant;
 mod reduce;
@@ -85,6 +86,9 @@ pub(crate) enum Prim {
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
+    /// Opt-in segmented split-K dense matmul (`QSEG = 256` segments folded left-to-right,
+    /// `docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    SegMatmul,
     /// Philox-4x32-10 words (U32) or uniforms in (0, 1) (F32); no inputs.
     Random { key: [u32; 2], uniform: bool },
     /// Stable ascending argsort of the last axis of a row-major float input -> U32.
@@ -106,6 +110,8 @@ pub(crate) enum Prim {
     /// Mixture of experts: x [T, s, K] (strided view) @ W[idx]^T; inputs [x, idx U32 [T, s],
     /// w [E, N, K] (strided view)] -> [T, s, N].
     GatherMatmul,
+    /// Opt-in segmented split-K gathered matmul over dense experts (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    GatherSegMatmul,
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],
     /// scales [E, N, K/G], biases [E, N, K/G]].
     GatherQMatmul { group: u32, bits: u32 },

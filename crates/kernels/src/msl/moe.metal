@@ -420,6 +420,65 @@ template <typename T, typename C, typename Out = T>
 RX_INSTANTIATE("gather_matmul_f16_f32", gather_matmul, RxF16, RxMmBig, RxF32)
 RX_INSTANTIATE("gather_matmul_bf16_f32", gather_matmul, RxBF16, RxMmBig, RxF32)
 
+// Opt-in segmented split-K dense experts (docs/FP_CONTRACT_DENSE_SPLIT_K.md): decode
+// (`gather_seg_matvec`, T * kk <= GATHER_QMV_MAX_ROWS) and bucketed prefill (`gather_seg_matmul`).
+template <typename T, typename Out = T>
+[[kernel]] void gather_seg_matvec(device const typename T::bits* A   [[buffer(0)]],
+                                  device const typename T::bits* W   [[buffer(1)]],
+                                  device typename Out::bits*     C   [[buffer(4)]],
+                                  constant RxGatherParams&       P   [[buffer(5)]],
+                                  device const uint*             idx [[buffer(6)]],
+                                  uint3 tg [[threadgroup_position_in_grid]],
+                                  uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxSegMatvecSmem<T, 1> sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * RX_SEG_MV_COLS;
+    const uint e = idx[P.idx_off + r];
+    if (e >= P.e) {
+        if (lt.x < RX_SEG_MV_COLS && n0 + lt.x < P.n) C[ulong(r) * P.n + n0 + lt.x] = Out::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    const RxMvBufSrc<T> asrc{A};
+    const RxStoreEpi<Out> epi{C};
+    const long a0 = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    const long boff = P.w_off + long(e) * P.w_es;
+    rx_seg_matvec_body_cfg<T, 1, RxMvBufSrc<T>, RxStoreEpi<Out>, Out>(
+        asrc, a0, 0, P.x_cs, W, boff, P.w_ns, P.w_ks, 1u, P.n, P.k, n0, ulong(r) * P.n, lt.x, false, sm, epi);
+}
+
+template <typename T, typename C, bool PF = false, typename Out = T>
+[[kernel]] void gather_seg_matmul(device const typename T::bits* A  [[buffer(0)]],
+                                  device const typename T::bits* W  [[buffer(1)]],
+                                  device typename Out::bits*     Y  [[buffer(4)]],
+                                  constant RxGatherParams&       P  [[buffer(5)]],
+                                  device const uint*             sc [[buffer(7)]],
+                                  uint3 tg [[threadgroup_position_in_grid]],
+                                  uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    uint e, len;
+    device const uint* rows;
+    if (!rx_gather_item<Out, C>(sc, P, Y, tg, lt, e, rows, len)) return;
+    RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
+    RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(W, P.w_off + long(e) * P.w_es, P.w_ns, P.w_ks, P.n, P.k, true);
+    RxGatherEpi<Out> epi{Y, rows, P.n};
+    rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
+}
+
+RX_INSTANTIATE("gather_seg_matvec_f32", gather_seg_matvec, RxF32)
+RX_INSTANTIATE("gather_seg_matvec_f16", gather_seg_matvec, RxF16)
+RX_INSTANTIATE("gather_seg_matvec_bf16", gather_seg_matvec, RxBF16)
+RX_INSTANTIATE("gather_seg_matvec_f16_f32", gather_seg_matvec, RxF16, RxF32)
+RX_INSTANTIATE("gather_seg_matvec_bf16_f32", gather_seg_matvec, RxBF16, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_f32", gather_seg_matmul, RxF32, RxMmBig, false)
+RX_INSTANTIATE("gather_seg_matmul_f16", gather_seg_matmul, RxF16, RxMmBig, false)
+RX_INSTANTIATE("gather_seg_matmul_bf16", gather_seg_matmul, RxBF16, RxMmBig, false)
+RX_INSTANTIATE("gather_seg_matmul_f16_f32", gather_seg_matmul, RxF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_bf16_f32", gather_seg_matmul, RxBF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_small_f32", gather_seg_matmul, RxF32, RxMmSmall, true)
+RX_INSTANTIATE("gather_seg_matmul_small_f16", gather_seg_matmul, RxF16, RxMmSmall, true)
+RX_INSTANTIATE("gather_seg_matmul_small_bf16", gather_seg_matmul, RxBF16, RxMmSmall, true)
+RX_INSTANTIATE("gather_seg_matmul_small_f16_f32", gather_seg_matmul, RxF16, RxMmSmall, true, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_small_bf16_f32", gather_seg_matmul, RxBF16, RxMmSmall, true, RxF32)
+
 #define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                  \
     RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                 \
     RX_INSTANTIATE("gather_qmatvec_swiglu" #BITS "_" #GROUP "_" #TN, gather_qmatvec_swiglu, T, BITS, GROUP)   \

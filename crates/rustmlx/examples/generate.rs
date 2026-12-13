@@ -55,6 +55,7 @@ sampling & prompt options:
 adapter, attention & long-context KV options:
   --adapter DIR                    Attach a PEFT / Unsloth / rustmlx LoRA adapter directory
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
+  --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
   --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none; q8 pairs with flash)
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
@@ -82,6 +83,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
     let mut attn = rustmlx::AttnImpl::Exact;
+    let mut matmul = rustmlx::MatmulImpl::Exact;
     let mut only_pos = false;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
@@ -130,6 +132,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     })
                 }
                 "--attn" => attn = value.parse().unwrap_or_else(|_| bad("exact or flash")),
+                "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -171,6 +174,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustmlx::lora::LoraAdapter::load_into(a, &mut model)?;
     }
     model.attn_impl = attn;
+    model.matmul_impl = matmul;
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
         t0.elapsed(),

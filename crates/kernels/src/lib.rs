@@ -455,7 +455,7 @@ pub const FOLD_MUTANTS: u32 = 6;
 /// MoE) and what they build on, plus the elementwise casts and copies of their inputs. Less
 /// than the whole library, so the six mutant libraries compile faster.
 const FOLD_MUTANT_SOURCES: &[&str] =
-    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal", "gguf_moe.metal"];
+    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal", "gguf_moe.metal"];
 
 impl Context {
     pub fn new() -> Result<Self> {

@@ -56,7 +56,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--f32-residual]";
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--f32-residual]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -77,6 +77,7 @@ pub struct Args {
     pub kv_sinks: Option<usize>,
     pub prefill_chunk: Option<usize>,
     pub attn: Option<String>,
+    pub matmul: Option<String>,
     pub f32_residual: bool,
 }
 
@@ -143,6 +144,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--kv-sinks" => a.kv_sinks = Some(num(val()?)?),
             "--prefill-chunk" => a.prefill_chunk = Some(num(val()?)?),
             "--attn" => a.attn = Some(val()?),
+            "--matmul" => a.matmul = Some(val()?),
             "--f32-residual" => a.f32_residual = true,
             _ => return Err(format!("unknown flag {f}")),
         }
@@ -174,6 +176,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     if let Some(s) = &a.attn {
         s.parse::<rustmlx::AttnImpl>().map_err(|e| format!("--attn: {e}"))?;
     }
+    if let Some(s) = &a.matmul {
+        s.parse::<rustmlx::MatmulImpl>().map_err(|e| format!("--matmul: {e}"))?;
+    }
     if a.logits.is_some()
         && let Some(flag) = [
             a.kv_dtype.is_some().then_some("--kv-dtype"),
@@ -182,6 +187,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             a.kv_sinks.is_some().then_some("--kv-sinks"),
             a.prefill_chunk.is_some().then_some("--prefill-chunk"),
             a.attn.is_some().then_some("--attn"),
+            a.matmul.is_some().then_some("--matmul"),
             a.f32_residual.then_some("--f32-residual"),
         ]
         .into_iter()
@@ -298,6 +304,9 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
             Tokenizer::gguf_bos(g.header())?
         };
         let mut model = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: a.f32_residual })?;
+        if let Some(s) = &a.matmul {
+            model.matmul_impl = s.parse()?;
+        }
         // the KV cache mode against this model (refused before any output file is created)
         let kv = match a.kv_mode()? {
             Some((attn, cfg)) => {

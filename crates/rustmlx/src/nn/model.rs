@@ -23,6 +23,9 @@ pub struct LlamaModel {
     /// Attention implementation: `Exact` (default) or the opt-in `Flash` (a different
     /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
     pub attn_impl: crate::AttnImpl,
+    /// Dense matmul implementation: `Exact` (default) or opt-in `SplitK`
+    /// (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub matmul_impl: crate::MatmulImpl,
     pub steer: Option<steer::ResidualSteer>,
     /// Loaded decoder tensor prefix (e.g. `"model."` or `"model.language_model."`).
     pub(crate) decoder_prefix: String,
@@ -156,6 +159,7 @@ impl LlamaModel {
             device,
             adapter: None,
             attn_impl: crate::AttnImpl::Exact,
+            matmul_impl: crate::MatmulImpl::Exact,
             steer: None,
             decoder_prefix: p,
             lm_head_prefix,
@@ -284,7 +288,7 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        self.head_linear().forward(&self.norm_hidden_for_logits(x)?)
+        self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.matmul_impl)
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
@@ -338,7 +342,7 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, st) = la.forward_adapted(&h, prev.as_ref(), &ads)?;
+                    let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, self.matmul_impl)?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     x = add(&x, &y)?;
@@ -347,7 +351,7 @@ impl LlamaModel {
                     continue;
                 }
             };
-            let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.matmul_impl)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
             // gated attention: per head [query | gate]
             let (yq, gate) = if a.output_gate {
@@ -384,7 +388,7 @@ impl LlamaModel {
                 Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
                 None => o,
             };
-            let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+            let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, self.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
             x = add(&x, &yo)?;
             let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;

@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N] [--f32-residual]");
+        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N] [--matmul exact|split-k] [--f32-residual]");
         return Ok(());
     }
     let Some(dir) = args.first() else {
@@ -34,17 +34,31 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     };
     let profile = args.iter().any(|a| a == "--profile");
     let f32_residual = args.iter().any(|a| a == "--f32-residual");
+    let matmul = match args.iter().position(|a| a == "--matmul") {
+        Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
+        None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
+            Some(v) => v.parse()?,
+            None => rustmlx::MatmulImpl::Exact,
+        },
+    };
     // --pool-gib=N: cap on idle pooled buffers (default: rustmlx::alloc::max_cached_bytes(),
     // min(4 GiB, RAM / 16))
     if let Some(g) = args.iter().find_map(|a| a.strip_prefix("--pool-gib=")) {
         let bytes = g.parse::<usize>().ok().and_then(|gib| gib.checked_mul(1 << 30)).unwrap_or_else(|| panic!("--pool-gib takes a GiB count that fits in usize, got {g:?}"));
         rustmlx::alloc::set_max_cached_bytes(bytes);
     }
-    let pos: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).collect();
+    let matmul_value = args.iter().position(|a| a == "--matmul").map(|i| i + 1);
+    let pos: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != matmul_value)
+        .map(|(_, a)| a)
+        .collect();
     let lengths: Vec<u32> = pos.first().map_or_else(|| vec![512, 2048, 8192], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
     let reps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     // a model directory, or a single .gguf file
-    let m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
+    let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
         rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
     } else {
         if f32_residual {
@@ -52,6 +66,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         }
         LlamaModel::load(dir, Device::Gpu)?
     };
+    m.matmul_impl = matmul;
     // warm-up: compile pipelines
     let mut cache = m.new_cache();
     m.forward(&[1, 2, 3, 4, 5, 6, 7, 8], &mut cache, true)?.to_bits()?;

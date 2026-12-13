@@ -2,7 +2,58 @@
 
 use super::{Array, AttnMask, Dtype, Prim, invalid, or_panic};
 use crate::layout::{broadcast_shapes, collapse_batch, kv_head_stride};
-use kernels::metal::Result;
+use kernels::metal::{Error, Result};
+
+/// Dense matrix-multiply implementation (`LlamaModel::matmul_impl`, `--matmul exact|split-k`):
+/// [`MatmulImpl::Exact`] (default, single `0..K` chain) or opt-in [`MatmulImpl::SplitK`]
+/// (pinned `QSEG = 256` segments folded left-to-right; `docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MatmulImpl {
+    #[default]
+    Exact,
+    SplitK,
+}
+
+impl MatmulImpl {
+    pub fn matmul(self, a: &Array, b: &Array) -> Result<Array> {
+        match self {
+            MatmulImpl::Exact => a.try_matmul(b),
+            MatmulImpl::SplitK => a.try_seg_matmul(b),
+        }
+    }
+
+    pub fn matmul_f32(self, a: &Array, b: &Array) -> Result<Array> {
+        match self {
+            MatmulImpl::Exact => a.try_matmul_f32(b),
+            MatmulImpl::SplitK => a.try_seg_matmul_f32(b),
+        }
+    }
+
+    pub fn gather_matmul(self, x: &Array, idx: &Array, w: &Array) -> Result<Array> {
+        match self {
+            MatmulImpl::Exact => x.try_gather_matmul(idx, w),
+            MatmulImpl::SplitK => x.try_gather_seg_matmul(idx, w),
+        }
+    }
+
+    pub fn gather_matmul_f32(self, x: &Array, idx: &Array, w: &Array) -> Result<Array> {
+        match self {
+            MatmulImpl::Exact => x.try_gather_matmul_f32(idx, w),
+            MatmulImpl::SplitK => x.try_gather_seg_matmul_f32(idx, w),
+        }
+    }
+}
+
+impl std::str::FromStr for MatmulImpl {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<MatmulImpl> {
+        match s {
+            "exact" => Ok(MatmulImpl::Exact),
+            "split-k" | "split_k" => Ok(MatmulImpl::SplitK),
+            _ => Err(invalid(format!("unknown matmul implementation {s:?} (expected `exact` or `split-k`)"))),
+        }
+    }
+}
 
 impl Array {
     /// SwiGLU, `astype(silu(gate as f32) * (up as f32), dtype)` with
@@ -102,17 +153,31 @@ impl Array {
     /// Each output is one FMA chain in k order (T2); transposed/strided operands are used in
     /// place (e.g. `x.matmul(&w.t())` does not copy `w`).
     pub fn try_matmul(&self, other: &Array) -> Result<Array> {
-        self.matmul_out(other, self.dtype())
+        self.matmul_out(other, self.dtype(), Prim::Matmul)
     }
 
     /// Mixed-output matrix product `(T_w, T_w) -> F32` (`T_w in {F32, BF16, F16}`): identical
     /// single `f32` FMA chain as [`Array::try_matmul`], stored directly as `Dtype::F32` without
     /// intermediate rounding to `T_w` (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub fn try_matmul_f32(&self, other: &Array) -> Result<Array> {
-        self.matmul_out(other, Dtype::F32)
+        self.matmul_out(other, Dtype::F32, Prim::Matmul)
     }
 
-    fn matmul_out(&self, other: &Array, out_dt: Dtype) -> Result<Array> {
+    /// Opt-in segmented split-K matrix product `[..., M, K] @ [..., K, N] -> [..., M, N]`:
+    /// each output partitions `0..K` into `QSEG = 256`-element FMA chains from `+0.0` and folds
+    /// them left-to-right in ascending segment order (`reference::linalg::seg_dot`,
+    /// `docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub fn try_seg_matmul(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, self.dtype(), Prim::SegMatmul)
+    }
+
+    /// Mixed-output segmented split-K matrix product `(T_w, T_w) -> F32`
+    /// (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+    pub fn try_seg_matmul_f32(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, Dtype::F32, Prim::SegMatmul)
+    }
+
+    fn matmul_out(&self, other: &Array, out_dt: Dtype, prim: Prim) -> Result<Array> {
         self.require_float("matmul")?;
         if self.dtype() != other.dtype() || self.device() != other.device() {
             return Err(invalid(format!(
@@ -139,7 +204,7 @@ impl Array {
             // of per-batch matmuls + a batch reduce (docs/FP_CONTRACT.md, autodiff).
             let rows = self.size() / k.max(1);
             let out_shape = [&self.shape()[..an - 1], &[n]].concat();
-            return self.try_reshape(&[rows, k])?.matmul_out(other, out_dt)?.try_reshape(&out_shape);
+            return self.try_reshape(&[rows, k])?.matmul_out(other, out_dt, prim)?.try_reshape(&out_shape);
         }
         let batch = broadcast_shapes(&self.shape()[..an - 2], &other.shape()[..bn - 2])?;
         let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
@@ -149,7 +214,7 @@ impl Array {
         };
         let (a, b) = (operand(self, m, k)?, operand(other, k, n)?);
         let out_shape = [batch.clone(), vec![m, n]].concat();
-        Array::op(Prim::Matmul, out_dt, out_shape, self.device(), vec![a, b])
+        Array::op(prim, out_dt, out_shape, self.device(), vec![a, b])
     }
 
     /// # Panics
@@ -162,6 +227,18 @@ impl Array {
     /// As [`Array::matmul`].
     pub fn matmul_f32(&self, other: &Array) -> Array {
         or_panic(self.try_matmul_f32(other))
+    }
+
+    /// # Panics
+    /// As [`Array::matmul`].
+    pub fn seg_matmul(&self, other: &Array) -> Array {
+        or_panic(self.try_seg_matmul(other))
+    }
+
+    /// # Panics
+    /// As [`Array::matmul`].
+    pub fn seg_matmul_f32(&self, other: &Array) -> Array {
+        or_panic(self.try_seg_matmul_f32(other))
     }
 
     /// Rotary position embedding over the last two axes `[..., T, D]`, using f32 `cos`/`sin`

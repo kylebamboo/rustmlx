@@ -249,7 +249,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::Dequantize { .. } | Prim::QMatmul { .. } | Prim::QMatmulT { .. } | Prim::GgufDequantize(_) | Prim::GgufMatmul(_) | Prim::GgufMatmulT(_) => {
             quant::run_cpu(prim, node, inputs, ins)?
         }
-        Prim::Matmul => {
+        Prim::Matmul | Prim::SegMatmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let p = matmul_params(a, b)?;
             let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);
@@ -262,11 +262,17 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let bt = |bz: usize, kk: usize, j: usize| {
                 b.dtype().load(xb[(p.b_off + bz as i64 * p.b_bs + kk as i64 * p.b_rs + j as i64 * p.b_cs) as usize])
             };
+            let seg = prim == Prim::SegMatmul;
             let mut y = Vec::with_capacity(n);
             for bz in 0..p.batch as usize {
                 for i in 0..m {
                     for j in 0..nn {
-                        y.push(odt.store(reference::linalg::dot_chain(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))));
+                        let v = if seg {
+                            reference::linalg::seg_dot(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
+                        } else {
+                            reference::linalg::dot_chain(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
+                        };
+                        y.push(odt.store(v));
                     }
                 }
             }
@@ -304,6 +310,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherQSwiGlu { .. }

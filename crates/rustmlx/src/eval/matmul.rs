@@ -172,6 +172,59 @@ pub(crate) fn label(ctx: &kernels::Context, inputs: &[crate::Array], out_dt: cra
     if narrow { "matvec1n".into() } else { kernel(&p).into() }
 }
 
+/// Kernel family of an opt-in segmented split-K dense matmul (`Prim::SegMatmul`,
+/// `docs/FP_CONTRACT_DENSE_SPLIT_K.md`). Plain nodes with `5 <= M <= QMM_SMALL_MAX_M` use
+/// `seg_matmul_small` (`32 x 64` tiles); fused heads (`HeadKind::SegMatmul`) use `seg_matmul`
+/// (`64 x 64` tiles).
+pub(crate) fn seg_kernel(p: &MatmulParams, plain: bool) -> &'static str {
+    match p.m {
+        _ if !is_matvec(p) => {
+            if plain && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M {
+                "seg_matmul_small"
+            } else {
+                "seg_matmul"
+            }
+        }
+        0 | 1 => "seg_matvec1",
+        _ => "seg_matvec4",
+    }
+}
+
+/// Output columns per threadgroup (`RX_SEG_MV_COLS` in `matvec.metal`) and threads per
+/// threadgroup (`qmv_threads(k) <= 256 == THREADGROUP`) for `seg_matvec*` / `gather_seg_matvec*`.
+pub(crate) const SEG_MV_COLS: usize = 32;
+
+pub(crate) fn seg_mv_threads(k: usize) -> usize {
+    super::quant::qmv_threads(k)
+}
+
+/// Dispatch grid of `Prim::SegMatmul` (plain or fused `HeadKind::Seg*`). `seg_matvec*` uses
+/// `seg_mv_threads(k) <= 64 <= THREADGROUP`, and tiled `seg_matmul*` uses `16 x 8 = 128` threads.
+pub(crate) fn dispatch_seg(enc: &NodeEncoder, p: &MatmulParams, plain: bool, max_threads: usize) -> Result<()> {
+    let need = if is_matvec(p) { seg_mv_threads(p.k as usize) } else { MatmulParams::THREADS_X * MatmulParams::THREADS_Y };
+    if need > max_threads {
+        let name = seg_kernel(p, plain);
+        return Err(Error::Unsupported(format!("{name}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}")));
+    }
+    if is_matvec(p) {
+        let groups = MTLSize::new((p.n as usize).div_ceil(SEG_MV_COLS), 1, p.batch as usize);
+        enc.dispatch_threadgroups(groups, MTLSize::x(need));
+    } else if plain && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M {
+        let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
+    } else {
+        let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+    }
+    Ok(())
+}
+
+/// Profile kernel-class label for `Prim::SegMatmul`.
+pub(crate) fn seg_label(inputs: &[crate::Array]) -> String {
+    let Ok(p) = super::matmul_params(&inputs[0], &inputs[1]) else { return "seg_matmul".into() };
+    seg_kernel(&p, true).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

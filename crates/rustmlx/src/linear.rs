@@ -454,18 +454,28 @@ impl GatedDeltaNet {
     /// The layer on `h` [B, T, D] after `state` (`None`: from the start). Returns the output
     /// [B, T, D] and the state after the T tokens.
     pub fn forward(&self, h: &Array, state: Option<&LinearState>) -> Result<(Array, LinearState)> {
-        self.forward_adapted(h, state, &[None; 5])
+        self.forward_adapted_with(h, state, &[None; 5], crate::MatmulImpl::Exact)
     }
 
     /// [`GatedDeltaNet::forward`] with LoRA adapters on in_proj_qkv, in_proj_z, in_proj_b,
     /// in_proj_a and out_proj (in that order; docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md, "LoRA on
     /// hybrid models"). With none it is `forward`'s graph.
     pub fn forward_adapted(&self, h: &Array, state: Option<&LinearState>, lora: &[Option<&crate::lora::LoraLayer>; 5]) -> Result<(Array, LinearState)> {
+        self.forward_adapted_with(h, state, lora, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_adapted_with(
+        &self,
+        h: &Array,
+        state: Option<&LinearState>,
+        lora: &[Option<&crate::lora::LoraLayer>; 5],
+        mm: crate::MatmulImpl,
+    ) -> Result<(Array, LinearState)> {
         let cfg = &self.cfg;
         let (b, t) = (h.shape()[0], h.shape()[1]);
         let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
         let dt = h.dtype();
-        let ys = crate::lora::adapt_all(self.proj.forward(h)?, h, &lora[..4])?;
+        let ys = crate::lora::adapt_all(self.proj.forward_with(h, mm)?, h, &lora[..4])?;
         let [qkv, z, bl, al] = ys.as_slice() else { return Err(Error::Internal("linear attention projections yield four outputs".into())) };
         let zero;
         let st = match state {
@@ -512,7 +522,7 @@ impl GatedDeltaNet {
             // grouped head g * R + r -> tiled position r * Hk + g
             gt = g.try_reshape(&[b, t, hk, hv / hk, dv])?.try_transpose(&[0, 1, 3, 2, 4])?.try_contiguous()?;
         }
-        let out = self.out.forward(&gt.try_reshape(&[b, t, nv])?)?;
+        let out = self.out.forward_with(&gt.try_reshape(&[b, t, nv])?, mm)?;
         // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
         let [out] = crate::lora::adapt_all(vec![out], &g.try_reshape(&[b, t, nv])?, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
         Ok((out, LinearState { conv: conv_next, s: s1 }))

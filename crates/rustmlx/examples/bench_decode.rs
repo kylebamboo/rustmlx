@@ -39,7 +39,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
         );
         return Ok(());
     }
@@ -47,7 +47,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let timeline = args.iter().any(|a| a == "--timeline");
     let profile = trace || args.iter().any(|a| a == "--profile");
     let f32_residual = args.iter().any(|a| a == "--f32-residual");
-    // --attn VALUE or --attn=VALUE; any other --flag than --profile is an error
+    // --attn VALUE or --attn=VALUE; --matmul VALUE or --matmul=VALUE
     let attn = match args.iter().position(|a| a == "--attn") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
         None => match args.iter().find_map(|a| a.strip_prefix("--attn=")) {
@@ -55,17 +55,41 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             None => rustmlx::AttnImpl::Exact,
         },
     };
+    let matmul = match args.iter().position(|a| a == "--matmul") {
+        Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
+        None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
+            Some(v) => v.parse()?,
+            None => rustmlx::MatmulImpl::Exact,
+        },
+    };
     // --kv-dtype=f32|bf16|f16|default (FP_CONTRACT_KV_DTYPE.md; default: bf16 under f32 activations)
     let kv_dtype = match args.iter().find_map(|a| a.strip_prefix("--kv-dtype=")) {
         Some(v) => rustmlx::kvcache::parse_kv_dtype(v)?,
         None => None,
     };
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--f32-residual" && *a != "--attn" && !a.starts_with("--attn=") && !a.starts_with("--kv-dtype=")) {
+    if let Some(bad) = args.iter().find(|a| {
+        a.starts_with("--")
+            && *a != "--profile"
+            && *a != "--trace"
+            && *a != "--timeline"
+            && *a != "--f32-residual"
+            && *a != "--attn"
+            && !a.starts_with("--attn=")
+            && *a != "--matmul"
+            && !a.starts_with("--matmul=")
+            && !a.starts_with("--kv-dtype=")
+    }) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
     }
     let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
-    let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
+    let matmul_value = args.iter().position(|a| a == "--matmul").map(|i| i + 1);
+    let pos: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value && Some(i) != matmul_value)
+        .map(|(_, a)| a)
+        .collect();
     let Some(dir) = pos.first() else {
         eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=f32|bf16|f16]");
         std::process::exit(2);
@@ -82,6 +106,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         LlamaModel::load(dir.as_str(), Device::Gpu)?
     };
     m.attn_impl = attn;
+    m.matmul_impl = matmul;
     let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, ..Default::default() })?;
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();

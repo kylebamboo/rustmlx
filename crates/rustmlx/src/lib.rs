@@ -45,7 +45,7 @@ mod sha256;
 pub mod steer;
 pub mod tokenizer;
 
-pub use array::{Array, AttnMask, Device, Dtype, live_nodes};
+pub use array::{Array, AttnMask, Device, Dtype, MatmulImpl, live_nodes};
 pub use flash::AttnImpl;
 pub use gguf_quant::{GgufFormat, GgufWeight};
 pub use eval::{plan_cache_stats, plan_cache_thread_stats, EvalOptions, eval, eval_with, graph_stats};

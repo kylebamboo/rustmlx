@@ -24,17 +24,18 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--yarn F] [--f32-residual]"
+            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
     let mut pos = vec![];
     let mut attn_impl = rustmlx::AttnImpl::Exact;
+    let mut matmul_impl = rustmlx::MatmulImpl::Exact;
     let mut yarn: Option<f64> = None;
     let mut f32_residual = false;
     let mut it = args.iter();
@@ -45,6 +46,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
             "--attn" => attn_impl = val().parse().unwrap_or_else(|_| usage()),
+            "--matmul" => matmul_impl = val().parse().unwrap_or_else(|_| usage()),
             "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
             "--kv-dtype" => kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
@@ -67,6 +69,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         LlamaModel::load(dir, Device::Gpu)?
     };
     m.attn_impl = attn_impl;
+    m.matmul_impl = matmul_impl;
     if let Some(f) = yarn {
         let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f}, "original_max_position_embeddings": 32768}}}}"#);
         let json = rustmlx::json::parse(&cfg).map_err(|e| rustmlx::Error::InvalidArgument(format!("--yarn: {e:?}")))?;

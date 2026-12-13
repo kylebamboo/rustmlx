@@ -726,13 +726,14 @@ impl LlamaModel {
             x = match &layer.mixer {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
-                    let (y, st) = la.forward(&h, prev.as_ref())?;
+                    let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
+                    let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, self.matmul_impl)?;
                     if cache.is_some() { new_kv.push(None); new_lin.push(Some(st)); }
                     let x = add(&x, &y)?;
-                    add(&x, &layer.mlp.forward(&layer.post_attn_norm.forward(&x)?)?)?
+                    add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?
                 }
                 Mixer::Attention(a) => {
-                    let qkv = crate::lora::adapt_all(a.qkv.forward(&h)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.matmul_impl)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
                     let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                     let (yq, gate) = if a.output_gate {
                         let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
@@ -754,7 +755,7 @@ impl LlamaModel {
                         Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                         None => o,
                     };
-                    let [yo] = crate::lora::adapt_all(vec![a.o.forward(&o)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+                    let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, self.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
                     let x = add(&x, &yo)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
                     let yd = crate::lora::feed_forward(self, i, layer, &hm)?;

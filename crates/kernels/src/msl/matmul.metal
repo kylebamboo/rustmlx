@@ -245,7 +245,7 @@ inline void rx_mm_tiles(thread LA& la, thread LB& lb, uint m, uint n, uint K, ui
     _Pragma("unroll") for (uint i = 0; i < C::RM; ++i) {
         _Pragma("unroll") for (uint j = 0; j < C::RN; ++j) {
             const uint r = row0 + lt.y * C::RM + i, c = col0 + lt.x * C::RN + j;
-            if (r < m && c < n) epi(r, c, SEG != 0u ? tot[i][j] : acc[i][j]);
+            if (r < m && c < n) epi(r, c, (SEG != 0u && K != 0u) ? tot[i][j] : acc[i][j]);
         }
     }
 }
@@ -260,7 +260,7 @@ struct RxLinearEpi {
     void operator()(uint r, uint c, float acc) const thread { epi(base + ulong(r) * n + c, T::store(acc)); }
 };
 
-template <typename T, typename C, typename Epi, typename Out = T>
+template <typename T, typename C, typename Epi, typename Out = T, bool PF = false, uint SEG = 0>
 inline void rx_matmul_body_cfg(device const typename T::bits* A,
                                device const typename T::bits* B,
                                constant RxMatmulParams&       P,
@@ -272,7 +272,7 @@ inline void rx_matmul_body_cfg(device const typename T::bits* A,
     RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
     RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(B, P.b_off + long(bz) * P.b_bs, P.b_cs, P.b_rs, P.n, P.k, true);
     RxLinearEpi<Out, Epi> le{epi, ulong(bz) * P.m * P.n, P.n};
-    rx_mm_tiles<T, C, false>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, le);
+    rx_mm_tiles<T, C, PF, SEG>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, le);
 }
 
 // The default-configuration body, the interface of generated fused kernels:
@@ -287,6 +287,17 @@ inline void rx_matmul_body(device const typename T::bits* A,
     rx_matmul_body_cfg<T, RxMmBig, Epi, Out>(A, B, P, tg, lt, sm, epi);
 }
 
+// Opt-in segmented split-K tiled body (`HeadKind::SegMatmul`, docs/FP_CONTRACT_DENSE_SPLIT_K.md).
+template <typename T, typename Epi, typename Out = T>
+inline void rx_seg_matmul_body(device const typename T::bits* A,
+                               device const typename T::bits* B,
+                               constant RxMatmulParams&       P,
+                               uint3 tg, uint3 lt,
+                               threadgroup RxMatmulSmem&      sm,
+                               thread const Epi& epi) {
+    rx_matmul_body_cfg<T, RxMmBig, Epi, Out, false, RX_QSEG>(A, B, P, tg, lt, sm, epi);
+}
+
 template <typename T, typename Out = T>
 [[kernel]] void matmul(device const typename T::bits* A [[buffer(0)]],
                        device const typename T::bits* B [[buffer(1)]],
@@ -299,11 +310,34 @@ template <typename T, typename Out = T>
     rx_matmul_body<T, RxStoreEpi<Out>, Out>(A, B, P, tg, lt, sm, epi);
 }
 
+template <typename T, typename C = RxMmBig, bool PF = false, typename Out = T>
+[[kernel]] void seg_matmul(device const typename T::bits* A [[buffer(0)]],
+                           device const typename T::bits* B [[buffer(1)]],
+                           device typename Out::bits*     C_out [[buffer(2)]],
+                           constant RxMatmulParams&       P [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    RxStoreEpi<Out> epi{C_out};
+    rx_matmul_body_cfg<T, C, RxStoreEpi<Out>, Out, PF, RX_QSEG>(A, B, P, tg, lt, sm, epi);
+}
+
 RX_INSTANTIATE("matmul_f32", matmul, RxF32)
 RX_INSTANTIATE("matmul_f16", matmul, RxF16)
 RX_INSTANTIATE("matmul_bf16", matmul, RxBF16)
 RX_INSTANTIATE("matmul_f16_f32", matmul, RxF16, RxF32)
 RX_INSTANTIATE("matmul_bf16_f32", matmul, RxBF16, RxF32)
+
+RX_INSTANTIATE("seg_matmul_f32", seg_matmul, RxF32, RxMmBig, false)
+RX_INSTANTIATE("seg_matmul_f16", seg_matmul, RxF16, RxMmBig, false)
+RX_INSTANTIATE("seg_matmul_bf16", seg_matmul, RxBF16, RxMmBig, false)
+RX_INSTANTIATE("seg_matmul_f16_f32", seg_matmul, RxF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("seg_matmul_bf16_f32", seg_matmul, RxBF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("seg_matmul_small_f32", seg_matmul, RxF32, RxMmSmall, true)
+RX_INSTANTIATE("seg_matmul_small_f16", seg_matmul, RxF16, RxMmSmall, true)
+RX_INSTANTIATE("seg_matmul_small_bf16", seg_matmul, RxBF16, RxMmSmall, true)
+RX_INSTANTIATE("seg_matmul_small_f16_f32", seg_matmul, RxF16, RxMmSmall, true, RxF32)
+RX_INSTANTIATE("seg_matmul_small_bf16_f32", seg_matmul, RxBF16, RxMmSmall, true, RxF32)
 
 #ifndef RX_GENERATED // library-only: generated (fused) kernels never call these
 kernel void matmul_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {

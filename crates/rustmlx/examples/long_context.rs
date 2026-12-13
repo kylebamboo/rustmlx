@@ -37,6 +37,7 @@ use std::time::Instant;
 struct Mode {
     kv: KvCacheConfig,
     attn: AttnImpl,
+    matmul: rustmlx::MatmulImpl,
     yarn: Option<(f64, u64)>,
     f32_residual: bool,
 }
@@ -62,6 +63,7 @@ usage:
 
 flags:
   --attn exact|flash      Attention kernel (default: exact)
+  --matmul exact|split-k  Dense matmul kernel (default: exact)
   --quant q8|q4           Group-64 affine KV quantisation (default: none)
   --window N              Sliding-window ring KV capacity >= 1
   --sinks S               Pinned attention sink tokens >= 0 (requires --window)
@@ -76,7 +78,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, yarn: None, f32_residual: false };
+    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, matmul: rustmlx::MatmulImpl::Exact, yarn: None, f32_residual: false };
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];
     let mut it = args.iter();
@@ -95,6 +97,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 }
             }
             "--attn" => mode.attn = val().parse()?,
+            "--matmul" => mode.matmul = val().parse()?,
             "--yarn" => mode.yarn = Some((val().parse().unwrap_or_else(|_| usage()), 0)),
             "--yarn-orig" => yarn_orig = num(val()) as u64,
             "--depth" => depth = val().parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.0, 1.0),
@@ -133,6 +136,7 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
     m.attn_impl = mode.attn;
+    m.matmul_impl = mode.matmul;
     if let Some((f, orig)) = mode.yarn {
         let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f:?}, "original_max_position_embeddings": {orig}}}}}"#);
         let j = rustmlx::json::parse(&cfg).map_err(|e| Error::InvalidArgument(format!("{e:?}")))?;
@@ -239,7 +243,7 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
-    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, yarn: mode.yarn, f32_residual: mode.f32_residual };
+    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, matmul: mode.matmul, yarn: mode.yarn, f32_residual: mode.f32_residual };
     check(&m, ctx, 0, &chunked)?;
     warm_up(&m, mode)?;
     let mut cache = m.new_cache_with(mode.kv)?;

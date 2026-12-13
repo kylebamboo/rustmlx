@@ -303,6 +303,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::GatedDeltaRule => crate::linear::grad::vjp(inputs, g)?,
         Prim::GatedDeltaRuleVjp => return Err(Error::Unsupported("second-order gradient of the gated delta rule".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
+        Prim::SegMatmul | Prim::GatherSegMatmul => {
+            return Err(Error::Unsupported("autodiff is not defined for split-K matmul (train with MatmulImpl::Exact)".into()));
+        }
         Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
         Prim::GatherLast => {
             // each slot's gradient placed at its index, then summed over the slots with the

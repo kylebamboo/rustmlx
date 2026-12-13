@@ -112,12 +112,16 @@ impl Experts {
 
     /// `y[t, j] = x[t, j] @ W[idx[t, j]]^T`.
     pub fn forward(&self, x: &Array, idx: &Array) -> Result<Array> {
+        self.forward_with(x, idx, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, x: &Array, idx: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
             Experts::Dense { w } => {
                 if x.dtype() == Dtype::F32 && matches!(w.dtype(), Dtype::F16 | Dtype::BF16) {
-                    x.try_astype(w.dtype())?.try_gather_matmul_f32(idx, w)
+                    mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
                 } else {
-                    x.try_gather_matmul(idx, w)
+                    mm.gather_matmul(x, idx, w)
                 }
             }
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
@@ -296,16 +300,24 @@ impl SparseMoe {
 
     /// The layer on `x` [.., D] (same shape out).
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        Ok(self.forward_traced(x)?.out)
+        self.forward_with(x, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        Ok(self.forward_traced_with(x, mm)?.out)
     }
 
     /// As [`SparseMoe::forward`], also returning the routing.
     pub fn forward_traced(&self, x: &Array) -> Result<MoeTrace> {
+        self.forward_traced_with(x, crate::MatmulImpl::Exact)
+    }
+
+    pub fn forward_traced_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<MoeTrace> {
         let d = x.shape().last().copied().unwrap_or(0);
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let logits = self.router.forward(&h)?;
+        let logits = self.router.forward_with(&h, mm)?;
         let (idx, w, hb) = if self.sigmoid_pre_input {
             let l32 = logits.try_astype(Dtype::F32)?;
             let idx = l32.try_top_k(self.top_k)?;
@@ -323,9 +335,9 @@ impl SparseMoe {
                 Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
                 Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
             ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?,
+            _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
         };
-        let y = self.down.forward(&a, &idx)?;
+        let y = self.down.forward_with(&a, &idx, mm)?;
         let mut out = if self.sigmoid_pre_input {
             let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
             for s in 1..self.top_k {
@@ -336,9 +348,9 @@ impl SparseMoe {
             combine(&w, &y)?
         };
         if let Some(s) = &self.shared {
-            let mut sh = s.mlp.forward(&h)?;
+            let mut sh = s.mlp.forward_with(&h, mm)?;
             if let Some(g) = &s.gate {
-                sh = sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+                sh = sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
             }
             out = out.try_binary(&sh, BinaryOp::Add)?;
         }

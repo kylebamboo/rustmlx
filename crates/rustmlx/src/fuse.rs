@@ -50,6 +50,10 @@ pub(crate) enum HeadKind {
     /// same bits; `eval::matmul::kernel`)
     Matvec1,
     Matvec4,
+    /// opt-in segmented split-K dense matmul (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`)
+    SegMatmul,
+    SegMatvec1,
+    SegMatvec4,
     Sum,
     Mean,
     Max,
@@ -61,7 +65,7 @@ impl HeadKind {
     /// Buffer slots taken by the head's inputs and parameters.
     pub(crate) fn slots(self) -> usize {
         match self {
-            HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 => 3,
+            HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4 => 3,
             HeadKind::Mean => 4,
             HeadKind::Sum | HeadKind::Max => 3,
             HeadKind::RmsNorm => 7,
@@ -71,7 +75,7 @@ impl HeadKind {
     /// Whether the head can read its row input `x` (a matvec: its `A`) from members of its
     /// own region.
     pub(crate) fn takes_prologue(self) -> bool {
-        matches!(self, HeadKind::Sum | HeadKind::RmsNorm | HeadKind::Matvec1 | HeadKind::Matvec4)
+        matches!(self, HeadKind::Sum | HeadKind::RmsNorm | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatvec1 | HeadKind::SegMatvec4)
     }
 }
 
@@ -126,16 +130,20 @@ fn head_kind_of(a: &Array, prim: Prim, inputs: &[Array]) -> Option<HeadKind> {
         return None;
     }
     match prim {
-        Prim::Matmul => {
+        Prim::Matmul | Prim::SegMatmul => {
             if inputs.len() != 2 || inputs[0].dtype() != inputs[1].dtype() || !(a.dtype() == inputs[0].dtype() || a.dtype() == Dtype::F32) {
                 return None;
             }
+            let seg = prim == Prim::SegMatmul;
             crate::eval::matmul_params(&inputs[0], &inputs[1])
                 .ok()
-                .map(|p| match crate::eval::matmul::kernel(&p) {
-                    "matvec1" => HeadKind::Matvec1,
-                    "matvec4" => HeadKind::Matvec4,
-                    _ => HeadKind::Matmul,
+                .map(|p| match (seg, crate::eval::matmul::kernel(&p)) {
+                    (false, "matvec1") => HeadKind::Matvec1,
+                    (false, "matvec4") => HeadKind::Matvec4,
+                    (false, _) => HeadKind::Matmul,
+                    (true, "matvec1") => HeadKind::SegMatvec1,
+                    (true, "matvec4") => HeadKind::SegMatvec4,
+                    (true, _) => HeadKind::SegMatmul,
                 })
         }
         _ if inputs.iter().any(|i| i.dtype() != a.dtype()) => None,
@@ -367,7 +375,7 @@ fn valid(
         }
     }
     // a matvec's prologue runs in every column group: only cheap ones (MATMUL_TUNING.md)
-    if let Some(&h) = members.iter().find(|&&m| matches!(kinds[m], Some(HeadKind::Matvec1 | HeadKind::Matvec4)))
+    if let Some(&h) = members.iter().find(|&&m| matches!(kinds[m], Some(HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatvec1 | HeadKind::SegMatvec4)))
         && members.iter().any(|&m| m < h && costly[m])
     {
         return false;
@@ -450,7 +458,7 @@ enum Src {
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
-const GENERATOR_VERSION: u8 = 7;
+const GENERATOR_VERSION: u8 = 10;
 
 /// A generated region kernel: its name, full structural key (its identity: the name is a
 /// hash of it), source if not cached yet, the externals in buffer order with the shape class
@@ -611,6 +619,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::View => [9, 0],
         Prim::Rope { traditional } => [10, traditional as u8],
         Prim::SwiGlu => [11, 0],
+        Prim::SegMatmul => [12, 0],
         _ => [0xfe, 0],
     }
 }
