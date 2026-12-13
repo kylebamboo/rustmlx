@@ -90,13 +90,15 @@ static inline uint rx_fl_row(constant RxFlashParams& F, uint j) {
 // the quantised cache (docs/FP_CONTRACT_FLASH_KV.md "Flash + quantised"): D / 4 value words, then
 // per group (s | b << 16) for 16-bit dtypes or (s, b) for f32; value k = R(fma(s, q_k, b)),
 // exactly reference::kvcache::dequant_at.
-template <typename T>
+// KV: the storage type of the rows (T, or f16/bf16 under f32 T: a 16-bit KV store widened
+// exactly, docs/FP_CONTRACT_KV_DTYPE.md).
+template <typename T, typename KV = T>
 struct RxFlDense {
-    typedef typename T::bits elem;
-    static float at(device const elem* row, uint dd, constant RxAttnParams& P, constant RxFlashParams& F) { return T::load(row[dd]); }
+    typedef typename KV::bits elem;
+    static float at(device const elem* row, uint dd, constant RxAttnParams& P, constant RxFlashParams& F) { return KV::load(row[dd]); }
     template <uint N>
     static void run(device const elem* row, uint d0, thread float* x, constant RxAttnParams& P, constant RxFlashParams& F) {
-        _Pragma("unroll") for (uint u = 0; u < N; ++u) x[u] = T::load(row[d0 + u]);
+        _Pragma("unroll") for (uint u = 0; u < N; ++u) x[u] = KV::load(row[d0 + u]);
     }
 };
 
@@ -688,6 +690,14 @@ template <typename T, typename KS, uint DC, uint NT>
 RX_INST_FLASH(f32, RxF32, RX_FT_NT_F32)
 RX_INST_FLASH(f16, RxF16, RX_FT_NT)
 RX_INST_FLASH(bf16, RxBF16, RX_FT_NT)
+// a 16-bit KV store under f32 queries (docs/FP_CONTRACT_KV_DTYPE.md): dtype rows only (never with
+// the quantised cache), 256-thread prefill tiles (the 16-bit rule, flash.rs `prefill_threads`:
+// measured faster than f32's 128 with 16-bit K/V); the combine reads f32 partials only, so it
+// is flash_combine_f32
+typedef RxFlDense<RxF32, RxF16> RxFlDenseF32KvF16;
+typedef RxFlDense<RxF32, RxBF16> RxFlDenseF32KvBF16;
+RX_INST_FLASH_KS(f32_kvf16, "", RxF32, RxFlDenseF32KvF16, RX_FT_NT)
+RX_INST_FLASH_KS(f32_kvbf16, "", RxF32, RxFlDenseF32KvBF16, RX_FT_NT)
 
 // Echoes sizeof and the fields in declaration order: the kernels unit test checks
 // FlashParams::to_bytes against the compiler's layout.

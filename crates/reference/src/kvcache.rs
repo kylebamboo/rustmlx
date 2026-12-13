@@ -257,10 +257,57 @@ pub fn slotted(pos: &[usize], e: &[f32]) -> Vec<f32> {
     out
 }
 
+/// A 16-bit KV store under f32 activations (docs/FP_CONTRACT_KV_DTYPE.md): the stored bits of
+/// one f32 key or value element written to a cache of storage dtype `store`, exactly the
+/// contract's conversion (`Dtype::store`: round to nearest even, canonical NaN; bf16 by bit
+/// manipulation, keeping subnormal inputs). A read widens them exactly (`store.load`).
+pub fn store_kv(x: f32, store: Dtype) -> u32 {
+    store.store(x)
+}
+
+/// The value attention computes with for an f32 element `x` written to a `store` cache: the
+/// exactly widened rounded copy `load(store(x))`.
+pub fn stored_kv_value(x: f32, store: Dtype) -> f32 {
+    store.load(store_kv(x, store))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rng::Rng;
+
+    /// The 16-bit KV store's write is the contract's RNE conversion: ties to even, overflow to
+    /// inf, canonical NaN, bf16 subnormals kept, f16 subnormal results; widening is exact.
+    #[test]
+    fn store_kv_rounds_to_nearest_even() {
+        // bf16 keeps 8 significand bits: 1 + ulp/2 is a tie (to 1), 1 + 3 ulp/2 rounds to even
+        let (one, ulp) = (1.0f32, 2f32.powi(-7));
+        assert_eq!(stored_kv_value(one + ulp / 2.0, Dtype::BF16), one);
+        assert_eq!(stored_kv_value(one + 3.0 * ulp / 2.0, Dtype::BF16), one + 2.0 * ulp);
+        assert_eq!(stored_kv_value(one + ulp / 2.0 + 2f32.powi(-20), Dtype::BF16), one + ulp); // above the tie
+        // truncation is not the rule: 1 + 0.75 ulp rounds up
+        assert_eq!(stored_kv_value(one + 0.75 * ulp, Dtype::BF16), one + ulp);
+        assert_eq!(store_kv(f32::from_bits(0x0000_8001), Dtype::BF16), 0x0001); // a subnormal kept
+        assert_eq!(store_kv(f32::MAX, Dtype::BF16), 0x7f80); // overflow: inf
+        assert_eq!(store_kv(f32::from_bits(0x7fa0_0001), Dtype::BF16), 0x7fc0); // canonical NaN
+        assert_eq!(store_kv(-0.0, Dtype::BF16), 0x8000);
+        // f16: 11 bits; 65520 overflows, 2^-25 ties to +0, 3·2^-25 to the subnormal 2^-23
+        assert_eq!(stored_kv_value(1.0 + 2f32.powi(-11), Dtype::F16), 1.0);
+        assert_eq!(stored_kv_value(1.0 + 3.0 * 2f32.powi(-11), Dtype::F16), 1.0 + 2f32.powi(-9));
+        assert_eq!(store_kv(65520.0, Dtype::F16), 0x7c00);
+        assert_eq!(store_kv(2f32.powi(-25), Dtype::F16), 0);
+        assert_eq!(stored_kv_value(3.0 * 2f32.powi(-25), Dtype::F16), 2f32.powi(-23));
+        assert_eq!(store_kv(f32::NAN, Dtype::F16), 0x7e00);
+        // widening is exact: every non-NaN bf16 / f16 value survives store(load(.))
+        for b in 0..=0xffffu32 {
+            for dt in [Dtype::BF16, Dtype::F16] {
+                let x = dt.load(b);
+                if !x.is_nan() {
+                    assert_eq!(store_kv(x, dt), b, "{dt:?} {b:#x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn visible_set_matches_its_definition() {

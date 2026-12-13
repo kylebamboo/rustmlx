@@ -33,8 +33,15 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 const TOKENS: [u32; 20] = [3, 17, 95, 0, 42, 42, 7, 60, 1, 88, 12, 5, 77, 31, 64, 2, 19, 50, 9, 71];
 
+/// Logits through a cache that stores the activation dtype (an f32 model's default cache stores
+/// bf16, docs/FP_CONTRACT_KV_DTYPE.md; the hand-written forward attends over unrounded K/V).
 fn logits(m: &LlamaModel, tokens: &[u32]) -> Vec<u32> {
-    m.forward(tokens, &mut m.new_cache(), false).unwrap().to_bits().unwrap()
+    m.forward(tokens, &mut act_cache(m), false).unwrap().to_bits().unwrap()
+}
+
+fn act_cache(m: &LlamaModel) -> rustmlx::nn::KvCache {
+    let f32 = m.forward(&[0], &mut m.new_cache(), true).unwrap().dtype() == Dtype::F32;
+    m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: f32.then_some(Dtype::F32), ..Default::default() }).unwrap()
 }
 
 #[test]
@@ -69,7 +76,7 @@ fn synthetic_moe_models_agree_with_hand_forward_on_both_streams() {
         assert!(boundary_tie, "a tie at the top-k boundary occurred");
         // cached decode (2 rows per step: the matrix-vector schedule) == prefill (40 rows: tiles)
         for m in [&g, &c] {
-            let mut cache = m.new_cache();
+            let mut cache = act_cache(m);
             let mut rows = m.forward(&TOKENS[..12], &mut cache, false).unwrap().to_bits().unwrap();
             for &t in &TOKENS[12..] {
                 rows.extend(m.forward(&[t], &mut cache, false).unwrap().to_bits().unwrap());

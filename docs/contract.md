@@ -36,7 +36,7 @@ exactly. So:
 ## What it does not promise
 
 - **Bit agreement with other engines** (llama.cpp, MLX, PyTorch). They sum in other orders. Agreement
-  is measured and reported instead: e.g. PEFT/PyTorch logits within 2.3e-7 of the row's largest
+  is measured and reported instead: e.g. PEFT/PyTorch logits (f32 KV store) within 2.3e-7 of the row's largest
   logit, and GGUF dequantisation identical to llama.cpp's f32 output.
 - **Identical bits after a documented definition change.** One example: weight gradients of
   batch-shared weights are now summed as one chain over the flattened batch. Each such change is

@@ -17,8 +17,10 @@
 //! KV cache modes (docs/inference.md "Long context"; each mode other than the default is a
 //! different model, docs/FP_CONTRACT.md "KV cache modes"): `--kv-window N` keeps the last N
 //! positions visible (plus `--kv-sinks S` first positions), in bounded memory; `--kv-quant q8`
-//! stores keys and values 8-bit (`q4`: an experiment; `none`, the default, stores the activation
-//! dtype); `--prefill-chunk N` feeds long prompts N tokens at a time (bounded activation
+//! stores keys and values 8-bit (`q4`: an experiment; `none`, the default: unquantised);
+//! `--kv-dtype bf16|f16|f32` is the K/V store of an f32-activation model (GGUF): bf16 by default
+//! (docs/FP_CONTRACT_KV_DTYPE.md; `f32` restores the f32 cache; a 16-bit store not with
+//! `--kv-quant`); `--prefill-chunk N` feeds long prompts N tokens at a time (bounded activation
 //! memory). Before generating, the peak KV memory for the prompt plus max-tokens is estimated,
 //! and a context that would not fit is refused.
 
@@ -33,7 +35,7 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
         );
         std::process::exit(2)
     };
@@ -77,6 +79,12 @@ fn main() -> Result<()> {
                 "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-quant" => {
                     kv.quant = rustmlx::kvcache::parse_kv_quant(&value).unwrap_or_else(|e| {
+                        eprintln!("{name}: {e}");
+                        usage()
+                    })
+                }
+                "--kv-dtype" => {
+                    kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&value).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
                         usage()
                     })

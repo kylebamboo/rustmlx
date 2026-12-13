@@ -303,4 +303,6 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
 3. The bf16 gap vs HF on Qwen3.5: close it or document the exact divergence.
 4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one.
 5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
+   Follow-up (16-bit KV store): f16 flash decode is 17% slower than f32 (likely the f16 widen
+   path, e.g. subnormal handling in RxF16::load); investigate. bf16 is the default and fast.
 Then decision 4 above (opt-in f32-residual mode for F16/BF16 GGUF).

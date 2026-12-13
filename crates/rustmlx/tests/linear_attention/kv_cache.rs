@@ -52,7 +52,7 @@ pub(crate) fn kv_modes_on_hybrid_models() {
     let cfgs = [
         KvCacheConfig { window: Some(8), sinks: 2, prefill_chunk: Some(5), ..Default::default() },
         KvCacheConfig { quant: Some(rustmlx::kvcache::KvQuant::Q8), ..Default::default() },
-        KvCacheConfig { window: Some(6), sinks: 1, quant: Some(rustmlx::kvcache::KvQuant::Q8), prefill_chunk: Some(3) },
+        KvCacheConfig { window: Some(6), sinks: 1, quant: Some(rustmlx::kvcache::KvQuant::Q8), prefill_chunk: Some(3), ..Default::default() },
     ];
     for cfg in cfgs {
         let mut per_dev = vec![];

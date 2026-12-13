@@ -629,6 +629,11 @@ mod tests {
         assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, 1, NT1)"#), "d1 prefill names");
         assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, 2, RX_FT_NT)"#), "d2 prefill names");
         assert!(flash.contains(r#"RX_INST_FLASH_KS(TN, "", T, RxFlDense<T>, NT1)"#) && flash.contains(r#"RX_INST_FLASH_KS(TN, "_q8", T, RxFlQ8<T>, NT1)"#), "K/V readers");
+        // a 16-bit KV store under f32 activations takes the 256-thread tile (flash.rs, measured)
+        for kv in ["f16", "bf16"] {
+            let inst = format!(r#"RX_INST_FLASH_KS(f32_kv{kv}, "", RxF32, RxFlDenseF32Kv{}, RX_FT_NT)"#, kv.to_uppercase());
+            assert!(flash.contains(&inst), "missing {inst}");
+        }
         // the last index a thread forms from i0 < n stays below 2^32
         assert!(MAX_ROW - 1 + THREADGROUP * NORM_UNROLL <= u32::MAX as usize);
         assert_eq!(row_len(1), Ok(1));

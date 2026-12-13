@@ -444,8 +444,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
     // +397 B: stubs linking FP_CONTRACT_FLASH_KV.md (flash over the window and quantised caches)
     // +877 B: the exp VJP guard (Autodiff) and the link to FP_CONTRACT_LINEAR_ATTENTION_GRAD.md
-    // (LoRA on hybrids); ceiling = the merged file's measured size
-    ("docs/FP_CONTRACT.md", 1329, 114_620),
+    // (LoRA on hybrids); +298 B, +3 lines: the KV store dtype in "KV cache modes" (bf16 by
+    // default under f32 activations, FP_CONTRACT_KV_DTYPE.md); ceiling = the measured size
+    ("docs/FP_CONTRACT.md", 1332, 114_918),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),

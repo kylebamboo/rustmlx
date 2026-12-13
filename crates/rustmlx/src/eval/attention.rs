@@ -120,7 +120,8 @@ pub(super) fn encode_prefill(
     // P @ V (tiled matmul) through a [B, H, chunk, Tk] scratch buffer (bit-identical
     // to the fused kernel; see attention.metal)
     let p = super::attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-    let dt = node.dtype().name();
+    // a 16-bit KV store under f32: the mixed kernels, the f32 rules (FP_CONTRACT_KV_DTYPE.md)
+    let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
     let (heads, tq, tk, g) = (p.b as usize * p.h as usize, p.tq as usize, p.tk as usize, (p.h / p.hkv) as usize);
     let row_bytes = heads.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
     let forced = ATTN_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
@@ -129,7 +130,7 @@ pub(super) fn encode_prefill(
     // causal-skip predicate: per-group maxima, then the flag (see attention.metal)
     let part_bytes = AttnParams::BOUND_GROUPS * 3 * 4;
     let bound = Arc::new(Storage::alloc(part_bytes + 4)?);
-    let (qb, kb, vb) = (inputs[0].offset() * node.dtype().size(), inputs[1].offset() * node.dtype().size(), inputs[2].offset() * node.dtype().size());
+    let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
     let pbytes = p.to_bytes();
     // Q, K, V bindings at 4-element-aligned offsets: the tiled stages may read vectors
     let aligned = (0..3).fold(0u32, |a, k| a | (u32::from(inputs[k].offset().is_multiple_of(4)) << k));

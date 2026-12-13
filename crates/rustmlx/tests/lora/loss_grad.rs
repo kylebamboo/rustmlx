@@ -17,7 +17,7 @@ fn loss_matches_host_oracle_and_mask_rules() {
         for mk in [&mask, &odd] {
             let got = lora::loss(&m, &TOKENS, mk).unwrap();
             assert_eq!(got.shape(), &[] as &[usize]);
-            let lp = m.forward(&TOKENS[..t - 1], &mut m.new_cache(), false).unwrap().astype(Dtype::F32).try_log_softmax(-1).unwrap().to_vec().unwrap();
+            let lp = m.forward(&TOKENS[..t - 1], &mut base_cache(&m), false).unwrap().astype(Dtype::F32).try_log_softmax(-1).unwrap().to_vec().unwrap();
             let nll: Vec<f32> = (1..t).filter(|&i| mk[i]).map(|i| f32::from_bits(lp[(i - 1) * V + TOKENS[i] as usize].to_bits() ^ 0x8000_0000)).collect();
             let want = reference::ops::div(reference::reduce::sum_row_f32(&nll), nll.len() as f32);
             assert_eq!(got.to_vec().unwrap()[0].to_bits(), want.to_bits(), "{dev:?}: loss != oracle");

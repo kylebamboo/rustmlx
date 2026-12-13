@@ -198,7 +198,7 @@ fn q8_kv_modes_leave_the_linear_layers_unaffected() {
     let late = |c: &KvCache| -> Vec<u32> { c.linear_state(first_attn + 1).map(|s| s.s.to_bits().unwrap()).unwrap_or_default() };
     let modes = [
         ("q8", KvCacheConfig { quant: Q8, ..Default::default() }),
-        ("q8 window 6 + 2 sinks", KvCacheConfig { quant: Q8, window: Some(6), sinks: 2, prefill_chunk: Some(4) }),
+        ("q8 window 6 + 2 sinks", KvCacheConfig { quant: Q8, window: Some(6), sinks: 2, prefill_chunk: Some(4), ..Default::default() }),
         ("window 6 + 2 sinks", KvCacheConfig { window: Some(6), sinks: 2, prefill_chunk: Some(4), ..Default::default() }),
     ];
     let mut r = reference::rng::Rng::new(4);

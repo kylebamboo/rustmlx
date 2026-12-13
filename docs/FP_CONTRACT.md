@@ -1141,8 +1141,8 @@ routing values (routing is data: one gathered-matmul node per projection, never 
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustmlx::kvcache`)
 
-The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops or quantises cached keys is a
-different model** from the default: its logits are not the default model's logits, and nothing here promises
+The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops, quantises or narrows cached keys
+is a different model** from the default: its logits are not the default model's logits, and nothing here promises
 they are close. Each mode is defined below exactly, so its bits are GPU == CPU (T2) under that mode. Quality
 against the default is measured and reported (docs/inference.md, ROADMAP item 3), never assumed.
 Flash attention over these modes is pinned separately, each combination its own definition (window
@@ -1156,11 +1156,14 @@ then load in the activation dtype dt. Positions are u32: `offset + T ≤ 2^32 - 
 
 | Mode | Visible keys of query p | Storage per (token, KV head) | Default? |
 |---|---|---|---|
-| full | `0 ..= p` | D values in dt | yes |
-| window W, sinks S | `{j ≤ p : j < S} ∪ {j ≤ p : p - j < W}` | D values in dt | no |
+| full | `0 ..= p` | D values in the store dtype (below) | yes |
+| window W, sinks S | `{j ≤ p : j < S} ∪ {j ≤ p : p - j < W}` | D values in the store dtype | no |
 | quantised (bits, G) | as full or window | one packed row (below) | no |
 
-`window` W ≥ 1; `sinks` S ≥ 0 (S > 0 needs a window). Quantisation combines with either.
+`window` W ≥ 1; `sinks` S ≥ 0 (S > 0 needs a window). Quantisation combines with either. The store
+dtype of unquantised rows is dt, except under f32 dt, where it is **bf16 by default** (f32 opt-in;
+[FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md): rounded on write, widened exactly on read; an
+explicit 16-bit store never with quantisation).
 
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic

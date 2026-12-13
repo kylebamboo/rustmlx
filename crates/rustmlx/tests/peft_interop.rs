@@ -42,7 +42,10 @@ fn ref_logits(r: &Json, name: &str) -> Vec<Vec<f32>> {
 
 fn logits(model: &LlamaModel, toks: &[u32]) -> Vec<Vec<f32>> {
     let v = model.config.vocab_size;
-    let out = model.forward(toks, &mut model.new_cache(), false).unwrap();
+    // the f32 KV store (the fixture is f32; PyTorch keeps K/V in f32): the bf16 default store
+    // is a different model (docs/FP_CONTRACT_KV_DTYPE.md)
+    let cfg = rustmlx::kvcache::KvCacheConfig { store_dtype: Some(rustmlx::Dtype::F32), ..Default::default() };
+    let out = model.forward(toks, &mut model.new_cache_with(cfg).unwrap(), false).unwrap();
     assert_eq!(out.shape(), [toks.len(), v]);
     out.to_vec().unwrap().chunks(v).map(<[f32]>::to_vec).collect()
 }

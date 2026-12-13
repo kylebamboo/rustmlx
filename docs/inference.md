@@ -135,7 +135,8 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 | (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 32768, then grow by 32768 |
 | `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
 | `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
-| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) stores the activation dtype (dtype names such as `bf16` are refused) |
+| `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) is unquantised (dtype names such as `bf16` are refused here: a 16-bit store is `--kv-dtype`) |
+| `--kv-dtype f32` | `store_dtype: Some(Dtype::F32)` | f32-activation models (GGUF): **the default store is bf16** (`None`): keys and values rounded to bf16 when cached and widened exactly when read; attention math stays f32; half the f32 cache's bytes (llama.cpp keeps an f16 cache). `f32` restores the f32 cache (the pre-2026-12-12 default bits); `f16` is also available, but bf16 is the one to use for speed (measured below). An explicit 16-bit store is refused with `--kv-quant` (both define the stored row; a quantised cache is unaffected by the default) and under bf16/f16 activations, whose cache already stores their dtype. [FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md) |
 | `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
 
 ```rust
@@ -150,7 +151,38 @@ let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg, KvUse::PromptThenD
 `--kv-quant q8` on the full cache: each combination is its own pinned definition
 ([FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md); flash reads the packed 8-bit rows directly, with no
 dense copy). `--attn flash` with `--kv-quant q4`, or with a window and `--kv-quant` together, is refused
-with an error.
+with an error. Every `--kv-dtype` store combines with flash wherever an f32 cache does.
+
+**The KV store dtype, measured** (Qwen3-8B Q4_K_M GGUF, M3 Ultra, `bench_long --chunk 2048`, 16 decode
+steps after the prompt; 128k with `--yarn 4`; KV = stored bytes, measured, equal to the estimate):
+
+| Context, attention | store | KV (GB) | prefill (s) | decode (ms/token) | attention in decode (ms/token) |
+|---|---|---|---|---|---|
+| 32k exact | f32 | 9.66 | 118.5 | 74.1 | 58.4 |
+| 32k exact | f16 | 4.83 | 116.5 | 71.6 | 55.1 |
+| 32k exact | bf16 | 4.83 | 118.5 | 71.7 | 55.9 |
+| 32k flash | f32 | 9.66 | 152.4 | 32.0 | 15.9 |
+| 32k flash | f16 | 4.83 | 127.2 | 35.0 | 18.6 |
+| 32k flash | bf16 | 4.83 | 134.0 | 27.2 | 11.0 |
+| 128k flash | f32 | 38.65 | 1789.6 | 77.8 | 59.5 |
+| 128k flash | bf16 | 19.33 | 1497.2 | 55.3 | 37.6 |
+
+(128k exact with the f32 store, measured earlier on main: 1315 s prefill; exact with bf16 and f16 at
+128k were not run.) The store halves KV memory in every mode (peak live 49.3 → 29.9 GB at 128k flash).
+With flash, bf16 makes decode attention 31–37% faster and prefill 12–16% faster; f16 speeds up flash
+prefill but makes flash decode 17% slower than f32 (an open follow-up), so **bf16 is the store to use
+for speed** and is the default. Exact attention changes little (its decode schedule is not bound by
+K/V reads).
+
+Quality of the bf16 default against the f32 store, same model, wikitext-2 test, 8k context, 3 chunks
+(12 285 scored tokens): PPL 7.9056 (bf16) vs 7.9071 (f32); mean KL divergence 0.000025 (exact, f64
+over the full vocabulary), 99th percentile 0.00025, maximum 0.0097; same top-1 token 99.845%. The
+cacheless forward equals the f32 store exactly (KLD 0, top-1 100%):
+
+```
+eval_ppl -m Qwen3-8B-Q4_K_M.gguf -f wiki.test.raw -c 8192 --chunks 3 --kv-dtype f32 --save-logits base_f32.rxl
+eval_ppl -m Qwen3-8B-Q4_K_M.gguf --kl-divergence-base base_f32.rxl --kl-divergence --kv-dtype bf16
+```
 
 Before generating, `generate` estimates the peak KV memory for the prompt plus max-tokens
 (`kvcache::estimate`) and refuses a context whose peak KV plus weights exceed 90% of Metal's recommended

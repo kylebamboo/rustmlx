@@ -1227,10 +1227,10 @@ impl Array {
     /// of Hkv (grouped-query attention); D <= 256.
     pub fn try_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         q.require_float("attention")?;
-        let same = |a: &Array| a.dtype() == q.dtype() && a.device() == q.device() && a.ndim() == 4;
+        let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
         if q.ndim() != 4 || !same(k) || !same(v) {
             return Err(invalid(format!(
-                "attention needs rank-4 q/k/v of one dtype and device, got {:?} {:?} {:?}",
+                "attention needs rank-4 q/k/v on one device, k/v of q's dtype (or 16-bit under f32 q), got {:?} {:?} {:?}",
                 q.shape(),
                 k.shape(),
                 v.shape()

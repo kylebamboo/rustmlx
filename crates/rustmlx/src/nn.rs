@@ -650,8 +650,7 @@ impl LlamaModel {
     /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other
     /// than the default is a different model).
     pub fn new_cache_with(&self, config: KvCacheConfig) -> Result<KvCache> {
-        config.validate(self.config.head_dim)?;
-        Ok(KvCache::new(self.layers.len(), config))
+        KvCache::for_model(self, config)
     }
 
     /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
@@ -724,10 +723,9 @@ impl LlamaModel {
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
     /// without a KV cache: the training path. Always uses the default exact attention
-    /// (differentiable), whatever [`LlamaModel::attn_impl`] is. So it is bit-identical to the
-    /// rows a cached prefill computes with `AttnImpl::Exact` (attention reads the keys directly
-    /// instead of a cache view), but not to a cached prefill with `AttnImpl::Flash`, which is a
-    /// different numerical definition.
+    /// (differentiable), whatever [`LlamaModel::attn_impl`] is, over unrounded K/V. So it is
+    /// bit-identical to a cached prefill's rows with `AttnImpl::Exact` and the activation dtype's
+    /// store (f32 activations: `store_dtype: Some(F32)`, not the bf16 default), not with Flash.
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Array> {
         self.hidden(tokens, 1, None, None)
     }

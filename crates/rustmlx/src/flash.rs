@@ -51,16 +51,21 @@ impl std::str::FromStr for AttnImpl {
 /// combine) runs; above, the prefill schedule (one threadgroup per row chunk). Same bits.
 const DECODE_MAX_TQ: usize = 4;
 /// Prefill threadgroup: 16 rows and 256 threads (`kernels::FLASH_PREFILL_THREADS`), or 128
-/// (`kernels::FLASH_PREFILL_THREADS_F32`) for f32 with D <= 128; both checked against the MSL.
-/// The measured best tiles per dtype (flash_attention.metal and ROADMAP, "Flash attention
-/// (opt-in)": M3 Ultra, Tq 2048 at depth 0 to 64k); any tile gives the same bits.
+/// (`kernels::FLASH_PREFILL_THREADS_F32`) for f32 queries over f32 K/V with D <= 128; both
+/// checked against the MSL. `kv` is the dtype K/V rows are read in (a quantised cache's rows
+/// count as the activation dtype). The measured best tiles (flash_attention.metal and ROADMAP,
+/// "Flash attention (opt-in)": M3 Ultra, Tq 2048 at depth 0 to 64k); a 16-bit KV store under
+/// f32 queries takes 256 (M3 Ultra, Qwen3-8B shapes, a 2048-row chunk, interleaved medians,
+/// 128 vs 256 threads: bf16 K/V 79.8 vs 71.6 ms at 8k keys, 300.2 vs 271.8 at 32k; f16 71.1 vs
+/// 65.4 and 264.4 vs 248.4; f32 K/V 83.5 vs 90.4 and 320.2 vs 348.3). Any tile gives the same bits.
 const PREFILL_ROWS: usize = kernels::FLASH_PREFILL_ROWS;
-fn prefill_threads(dt: Dtype, d: usize) -> usize {
-    if dt == Dtype::F32 && d <= 128 { kernels::FLASH_PREFILL_THREADS_F32 } else { kernels::FLASH_PREFILL_THREADS }
+fn prefill_threads(dt: Dtype, kv: Dtype, d: usize) -> usize {
+    if dt == Dtype::F32 && kv == Dtype::F32 && d <= 128 { kernels::FLASH_PREFILL_THREADS_F32 } else { kernels::FLASH_PREFILL_THREADS }
 }
-/// `q`: "" (dtype K/V rows) or "_q8" (packed 8-bit rows of a quantised KV cache).
-fn prefill_kernel(q: &str, dt: Dtype, d: usize) -> String {
-    format!("flash_prefill{q}_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, d), d.div_ceil(128).max(1), dt.name())
+/// `q`: "" (dtype K/V rows) or "_q8" (packed 8-bit rows of a quantised KV cache); `kv` as
+/// [`prefill_threads`] (names `.._f32_kv{f16,bf16}` for a 16-bit store).
+fn prefill_kernel(q: &str, dt: Dtype, kv: Dtype, d: usize) -> String {
+    format!("flash_prefill{q}_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, kv, d), d.div_ceil(128).max(1), crate::kvcache::kernel_dt(dt, kv))
 }
 
 /// Kernel name for `rows` rows per threadgroup (an instantiated R) and head dim `d`
@@ -75,9 +80,14 @@ impl Array {
     /// H a multiple of Hkv; D <= 256. A row with no visible key (including Tk = 0) is NaN.
     pub fn try_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         q.require_float("flash attention")?;
-        let same = |a: &Array| a.dtype() == q.dtype() && a.device() == q.device() && a.ndim() == 4;
+        let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
         if q.ndim() != 4 || !same(k) || !same(v) {
-            return Err(invalid(format!("flash attention needs rank-4 q/k/v of one dtype and device, got {:?} {:?} {:?}", q.shape(), k.shape(), v.shape())));
+            return Err(invalid(format!(
+                "flash attention needs rank-4 q/k/v on one device, k/v of q's dtype (or 16-bit under f32 q), got {:?} {:?} {:?}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
         }
         let (qs, ks) = (q.shape(), k.shape());
         let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
@@ -169,7 +179,10 @@ fn encode_with(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let dt = node.dtype();
-    let name = dt.name();
+    // a 16-bit KV store under f32: the mixed kernels, the f32 rules (FP_CONTRACT_KV_DTYPE.md)
+    // (unquantised stores only: a quantised cache's K/V are packed U32 rows in the f32 kernels)
+    let name = if kv.is_some_and(|(_, q)| q.is_some()) { dt.name().to_string() } else { crate::kvcache::kernel_dt(dt, inputs[1].dtype()) };
+    let name = name.as_str();
     let (tq, tk, d) = (p.tq as usize, p.tk as usize, p.d as usize);
     let u = |x: usize| u32::try_from(x).map_err(|_| Error::Unsupported("attention keys beyond 2^32".into()));
     let (lay, quant) = kv.unwrap_or((KvLayout::FULL, None));
@@ -198,7 +211,9 @@ fn encode_with(
     // decode: the smallest instantiated R covering the GQA group's rows (up to 8)
     let dr = [1usize, 2, 4, 8].into_iter().find(|&r| r >= group_rows).unwrap_or(8);
     if tq > DECODE_MAX_TQ {
-        let (pname, r, nt) = (prefill_kernel(q8, dt, d), PREFILL_ROWS, prefill_threads(dt, d));
+        // the dtype K/V rows are read in (a quantised cache's: the activation dtype)
+        let kv_dt = if quant.is_some() { dt } else { inputs[1].dtype() };
+        let (pname, r, nt) = (prefill_kernel(q8, dt, kv_dt, d), PREFILL_ROWS, prefill_threads(dt, kv_dt, d));
         let pipe = ctx.pipeline(&pname)?;
         if nt > pipe.max_total_threads_per_threadgroup() {
             return Err(Error::Unsupported(format!("{pname}: {nt} threads per threadgroup, pipeline max {}", pipe.max_total_threads_per_threadgroup())));
@@ -231,7 +246,7 @@ fn encode_with(
         enc.dispatch_threadgroups(MTLSize::new(nseg, group_rows.div_ceil(dr), kv_groups), tg);
         dispatches += 1;
     }
-    let comb = ctx.pipeline(&format!("flash_combine_{name}"))?;
+    let comb = ctx.pipeline(&format!("flash_combine_{}", dt.name()))?; // f32 partials only
     enc.set_pipeline(&comb);
     enc.set_buffer(0, part.buffer(), 0);
     enc.set_buffer(1, out.buffer(), 0);
@@ -291,7 +306,7 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
             return Err(Error::Internal(format!("input view needs {needed} elements, storage has {}", bits.len())));
         }
         // k/v may be head-strided views of a cache buffer: gather row-major
-        Ok((0..a.size()).map(|e| dt.load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
+        Ok((0..a.size()).map(|e| a.dtype().load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
     };
     let (q, k, v) = (load(0)?, load(1)?, load(2)?);
     let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);
@@ -328,11 +343,18 @@ mod tests {
         }
     }
 
-    /// The prefill tile rule (16 rows; 128 threads for f32 with D <= 128, else 256) and the
-    /// kernel names it selects; any tile gives the same bits (tests/flash_attention.rs).
+    /// The prefill tile rule (16 rows; 128 threads for f32 over f32 K/V with D <= 128, else
+    /// 256, a 16-bit KV store under f32 included) and the kernel names it selects; any tile
+    /// gives the same bits (tests/flash_attention.rs, tests/kv_dtype.rs).
     #[test]
     fn prefill_tile_rule() {
-        let names = |dt: Dtype| -> Vec<String> { [1, 64, 128, 129, 256].iter().map(|&d| prefill_kernel("", dt, d)).collect() };
+        let names = |dt: Dtype| -> Vec<String> { [1, 64, 128, 129, 256].iter().map(|&d| prefill_kernel("", dt, dt, d)).collect() };
+        for kv in [Dtype::BF16, Dtype::F16] {
+            let mixed: Vec<String> = [1, 128, 129].iter().map(|&d| prefill_kernel("", Dtype::F32, kv, d)).collect();
+            let n = kv.name();
+            assert_eq!(mixed, [format!("flash_prefill_r16_t256_d1_f32_kv{n}"), format!("flash_prefill_r16_t256_d1_f32_kv{n}"), format!("flash_prefill_r16_t256_d2_f32_kv{n}")]);
+        }
+        assert_eq!(prefill_kernel("_q8", Dtype::F32, Dtype::F32, 128), "flash_prefill_q8_r16_t128_d1_f32");
         assert_eq!(names(Dtype::F32), ["flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t128_d1_f32", "flash_prefill_r16_t256_d2_f32", "flash_prefill_r16_t256_d2_f32"]);
         for (dt, n) in [(Dtype::BF16, "bf16"), (Dtype::F16, "f16")] {
             let want: Vec<String> = ["d1", "d1", "d1", "d2", "d2"].iter().map(|dc| format!("flash_prefill_r16_t256_{dc}_{n}")).collect();

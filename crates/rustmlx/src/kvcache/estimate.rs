@@ -78,6 +78,10 @@ pub struct KvEstimate {
     /// 128 MiB, or of one query row when a row is larger). A layer's temporaries are released
     /// at eval's next batch flush (256 MiB of outputs) after its attention, so the next
     /// layers' overlap them: `ceil(256 MiB / per layer) + 1` layers, at most every layer.
+    /// A 16-bit store (docs/FP_CONTRACT_KV_DTYPE.md) adds per layer, in every mode and flash
+    /// included, a call's new K and V rows rounded to it (the conversion buffers; a chunk's
+    /// rows, or the prompt's without a chunk) and, in exact window mode only, the gathered
+    /// range in the store dtype before its f32 widening.
     pub transient_bytes: usize,
     /// Full and quantised-full modes: the attention nodes' own buffers. Exact attention on the
     /// GPU: the score scratch of its schedule (`eval/attention.rs`; per node a bounded block,
@@ -149,9 +153,14 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     };
     // dense K + V rows of one layer
     let dense = |n: usize| 2usize.saturating_mul(m.kv_heads).saturating_mul(n).saturating_mul(m.head_dim * m.dt.size());
+    // ... and in a 16-bit store's dtype (0 without one: no conversion)
+    let sdt = cfg.store_dt(m.dt);
+    let narrow = |n: usize| if sdt == m.dt { 0 } else { 2usize.saturating_mul(m.kv_heads).saturating_mul(n).saturating_mul(m.head_dim * sdt.size()) };
+    let call = if usage == KvUse::PromptThenDecode { c.min(prompt) } else { c.min(context) }.max(1);
     // flash where it runs (crate::flash::kv_supported): one node reading the stores
     let flash = m.attn == crate::AttnImpl::Flash && crate::flash::kv_supported(cfg.window.is_some(), cfg.quant).is_ok();
-    let per_layer = match (cfg.max_rows(), cfg.quant) {
+    // a 16-bit store's conversion buffers in every mode, flash included
+    let per_layer = narrow(call).saturating_add(match (cfg.max_rows(), cfg.quant) {
         (None, None) => 0, // attention reads the stores directly
         _ if flash => 0,   // flash reads the stores (packed rows included) directly
         (None, Some(_)) => dense(context),
@@ -161,16 +170,16 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
             let packed = if quant.is_some() { 2usize.saturating_mul(store(keys)) } else { 0 };
             let (t, row) = (c.min(context).max(1), m.heads.saturating_mul(keys).saturating_mul(m.dt.size()));
             let block = block_rows(row, t).saturating_mul(row);
-            dense(keys).saturating_add(packed).saturating_add(2usize.saturating_mul(block))
+            dense(keys).saturating_add(packed).saturating_add(narrow(keys)).saturating_add(2usize.saturating_mul(block))
         }
-    };
+    });
     let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
     let transient_bytes = per_layer.saturating_mul(layers);
     let attention_scratch_bytes = if cfg.max_rows().is_some() && !flash {
         0 // exact window mode: the multi-row schedule's blocks are in transient_bytes
     } else {
         let win = cfg.window.map(|w| (cfg.sinks, w));
-        attention_scratch(m, prompt, context, c, rows, flash, usage, win)
+        attention_scratch(m, prompt, context, c, rows, flash, usage, win, sdt)
     };
     let peak_bytes = bytes.saturating_add(growth_bytes).saturating_add(checkpoint_bytes).saturating_add(transient_bytes).saturating_add(attention_scratch_bytes);
     KvEstimate { bytes_per_token, rows, bytes, growth_bytes, checkpoint_bytes, transient_bytes, attention_scratch_bytes, peak_bytes }
@@ -178,9 +187,10 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
 
 /// [`KvEstimate::attention_scratch_bytes`] in full and quantised-full modes and flash window
 /// mode; `c` is the chunk, `capacity` the stores' rows at `context`, `flash` whether flash
-/// attention runs, `win` the (sinks, window) of window mode.
+/// attention runs, `win` the (sinks, window) of window mode, `sdt` the dtype of stored K and V
+/// values (a 16-bit store's, or the activation dtype).
 #[allow(clippy::too_many_arguments)]
-fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capacity: usize, flash: bool, usage: KvUse, win: Option<(usize, usize)>) -> usize {
+fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capacity: usize, flash: bool, usage: KvUse, win: Option<(usize, usize)>, sdt: Dtype) -> usize {
     let (step, prompt) = (c.max(1), prompt.max(1));
     // the decode steps' (one row) or the later calls' (up to a chunk) query rows
     let later_rows = if usage == KvUse::PromptThenDecode { 1 } else { c.min(context).max(1) };
@@ -190,10 +200,10 @@ fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capaci
         // u32 per element, plus a u16 copy for 16-bit dtypes) over a store's whole span: up to
         // every KV head's `capacity` rows (a head-strided view of the store; a quantised cache's
         // decode dequantises every stored row). Conservatively at `capacity` keys throughout.
-        let bits = 4 + if m.dt.size() < 4 { 2 } else { 0 };
+        let bits = |dt: Dtype| 4 + if dt.size() < 4 { 2 } else { 0 };
         let kv = m.kv_heads.saturating_mul(capacity).saturating_mul(m.head_dim);
         let q = m.heads.saturating_mul(step.min(prompt).max(later_rows)).saturating_mul(m.head_dim);
-        return q.saturating_mul(2 * 4 + bits).saturating_add(kv.saturating_mul(2 * 4 + bits));
+        return q.saturating_mul(2 * 4 + bits(m.dt)).saturating_add(kv.saturating_mul(2 * 4 + bits(sdt)));
     }
     // A node's scratch counts towards eval's batch flush, which releases it: the nodes before
     // the last one since a flush hold less than EVAL_FLUSH_BYTES. Within one evaluation every

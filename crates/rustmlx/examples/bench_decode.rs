@@ -44,14 +44,19 @@ fn main() -> Result<()> {
             None => rustmlx::AttnImpl::Exact,
         },
     };
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--attn" && !a.starts_with("--attn=")) {
+    // --kv-dtype=f32|bf16|f16|default (FP_CONTRACT_KV_DTYPE.md; default: bf16 under f32 activations)
+    let kv_dtype = match args.iter().find_map(|a| a.strip_prefix("--kv-dtype=")) {
+        Some(v) => rustmlx::kvcache::parse_kv_dtype(v)?,
+        None => None,
+    };
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--attn" && !a.starts_with("--attn=") && !a.starts_with("--kv-dtype=")) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
     }
     let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
     let pos: Vec<&String> = args.iter().enumerate().filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value).map(|(_, a)| a).collect();
     let Some(dir) = pos.first() else {
-        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--timeline] [--attn exact|flash]");
+        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=f32|bf16|f16]");
         std::process::exit(2);
     };
     let steps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
@@ -63,7 +68,7 @@ fn main() -> Result<()> {
         LlamaModel::load(dir.as_str(), Device::Gpu)?
     };
     m.attn_impl = attn;
-    let mut cache = m.new_cache();
+    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, ..Default::default() })?;
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();
     m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?;

@@ -8,6 +8,8 @@
 //! - **quantised** (8-bit; 4-bit as an experiment): each (token, KV head) row is quantised on
 //!   write with MLX's affine scheme in groups of 64 (or 32); attention is defined over the
 //!   dequantised cache.
+//! - **16-bit store** (f32 activations): keys and values rounded to f16/bf16 on write, widened
+//!   exactly on read (`store_dtype`; docs/FP_CONTRACT_KV_DTYPE.md); never with quantisation.
 //!
 //! Each mode is exact GPU == CPU under its own definition. [`estimate`] gives the cache's
 //! memory for a model, context and mode; [`check_memory`] refuses a context that would not fit.
@@ -30,6 +32,9 @@ use std::sync::Arc;
 mod checkpoint;
 pub use checkpoint::checkpoints_taken;
 mod estimate;
+pub(crate) mod store;
+pub(crate) use store::{kernel_dt, operand_ok};
+pub use store::{parse_kv_dtype, parse_kv_quant};
 pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate};
 
 /// Smallest cache capacity, in tokens.
@@ -90,22 +95,6 @@ pub(crate) fn flash_every_segment() -> bool {
     FLASH_EVERY_SEGMENT.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
-/// Parse a KV storage name as the `generate` CLI takes it: `none` (keys and values stored in
-/// the model's activation dtype), `q8`, or `q4` (an experiment). Dtype names (`bf16`, `f16`,
-/// ...) are refused: the unquantised cache always stores the activation dtype, so naming one
-/// would suggest a choice that does not exist.
-pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
-    match s {
-        "none" => Ok(None),
-        "q8" => Ok(Some(KvQuant::Q8)),
-        "q4" => Ok(Some(KvQuant::Q4)),
-        "bf16" | "f16" | "f32" | "fp16" | "fp32" | "half" | "float" => Err(invalid(format!(
-            "KV storage {s:?}: an unquantised cache always stores the model's activation dtype; use \"none\" (or q8, or the q4 experiment)"
-        ))),
-        _ => Err(invalid(format!("KV storage {s:?}: expected none or q8 (or the q4 experiment)"))),
-    }
-}
-
 /// Storage row runs of positions `a .. b` through `layout`'s map, in position order:
 /// (first row, rows). At most three runs (sinks, the ring to its end, the ring from its
 /// start); one without a ring.
@@ -149,8 +138,12 @@ pub struct KvCacheConfig {
     pub window: Option<usize>,
     /// Attention sinks: the first `sinks` positions stay visible forever (needs a window).
     pub sinks: usize,
-    /// Quantised storage; `None` stores keys and values in the activation dtype.
+    /// Quantised storage; `None`: unquantised (the activation dtype, or `store_dtype`).
     pub quant: Option<KvQuant>,
+    /// K/V store dtype ([`KvCacheConfig::store_dt`]): `None` is bf16 for an unquantised cache
+    /// under f32 activations, else the activation dtype; `Some(F32)` the f32 cache; `Some(F16)`.
+    /// A 16-bit store never with `quant` (docs/FP_CONTRACT_KV_DTYPE.md).
+    pub store_dtype: Option<Dtype>,
     /// Most tokens one forward call processes; longer calls run as chunks of this size (bounded
     /// activation memory). `None`: unchunked in full mode, [`DEFAULT_WINDOW_CHUNK`] in window mode.
     pub prefill_chunk: Option<usize>,
@@ -170,6 +163,7 @@ impl KvCacheConfig {
         if let Some(q) = self.quant {
             q.check(head_dim).map_err(invalid)?;
         }
+        self.check_store_dtype()?;
         if let Some(rows) = self.max_rows()
             && u32::try_from(rows).is_err()
         {
@@ -218,7 +212,7 @@ impl KvCacheConfig {
     pub fn row_bytes(&self, head_dim: usize, dt: Dtype) -> usize {
         match self.quant {
             Some(q) => q.row_words(head_dim, dt) * 4,
-            None => head_dim * dt.size(),
+            None => head_dim * self.store_dt(dt).size(),
         }
     }
 }
@@ -340,7 +334,7 @@ impl KvCache {
         let layout = cfg.layout();
         let (kn, vn) = match cfg.quant {
             Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
-            None => (k.clone(), v.clone()),
+            None => (self.store_rows(k)?, self.store_rows(v)?),
         };
         let target = cfg.rows_at(need);
         let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
@@ -422,7 +416,7 @@ impl KvCache {
                     let rows = if refs.len() == 1 { parts[0].clone() } else { Array::try_concatenate(&refs, 2)? };
                     match quant {
                         Some(qz) => Array::try_kv_dequantize(&rows, d, qz, q.dtype()),
-                        None => rows.try_contiguous(),
+                        None => store::widened(&rows, q.dtype()),
                     }
                 };
                 let (ku, vu) = (gather(&kb)?, gather(&vb)?);
@@ -486,9 +480,10 @@ impl Array {
     }
 
     /// Attention of `q` [B, H, Tq, D] (query row i at position `offset + i`) over KV-cache stores
-    /// `k`, `v` [B, Hkv, rows, D] (q's dtype) or packed [B, Hkv, rows, row words] (U32, with
-    /// `quant`), position j read from row `layout.row(j)`; each query sees its visible set in
-    /// logical order (docs/FP_CONTRACT.md "KV cache modes").
+    /// `k`, `v` [B, Hkv, rows, D] (q's dtype, or f16/bf16 under f32 q: a 16-bit store) or
+    /// packed [B, Hkv, rows, row words] (U32, with `quant`), position j read from row
+    /// `layout.row(j)`; each query sees its visible set in logical order (docs/FP_CONTRACT.md
+    /// "KV cache modes").
     pub fn try_kv_attention(q: &Array, k: &Array, v: &Array, scale: f32, offset: u32, layout: KvLayout, quant: Option<KvQuant>) -> Result<Array> {
         Array::try_kv_attention_with(q, k, v, scale, offset, layout, quant, crate::AttnImpl::Exact)
     }
@@ -514,7 +509,7 @@ impl Array {
                 qz.check(d).map_err(|e| invalid(format!("kv_attention: {e}")))?;
                 (Dtype::U32, qz.row_words(d, q.dtype()))
             }
-            None => (q.dtype(), d),
+            None => (if store::kv_dtype_ok(q.dtype(), k.dtype()) { k.dtype() } else { q.dtype() }, d),
         };
         if k.dtype() != want_dt || ks[3] != want_e {
             return Err(invalid(format!("kv_attention: stores {:?} {ks:?} must be {want_dt:?} rows of {want_e}", k.dtype())));
@@ -671,10 +666,12 @@ pub(crate) fn encode_gpu(
             let c = if forced > 0 { forced } else { KV_SCRATCH / row_bytes.max(1) }.clamp(1, tq);
             let sc = Arc::new(Storage::alloc(row_bytes * c)?);
             let es = k.dtype().size();
+            // a 16-bit store under f32: the mixed kernels (FP_CONTRACT_KV_DTYPE.md)
+            let kd = if quant.is_none() && k.dtype() != dt { format!("_kv{}", k.dtype().name()) } else { kind(quant).to_string() };
             let (scores, softmax, pv) = (
-                ctx.pipeline(&format!("kv_scores{}_{}", kind(quant), dt.name()))?,
+                ctx.pipeline(&format!("kv_scores{kd}_{}", dt.name()))?,
                 ctx.pipeline(&format!("kv_softmax_{}", dt.name()))?,
-                ctx.pipeline(&format!("kv_pv{}_{}", kind(quant), dt.name()))?,
+                ctx.pipeline(&format!("kv_pv{kd}_{}", dt.name()))?,
             );
             let mut dispatches = 0;
             for i0 in (0..tq).step_by(c) {
@@ -810,7 +807,7 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                                 reference::kvcache::dequantize_row(&row, qz, d, odt)
                             })
                             .collect(),
-                        None => (0..rows * d).map(|x| odt.load(ab[base + x])).collect(),
+                        None => (0..rows * d).map(|x| a.dtype().load(ab[base + x])).collect(),
                     }
                 })
             };

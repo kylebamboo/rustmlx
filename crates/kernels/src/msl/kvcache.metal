@@ -6,7 +6,8 @@
 //   (sinks at rows 0..S-1, ring rows S..S+R-1). The three stages repeat the decode schedule of
 //   attention.metal (same ops, same order); the differences are the per-row key list, the
 //   softmax tree slot of a key (its position), and P.V chains over visible keys only.
-// Storage readers: RxKvDense<T> (dtype rows of D values) and RxKvQuant<T, BITS> (packed rows,
+// Storage readers: RxKvDense<T, KV> (rows of D values in KV: T, or f16/bf16 under f32 T, a 16-bit
+// store widened exactly, docs/FP_CONTRACT_KV_DTYPE.md) and RxKvQuant<T, BITS> (packed rows,
 // dequantised in registers as R(fma(s, q, b))).
 
 // Must match `kernels::KvParams::to_bytes`.
@@ -44,20 +45,20 @@ static inline uint rx_kv_row(uint j, constant RxKvParams& P) {
     return P.ring == 0 ? j - P.shift : P.sinks + (j - P.sinks) % P.ring;
 }
 
-template <typename T>
+template <typename T, typename KV = T>
 struct RxKvDense {
-    typedef typename T::bits elem;
-    static float at(device const elem* row, uint dd, constant RxKvParams& P) { return T::load(row[dd]); }
+    typedef typename KV::bits elem;
+    static float at(device const elem* row, uint dd, constant RxKvParams& P) { return KV::load(row[dd]); }
     // value dd of successive rows (index arithmetic hoisted out of P.V chains)
     struct Col {
         uint dd;
         Col(uint dd_, constant RxKvParams& P) : dd(dd_) {}
-        float at(device const elem* row) const thread { return T::load(row[dd]); }
+        float at(device const elem* row) const thread { return KV::load(row[dd]); }
     };
     // FMA chain over dd = 0..d-1 from +0 of q[dd] * row[dd]
-    static float dot(threadgroup const elem* q, device const elem* row, constant RxKvParams& P) {
+    static float dot(threadgroup const typename T::bits* q, device const elem* row, constant RxKvParams& P) {
         float acc = 0.0f;
-        for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(q[dd]), T::load(row[dd]), acc);
+        for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(q[dd]), KV::load(row[dd]), acc);
         return acc;
     }
 };
@@ -397,6 +398,11 @@ template <typename T, typename S>
 RX_KV_DT(f32, RxF32)
 RX_KV_DT(f16, RxF16)
 RX_KV_DT(bf16, RxBF16)
+// a 16-bit store under f32 activations (single-row schedule; the multi-row one widens a gather)
+RX_INSTANTIATE("kv_scores_kvf16_f32", kv_scores, RxF32, RxKvDense<RxF32, RxF16>)
+RX_INSTANTIATE("kv_scores_kvbf16_f32", kv_scores, RxF32, RxKvDense<RxF32, RxBF16>)
+RX_INSTANTIATE("kv_pv_kvf16_f32", kv_pv, RxF32, RxKvDense<RxF32, RxF16>)
+RX_INSTANTIATE("kv_pv_kvbf16_f32", kv_pv, RxF32, RxKvDense<RxF32, RxBF16>)
 
 kernel void kv_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) y[0] = sizeof(RxKvParams);

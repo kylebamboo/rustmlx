@@ -22,6 +22,10 @@
 //!                             (e.g. llama's base file) instead of tokenising -f
 //!   --per-token FILE          KL mode: also write each scored token's KLD and Δp, one
 //!                             `kld<TAB>dp` line per token in order (for paired comparisons)
+//!   --kv-dtype f32|bf16|f16|default
+//!                             run each chunk through a KV cache with this K/V store
+//!                             (docs/FP_CONTRACT_KV_DTYPE.md) instead of the cacheless forward
+//!                             (which attends over the unrounded f32 keys and values)
 //!
 //! The tokens follow llama-perplexity: the whole corpus is tokenised with `parse_special` off
 //! (the text of a control token such as `<|endoftext|>` is plain text; only user-defined tokens
@@ -46,7 +50,7 @@ use std::io::{BufReader, BufWriter, Write};
 use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
-[--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE]";
+[--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] [--kv-dtype f32|bf16|f16|default]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -61,6 +65,7 @@ pub struct Args {
     pub logits: Option<String>,
     pub tokens_from: Option<String>,
     pub per_token: Option<String>,
+    pub kv_dtype: Option<String>,
 }
 
 impl Args {
@@ -89,6 +94,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--logits" => a.logits = Some(val()?),
             "--tokens-from" => a.tokens_from = Some(val()?),
             "--per-token" => a.per_token = Some(val()?),
+            "--kv-dtype" => a.kv_dtype = Some(val()?),
             _ => return Err(format!("unknown flag {f}")),
         }
     }
@@ -121,7 +127,7 @@ fn create(path: &str) -> Result<BufWriter<File>> {
 
 /// Where the model-side logits come from.
 enum Source {
-    Model { model: Box<LlamaModel>, n_vocab: usize, bos: Option<u32> },
+    Model { model: Box<LlamaModel>, n_vocab: usize, bos: Option<u32>, kv: Option<rustmlx::kvcache::KvCacheConfig> },
     File { header: Header, reader: BufReader<File> },
 }
 
@@ -129,13 +135,22 @@ impl Source {
     /// Scored rows of chunk `i` as f32 logits [scored × n_vocab].
     fn rows(&mut self, ch: &Chunks, tokens: &[u32], i: usize) -> Result<Vec<f32>> {
         match self {
-            Source::Model { model, n_vocab, bos } => {
+            Source::Model { model, n_vocab, bos, kv } => {
                 let input = ch.input(tokens, i, *bos);
-                // one forward of the whole chunk; logits only for the scored positions
-                // (the output projection is per row, so these are the full forward's bits)
-                let h = model.hidden_states(&input)?;
-                let h = h.try_slice(0, ch.first(), ch.n_ctx - 1)?;
-                let v = model.logits_from_hidden(&h)?.to_vec()?;
+                let v = match kv {
+                    // one cached forward of the whole chunk (its K/V through the store), all rows
+                    Some(cfg) => {
+                        let mut cache = model.new_cache_with(*cfg)?;
+                        model.forward(&input, &mut cache, false)?.try_slice(0, ch.first(), ch.n_ctx - 1)?.to_vec()?
+                    }
+                    // one forward of the whole chunk; logits only for the scored positions
+                    // (the output projection is per row, so these are the full forward's bits)
+                    None => {
+                        let h = model.hidden_states(&input)?;
+                        let h = h.try_slice(0, ch.first(), ch.n_ctx - 1)?;
+                        model.logits_from_hidden(&h)?.to_vec()?
+                    }
+                };
                 let width = model.config.vocab_size;
                 if width == *n_vocab {
                     return Ok(v);
@@ -195,7 +210,11 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
             return Err(Error::Format(format!("{m}: output has {} rows for {n_vocab} tokens", model.config.vocab_size)));
         }
         eprintln!("loaded {m} in {:.2?} ({:?}, n_vocab {n_vocab}, add_bos {})", t0.elapsed(), device, bos.is_some());
-        Source::Model { model: Box::new(model), n_vocab, bos }
+        let kv = match a.kv_dtype.as_deref() {
+            Some(s) => Some(rustmlx::kvcache::KvCacheConfig { store_dtype: rustmlx::kvcache::parse_kv_dtype(s)?, ..Default::default() }),
+            None => None,
+        };
+        Source::Model { model: Box::new(model), n_vocab, bos, kv }
     } else {
         let p = a.logits.as_deref().unwrap_or_default();
         let mut reader = open(p)?;

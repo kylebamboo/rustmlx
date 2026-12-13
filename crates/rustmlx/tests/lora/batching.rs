@@ -75,7 +75,7 @@ fn batch_oracle(m: &LlamaModel, seqs: &[(Vec<u32>, Vec<bool>)]) -> (Vec<f32>, f3
         if t.len() < 2 {
             continue;
         }
-        let lp = m.forward(&t[..t.len() - 1], &mut m.new_cache(), false).unwrap().astype(Dtype::F32).try_log_softmax(-1).unwrap().to_vec().unwrap();
+        let lp = m.forward(&t[..t.len() - 1], &mut base_cache(m), false).unwrap().astype(Dtype::F32).try_log_softmax(-1).unwrap().to_vec().unwrap();
         nll.extend((1..t.len()).filter(|&i| mk[i]).map(|i| f32::from_bits(lp[(i - 1) * V + t[i] as usize].to_bits() ^ 0x8000_0000)));
     }
     let sum = reference::reduce::sum_row_f32(&nll);

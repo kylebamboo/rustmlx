@@ -36,7 +36,7 @@ println!("{}", tok.decode(&out, true)?);
 | RoPE | split-half and partial; scaling `linear`, `dynamic` (NTK), `llama3` and `yarn` from `config.json` |
 | GGUF | Llama, Qwen2/3, Qwen3-MoE and Qwen2-MoE (block-quantised experts), Qwen3.5 (`qwen35`); F32/F16/BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0/1, Q4_0/1, IQ4_NL, IQ4_XS (standard `_K_M`/`_K_S`/legacy files); other types are refused with a clear error. A quantiser writes Q8_0/Q4_K/Q6_K/Q4_K_M byte-identical to `llama-quantize` |
 | Generation | greedy and seeded sampling (temperature, top-k, top-p), identical on GPU and CPU |
-| Long context | sliding-window KV cache with attention sinks, 8-bit KV cache, chunked prefill: opt-in modes, each its own exact model ([inference.md](docs/inference.md#long-context)) |
+| Long context | sliding-window KV cache with attention sinks, 8-bit KV cache, a bf16 KV store for f32 (GGUF) models by default (f32 opt-in), chunked prefill: opt-in modes, each its own exact model ([inference.md](docs/inference.md#long-context)) |
 | Training | LoRA/QLoRA on frozen dense or quantised weights, batching, gradient accumulation; PEFT/Unsloth adapter files |
 | Steering | Frozen orthogonal Procrustes residual-stream steering (dense or factored, opt-in hook, zero cost when `steer: None`; [contract](docs/FP_CONTRACT_STEER.md), [results](docs/STEER_RESULTS.md)) |
 

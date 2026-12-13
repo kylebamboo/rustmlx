@@ -3,7 +3,11 @@
 //! time per token in attention (a profiled step), KV bytes and peak live bytes.
 //!
 //! cargo run --release -p rustmlx --example bench_long -- <model-dir|file.gguf> <context> [steps]
-//!     [--window N] [--sinks S] [--quant q8|q4] [--chunk N] [--attn exact|flash]
+//!     [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N]
+//!     [--attn exact|flash] [--yarn F]
+//!
+//! `--yarn F`: YaRN RoPE scaling by F over 32768 native positions (Qwen3's documented long-context
+//! setting; a GGUF carries none), applied after loading.
 //!
 //! The prompt is synthetic token ids: the speed of a step does not depend on the token values.
 
@@ -15,12 +19,13 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--chunk N] [--attn exact|flash]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
     let mut pos = vec![];
     let mut attn_impl = rustmlx::AttnImpl::Exact;
+    let mut yarn: Option<f64> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -29,7 +34,9 @@ fn main() -> Result<()> {
             "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
             "--attn" => attn_impl = val().parse().unwrap_or_else(|_| usage()),
+            "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
+            "--kv-dtype" => kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
             _ => pos.push(a.clone()),
         }
     }
@@ -45,6 +52,11 @@ fn main() -> Result<()> {
         LlamaModel::load(dir, Device::Gpu)?
     };
     m.attn_impl = attn_impl;
+    if let Some(f) = yarn {
+        let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f}, "original_max_position_embeddings": 32768}}}}"#);
+        let json = rustmlx::json::parse(&cfg).map_err(|e| rustmlx::Error::InvalidArgument(format!("--yarn: {e:?}")))?;
+        m.config.rope_scaling = rustmlx::rope::scaling_from_config(&json)?;
+    }
     let weights = alloc::live_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
     rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
@@ -113,7 +125,7 @@ fn main() -> Result<()> {
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;
     println!(
-        "ctx {ctx} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token) | peak live {:.2} GB",
+        "ctx {ctx} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token; estimate {:.2} GB stored, {:.2} GB peak) | peak live {:.2} GB",
         mode(&kv),
         prefill,
         ctx as f64 / prefill,
@@ -124,6 +136,8 @@ fn main() -> Result<()> {
         gb(cache.bytes() as f64),
         cache.capacity(),
         est.bytes_per_token,
+        gb(est.bytes as f64),
+        gb(est.peak_bytes as f64),
         gb(alloc::peak_bytes() as f64)
     );
     Ok(())
@@ -136,6 +150,9 @@ fn mode(kv: &KvCacheConfig) -> String {
     };
     if let Some(q) = kv.quant {
         s += &format!(" q{}", q.bits);
+    }
+    if let Some(dt) = kv.store_dtype {
+        s += &format!(" kv {}", dt.name());
     }
     s + &format!(" chunk {}", kv.prefill_chunk.unwrap_or(0))
 }

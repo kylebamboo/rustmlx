@@ -323,6 +323,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array) -> Result<Vec<Opt
             // the transpose of a rotation is the rotation by -angle: rope(g, cos, -sin)
             vec![Some(g.try_rope(&inputs[1], &inputs[2].try_neg()?, traditional)?), None, None]
         }
+        Prim::Attention { .. } if inputs[1].dtype() != inputs[0].dtype() => {
+            return Err(Error::Unsupported("gradient of attention over a 16-bit KV store (an f32 model's default cache, docs/FP_CONTRACT_KV_DTYPE.md): train with hidden_states (no cache) or a cache with store_dtype Some(F32)".into()));
+        }
         Prim::Attention { scale_bits, mask } => {
             let scale = f32::from_bits(scale_bits);
             let (_, gs) = vjp(|p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]), &inputs[..3], std::slice::from_ref(g))?;

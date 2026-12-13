@@ -1046,15 +1046,15 @@ fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::Attention { scale_bits, mask } if inputs[0].shape()[2] <= ATTN_DECODE_MAX_TQ => {
-            // decode schedule: scores -> softmax -> P @ V through a [rows, Tk] scratch buffer
-            // (bit-identical to the fused kernel; see attention.metal)
+            // decode schedule: scores -> softmax -> P @ V via a [rows, Tk] scratch (the fused
+            // kernel's bits; attention.metal)
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-            let dt = node.dtype().name();
+            let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
             let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
             let tk = p.tk as usize;
             let s_bytes = rows.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
             let sc = Arc::new(Storage::alloc(s_bytes)?);
-            let (qb, kb, vb) = (inputs[0].offset() * node.dtype().size(), inputs[1].offset() * node.dtype().size(), inputs[2].offset() * node.dtype().size());
+            let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
             let pbytes = p.to_bytes();
             if tk > 0 {
                 enc.set_pipeline(&*ctx.pipeline(&format!("attn_scores_{dt}"))?);
@@ -1085,13 +1085,13 @@ fn encode_gpu(
         }
         Prim::Attention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", node.dtype().name()))?);
+            enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype())))?);
             for k in 0..3 {
-                enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * node.dtype().size());
+                enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * inputs[k].dtype().size());
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            // B*H*Tq is bounded by the validated output shape; checked anyway (the kernel indexes in uint)
+            // B*H*Tq fits the validated shape; checked anyway (the kernel indexes in uint)
             let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))?;
             enc.dispatch_threadgroups(MTLSize::x(rows as usize), MTLSize::x(THREADGROUP));
         }
@@ -1492,8 +1492,8 @@ fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out
                 let a = &inputs[k];
                 let bits = bits_of(&ins[k], a)?;
                 check(a.shape(), a.strides(), a.offset(), bits.len())?;
-                // k/v may be head-strided views of a cache buffer: gather row-major
-                Ok((0..a.size()).map(|e| dt.load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
+                // k/v may be head-strided views of a (16-bit) cache store: gather, widen
+                Ok((0..a.size()).map(|e| a.dtype().load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
             };
             let (q, k, v) = (load(0)?, load(1)?, load(2)?);
             let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);

@@ -539,7 +539,7 @@ fn ring_wraps_many_times_with_identical_streams() {
     let toks = tokens(700, 3);
     for cfg in [
         KvCacheConfig { window: Some(6), sinks: 3, prefill_chunk: Some(2), ..Default::default() },
-        KvCacheConfig { window: Some(5), sinks: 0, prefill_chunk: Some(1), quant: Some(KvQuant::Q8) },
+        KvCacheConfig { window: Some(5), sinks: 0, prefill_chunk: Some(1), quant: Some(KvQuant::Q8), ..Default::default() },
     ] {
         let rows = cfg.max_rows().unwrap();
         let a = run(&g, cfg, &toks, Some(1));
@@ -581,7 +581,7 @@ fn window_mode_memory_stays_bounded_over_10k_decode_steps() {
     let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
     for cfg in [
         KvCacheConfig { window: Some(64), sinks: 4, prefill_chunk: Some(16), ..Default::default() },
-        KvCacheConfig { window: Some(64), sinks: 4, prefill_chunk: Some(16), quant: Some(KvQuant::Q8) },
+        KvCacheConfig { window: Some(64), sinks: 4, prefill_chunk: Some(16), quant: Some(KvQuant::Q8), ..Default::default() },
     ] {
         let mut cache = m.new_cache_with(cfg).unwrap();
         let mut tok = 1u32;
