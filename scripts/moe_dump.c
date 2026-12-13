@@ -2,7 +2,8 @@
 // `examples/moe_route_cmp.rs` (docs/moe.md "Why the MoE's KLD is higher"). Links the
 // installed libllama; an eval callback copies each layer's `ffn_moe_logits`, `ffn_moe_probs`
 // and `ffn_moe_topk` tensors, and the logits of the scored positions (256..510) are saved.
-// Sizes are Qwen3-30B-A3B's (48 layers, 128 experts, top-8) and llama-perplexity's -c 512.
+// Sizes are Qwen3-30B-A3B's (requires NL = 48 layers, all MoE, 128 experts, top-8) and
+// llama-perplexity's -c 512.
 //
 //   cc -O2 -I$(brew --prefix)/include scripts/moe_dump.c -L$(brew --prefix)/lib -lllama -lggml -lggml-base -o moe_dump
 //   ./moe_dump MODEL.gguf wiki.test.raw CHUNKS OUT_DIR   # writes tokens.bin, llama_c{i}_{route,logits}.bin
@@ -53,6 +54,9 @@ static bool cb(struct ggml_tensor *t, bool ask, void *ud) {
     if (ask) return which >= 0;
     if (which < 0) return true;
     if (L >= NL) die("layer beyond the dumped count in", n);
+    const enum ggml_type want_type = which == 2 ? GGML_TYPE_I32 : GGML_TYPE_F32;
+    if (t->type != want_type) die("unexpected tensor element type in", n);
+    if (t->ne[2] != 1 || t->ne[3] != 1) die("unexpected higher dimensions (ne[2..3] != 1) in", n);
     if (t->ne[0] != (which == 2 ? K : E)) die("unexpected row width (experts or top-k) in", n);
     int T = (int)t->ne[1];
     if (T != CTX) { fprintf(stderr, "tensor %s ne1=%lld ne0=%lld\n", n, (long long)t->ne[1], (long long)t->ne[0]); exit(1); }
@@ -87,6 +91,7 @@ int main(int argc, char **argv) {
     mp.n_gpu_layers = 999;
     struct llama_model *m = llama_model_load_from_file(model, mp);
     if (!m) die("cannot load the model", model);
+    if (llama_model_n_layer(m) != NL) die("model must have NL = 48 layers (all MoE):", model);
     const struct llama_vocab *v = llama_model_get_vocab(m);
     FILE *f = open_or_die(corpus, "rb");
     // a regular file only: a pipe cannot seek, and the size must fit llama_tokenize's int
@@ -95,7 +100,7 @@ int main(int argc, char **argv) {
     if (sz < 0 || sz > 0x7fffffffL - 16 || fseek(f, 0, SEEK_SET) != 0) die("cannot size (or larger than 2 GB)", corpus);
     char *txt = malloc((size_t)sz + 1);
     if (!txt || fread(txt, 1, (size_t)sz, f) != (size_t)sz) die("cannot read", corpus);
-    fclose(f);
+    close_or_die(f, corpus);
     if (sz > 0 && txt[sz - 1] == '\n') sz--;
     txt[sz] = 0;
     int cap = (int)sz + 16;

@@ -68,6 +68,8 @@ fn plain_choice(ctx: &kernels::Context, p: &MatmulParams, dt: &str) -> Result<(s
 #[cfg(test)]
 thread_local! {
     /// Test override: a lower reported limit for `matvec1n`'s pipeline on this thread.
+    /// `crate::eval` encodes synchronously on the calling thread (`eval::run` spawns no worker
+    /// threads), so thread-local overrides/records apply iff `eval` runs on the guard's thread.
     pub(crate) static NARROW_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Test record, while a test holds `Some`: the kernel of each plain dense matmul
     /// [`plain_pipeline`] chose on this thread (nothing is recorded otherwise).
@@ -198,6 +200,44 @@ mod tests {
         }
     }
 
+    /// RAII guard for `NARROW_LIMIT` and `BOUND` so an early `?` return or panic never leaves
+    /// thread-local recording or limit overrides active on the test thread.
+    struct NarrowGuard {
+        owner: std::thread::ThreadId,
+    }
+
+    impl NarrowGuard {
+        fn new(limit: Option<usize>, record: bool) -> Self {
+            NARROW_LIMIT.with(|l| {
+                assert!(l.get().is_none(), "nested NarrowGuard on the same thread");
+                l.set(limit);
+            });
+            BOUND.with(|b| {
+                let mut slot = b.borrow_mut();
+                assert!(slot.is_none(), "nested BOUND recording on the same thread");
+                if record {
+                    *slot = Some(vec![]);
+                }
+            });
+            Self { owner: std::thread::current().id() }
+        }
+
+        fn take_bound(&self) -> Vec<&'static str> {
+            assert_eq!(std::thread::current().id(), self.owner, "eval must encode on the calling thread");
+            BOUND.with(|b| b.borrow_mut().take()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for NarrowGuard {
+        fn drop(&mut self) {
+            debug_assert_eq!(std::thread::current().id(), self.owner);
+            NARROW_LIMIT.with(|l| l.set(None));
+            BOUND.with(|b| {
+                b.borrow_mut().take();
+            });
+        }
+    }
+
     /// Review fix: a `matvec1n` pipeline allowing fewer than MV_THREADS threads falls back to
     /// `matvec1` (same bits) instead of failing the eval; with the limit lifted it runs again.
     #[test]
@@ -213,19 +253,26 @@ mod tests {
         assert!(plain_pipeline(ctx, &p, "f32")?.1, "without a limit: matvec1n");
         // the kernel each GPU run binds (the bits are equal either way, so record it)
         let bound = |limit: Option<usize>| -> crate::Result<(Vec<u32>, Vec<&'static str>)> {
-            BOUND.with(|b| *b.borrow_mut() = Some(vec![]));
-            NARROW_LIMIT.with(|l| l.set(limit));
-            let got = run(Device::Gpu);
-            NARROW_LIMIT.with(|l| l.set(None));
-            Ok((got?, BOUND.with(|b| b.borrow_mut().take()).unwrap_or_default()))
+            let guard = NarrowGuard::new(limit, true);
+            let got = run(Device::Gpu)?;
+            Ok((got, guard.take_bound()))
         };
         assert_eq!(bound(Some(MatmulParams::MV_THREADS - 1))?, (want.clone(), vec!["matvec1"]), "below the limit: matvec1, same bits");
         assert_eq!(bound(None)?, (want, vec!["matvec1n"]), "without the limit: matvec1n again");
+        // an error inside a guarded scope still resets BOUND and NARROW_LIMIT on drop
+        let failing = || -> crate::Result<()> {
+            let _guard = NarrowGuard::new(Some(1), true);
+            let _ = Array::from_slice(&[1.0f32], &[1, 1], Device::Gpu)?.try_matmul(&Array::from_slice(&[1.0f32; 2], &[2, 1], Device::Gpu)?)?;
+            Ok(())
+        };
+        assert!(failing().is_err());
+        assert!(BOUND.with(|b| b.borrow().is_none()) && NARROW_LIMIT.with(|l| l.get().is_none()));
         // the profile label follows the same decision on the eval's context
         let ins = [Array::from_slice(&xv, &[1, k], Device::Gpu)?, Array::from_slice(&wv, &[n, k], Device::Gpu)?.t()];
-        NARROW_LIMIT.with(|l| l.set(Some(MatmulParams::MV_THREADS - 1)));
-        let limited = label(ctx, &ins);
-        NARROW_LIMIT.with(|l| l.set(None));
+        let limited = {
+            let _guard = NarrowGuard::new(Some(MatmulParams::MV_THREADS - 1), false);
+            label(ctx, &ins)
+        };
         assert_eq!((limited.as_str(), label(ctx, &ins).as_str()), ("matvec1", "matvec1n"));
         Ok(())
     }
