@@ -57,8 +57,7 @@ fn loss(m: &LlamaModel) -> Result<Array> {
     let n = SEQ.len() - 1;
     // a cache storing the activation dtype (the weights' here): no gradient flows through an f32
     // model's default bf16 store (docs/FP_CONTRACT_KV_DTYPE.md)
-    let store_dtype = params(m).first().map(Array::dtype).filter(|&d| d == Dtype::F32);
-    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype, ..Default::default() })?;
+    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: Some(m.activation_dtype()), ..Default::default() })?;
     let logits = m.forward(&SEQ[..n], &mut cache, false)?; // [n, V] in the activation dtype
     let tgt = Array::from_indices(&SEQ[1..], &[n], m.device)?;
     Array::try_cross_entropy(&logits.try_astype(Dtype::F32)?, &tgt)

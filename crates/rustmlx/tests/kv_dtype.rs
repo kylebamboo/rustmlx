@@ -1,13 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! The opt-in 16-bit KV store under f32 activations (docs/FP_CONTRACT_KV_DTYPE.md):
+//! The 16-bit KV store under f32 activations, bf16 by default (docs/FP_CONTRACT_KV_DTYPE.md):
 //! - ops: every attention path over f16/bf16 K and V with f32 queries (exact decode and
 //!   prefill, both P·V tiles, forced passes, the causal skip on and off, Tk = 0; flash decode
 //!   with one and several segments, flash prefill; window/sinks KV attention with the ring
 //!   wrapped) gives GPU == CPU == the f32 op over the exactly widened copies, on head-strided
 //!   views of a store at odd offsets;
 //! - models: every mode GPU == CPU, chunked == one-shot == token by token, the stored rows
-//!   are the contract's rounding of the f32 cache's rows, `store_dtype: None` and `Some(F32)`
-//!   are the default bits, the refusals;
+//!   are the contract's rounding of the f32 cache's rows, `store_dtype: None` is the bf16
+//!   store's bits and `Some(F32)` the f32 cache's (the opt-out), the refusals;
 //! - memory: the estimate's store and conversion terms, and the measured cache bytes.
 //!
 //! Tests here touch process-wide knobs (attention passes, P·V tile, query chunk rows) and
@@ -456,6 +456,26 @@ fn refusals_at_cache_creation() {
 #[test]
 fn estimate_counts_the_16_bit_store() {
     let m = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::F32, device: Device::Gpu, attn: AttnImpl::Exact };
+    // the default under f32 activations is the bf16 store, term for term (every field, every
+    // mode, exact and flash, GPU and CPU, both usages)
+    for attn in [AttnImpl::Exact, AttnImpl::Flash] {
+        for device in [Device::Gpu, Device::Cpu] {
+            let md = KvDims { attn, device, ..m };
+            let modes = [
+                KvCacheConfig::default(),
+                KvCacheConfig { prefill_chunk: Some(2048), ..Default::default() },
+                KvCacheConfig { window: Some(4096), sinks: 4, ..Default::default() },
+            ];
+            for cfg in modes {
+                for usage in [KvUse::PromptThenDecode, KvUse::MultiTurn] {
+                    for (p, c) in [(1000, 1300), (32_768, 33_000), (70_000, 131_072)] {
+                        let bf = KvCacheConfig { store_dtype: Some(Dtype::BF16), ..cfg };
+                        assert_eq!(estimate(&md, p, c, &cfg, usage), estimate(&md, p, c, &bf, usage), "{attn:?} {device:?} {cfg:?} {usage:?} {p} {c}");
+                    }
+                }
+            }
+        }
+    }
     let f32_cfg = KvCacheConfig { prefill_chunk: Some(2048), store_dtype: Some(Dtype::F32), ..Default::default() };
     for st in STORES {
         let cfg = KvCacheConfig { store_dtype: Some(st), ..f32_cfg };

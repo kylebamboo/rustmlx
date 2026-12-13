@@ -385,7 +385,7 @@ template <typename T>
 }
 
 // Prefill (Tq > 4): a register-tiled schedule of the same steps. Grid (ceil(G * Tq / R),
-// B * Hkv) threadgroups of NT threads (RX_FT_NT = 256; RX_FT_NT_F32 = 128 for f32 with D <= 128) and
+// B * Hkv) threadgroups of NT threads (RX_FT_NT = 256; RX_FT_NT_F32 = 128 for f32 Q and K/V with D <= 128) and
 // R = 16 rows of one GQA group. Each segment is processed in chunks of KC = 64 keys (2 whole
 // blocks), so the scores fit in threadgroup memory:
 //   1. scores: thread (qy, kx) runs the dot chains of rows 4 qy .. 4 qy + 3 against R * KC / (4 NT)
@@ -406,7 +406,7 @@ template <typename T>
 // changed nothing. Threadgroup tiles are plain float arrays written one element per thread: a
 // float4-typed tile written per component by different threads compiles to a 16-byte
 // read-modify-write and loses updates.
-#define RX_FT_NT 256      // threads; f32 with D <= 128: RX_FT_NT_F32
+#define RX_FT_NT 256      // threads; f32 Q and K/V with D <= 128: RX_FT_NT_F32
 #define RX_FT_NT_F32 128
 #define RX_FT_R 16
 #define RX_FT_KC 64u

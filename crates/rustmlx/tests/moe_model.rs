@@ -40,8 +40,7 @@ fn logits(m: &LlamaModel, tokens: &[u32]) -> Vec<u32> {
 }
 
 fn act_cache(m: &LlamaModel) -> rustmlx::nn::KvCache {
-    let f32 = m.forward(&[0], &mut m.new_cache(), true).unwrap().dtype() == Dtype::F32;
-    m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: f32.then_some(Dtype::F32), ..Default::default() }).unwrap()
+    m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: Some(m.activation_dtype()), ..Default::default() }).unwrap()
 }
 
 #[test]

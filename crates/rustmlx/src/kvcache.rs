@@ -8,8 +8,8 @@
 //! - **quantised** (8-bit; 4-bit as an experiment): each (token, KV head) row is quantised on
 //!   write with MLX's affine scheme in groups of 64 (or 32); attention is defined over the
 //!   dequantised cache.
-//! - **16-bit store** (f32 activations): keys and values rounded to f16/bf16 on write, widened
-//!   exactly on read (`store_dtype`; docs/FP_CONTRACT_KV_DTYPE.md); never with quantisation.
+//! - **store dtype** (f32 activations): K/V rounded to bf16 (the default) or f16 on write,
+//!   widened on read; `store_dtype` f32 opts out (docs/FP_CONTRACT_KV_DTYPE.md).
 //!
 //! Each mode is exact GPU == CPU under its own definition. [`estimate`] gives the cache's
 //! memory for a model, context and mode; [`check_memory`] refuses a context that would not fit.
@@ -138,7 +138,7 @@ pub struct KvCacheConfig {
     pub window: Option<usize>,
     /// Attention sinks: the first `sinks` positions stay visible forever (needs a window).
     pub sinks: usize,
-    /// Quantised storage; `None`: unquantised (the activation dtype, or `store_dtype`).
+    /// Quantised storage; `None`: rows in the store dtype ([`KvCacheConfig::store_dt`]).
     pub quant: Option<KvQuant>,
     /// K/V store dtype ([`KvCacheConfig::store_dt`]): `None` is bf16 for an unquantised cache
     /// under f32 activations, else the activation dtype; `Some(F32)` the f32 cache; `Some(F16)`.

@@ -28,18 +28,15 @@ pub fn parse_kv_dtype(s: &str) -> Result<Option<Dtype>> {
 pub const DEFAULT_F32_STORE: Dtype = Dtype::BF16;
 
 /// Parse a KV quantisation as the `generate` CLI takes it (`--kv-quant`): `none` (unquantised:
-/// the activation dtype, or `store_dtype`), `q8`, or `q4` (an experiment). Dtype names are
-/// refused: a 16-bit store is `--kv-dtype` ([`parse_kv_dtype`]), f32 is never a choice.
+/// rows in the store dtype, [`KvCacheConfig::store_dt`]), `q8`, or `q4` (an experiment). Dtype
+/// names are refused here: the store dtype is `--kv-dtype` ([`parse_kv_dtype`]: bf16, f16, f32).
 pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
     match s {
         "none" => Ok(None),
         "q8" => Ok(Some(KvQuant::Q8)),
         "q4" => Ok(Some(KvQuant::Q4)),
-        "bf16" | "f16" | "fp16" | "half" => Err(invalid(format!(
-            "KV storage {s:?}: not a quantisation; use \"none\" (the activation dtype; or q8, or the q4 experiment), or a 16-bit store with --kv-dtype"
-        ))),
-        "f32" | "fp32" | "float" => Err(invalid(format!(
-            "KV storage {s:?}: not a quantisation; use \"none\" (or q8, or the q4 experiment): an unquantised cache stores the activation dtype"
+        "bf16" | "f16" | "fp16" | "half" | "f32" | "fp32" | "float" => Err(invalid(format!(
+            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or q8, or the q4 experiment), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
         ))),
         _ => Err(invalid(format!("KV storage {s:?}: expected none or q8 (or the q4 experiment)"))),
     }
@@ -86,20 +83,23 @@ impl KvCacheConfig {
     /// The storage dtype on its own (`validate`): a float dtype.
     pub(crate) fn check_store_dtype(&self) -> Result<()> {
         match self.store_dtype {
-            Some(dt) if !dt.is_float() => Err(invalid(format!("KV store dtype {dt:?}: expected f16 or bf16"))),
+            Some(dt) if !dt.is_float() => Err(invalid(format!("KV store dtype {dt:?}: expected bf16, f16 or f32"))),
             _ => Ok(()),
         }
     }
 
-    /// The storage dtype against the model's activation dtype `act` (at cache creation): the
-    /// activation dtype itself (the default mode, with or without quantisation), or f16/bf16
-    /// under f32 activations, a 16-bit store, which is never combined with a quantised cache
-    /// (both define the stored row; FP_CONTRACT_KV_DTYPE.md, "Rule: exclusive with quantised
-    /// storage").
+    /// The storage dtype against the model's activation dtype `act` (at cache creation): `None`
+    /// ([`KvCacheConfig::store_dt`]: bf16 for an unquantised cache under f32 activations), the
+    /// activation dtype itself (with or without quantisation), or f16/bf16 under f32
+    /// activations, a 16-bit store, which is never combined with a quantised cache (both define
+    /// the stored row; FP_CONTRACT_KV_DTYPE.md, "Rule: exclusive with quantised storage").
     pub fn check_activation(&self, act: Dtype) -> Result<()> {
         match (self.store_dtype, self.quant) {
+            (Some(Dtype::F32), _) if act != Dtype::F32 => Err(invalid(format!(
+                "KV store dtype F32 under {act:?} activations: an f32 store needs f32 activations (the embedding's dtype; f32 for a quantised GGUF embedding); this model's cache stores {act:?}"
+            ))),
             (Some(dt), _) if !kv_dtype_ok(act, dt) => Err(invalid(format!(
-                "KV store dtype {dt:?} under {act:?} activations: a 16-bit KV store needs f32 activations (GGUF models); a {act:?} model's cache already stores {act:?}"
+                "KV store dtype {dt:?} under {act:?} activations: a {dt:?} store needs f32 activations (the embedding's dtype; f32 for a quantised GGUF embedding) or {dt:?} ones; this model's cache stores {act:?}"
             ))),
             (Some(dt), Some(q)) if dt != act => Err(invalid(format!(
                 "KV store dtype {dt:?} with a quantised cache ({q:?}): both define how a cached row is stored, so they are mutually exclusive; use one"
@@ -109,17 +109,29 @@ impl KvCacheConfig {
     }
 }
 
+impl crate::nn::LlamaModel {
+    /// The activation dtype: the embedding's dtype (f32 for a GGUF model whose embedding is
+    /// quantised, F16/BF16 for an F16/BF16 embedding; the weights' or scales' dtype for
+    /// safetensors). With `KvCacheConfig { store_dtype: Some(m.activation_dtype()),
+    /// ..Default::default() }` and `AttnImpl::Exact`, a cached forward's rows equal the
+    /// cacheless [`crate::nn::LlamaModel::hidden_states`] path bit for bit.
+    pub fn activation_dtype(&self) -> Dtype {
+        crate::linear::activation_dtype(self.embed.linear())
+    }
+}
+
 impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
         config.validate(m.config.head_dim)?;
-        config.check_activation(crate::linear::activation_dtype(m.embed.linear()))?;
+        config.check_activation(m.activation_dtype())?;
         Ok(KvCache::new(m.layers.len(), config))
     }
 
-    /// A call's new K or V rows as the cache stores them: rounded to the 16-bit store dtype
-    /// (`astype`, the contract's RNE), or unchanged (no node) in the default mode.
+    /// A call's new K or V rows as the cache stores them: rounded to a 16-bit store dtype
+    /// (`astype`, the contract's RNE; the bf16 default under f32 activations), or unchanged (no
+    /// node) when the store dtype is the activation dtype.
     pub(crate) fn store_rows(&self, x: &Array) -> Result<Array> {
         x.try_astype(self.config().store_dt(x.dtype()))
     }
@@ -152,10 +164,10 @@ mod tests {
         assert!(!kv_dtype_ok(Dtype::BF16, Dtype::F16) && !kv_dtype_ok(Dtype::F16, Dtype::F32) && !kv_dtype_ok(Dtype::F32, Dtype::U32));
     }
 
-    /// The user's rule: a 16-bit store is mutually exclusive with every quantised cache (Q8,
-    /// and the Q4 experiment), refused at cache creation with the reason; a store dtype equal
-    /// to the activation dtype is the default mode and combines with quantisation; a 16-bit
-    /// store needs f32 activations.
+    /// The user's rule: an explicit 16-bit store is mutually exclusive with every quantised
+    /// cache (Q8, and the Q4 experiment), refused at cache creation with the reason; a store
+    /// dtype equal to the activation dtype combines with quantisation (whose packed rows are
+    /// the representation); a 16-bit store needs f32 activations or its own.
     #[test]
     fn refusals() {
         for dt in [Dtype::F16, Dtype::BF16] {

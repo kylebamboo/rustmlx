@@ -21,6 +21,17 @@ fn args(s: &str) -> Result<Args, String> {
     parse_args(s.split_whitespace().map(String::from))
 }
 
+/// `--kv-dtype` (a cached forward through that K/V store) is checked when parsing, and needs a
+/// model: saved logits (`--logits`) have no cache.
+#[test]
+fn kv_dtype_is_checked_and_needs_a_model() {
+    for v in ["f32", "bf16", "f16", "default"] {
+        assert!(args(&format!("-m m.gguf -f c.txt --kv-dtype {v}")).is_ok(), "{v}");
+    }
+    assert!(args("-m m.gguf -f c.txt --kv-dtype q8").unwrap_err().contains("--kv-dtype"));
+    assert!(args("--logits l.bin --kv-dtype f32").unwrap_err().contains("needs a model"));
+}
+
 #[test]
 fn chunks_zero_is_refused_in_every_mode() {
     for mode in ["-m m.gguf -f c.txt", "-m m.gguf --tokens-from t.bin", "-m m.gguf --kl-divergence-base b --kl-divergence", "--logits l.bin", "--logits l.bin --kl-divergence-base b --kl-divergence"] {

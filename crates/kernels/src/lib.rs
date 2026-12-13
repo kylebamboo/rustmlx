@@ -372,7 +372,8 @@ pub const NORM_UNROLL: usize = 4;
 
 /// Threads per flash-attention prefill threadgroup (`RX_FT_NT` in flash_attention.metal).
 pub const FLASH_PREFILL_THREADS: usize = 256;
-/// The same for f32 with head dim <= 128 (`RX_FT_NT_F32`).
+/// The same for f32 queries over f32 K/V with head dim <= 128 (`RX_FT_NT_F32`; a 16-bit KV
+/// store under f32 queries takes `FLASH_PREFILL_THREADS`, rustmlx's `flash::prefill_threads`).
 pub const FLASH_PREFILL_THREADS_F32: usize = 128;
 /// Query rows per flash-attention prefill threadgroup (`RX_FT_R`).
 pub const FLASH_PREFILL_ROWS: usize = 16;

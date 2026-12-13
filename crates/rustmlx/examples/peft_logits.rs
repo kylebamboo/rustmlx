@@ -34,7 +34,10 @@ fn main() -> Result<()> {
         .map(|s| s.trim().parse::<u32>().map_err(|e| Error::InvalidArgument(format!("token {s:?}: {e}"))))
         .collect::<Result<Vec<u32>>>()?;
     let model = LlamaModel::load(dir, device)?;
-    let logits = model.forward(&tokens, &mut model.new_cache(), false)?;
+    // the activation dtype's K/V store (f32 for an f32 model, as PyTorch keeps K/V), not the
+    // bf16 default of f32 models (docs/FP_CONTRACT_KV_DTYPE.md): the documented interop numbers
+    let cfg = rustmlx::kvcache::KvCacheConfig { store_dtype: Some(model.activation_dtype()), ..Default::default() };
+    let logits = model.forward(&tokens, &mut model.new_cache_with(cfg)?, false)?;
     let (t, v) = (tokens.len(), model.config.vocab_size);
     let vals = logits.to_vec()?;
     let mut s = String::from("{\"tokens\": [");

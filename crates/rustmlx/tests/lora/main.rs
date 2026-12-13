@@ -211,9 +211,7 @@ fn bits(a: &Array) -> Vec<u32> {
 /// docs/FP_CONTRACT_KV_DTYPE.md; `Some(F32)` is that dtype for an f32 model, and a 16-bit
 /// model's own dtype is its default).
 fn base_cache(m: &LlamaModel) -> rustmlx::nn::KvCache {
-    let act = m.forward(&[0], &mut m.new_cache(), true).unwrap().dtype();
-    let store_dtype = (act == Dtype::F32).then_some(Dtype::F32);
-    m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype, ..Default::default() }).unwrap()
+    m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: Some(m.activation_dtype()), ..Default::default() }).unwrap()
 }
 
 fn logits(m: &LlamaModel, tokens: &[u32]) -> Vec<u32> {
