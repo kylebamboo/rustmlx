@@ -258,10 +258,16 @@ pub struct GatedDeltaNet {
     /// Depthwise conv weight [C, K] (activation dtype): [`GatedDeltaNet::conv_w`], set only
     /// through [`GatedDeltaNet::set_conv_w`], which rebuilds the taps.
     pub(crate) conv_w: Array,
+    /// Original file shape of `conv1d.weight` (`[C, 1, K]`, `[C, K, 1]`, or `[C, K]`) for export.
+    pub(crate) conv_file_shape: Vec<usize>,
     /// Derived: its taps widened to f32 once ([`conv_taps`]); what `forward` reads.
     pub(crate) conv_taps: Vec<Array>,
+    /// Stored `dt_bias` before widening (`[Hv]`, file dtype), and its widened f32 runtime view.
+    pub(crate) dt_bias_raw: Array,
     /// `dt_bias` widened to f32 [Hv].
     pub dt_bias: Array,
+    /// Stored `A_log` (`[Hv]`, file dtype) when loaded from Hugging Face `A_log` (`None` for GGUF `A`).
+    pub(crate) a_log: Option<Array>,
     /// `A = -exp(f32(A_log))` [Hv], f32, computed at load.
     pub neg_a: Array,
     /// Gated RMSNorm weight [Dv] (plain, not zero-centred) and a ones vector of the same dtype.
@@ -373,18 +379,42 @@ impl GatedDeltaNet {
             Linear::Quantized { scales, .. } => scales.dtype(),
             Linear::Gguf { .. } => Dtype::F32,
         };
-        let dt_bias = vec_of("dt_bias", hv)?.try_astype(Dtype::F32)?;
-        let neg_a = match w.contains(&format!("{prefix}.A")) {
-            true => vec_of("A", hv)?.try_astype(Dtype::F32)?,
-            false => vec_of("A_log", hv)?.try_astype(Dtype::F32)?.try_exp()?.try_neg()?,
+        let dt_bias_raw = vec_of("dt_bias", hv)?;
+        let dt_bias = dt_bias_raw.try_astype(Dtype::F32)?;
+        let (a_log, neg_a) = match w.contains(&format!("{prefix}.A")) {
+            true => (None, vec_of("A", hv)?.try_astype(Dtype::F32)?),
+            false => {
+                let raw = vec_of("A_log", hv)?;
+                let na = raw.try_astype(Dtype::F32)?.try_exp()?.try_neg()?;
+                (Some(raw), na)
+            }
         };
         let ones = Array::scalar(1.0, norm_w.device())?.try_astype(dt)?.try_broadcast_to(&[dv])?.try_contiguous()?;
+        let conv_file_shape = cw.shape().to_vec();
         let conv_w = cw.try_reshape(&[c, k])?.try_contiguous()?;
         let conv_taps = conv_taps(&conv_w)?;
-        let mut held = vec![&dt_bias, &neg_a, &ones, &conv_w];
+        let mut held = vec![&dt_bias_raw, &dt_bias, &neg_a, &ones, &conv_w];
+        if let Some(al) = &a_log {
+            held.push(al);
+        }
         held.extend(&conv_taps);
         crate::eval(&held)?;
-        Ok(GatedDeltaNet { proj: Projections::new(parts)?, conv_w, conv_taps, dt_bias, neg_a, norm_w, ones, out: lin("out_proj")?, cfg: cfg.clone(), eps, out_tiled: None })
+        Ok(GatedDeltaNet {
+            proj: Projections::new(parts)?,
+            conv_w,
+            conv_file_shape,
+            conv_taps,
+            dt_bias_raw,
+            dt_bias,
+            a_log,
+            neg_a,
+            norm_w,
+            ones,
+            out: lin("out_proj")?,
+            cfg: cfg.clone(),
+            eps,
+            out_tiled: None,
+        })
     }
 
     /// The depthwise conv weight [C, K].

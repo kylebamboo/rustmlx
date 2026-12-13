@@ -199,10 +199,17 @@ fn full_finetune_refusals() {
     assert!(matches!(save_safetensors(&m, tmp_dir("refuse-steer")), Err(Error::InvalidArgument(_))));
     m.steer = None;
 
-    // Multimodal language_model_prefix checkpoints refused (non-decoder weights would be dropped)
+    // Multimodal language_model_prefix checkpoints: FullTrainer trains the decoder; save_safetensors
+    // (no src_dir) refuses so non-decoder weights cannot be dropped, and save_checkpoint refuses if
+    // src_dir lacks the source .safetensors weights.
     let m_vl = build_dense(DenseKind::VlPrefixBf16, Device::Cpu);
-    assert!(matches!(FullTrainer::new(&m_vl, FullTrainConfig::default()), Err(Error::Unsupported(_))));
+    assert!(FullTrainer::new(&m_vl, FullTrainConfig::default()).is_ok());
     assert!(matches!(save_safetensors(&m_vl, tmp_dir("refuse-vl")), Err(Error::Unsupported(_))));
+    let vl_no_weights = tmp_dir("refuse-vl-src");
+    std::fs::write(vl_no_weights.join("config.json"), cfg_json(DenseKind::VlPrefixBf16)).unwrap();
+    let vl_out = tmp_dir("refuse-vl-out").join("new");
+    assert!(matches!(save_checkpoint(&m_vl, &vl_no_weights, &vl_out), Err(Error::Unsupported(_))));
+    assert!(!vl_out.exists(), "refused multimodal save_checkpoint created out_dir");
 
     // Memory estimate formula and budget refusal before allocation
     let est = estimate_memory(&m, false).unwrap();
@@ -281,7 +288,7 @@ fn full_finetune_refusals() {
     m.norm.weight = Array::scalar(1.0, Device::Cpu).unwrap().broadcast_to(&[D]).contiguous().astype(Dtype::BF16);
     assert!(matches!(tr.step(&mut m, &TOKENS, &mask), Err(Error::InvalidArgument(_))));
 
-    // 5. MoE and zero-centred hybrid models refused for both FullTrainer::new and save_safetensors
+    // 5. MoE models refused for both FullTrainer::new and save_safetensors
     let moe_text = format!(
         r#"{{"model_type":"qwen3_moe","hidden_size":{D},"num_hidden_layers":1,"num_attention_heads":{H},
         "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{F},"moe_intermediate_size":{D},
@@ -312,37 +319,6 @@ fn full_finetune_refusals() {
     let refuse_moe_dir = tmp_dir("refuse-moe").join("should-not-exist");
     assert!(matches!(save_safetensors(&moe_m, &refuse_moe_dir), Err(Error::Unsupported(_))));
     assert!(!refuse_moe_dir.exists(), "save_safetensors created out_dir before validating model");
-
-    let hyb_text = format!(
-        r#"{{"architectures":["Qwen3_5ForCausalLM"],"model_type":"qwen3_5_text","hidden_size":{D},"num_hidden_layers":1,
-        "num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"intermediate_size":{F},"vocab_size":{V},
-        "rms_norm_eps":1e-06,"attn_output_gate":true,"layer_types":["full_attention"],"linear_conv_kernel_dim":4,
-        "linear_key_head_dim":16,"linear_num_key_heads":1,"linear_num_value_heads":2,"linear_value_head_dim":8,
-        "tie_word_embeddings":true,"rope_parameters":{{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":0.5}}}}"#
-    );
-    let hyb_cfg = Config::from_json(&json::parse(&hyb_text).unwrap()).unwrap();
-    let mut ha = HashMap::new();
-    let mut hadd = |name: &str, shape: &[usize]| {
-        let n: usize = shape.iter().product();
-        let v: Vec<f32> = (0..n).map(|_| r.uniform(-0.1, 0.1)).collect();
-        ha.insert(name.to_string(), Array::from_slice(&v, shape, Device::Cpu).unwrap());
-    };
-    hadd("model.embed_tokens.weight", &[V, D]);
-    hadd("model.layers.0.self_attn.q_proj.weight", &[2 * 16 * 2, D]);
-    hadd("model.layers.0.self_attn.k_proj.weight", &[16, D]);
-    hadd("model.layers.0.self_attn.v_proj.weight", &[16, D]);
-    hadd("model.layers.0.self_attn.o_proj.weight", &[D, 2 * 16]);
-    hadd("model.layers.0.self_attn.q_norm.weight", &[16]);
-    hadd("model.layers.0.self_attn.k_norm.weight", &[16]);
-    hadd("model.layers.0.mlp.gate_proj.weight", &[F, D]);
-    hadd("model.layers.0.mlp.up_proj.weight", &[F, D]);
-    hadd("model.layers.0.mlp.down_proj.weight", &[D, F]);
-    hadd("model.layers.0.input_layernorm.weight", &[D]);
-    hadd("model.layers.0.post_attention_layernorm.weight", &[D]);
-    hadd("model.norm.weight", &[D]);
-    let hyb_m = LlamaModel::from_weights(hyb_cfg, &Weights::from_arrays(ha), Device::Cpu).unwrap();
-    assert!(matches!(FullTrainer::new(&hyb_m, FullTrainConfig::default()), Err(Error::Unsupported(_))));
-    assert!(matches!(save_safetensors(&hyb_m, tmp_dir("refuse-hyb")), Err(Error::Unsupported(_))));
 
     // 6. Zero shard size and missing config.json / non-dir src_dir refused
     assert!(matches!(save_safetensors_sharded(&m, tmp_dir("zero-shard"), 0), Err(Error::InvalidArgument(_))));

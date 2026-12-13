@@ -24,6 +24,10 @@ pub struct LlamaModel {
     /// numerical definition; docs/FP_CONTRACT.md, "Flash attention (opt-in)").
     pub attn_impl: crate::AttnImpl,
     pub steer: Option<steer::ResidualSteer>,
+    /// Loaded decoder tensor prefix (e.g. `"model."` or `"model.language_model."`).
+    pub(crate) decoder_prefix: String,
+    /// Loaded untied `lm_head` tensor prefix (e.g. `"lm_head"` or `"language_model.lm_head"`).
+    pub(crate) lm_head_prefix: String,
 }
 
 impl LlamaModel {
@@ -58,16 +62,16 @@ impl LlamaModel {
         });
         let zc = !mlx_layout && config.hybrid.as_ref().is_some_and(|h| h.zero_centred_norms);
         let norm = |name: &str| -> Result<RmsNorm> {
-            let weight = w.get(&format!("{name}.weight"))?;
+            let raw = w.get(&format!("{name}.weight"))?;
             // zero-centred (Qwen3.5): 1 + w in f32, once
-            let weight = if zc {
-                let w1 = weight.try_astype(crate::Dtype::F32)?.try_binary(&Array::scalar(1.0, device)?, crate::BinaryOp::Add)?;
+            let (weight, zc_raw) = if zc {
+                let w1 = raw.try_astype(crate::Dtype::F32)?.try_binary(&Array::scalar(1.0, device)?, crate::BinaryOp::Add)?;
                 crate::eval(&[&w1])?;
-                w1
+                (w1, Some(raw))
             } else {
-                weight
+                (raw, None)
             };
-            Ok(RmsNorm { weight, eps: config.rms_norm_eps })
+            Ok(RmsNorm { weight, eps: config.rms_norm_eps, zc_raw })
         };
         let lin = |name: &str| Linear::load(w, name, g);
         let opt_norm = |name: &str| if w.contains(&format!("{name}.weight")) { norm(name).map(Some) } else { Ok(None) };
@@ -113,9 +117,9 @@ impl LlamaModel {
         // component), else a top-level "lm_head"
         let root = if p == "model." { Some("") } else { p.strip_suffix(".model.").map(|r| &p[..r.len() + 1]) };
         let head = root.map(|r| format!("{r}lm_head")).into_iter().chain([String::from("lm_head")]).find(|h| w.contains(&format!("{h}.weight")));
-        let lm_head = match (config.tie_word_embeddings, head) {
-            (Some(true), _) | (None, None) => None,
-            (_, Some(h)) => Some(lin(&h)?),
+        let (lm_head, lm_head_prefix) = match (config.tie_word_embeddings, head) {
+            (Some(true), _) | (None, None) => (None, String::from("lm_head")),
+            (_, Some(h)) => (Some(lin(&h)?), h),
             (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
         };
         let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?);
@@ -129,7 +133,19 @@ impl LlamaModel {
             )));
         }
         let final_norm = norm(&format!("{p}norm"))?;
-        Ok(LlamaModel { config, embed, layers, norm: final_norm, lm_head, device, adapter: None, attn_impl: crate::AttnImpl::Exact, steer: None })
+        Ok(LlamaModel {
+            config,
+            embed,
+            layers,
+            norm: final_norm,
+            lm_head,
+            device,
+            adapter: None,
+            attn_impl: crate::AttnImpl::Exact,
+            steer: None,
+            decoder_prefix: p,
+            lm_head_prefix,
+        })
     }
 
     /// An empty cache in the default (full) mode.

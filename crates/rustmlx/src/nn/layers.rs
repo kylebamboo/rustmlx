@@ -168,6 +168,9 @@ impl Embedding {
 pub struct RmsNorm {
     pub weight: Array,
     pub eps: f32,
+    /// Zero-centred stored weight (`w_raw`, where `weight = f32(w_raw) + 1.0`), when loaded from
+    /// a zero-centred checkpoint (Hugging Face Qwen3.5).
+    pub(crate) zc_raw: Option<Array>,
 }
 
 impl RmsNorm {
@@ -280,5 +283,12 @@ impl Block {
     }
     pub fn attn_mut(&mut self) -> Option<&mut Attention> {
         if let Mixer::Attention(a) = &mut self.mixer { Some(a) } else { None }
+    }
+    /// The Gated DeltaNet of a linear-attention layer.
+    pub fn linear(&self) -> Option<&crate::linear::GatedDeltaNet> {
+        if let Mixer::Linear(l) = &self.mixer { Some(l) } else { None }
+    }
+    pub fn linear_mut(&mut self) -> Option<&mut crate::linear::GatedDeltaNet> {
+        if let Mixer::Linear(l) = &mut self.mixer { Some(l) } else { None }
     }
 }

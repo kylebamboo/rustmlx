@@ -96,4 +96,16 @@ impl Weights {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.index.keys().chain(self.arrays.keys()).chain(self.gguf.keys()).map(String::as_str)
     }
+
+    /// Header metadata for a file-backed safetensors entry (`None` for in-memory or GGUF weights).
+    pub(crate) fn file_entry(&self, name: &str) -> Option<&crate::safetensors::TensorInfo> {
+        let &f = self.index.get(name)?;
+        self.files[f].info(name)
+    }
+
+    /// Raw little-endian bytes of a file-backed safetensors entry (any safetensors dtype or rank).
+    pub(crate) fn raw_file_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing safetensors entry {name:?}")))?;
+        self.files[f].raw_bytes(name)
+    }
 }

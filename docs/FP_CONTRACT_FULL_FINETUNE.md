@@ -9,18 +9,22 @@ runs.
 ## Scope and refusals
 
 - **Supported models:** dense decoder `LlamaModel` checkpoints (Llama, Qwen2/Qwen2.5,
-  DeepSeek-R1-Distill-Qwen, Qwen3) with float storage weights (`F32`, `BF16`, or `F16`), tied or
-  untied `lm_head`, with or without `q/k/v` biases and `q_norm`/`k_norm`, fused or separate
-  `qkv`/`gate_up` projections.
+  DeepSeek-R1-Distill-Qwen, Qwen3, and dense hybrid Qwen3.5 with `GatedDeltaNet` linear-attention
+  layers, gated softmax attention, and zero-centred or `1+w` RMSNorms) with float storage weights
+  (`F32`, `BF16`, or `F16`), tied or untied `lm_head`, with or without `q/k/v` biases and
+  `q_norm`/`k_norm`, fused or separate projections, under either a plain (`model.`) or multimodal
+  (`config.language_model_prefix == true`, e.g. `model.language_model.`) decoder prefix.
 - **Refused:**
   - Any model with an attached LoRA adapter (`model.adapter.is_some()`, `Error::InvalidArgument`:
     use `rustmlx::lora::LoraTrainer`) or attached residual steering (`model.steer.is_some()`,
     `Error::InvalidArgument`).
-  - Any multimodal checkpoint with `config.language_model_prefix == true` (e.g., Qwen3-VL, where
-    non-decoder weights are not loaded into `LlamaModel` and would be dropped on export;
-    `Error::Unsupported`).
-  - Any quantised (`Linear::Quantized`, `Linear::Gguf`), MoE (`FeedForward::Moe`), hybrid
-    (`Mixer::Linear` or `zero_centred_norms`), or non-float weight (`Error::Unsupported`).
+  - `save_safetensors` / `save_safetensors_sharded` on a multimodal checkpoint with
+    `config.language_model_prefix == true` (`Error::Unsupported`: `LlamaModel` does not hold
+    non-decoder weights; use `save_checkpoint(model, src_dir, out_dir)`, which streams non-decoder
+    tensors from `src_dir` so no weights are dropped).
+  - Any quantised (`Linear::Quantized`, `Linear::Gguf`), MoE (`FeedForward::Moe`), GGUF-layout
+    linear attention (`A` without `A_log`, or tiled `out_proj`), or non-float weight
+    (`Error::Unsupported`).
   - Flash attention (`model.attn_impl != AttnImpl::Exact`, `Error::Unsupported`).
   - Training runs whose upfront estimated peak memory exceeds the budget (`Error::Unsupported`).
 
@@ -54,49 +58,77 @@ All trainable tensors are ordered deterministically (the order used by `FullTrai
    tied model `embed_tokens` is also the output projection, so `freeze_embed` freezes both).
 2. For each layer `i = 0..num_layers`:
    - `input_layernorm.weight`
-   - `self_attn.qkv`: for `Projections::Fused`, `[w, bias?]`; for `Projections::Separate`,
-     `[q.w, q.bias?, k.w, k.bias?, v.w, v.bias?]`
-   - `self_attn.q_norm.weight` (if present), `self_attn.k_norm.weight` (if present)
-   - `self_attn.o_proj`: `[w, bias?]`
+   - Token mixer:
+     - For `Mixer::Attention` (gated or ungated):
+       - `self_attn.qkv`: for `Projections::Fused`, `[w, bias?]`; for `Projections::Separate`,
+         `[q.w, q.bias?, k.w, k.bias?, v.w, v.bias?]`
+       - `self_attn.q_norm.weight` (if present), `self_attn.k_norm.weight` (if present)
+       - `self_attn.o_proj`: `[w, bias?]`
+     - For `Mixer::Linear` (`GatedDeltaNet`):
+       - `linear_attn.proj` (`in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`): for
+         `Projections::Fused`, `[w, bias?]`; for `Projections::Separate`,
+         `[p_0.w, p_0.bias?, ..., p_3.w, p_3.bias?]`
+       - `linear_attn.conv1d.weight` (`[C, K]`)
+       - `linear_attn.dt_bias` (`[Hv]`)
+       - `linear_attn.A_log` (`[Hv]`)
+       - `linear_attn.norm.weight` (`[Dv]`)
+       - `linear_attn.out_proj`: `[w, bias?]`
    - `post_attention_layernorm.weight`
    - `mlp.gate_up`: for `Projections::Fused`, `[w, bias?]`; for `Projections::Separate`,
      `[gate.w, gate.bias?, up.w, up.bias?]`
    - `mlp.down_proj`: `[w, bias?]`
-3. Final `model.norm.weight`.
+3. Final `norm.weight`.
 4. Untied `lm_head`: `[w, bias?]` (if `model.lm_head.is_some()`).
 
 The projection grouping matches `model`'s loaded layout (`LlamaModel::load` fuses compatible dense
-`qkv` and `gate_up` matrices).
+`qkv`, `in_proj_{qkv,z,b,a}`, and `gate_up` matrices).
 
 ## Mixed-dtype f32 master weights
 
-Each trainable tensor `k` has a storage weight `w_model_k` in `LlamaModel` of dtype `dt` (`F32`,
-`BF16`, or `F16`) and an f32 master weight `master_k` stored in `FullTrainer`:
+Each trainable tensor `k` has a checkpoint-representation storage weight `w_raw_k` of dtype `dt`
+(`F32`, `BF16`, or `F16`) and an f32 master weight `master_k` stored in `FullTrainer`, bit-identical
+to differentiating an explicit forward graph starting from `w_raw_k = R_dt(master_k)`:
 
-1. **Initialisation:** `master_k = f32(w_orig_k)` (exact widening; `R_dt(master_k) == w_orig_k` bit
-   for bit).
-2. **Forward:** `LlamaModel` reads `w_model_k = R_dt(master_k)` in its storage dtype `dt`.
-3. **Backward:** `value_and_grad` differentiates w.r.t. `w_model_k` (dtype `dt`), producing `g_w_k`
-   of dtype `dt`. On a tied model, `embed_tokens` receives both its `TakeRows` and `Matmul`
-   cotangents summed in `dt` before widening. Each gradient is then widened once:
-   `g_master_k = f32(g_w_k)`, which is bit-identical to the VJP of `Cast(F32 -> dt)` in
-   `rustmlx::grad`.
+1. **Initialisation:** `master_k = f32(w_raw_k)` (exact widening; `R_dt(master_k) == w_raw_k` bit
+   for bit, and all derived f32 runtime forms match load bit for bit).
+2. **Forward:** `LlamaModel` reads `w_raw_k` directly (or its exact load-time f32 derived form on
+   hybrid Qwen3.5 layers: `w_eff = f32(w_raw) + 1.0` on zero-centred `RmsNorm`s, `taps[j] =
+   f32(w_raw[:, j])` on `conv1d.weight`, `dt_bias = f32(w_raw)`, and `neg_a = -exp(f32(w_raw))` on
+   `A_log`, adding zero inference dispatches).
+3. **Backward:** `value_and_grad` differentiates w.r.t. the forward leaves and maps each cotangent
+   through the exact VJP of `w_raw_k -> forward_leaf` and `Cast(F32 -> dt)`:
+   - Direct `dt` leaves: `g_master_k = f32(g_w_k)` (on a tied model, `embed_tokens` sums its
+     `TakeRows` and `Matmul` cotangents in `dt` before widening).
+   - Zero-centred `RmsNorm` (`w_eff = f32(w_raw) + 1.0`): `g_master_k = f32(R_dt(g_eff))`.
+   - `GatedDeltaNet` `conv1d.weight` (`taps[j] = f32(w_raw[:, j])`): `g_f32 =
+     concat_1(g_tap[0..K])` (`[C, K]`), `g_master_k = f32(R_dt(g_f32))`.
+   - `GatedDeltaNet` `dt_bias` (`f32(w_raw)`): `g_master_k = f32(R_dt(g_dt_bias))`.
+   - `GatedDeltaNet` `A_log` (`neg_a = -exp(f32(w_raw))`): `g_f32 = (-g_neg_a) * exp(f32(w_raw))`,
+     `g_master_k = f32(R_dt(g_f32))`.
 4. **Optimizer step and install:** `grad_norm(g_masters)` and `AdamW::step(masters, g_masters)` run
-   in f32 (`new_master_k`), recast `new_w_k = R_dt(new_master_k)` (or clone when `dt == F32`), and
-   evaluate `[new_masters, new_ws, loss, norm, opt.state()]` in a single `eval` call. On success,
-   `new_ws` are installed atomically into `model` and `FullTrainer` updates its masters, installed
-   weight handles, and optimizer state. On any error neither `model` nor `FullTrainer` changes.
+   in f32 (`new_master_k`), recast `new_raw_k = R_dt(new_master_k)` (or clone when `dt == F32`) plus
+   any derived runtime tensors (`f32(new_raw) + 1.0`, `conv_taps`, `f32(new_raw)`,
+   `-exp(f32(new_raw))`), and evaluate `[new_masters, new_raws, derived, loss, norm, opt.state()]`
+   in a single `eval` call. On success, the updated storage and derived weights are installed
+   atomically into `model` and `FullTrainer` updates its masters, installed handles, and optimizer
+   state. On any error neither `model` nor `FullTrainer` changes.
 5. **Gradient accumulation:** identical to `LoraTrainer` — each micro-batch differentiates
-   `batch_nll_sum`, widens every `g_w_k` to f32 once, accumulates in f32 in micro-batch order, and
-   scales once by `div(1, f32(n))` at `apply()`. Model weights are verified against the trainer's
-   installed weight handles before every `step`, `step_batch`, `accumulate`, and `apply`.
+   `batch_nll_sum`, computes `g_master_k` in f32 once, accumulates in f32 in micro-batch order, and
+   scales once by `div(1, f32(n))` at `apply()`. Both raw and derived model weight handles are
+   verified before every `step`, `step_batch`, `accumulate`, and `apply`.
 
 ## Hugging Face safetensors checkpoint export
 
 `save_safetensors` / `save_checkpoint` streams dense weights one tensor at a time in Hugging Face
-layout with metadata `{"format": "pt"}`, splitting any fused `qkv` (`q_proj`, `k_proj`, `v_proj`)
-and `gate_up` (`gate_proj`, `up_proj`) weights and biases back into separate contiguous tensors
-under `model.`. When total tensor bytes exceed the shard limit (default 4 GiB, under Hugging Face's
+layout with metadata `{"format": "pt"}` under `model`'s loaded decoder prefix (`model.` or
+`model.language_model.`, etc.), splitting any fused `qkv` (`q_proj`, `k_proj`, `v_proj`),
+`in_proj_{qkv,z,b,a}`, and `gate_up` (`gate_proj`, `up_proj`) weights and biases back into separate
+contiguous tensors, and writing zero-centred norms (`w_raw`), `conv1d.weight` (in its original file
+shape), `dt_bias`, and `A_log` in their stored checkpoint dtypes. On `save_checkpoint(model,
+src_dir, out_dir)`, if `src_dir` contains safetensors weights (required when
+`config.language_model_prefix == true`), any non-decoder tensors in `src_dir` (such as
+`model.visual.*` or `mtp.*`) are streamed verbatim after the decoder tensors so multimodal and MTP
+weights are preserved bit for bit. When total tensor bytes exceed the shard limit (default 4 GiB, under Hugging Face's
 5 GB default), tensors are written to temporary shard files and a temporary
 `model.safetensors.index.json` first. Shards are renamed to names no existing file uses (the
 standard `model-0000i-of-0000n.safetensors`, or those names plus a `-g<id>` generation suffix when
