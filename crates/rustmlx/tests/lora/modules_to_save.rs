@@ -262,6 +262,13 @@ fn modules_to_save_identity_and_refusals() {
     assert!(matches!(stray.set_params_into(p, &mut m5), Err(Error::InvalidArgument(_))));
     assert_eq!(logits(&m5, &TOKENS), base_logits, "refused set_params_into changed the model");
     LoraAdapter::load_into(&saved_dir, &mut m5).unwrap();
+    // A clone of the attached adapter is installed nowhere, not even in the same model (it shares
+    // the installed weight array, but not the installation)
+    let mut twin = m5.adapter.as_ref().unwrap().clone();
+    assert!(matches!(twin.check_model(&m5), Err(Error::InvalidArgument(_))));
+    let p = twin.params();
+    assert!(matches!(twin.set_params_into(p, &mut m5), Err(Error::InvalidArgument(_))));
+    assert_eq!(logits(&m5, &TOKENS), trained_logits, "refused clone set_params_into changed the model");
 
     // A failed load_into leaves the previous adapter attached and installed
     let bad_dir = files::tmp_dir("m2s-bad-reinstall");
@@ -275,6 +282,18 @@ fn modules_to_save_identity_and_refusals() {
     assert_eq!(logits(&m5, &TOKENS), trained_logits, "failed load_into changed the model");
     LoraAdapter::detach_from(&mut m5).unwrap().unwrap();
     assert_eq!(logits(&m5, &TOKENS), base_logits);
+
+    // A clone installed over its (dropped) source's trained weights keeps the source's base
+    // originals, so detaching it restores the base model
+    let mut m6 = build(Kind::Qwen2Bf16, Device::Gpu);
+    LoraAdapter::load_into(&saved_dir, &mut m6).unwrap();
+    let a = m6.adapter.take().unwrap();
+    let b = a.clone();
+    drop(a);
+    b.install_into(&mut m6).unwrap();
+    assert_eq!(logits(&m6, &TOKENS), trained_logits);
+    LoraAdapter::detach_from(&mut m6).unwrap().unwrap();
+    assert_eq!(logits(&m6, &TOKENS), base_logits, "clone install recorded trained weights as the base");
 }
 
 // ---- exact gradient match against explicit Cast(F32 -> dt) master graph & finite differences -

@@ -131,13 +131,17 @@ fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
         let j = read_json(&index)?;
         let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| ferr("index without weight_map"))?;
         let v: Vec<String> = map.iter().map(|(_, f)| f.as_str().map(str::to_string).ok_or_else(|| ferr("weight_map value is not a string"))).collect::<Result<_>>()?;
-        v.iter().all(|n| dir.join(n).is_file()).then_some(v)
+        // names are validated before any existence check, as the loader does
+        if let Some(bad) = v.iter().find(|n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
+            return Err(ferr(format!("weight_map file name {bad:?}")));
+        }
+        v.iter().all(|n| dir.join(n).exists()).then_some(v)
     } else {
         None
     };
     let mut names: Vec<String> = if let Some(v) = from_index {
         v
-    } else if dir.join("model.safetensors").is_file() {
+    } else if dir.join("model.safetensors").exists() {
         vec!["model.safetensors".to_string()]
     } else {
         std::fs::read_dir(dir)
@@ -148,9 +152,6 @@ fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     };
     names.sort();
     names.dedup();
-    if let Some(bad) = names.iter().find(|n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
-        return Err(ferr(format!("weight_map file name {bad:?}")));
-    }
     if names.is_empty() {
         return Err(Error::InvalidArgument(format!("no model*.safetensors in {}", dir.display())));
     }
@@ -386,6 +387,11 @@ mod tests {
         assert_eq!(names(), ["model-00002-of-00002.safetensors"]);
         idx("model-00009-of-00009.safetensors");
         assert_eq!(names(), ["model.safetensors"]);
+        // invalid names are refused even when the file they name is missing
+        for bad in ["../model.safetensors", "sub\\\\model.safetensors", ".model-1.safetensors", "model/../model-1.safetensors", "model\\\\..\\\\model-1.safetensors"] {
+            idx(bad);
+            assert!(shard_paths(&d).is_err(), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

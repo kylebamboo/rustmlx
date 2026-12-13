@@ -190,6 +190,10 @@ pub struct LoraAdapter {
     id: u64,
 }
 
+/// A clone is a new adapter (its own dropout scope) that is installed nowhere: its
+/// `modules_to_save` weights must be installed with [`LoraAdapter::install_into`] before it runs
+/// on, trains on, or sets parameters into a model, even the one the original is installed in.
+/// Installing it over its source's trained weights keeps the source's recorded base weights.
 impl Clone for LoraAdapter {
     fn clone(&self) -> Self {
         let id = next_adapter_id();
@@ -207,7 +211,8 @@ impl Clone for LoraAdapter {
                 })
             })
             .collect();
-        LoraAdapter { config: self.config.clone(), layers, saved: self.saved.clone(), prefix: self.prefix.clone(), id }
+        let saved = self.saved.iter().map(|s| SavedModule { installed: None, inherited: s.installed.clone().or_else(|| s.inherited.clone()), ..s.clone() }).collect();
+        LoraAdapter { config: self.config.clone(), layers, saved, prefix: self.prefix.clone(), id }
     }
 }
 
@@ -258,7 +263,7 @@ impl LoraAdapter {
         for kind in saved_kinds {
             let w = kind.model_weight(model)?;
             let master = w.try_astype(Dtype::F32)?.try_contiguous()?;
-            saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: Some(w.clone()) });
+            saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: Some(w.clone()), inherited: None });
         }
         let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
         crate::eval(&all_eval)?;
@@ -464,7 +469,11 @@ impl LoraAdapter {
         }
         let mut origs = Vec::with_capacity(self.saved.len());
         for s in &self.saved {
-            origs.push(if is_installed(s, model) { s.original.clone() } else { s.kind.model_weight(model)?.clone() });
+            // keep the recorded base when the model holds this adapter's (or, for a clone, its
+            // source's) trained weight
+            let cur = s.kind.model_weight(model)?;
+            let ours = is_installed(s, model) || s.inherited.as_ref().is_some_and(|h| h.ptr_id() == cur.ptr_id());
+            origs.push(if ours { s.original.clone() } else { cur.clone() });
         }
         for ((s, orig), w) in self.saved.iter_mut().zip(origs).zip(ws) {
             let handle = w.clone();
@@ -708,7 +717,7 @@ impl LoraAdapter {
         for kind in saved_kinds {
             let master = saved_loaded.remove(&kind).ok_or_else(|| fmt(format!("missing {}", kind.peft_name(&prefix))))?;
             let w = kind.model_weight(model)?;
-            saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: None });
+            saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: None, inherited: None });
         }
         let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
         crate::eval(&all_eval)?;

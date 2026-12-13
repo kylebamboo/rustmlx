@@ -130,6 +130,10 @@ pub(crate) struct SavedModule {
     pub target_dtype: Dtype,
     pub original: Array,
     pub installed: Option<Array>,
+    /// For a clone: the weight its source had installed (never used to decide whether this
+    /// adapter is installed; only to keep `original` as the base when the clone is installed over
+    /// its source's trained weight).
+    pub inherited: Option<Array>,
 }
 
 fn entry_matches(entry: &str, path: &str) -> bool {

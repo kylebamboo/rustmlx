@@ -105,3 +105,34 @@ the single commit point, and old shards are deleted only after the new index is 
 shards containing un-exported tensors are refused so non-decoder weights can never be deleted.
 Reloading a saved checkpoint via `LlamaModel::load` reproduces the trained model's logits bit for
 bit on GPU and CPU.
+
+### Crash safety
+
+"Weight files" are `model*.safetensors` and `model.safetensors.index.json`; other files (config,
+tokenizer, hidden temporaries) do not count. A save into `out_dir` is guaranteed crash-safe only
+from these states:
+
+| State | `out_dir` holds | Commit point |
+|---|---|---|
+| Empty | nothing (or no weight files) | rename of `model.safetensors` or of the index |
+| Single | exactly one `model.safetensors`, no index | rename of `model.safetensors` (single-file save) or of the new index (sharded; the old file wins until the index exists) |
+| Indexed | a complete index (it parses, names only `model-*.safetensors` files without path separators, and all of them exist) and exactly the shards it names | removal of the old index (single-file save) or rename of the new index (sharded save under names no existing file uses) |
+
+Crash-safe means that killing the process at any point leaves a directory that `LlamaModel::load`
+reads as either the complete previous checkpoint or the complete new one, never a mix (from Empty
+there is no previous checkpoint: until the commit, loading fails; staged shards are renamed last to
+first, so a partial set never contains shard 1 with `embed_tokens`). Every other
+state is refused with `Error::Unsupported` before anything is created or written: weight files
+without an index (mlx-lm style shards, or several files), an unreadable or stale index, an index
+that names `model.safetensors` or an invalid file name, and weight files the index does not name.
+Save into a new directory instead. A crash can leave unreferenced shards or hidden temporaries
+beside the checkpoint that loads; the next save refuses such a directory until they are removed.
+Removing old shards after the commit is best-effort.
+
+`save_checkpoint` validates the model, `out_dir` and that its metadata sources are readable
+before creating `out_dir`, stages the
+metadata files under temporary names and renames each one only after the weights commit. An
+`Error::Io` whose message starts with "weights committed" means the new weights are in place but
+some metadata files were not updated; a crash between the weight commit and those renames can
+likewise leave the previous `config.json` or tokenizer files beside the new weights. Any other
+`Err` leaves the previous checkpoint as the one that loads.

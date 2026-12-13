@@ -176,7 +176,22 @@ fn full_finetune_refusals() {
     m.adapter = Some(LoraAdapter::new(&m, LoraConfig::default()).unwrap());
     assert!(matches!(FullTrainer::new(&m, FullTrainConfig::default()), Err(Error::InvalidArgument(_))));
     assert!(matches!(save_safetensors(&m, tmp_dir("refuse-ad")), Err(Error::InvalidArgument(_))));
+    // A refused model leaves no out_dir behind (validated before anything is created)
+    let src = tmp_dir("refuse-src");
+    std::fs::write(src.join("config.json"), cfg_json(DenseKind::UntiedBf16)).unwrap();
+    std::fs::write(src.join("tokenizer.json"), b"{}").unwrap();
+    let fresh = tmp_dir("refuse-fresh").join("new");
+    assert!(matches!(save_checkpoint(&m, &src, &fresh), Err(Error::InvalidArgument(_))));
+    assert!(matches!(save_safetensors(&m, &fresh), Err(Error::InvalidArgument(_))));
+    assert!(!fresh.exists(), "a refused save created out_dir");
     m.adapter = None;
+    // An unsupported out_dir state (mlx-lm style shards without an index) is refused the same way
+    let glob_dir = tmp_dir("refuse-glob");
+    for f in ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"] {
+        std::fs::write(glob_dir.join(f), b"").unwrap();
+    }
+    assert!(matches!(save_checkpoint(&m, &src, &glob_dir), Err(Error::Unsupported(_))));
+    assert!(!glob_dir.join("config.json").exists());
 
     let steer = ResidualSteer::new(0, PositionTarget::All, SteerOp::Transform { map: ProcrustesMap::identity(D, Device::Cpu).unwrap() }).unwrap();
     m.steer = Some(steer.clone());
@@ -770,4 +785,26 @@ fn full_finetune_checkpoint_round_trip_and_master_mutation() {
         opt_trunc = tr_trunc.opt;
     }
     assert_ne!(logits(&m_master, &TOKENS), logits(&m_no_master, &TOKENS), "bf16 truncation mutant was not caught");
+}
+
+/// From an Empty directory, staged shards are renamed last to first before the index: a crash
+/// leaves a partial set without shard 1, which holds `embed_tokens`, so the loader's glob fails
+/// instead of loading a model with missing weights (e.g. an `lm_head` silently tied).
+#[test]
+fn partial_shard_set_from_empty_dir_fails_to_load() {
+    let m = build_dense(DenseKind::UntiedBf16, Device::Cpu);
+    let d = tmp_dir("partial-shards");
+    std::fs::write(d.join("config.json"), cfg_json(DenseKind::UntiedBf16)).unwrap();
+    let files = save_safetensors_sharded(&m, &d, 8 * 1024).unwrap();
+    assert!(files.len() > 2);
+    let first = safetensors::SafeTensors::open(&files[0], Device::Cpu).unwrap();
+    assert!(first.names().any(|n| n == "model.embed_tokens.weight"), "shard 1 must hold embed_tokens");
+    let last = safetensors::SafeTensors::open(files.last().unwrap(), Device::Cpu).unwrap();
+    assert!(last.names().any(|n| n == "lm_head.weight"));
+    // every crash point before the index rename: shards k..n renamed, 1..k still staged
+    std::fs::remove_file(d.join("model.safetensors.index.json")).unwrap();
+    for f in &files[..files.len() - 1] {
+        std::fs::remove_file(f).unwrap();
+        assert!(LlamaModel::load(&d, Device::Cpu).is_err(), "a partial shard set loaded");
+    }
 }
