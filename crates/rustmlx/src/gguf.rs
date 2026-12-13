@@ -40,6 +40,7 @@ mod hybrid;
 mod inkling2;
 mod model;
 mod moe;
+mod muse;
 mod parse;
 mod qwen4;
 

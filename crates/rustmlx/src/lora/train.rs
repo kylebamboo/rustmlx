@@ -29,9 +29,9 @@ fn clone_linear(l: &Linear) -> Linear {
     }
 }
 
-fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32]) -> Result<Array> {
+fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::muse::HeadPost) -> Result<Array> {
     let idx = Array::from_indices(ids_slice, &[ids_slice.len()], hc.device())?;
-    head.forward(hc)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()
+    post.apply(&head.forward(hc)?)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()
 }
 
 /// Per-target negative log-likelihoods `[n]` (`F32`) from gathered hidden rows `x_tgt` (`[n, D]`),
@@ -40,15 +40,16 @@ fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> 
     let n = ids.len();
     let h = model.norm_hidden_for_logits(x_tgt)?;
     let head = model.head_linear();
+    let post = model.head_post();
     let forced = LOSS_CHUNK_ROWS_FORCE.load(Ordering::Relaxed);
     let chunk = if forced > 0 { forced } else { LOSS_CHUNK_ROWS };
     if n <= chunk {
-        return head_nll_chunk(head, &h, ids);
+        return head_nll_chunk(head, &h, ids, post);
     }
     let mut parts = Vec::with_capacity(n.div_ceil(chunk));
     for lo in (0..n).step_by(chunk) {
         let hi = (lo + chunk).min(n);
-        parts.push(head_nll_chunk(head, &h.try_slice(0, lo, hi)?, &ids[lo..hi])?);
+        parts.push(head_nll_chunk(head, &h.try_slice(0, lo, hi)?, &ids[lo..hi], post)?);
     }
     let refs: Vec<&Array> = parts.iter().collect();
     let out = Array::try_concatenate(&refs, 0)?;
@@ -84,7 +85,7 @@ fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> 
                                 Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
                                 None => p[0].clone(),
                             };
-                            Ok(vec![y.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
+                            Ok(vec![post.apply(&y)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
                         },
                         std::slice::from_ref(&raw_c),
                         std::slice::from_ref(&gc),
@@ -160,7 +161,7 @@ fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> 
                                 Some(b) => p[0].try_binary(b, BinaryOp::Add)?,
                                 None => p[0].clone(),
                             };
-                            Ok(vec![y.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
+                            Ok(vec![post.apply(&y)?.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?])
                         },
                         std::slice::from_ref(&raw_c),
                         std::slice::from_ref(&gc),

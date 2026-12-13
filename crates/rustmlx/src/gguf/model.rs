@@ -37,11 +37,14 @@ pub enum Arch {
     /// Inkling 2 Loop (`inkling2_loop`, e.g. Inkling-2-Mini): looped middle core with prelude
     /// resets and rank-`R` cross-pass message controllers (`gguf::inkling2`).
     Inkling2Loop,
+    /// Muse-Glimmer (`muse-glimmer`, e.g. Muse-Glimmer-30B): 4-norm sandwich, 3:1 SWA + interleaved
+    /// RoPE / NoPE schedule, pre-`o_proj` sigmoid attention gate, and scaled + softcapped logits.
+    MuseGlimmer,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 11] = [
+const ARCH_NAMES: [(&str, Arch); 12] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -53,6 +56,7 @@ const ARCH_NAMES: [(&str, Arch); 11] = [
     ("llama4", Arch::Llama4),
     ("inkling2", Arch::Inkling2),
     ("inkling2_loop", Arch::Inkling2Loop),
+    ("muse-glimmer", Arch::MuseGlimmer),
 ];
 
 impl Arch {
@@ -122,6 +126,8 @@ pub struct ModelConfig {
     pub llama4: Option<crate::llama4::Llama4Config>,
     /// Inkling 2 (`inkling2` / `inkling2_loop`) relative-attention, shortconv, and loop schedule.
     pub inkling2: Option<crate::inkling2::Inkling2Config>,
+    /// Muse-Glimmer (`muse-glimmer`) 3:1 SWA + RoPE/NoPE schedule and logit scaling / softcap.
+    pub muse: Option<crate::muse::MuseConfig>,
 }
 
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -263,6 +269,11 @@ impl Gguf {
         };
         let eps = self.f64_key(&k("attention.layer_norm_rms_epsilon"))?.ok_or_else(|| md_err(format!("missing {}", k("attention.layer_norm_rms_epsilon"))))?;
         let rope_theta = self.f64_key(&k("rope.freq_base"))?.unwrap_or(10000.0);
+        let muse = if arch == Arch::MuseGlimmer {
+            Some(self.muse_config(name, num_layers, rope_theta)?)
+        } else {
+            None
+        };
         let rope_scaling = RopeScaling {
             kind: match self.get(&k("rope.scaling.type")) {
                 None => None,
@@ -295,10 +306,21 @@ impl Gguf {
             quantization: None,
             moe,
             // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
-            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2(),
+            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2() || arch == Arch::MuseGlimmer,
             hybrid,
+            layer_attn: (arch == Arch::MuseGlimmer).then(|| {
+                vec![
+                    crate::nn::LayerAttnLayout {
+                        head_dim,
+                        num_kv_heads,
+                        has_v_proj: true,
+                        has_attn_gate: true,
+                    };
+                    num_layers
+                ]
+            }),
         };
-        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4, inkling2 })
+        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -351,6 +373,9 @@ impl Gguf {
             }
             if mc.arch == Arch::Qwen4Exp && super::qwen4::is_qwen4_tensor(&t.name, c.num_layers) {
                 continue; // loaded and validated in `load_qwen4_extra`
+            }
+            if mc.arch == Arch::MuseGlimmer && super::muse::is_muse_tensor(&t.name, c.num_layers) {
+                continue; // loaded and validated in `load_muse_extra`
             }
             if mc.arch == Arch::Llama4
                 && (t.name == "rope_freqs.weight"
@@ -412,7 +437,7 @@ impl Gguf {
                 } else {
                     // Qwen3.5 / Qwen3.5-MoE: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias)
                     // and the conv keep their stored dtype, as the safetensors path computes them in f32
-                    let keep = mc.arch.is_hybrid() && (a.ndim() <= 1 || part == "ssm_conv1d");
+                    let keep = (mc.arch.is_hybrid() || mc.arch == Arch::MuseGlimmer) && (a.ndim() <= 1 || part == "ssm_conv1d");
                     if !keep {
                         a = a.try_astype(act)?;
                     }
@@ -481,9 +506,14 @@ impl Gguf {
             }
             None => None,
         };
+        let muse_extra = match &mc.muse {
+            Some(mu) => Some(Box::new(self.load_muse_extra(c, mu, act, opts.f32_residual, !quantised.is_empty())?)),
+            None => None,
+        };
         let mut m = LlamaModel::from_weights(mc.config, &Weights::from_parts(arrays, quantised), self.device)?;
         m.qwen4 = q4_extra;
         m.llama4 = l4_extra;
+        m.muse = muse_extra;
         if let Some(l) = lin {
             for (i, b) in m.layers.iter_mut().enumerate() {
                 if let crate::nn::Mixer::Linear(g) = &mut b.mixer

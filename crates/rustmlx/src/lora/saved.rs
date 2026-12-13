@@ -168,7 +168,7 @@ pub(crate) fn resolve(entries: &[String], model: &LlamaModel) -> Result<Vec<Save
     }
     let canon: Vec<String> = entries.iter().map(|s| canonical_path(s)).collect();
     let all = candidates(model);
-    let is_hybrid = model.config.hybrid.is_some() || model.qwen4.is_some();
+    let is_hybrid = model.config.hybrid.is_some() || model.qwen4.is_some() || model.muse.is_some();
     for e in &canon {
         if e.is_empty() {
             return Err(Error::InvalidArgument("empty entry in modules_to_save".into()));
@@ -310,6 +310,12 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 v.extend([ple.norm_key.clone(), ple.norm_query.clone(), ple.norm_conv.clone()]);
                 v.extend(ple.conv_taps.iter().cloned());
             }
+        }
+    }
+    if let Some(mu) = &model.muse {
+        for ml in &mu.layers {
+            lin(&ml.attn_gate, &mut v);
+            v.extend([ml.post_attn_norm.weight.clone(), ml.post_ffn_norm.weight.clone()]);
         }
     }
     v

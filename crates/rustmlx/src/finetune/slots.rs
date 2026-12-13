@@ -454,8 +454,8 @@ fn check_dense_model_inner(
     if !allow_attached_adapter && model.adapter.is_some() {
         return Err(Error::InvalidArgument("model has a LoRA adapter attached: detach it for full fine-tuning or use LoraTrainer".into()));
     }
-    if model.qwen4.is_some() || model.llama4.is_some() || model.inkling2.is_some() {
-        return Err(Error::Unsupported("full fine-tuning does not support Qwen4, Llama 4, or Inkling 2 MoE models".into()));
+    if model.qwen4.is_some() || model.llama4.is_some() || model.inkling2.is_some() || model.muse.is_some() {
+        return Err(Error::Unsupported("full fine-tuning does not support Qwen4, Llama 4, Inkling 2, or Muse-Glimmer GGUF models".into()));
     }
     if model.steer.is_some() {
         return Err(Error::InvalidArgument("model has residual steering attached: detach it for full fine-tuning or checkpoint export".into()));

@@ -711,6 +711,9 @@ impl LlamaModel {
         if let Some(l4) = &self.llama4 {
             return crate::llama4::forward_hidden_tapped(self, l4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
         }
+        if let Some(mu) = &self.muse {
+            return crate::muse::forward_hidden_tapped(self, mu, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
+        }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);

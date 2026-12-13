@@ -122,7 +122,7 @@ impl LlamaModel {
                 }
             }
         }
-        let mut has_gguf = self.qwen4.is_some() || self.llama4.is_some() || self.inkling2.is_some();
+        let mut has_gguf = self.qwen4.is_some() || self.llama4.is_some() || self.inkling2.is_some() || self.muse.is_some();
         let mut mlx_bits: Option<u32> = None;
         let mut dense_dt: Option<Dtype> = None;
         inspect_lin(&self.embed.0, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
@@ -190,6 +190,9 @@ fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
     }
     if model.inkling2.is_some() {
         return Err(Error::Unsupported("LoRA merge_into does not support Inkling 2 GGUF models".into()));
+    }
+    if model.muse.is_some() {
+        return Err(Error::Unsupported("LoRA merge_into does not support Muse-Glimmer GGUF models".into()));
     }
     let check_lin = |l: &Linear, what: &str| -> Result<()> {
         match l {

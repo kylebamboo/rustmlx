@@ -139,6 +139,13 @@ impl KvCache {
                 "Inkling 2 hybrid local/global relative attention does not support external sliding-window or quantised KV cache modes".into(),
             ));
         }
+        if m.muse.as_ref().is_some_and(|mu| mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s))
+            && (config.window.is_some() || config.quant.is_some())
+        {
+            return Err(crate::Error::Unsupported(
+                "Muse-Glimmer per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),
+            ));
+        }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
         Ok(KvCache::new(m.cache_layers(), config))

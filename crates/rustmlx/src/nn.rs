@@ -24,6 +24,17 @@ pub(crate) fn cfg_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("config.json: {m}"))
 }
 
+/// Optional per-layer attention projection geometry override on [`Config`] (used when layers have
+/// a separate `self_attn.gate_proj` as in Muse-Glimmer, or heterogeneous per-layer `head_dim`,
+/// `num_kv_heads`, or `k_eq_v` without `v_proj` as in Gemma 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerAttnLayout {
+    pub head_dim: usize,
+    pub num_kv_heads: usize,
+    pub has_v_proj: bool,
+    pub has_attn_gate: bool,
+}
+
 /// Decoder hyper-parameters (`config.json`, or its `text_config` for multimodal models).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -51,6 +62,9 @@ pub struct Config {
     /// e.g. Qwen3-VL or Qwen3.5, also as an MLX conversion or GGUF file) rather than `model.` (a
     /// causal LM): the prefix of PEFT's module paths, so of LoRA adapter files.
     pub language_model_prefix: bool,
+    /// Optional per-layer attention layout override (`None`: uniform `head_dim`/`num_kv_heads`,
+    /// `v_proj` present, no separate `self_attn.gate_proj`).
+    pub layer_attn: Option<Vec<LayerAttnLayout>>,
 }
 
 pub use crate::linear::{HybridConfig, LayerKind};
@@ -150,6 +164,7 @@ impl Config {
             moe,
             hybrid,
             language_model_prefix,
+            layer_attn: None,
         })
     }
 }

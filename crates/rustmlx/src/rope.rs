@@ -39,6 +39,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("llama4", 1.0),
     ("inkling2", 0.0),
     ("inkling2_loop", 0.0),
+    ("muse-glimmer", 1.0),
+    ("muse_glimmer", 1.0),
 ];
 
 /// The table's factor for `model_type`, if it has one ([`DEFAULT_PARTIAL_FACTORS`]).

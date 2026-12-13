@@ -34,6 +34,7 @@ pub mod linear;
 pub mod llama4;
 pub mod lora;
 pub mod moe;
+pub mod muse;
 pub mod nn;
 mod nn_config_checks;
 pub mod optim;

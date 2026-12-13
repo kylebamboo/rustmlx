@@ -37,6 +37,8 @@ pub struct LlamaModel {
     pub llama4: Option<Box<crate::llama4::Llama4Extra>>,
     /// Inkling 2 (`inkling2` / `inkling2_loop`) looped relative-attention + shortconv decoder.
     pub inkling2: Option<Box<crate::inkling2::Inkling2Extra>>,
+    /// Muse-Glimmer (`muse-glimmer`) 4-norm sandwich, 3:1 SWA + RoPE/NoPE, and `attn_gate` decoder.
+    pub muse: Option<Box<crate::muse::MuseExtra>>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
 }
@@ -177,6 +179,7 @@ impl LlamaModel {
             qwen4: None,
             llama4: None,
             inkling2: None,
+            muse: None,
             f32_residual: false,
         })
     }
@@ -302,22 +305,32 @@ impl LlamaModel {
         self.lm_head.as_ref().unwrap_or(&self.embed.0)
     }
 
+    /// Differentiable post-`lm_head` logit transform (`logit_scale`, `final_logit_softcapping`,
+    /// and unpadded vocabulary slice) shared by inference and training loss.
+    pub(crate) fn head_post(&self) -> crate::muse::HeadPost {
+        if let Some(ink) = &self.inkling2 {
+            let v_unpad = ink.config.vocab_size_unpadded;
+            return crate::muse::HeadPost {
+                logit_scale: None,
+                final_logit_softcap: ink.config.final_logit_softcapping,
+                vocab_slice: (v_unpad < self.config.vocab_size).then_some(v_unpad),
+            };
+        }
+        if let Some(mu) = &self.muse {
+            return crate::muse::HeadPost {
+                logit_scale: mu.config.logit_scale,
+                final_logit_softcap: mu.config.final_logit_softcapping,
+                vocab_slice: None,
+            };
+        }
+        crate::muse::HeadPost::default()
+    }
+
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
         let raw = self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.matmul_impl)?;
-        let Some(ink) = &self.inkling2 else { return Ok(raw) };
-        let dt = raw.dtype();
-        let mut out = if ink.config.final_logit_softcapping > 0.0 {
-            crate::inkling2::softcap_f32(&raw.try_astype(crate::Dtype::F32)?, ink.config.final_logit_softcapping)?.try_astype(dt)?
-        } else {
-            raw
-        };
-        let v_unpad = ink.config.vocab_size_unpadded;
-        if v_unpad < self.config.vocab_size {
-            out = out.try_slice(-1, 0, v_unpad)?;
-        }
-        Ok(out)
+        self.head_post().apply(&raw)
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
@@ -350,6 +363,9 @@ impl LlamaModel {
         }
         if let Some(ink) = &self.inkling2 {
             return crate::inkling2::forward_hidden(self, ink, tokens, b, cache);
+        }
+        if let Some(mu) = &self.muse {
+            return crate::muse::forward_hidden(self, mu, tokens, b, cache, rope_len);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

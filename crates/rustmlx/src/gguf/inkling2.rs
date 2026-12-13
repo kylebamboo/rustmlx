@@ -438,6 +438,7 @@ impl Gguf {
                 layers: phys_layers,
                 loop_layers,
             })),
+            muse: None,
             f32_residual: opts.f32_residual,
         })
     }

@@ -28,11 +28,13 @@ pub enum Module {
     SharedGate,
     SharedUp,
     SharedDown,
+    /// Separate pre-`o_proj` attention output gate (`self_attn.gate_proj`, Muse-Glimmer).
+    AttnGate,
 }
 
 impl Module {
     /// Modules per block.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
     pub const ALL: [Module; Module::COUNT] = [
         Module::Q,
         Module::K,
@@ -49,6 +51,7 @@ impl Module {
         Module::SharedGate,
         Module::SharedUp,
         Module::SharedDown,
+        Module::AttnGate,
     ];
     /// The projections of a linear-attention layer.
     pub const LINEAR_ATTN: [Module; 5] = [Module::InProjQkv, Module::InProjZ, Module::InProjB, Module::InProjA, Module::OutProj];
@@ -67,7 +70,7 @@ impl Module {
             Module::K => "k_proj",
             Module::V => "v_proj",
             Module::O => "o_proj",
-            Module::Gate | Module::SharedGate => "gate_proj",
+            Module::Gate | Module::SharedGate | Module::AttnGate => "gate_proj",
             Module::Up | Module::SharedUp => "up_proj",
             Module::Down | Module::SharedDown => "down_proj",
             Module::InProjQkv => "in_proj_qkv",
@@ -80,7 +83,7 @@ impl Module {
 
     pub(crate) fn parent(self) -> &'static str {
         match self {
-            Module::Q | Module::K | Module::V | Module::O => "self_attn",
+            Module::Q | Module::K | Module::V | Module::O | Module::AttnGate => "self_attn",
             Module::Gate | Module::Up | Module::Down => "mlp",
             Module::SharedGate | Module::SharedUp | Module::SharedDown => "mlp.shared_expert",
             _ => "linear_attn",
@@ -131,11 +134,16 @@ impl Module {
             return false;
         }
         let linear = crate::linear::layer_kind(c, layer).is_ok_and(|k| k == crate::nn::LayerKind::Linear);
-        match self.parent() {
-            "self_attn" => !linear,
-            "linear_attn" => linear,
-            "mlp.shared_expert" => c.moe.as_ref().is_some_and(|mc| mc.is_sparse(layer) && mc.shared_intermediate_size.is_some()),
-            _ => true,
+        let la_ovr = c.layer_attn.as_ref().and_then(|v| v.get(layer));
+        match self {
+            Module::V => !linear && la_ovr.is_none_or(|l| l.has_v_proj),
+            Module::AttnGate => !linear && la_ovr.is_some_and(|l| l.has_attn_gate),
+            _ => match self.parent() {
+                "self_attn" => !linear,
+                "linear_attn" => linear,
+                "mlp.shared_expert" => c.moe.as_ref().is_some_and(|mc| mc.is_sparse(layer) && mc.shared_intermediate_size.is_some()),
+                _ => true,
+            },
         }
     }
 
@@ -162,12 +170,27 @@ impl Module {
             Module::OutProj => (nv, din),
             Module::SharedGate | Module::SharedUp => (ds, si),
             Module::SharedDown => (si, ds),
+            Module::AttnGate => (d, q),
         }
     }
 
     /// `(in, out)` features at block `layer` of `c` (uses `moe_intermediate_size` on sparse MoE
-    /// layers, otherwise [`Module::dims`]).
+    /// layers and `c.layer_attn[layer]` when heterogeneous per-layer attention geometry is set,
+    /// otherwise [`Module::dims`]).
     pub fn dims_at(self, c: &Config, layer: usize) -> (usize, usize) {
+        if let Some(la) = c.layer_attn.as_ref().and_then(|v| v.get(layer)) {
+            let d = c.hidden_size;
+            let q = c.num_heads * la.head_dim;
+            let kv = la.num_kv_heads * la.head_dim;
+            match self {
+                Module::Q => return (d, q),
+                Module::K => return (d, kv),
+                Module::V => return if la.has_v_proj { (d, kv) } else { (0, 0) },
+                Module::O => return (q, d),
+                Module::AttnGate => return if la.has_attn_gate { (d, q) } else { (0, 0) },
+                _ => {}
+            }
+        }
         if let Some(mc) = c.moe.as_ref().filter(|mc| mc.is_sparse(layer)) {
             let (d, i) = (c.hidden_size, mc.moe_intermediate_size);
             match self {

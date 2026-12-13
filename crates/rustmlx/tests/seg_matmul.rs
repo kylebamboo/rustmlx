@@ -236,6 +236,7 @@ fn tiny_model(moe: bool, dev: Device) -> LlamaModel {
         }),
         hybrid: None,
         language_model_prefix: false,
+        layer_attn: None,
     };
     LlamaModel::from_weights(cfg, &Weights::from_arrays(ws), dev).unwrap()
 }

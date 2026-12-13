@@ -67,6 +67,7 @@ fn model_on(layers: usize, kv_heads: usize, dev: Device) -> LlamaModel {
         moe: None,
         hybrid: None,
         language_model_prefix: false,
+        layer_attn: None,
     };
     LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }

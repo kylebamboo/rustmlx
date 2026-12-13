@@ -22,6 +22,7 @@ pub mod linalg;
 pub mod linear_attention;
 pub mod math;
 pub mod moe;
+pub mod muse;
 pub mod norm;
 pub mod ops;
 pub mod procrustes;

@@ -334,6 +334,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ((user, "<|eot|><|header_start|>assistant<|header_end|>\n\n"), "<|eot|>")
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         (("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n", "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"), "<|eot_id|>")
+    } else if tok.token_to_id("<|start|>").is_some()
+        && tok.token_to_id("<|message|>").is_some()
+        && tok.token_to_id("<|eot|>").is_some()
+    {
+        let user = if tok.token_to_id("<|begin_of_text|>").is_some() {
+            "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>"
+        } else {
+            "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>"
+        };
+        ((user, "<|eot|><|start|>assistant to=user<|message|>"), "<|eot|>")
     } else {
         eprintln!("unknown chat format (no ChatML, Llama 3, or DeepSeek special tokens)");
         std::process::exit(2);

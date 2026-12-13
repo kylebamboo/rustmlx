@@ -362,7 +362,18 @@ impl KvCache {
     /// `len .. len + T` and attend `q` [1, H, T, D] over the cache. Returns the attention output
     /// [1, H, T, D] and the layer's new stores (to commit).
     pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
+        self.attend_window(i, q, k, v, scale, 0, attn)
+    }
+
+    /// As [`KvCache::attend`], with an optional intrinsic per-layer sliding-window width `layer_window`
+    /// (`0`: full causal history; `> 0`: `AttnMask::Causal { offset, window: layer_window }` when the
+    /// cache itself is in full unquantised mode).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_window(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
         let cfg = &self.config;
+        if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some()) {
+            return Err(Error::Unsupported("per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into()));
+        }
         if self.poisoned {
             return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
         }
@@ -434,7 +445,7 @@ impl KvCache {
         let (kb, vb) = (append(pk, &kn)?, append(pv, &vn)?);
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
-            (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: 0 })?,
+            (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: layer_window })?,
             // flash over the 8-bit cache: one node reading the packed rows, any T
             (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
             (None, Some(qz)) if t > 1 => {
