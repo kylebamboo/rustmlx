@@ -280,6 +280,9 @@ pub(super) struct GpuBatch {
     pub(super) open_dispatches: usize,
     /// Committed command buffers, in commit order.
     pub(super) inflight: Vec<InFlight>,
+    /// Resident `(scores, bound)` buffers reused across exact-attention prefill nodes in this eval.
+    /// Declared after `inflight` so unwinding drops/waits all in-flight command buffers first.
+    pub(super) prefill_scratch: Option<(Arc<Storage>, Arc<Storage>)>,
     /// Bytes and dispatches since the last flush (open and in flight).
     pub(super) bytes: usize,
     pub(super) dispatches: usize,
@@ -287,7 +290,16 @@ pub(super) struct GpuBatch {
 
 impl GpuBatch {
     pub(super) fn new() -> Self {
-        GpuBatch { open: None, nodes: vec![], keep_alive: vec![], open_dispatches: 0, inflight: vec![], bytes: 0, dispatches: 0 }
+        GpuBatch {
+            open: None,
+            nodes: vec![],
+            keep_alive: vec![],
+            open_dispatches: 0,
+            inflight: vec![],
+            prefill_scratch: None,
+            bytes: 0,
+            dispatches: 0,
+        }
     }
 
     /// Whether pending GPU work (open or in flight) binds `st`.

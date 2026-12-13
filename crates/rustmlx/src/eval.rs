@@ -64,7 +64,7 @@ use quant::{QMM_SMALL_MAX_M, QMV_MAX_ROWS};
 pub(crate) use quant::{is_qmm_t_small, qmv_threads};
 use region::run_region;
 pub(crate) use schedule::{
-    BARRIERS, DISPATCHES, GPU_NANOS, IN_PLACE_WRITES, NodeEncoder, SCRATCH_CAP_FORCE,
+    BARRIERS, COMMAND_BUFFERS, DISPATCHES, GPU_NANOS, IN_PLACE_WRITES, NodeEncoder, SCRATCH_CAP_FORCE,
 };
 use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, OpenBatch, SCRATCH_CAP, count};
 #[cfg(test)]
@@ -213,30 +213,68 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                 } else {
                     Arc::new(Storage::alloc(out_bytes)?)
                 };
+                // Multi-row exact-attention prefill reuses one `(scores, bound)` buffer pair
+                // across all layers of the eval (and across chunks via `PREFILL_SCRATCH`), so a
+                // 1–4 GiB score scratch neither triggers a 256 MiB batch flush on every layer nor
+                // reallocates/evicts from the buffer pool.
+                let resident = match prim {
+                    Prim::Attention { scale_bits, mask }
+                        if node.size() > 0 && inputs[0].shape()[2] > ATTN_DECODE_MAX_TQ && inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK =>
+                    {
+                        let (want_sc, want_bd) = attention::prefill_scratch_bytes(ctx, &node, &inputs, scale_bits, mask)?;
+                        let (need_sc, need_bd) = (crate::alloc::bucket(want_sc), crate::alloc::bucket(want_bd));
+                        if let Some((sc, bd)) = &batch.prefill_scratch
+                            && (sc.buffer().len() < need_sc || bd.buffer().len() < need_bd)
+                        {
+                            let busy = batch.binds(sc) || batch.binds(bd);
+                            if busy {
+                                flush(&mut batch, &mut resolved)?;
+                            }
+                            batch.prefill_scratch = None; // return old buffer before growing
+                        }
+                        if batch.prefill_scratch.is_none() {
+                            let sc = Arc::new(Storage::alloc_prefill_scratch(want_sc)?);
+                            let bd = Arc::new(Storage::alloc(want_bd)?);
+                            batch.prefill_scratch = Some((sc, bd));
+                        }
+                        batch.prefill_scratch.clone()
+                    }
+                    _ => None,
+                };
                 if batch.open.is_none() {
                     batch.open = Some(OpenBatch::new(ctx)?);
                 }
                 let held = batch.keep_alive.len();
                 if let Some(open) = &mut batch.open {
                     let reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
-                    open.order(&reads, &[&*out])?;
+                    let mut writes: Vec<&Storage> = vec![&*out];
+                    if let Some((sc, bd)) = &resident {
+                        writes.push(&**sc);
+                        writes.push(&**bd);
+                    }
+                    open.order(&reads, &writes)?;
                     let enc = open.node_encoder()?;
-                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, &mut batch.keep_alive)?;
+                    let res_refs = resident.as_ref().map(|(sc, bd)| (&**sc, &**bd));
+                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, &mut batch.keep_alive)?;
                     let k = enc.dispatch_count();
                     if k != claimed {
                         return Err(Error::Internal(format!("{prim:?}: encoded {k} dispatches but reported {claimed}")));
                     }
-                    let mut declared = reads.clone();
-                    declared.push(&*out);
+                    let mut declared = reads;
+                    declared.extend_from_slice(&writes);
                     enc.check_bindings(&declared, &batch.keep_alive[held..])?;
                     batch.dispatches += k;
                     batch.open_dispatches += k;
                     count(k, 0);
                 }
                 // memory this node added to the batch: its output unless donated (no new
-                // buffer), plus any scratch the encoder allocated (pushed to keep_alive)
+                // buffer), plus any non-resident scratch the encoder allocated
                 let scratch: usize = batch.keep_alive[held..].iter().map(|s| s.buffer().len()).sum();
                 batch.bytes += if donate { 0 } else { out_bytes } + scratch;
+                if let Some((sc, bd)) = resident {
+                    batch.keep_alive.push(sc);
+                    batch.keep_alive.push(bd);
+                }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
                 let label = profile_on().then(|| profile::prim_label(ctx, prim, &inputs));

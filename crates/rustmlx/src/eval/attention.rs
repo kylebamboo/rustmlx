@@ -143,6 +143,7 @@ pub(super) fn encode_decode(
     mask: reference::attention::Mask,
 ) -> Result<usize> {
     let p = super::attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+    crate::alloc::clear_prefill_scratch();
     let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
     let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
     let (tk, es) = (p.tk as usize, node.dtype().size());
@@ -190,6 +191,9 @@ pub(super) fn encode_decode(
 /// Encode the single-pass fused kernel (one threadgroup per row, no scratch): Tk = 0 with more
 /// than ATTN_DECODE_MAX_TQ rows, and decode rows past the cap. Returns its dispatch count.
 pub(super) fn encode_fused((ctx, enc): (&kernels::Context, &NodeEncoder), p: &AttnParams, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
+    if p.tq as usize <= super::ATTN_DECODE_MAX_TQ {
+        crate::alloc::clear_prefill_scratch();
+    }
     enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype())))?);
     for k in 0..3 {
         enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * inputs[k].dtype().size());
@@ -202,7 +206,29 @@ pub(super) fn encode_fused((ctx, enc): (&kernels::Context, &NodeEncoder), p: &At
     Ok(1)
 }
 
-/// Encode one prefill attention node; returns its dispatch count.
+/// Exact `(score_bytes, bound_bytes)` required by [`encode_prefill`] for `node` and `inputs`.
+pub(super) fn prefill_scratch_bytes(
+    ctx: &kernels::Context,
+    node: &Array,
+    inputs: &[Array],
+    scale_bits: u32,
+    mask: reference::attention::Mask,
+) -> Result<(usize, usize)> {
+    let p = super::attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+    let (heads, tq, tk) = (p.b as usize * p.h as usize, p.tq as usize, p.tk as usize);
+    let row_bytes = heads
+        .checked_mul(tk)
+        .and_then(|x| x.checked_mul(node.dtype().size()))
+        .ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+    let forced = ATTN_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let tc = if forced > 0 { forced.clamp(1, tq) } else { pass_rows(heads, tq, tk, node.dtype().size(), ctx.max_buffer_length) };
+    let score_bytes = row_bytes.checked_mul(tc).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+    let bound_bytes = AttnParams::BOUND_GROUPS * 3 * 4 + 4;
+    Ok((score_bytes, bound_bytes))
+}
+
+/// Encode one prefill attention node using the batch's resident `(sc, bound)` scratch buffers;
+/// returns its dispatch count.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_prefill(
     (ctx, enc): (&kernels::Context, &NodeEncoder),
@@ -210,7 +236,7 @@ pub(super) fn encode_prefill(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
-    scratch: &mut Vec<Arc<Storage>>,
+    (sc, bound): (&Storage, &Storage),
     scale_bits: u32,
     mask: reference::attention::Mask,
 ) -> Result<usize> {
@@ -221,13 +247,10 @@ pub(super) fn encode_prefill(
     // a 16-bit KV store under f32: the mixed kernels, the f32 rules (FP_CONTRACT_KV_DTYPE.md)
     let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
     let (heads, tq, tk, g) = (p.b as usize * p.h as usize, p.tq as usize, p.tk as usize, (p.h / p.hkv) as usize);
-    let row_bytes = heads.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
     let forced = ATTN_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let tc = if forced > 0 { forced.clamp(1, tq) } else { pass_rows(heads, tq, tk, node.dtype().size(), ctx.max_buffer_length) };
-    let sc = Arc::new(Storage::alloc(row_bytes.checked_mul(tc).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?)?);
     // causal-skip predicate: per-group maxima, then the flag (see attention.metal)
     let part_bytes = AttnParams::BOUND_GROUPS * 3 * 4;
-    let bound = Arc::new(Storage::alloc(part_bytes + 4)?);
     let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
     let pbytes = p.to_bytes();
     // Q, K, V bindings at 4-element-aligned offsets: the tiled stages may read vectors
@@ -287,8 +310,6 @@ pub(super) fn encode_prefill(
         enc.dispatch_threadgroups(MTLSize::new((p.d as usize).div_ceil(tile.bn), (g * c).div_ceil(tile.bm), kv_groups), MTLSize::new(tile.tx, tile.ty, 1));
         dispatches += 3;
     }
-    scratch.push(sc);
-    scratch.push(bound);
     Ok(dispatches)
 }
 

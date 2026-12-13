@@ -91,6 +91,9 @@ pub(crate) fn encode_gpu(
             let d = qs[3];
             let mut p = kv_params(&qs, k, d, offset, layout, quant, dt.load(dt.store(f32::from_bits(scale_bits))))?;
             let (heads, tq) = (qs[0] * qs[1], qs[2]);
+            if tq <= 4 {
+                crate::alloc::clear_prefill_scratch();
+            }
             // visible counts never decrease with the position: the last row has the most keys
             let tk = layout.visible(offset as usize + tq - 1).n;
             p.tk = u32_of(tk, "visible keys")?;

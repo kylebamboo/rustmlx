@@ -54,6 +54,9 @@ pub fn set_max_cached_bytes(bytes: usize) {
     MAX_CACHED_SET.store(true, Ordering::Release);
     let released = pool().shrink_to(bytes);
     drop(released); // released to Metal outside the lock
+    if bytes == 0 {
+        clear_prefill_scratch();
+    }
 }
 
 /// Free lists and their byte total, updated together under one lock so the cap check and
@@ -197,6 +200,10 @@ impl Pool {
 const REQUESTED_KEEP: usize = 4096;
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+/// Resident score scratch for exact multi-row prefill attention (`eval/attention.rs`): kept in its
+/// own single slot outside `POOL` so a 1–4 GiB prefill scratch is neither rejected by smaller pool
+/// caps nor thrashed out of `POOL` by per-layer MLP buffers, and dropped before resizing or decode.
+static PREFILL_SCRATCH: Mutex<Option<Buffer>> = Mutex::new(None);
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
@@ -213,6 +220,23 @@ fn pool() -> MutexGuard<'static, Pool> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn prefill_scratch_slot() -> MutexGuard<'static, Option<Buffer>> {
+    PREFILL_SCRATCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Release the idle exact-attention prefill scratch buffer (if any) back to Metal.
+pub(crate) fn clear_prefill_scratch() {
+    let old = prefill_scratch_slot().take();
+    drop(old);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StorageKind {
+    Pooled,
+    Unpooled,
+    PrefillScratch,
+}
+
 pub(crate) fn bucket(bytes: usize) -> usize {
     bytes.max(1).div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)
 }
@@ -222,7 +246,7 @@ pub(crate) fn bucket(bytes: usize) -> usize {
 #[derive(Debug)]
 pub(crate) struct Storage {
     buf: Option<Buffer>,
-    pooled: bool,
+    kind: StorageKind,
 }
 
 impl Storage {
@@ -238,7 +262,28 @@ impl Storage {
         let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
         PEAK.fetch_max(live, Ordering::Relaxed);
         count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), pooled: true })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Pooled })
+    }
+
+    /// Allocate (or reuse) the single resident exact-attention prefill score scratch buffer.
+    /// When the requested page size changes (e.g. across growing chunks), any previous buffer is
+    /// dropped before the new buffer is allocated so two multi-GiB scratches never overlap.
+    pub(crate) fn alloc_prefill_scratch(bytes: usize) -> Result<Storage> {
+        let size = bucket(bytes);
+        check_buffer_bytes(size)?;
+        fault::check()?;
+        let prev = prefill_scratch_slot().take();
+        let buf = match prev {
+            Some(b) if b.len() == size => b,
+            other => {
+                drop(other);
+                context()?.device.new_buffer(size, ResourceOptions::SHARED)?
+            }
+        };
+        let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
+        Ok(Storage { buf: Some(buf), kind: StorageKind::PrefillScratch })
     }
 
     /// Zero-copy wrap of host memory (ownership moves to Metal).
@@ -249,7 +294,7 @@ impl Storage {
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
         count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), pooled: false })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled })
     }
 
     pub(crate) fn buffer(&self) -> &Buffer {
@@ -297,11 +342,33 @@ impl Drop for Storage {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         let Some(buf) = self.buf.take() else { return };
         LIVE_BYTES.fetch_sub(isize::try_from(buf.len()).unwrap_or(isize::MAX), Ordering::Relaxed);
-        if !self.pooled {
-            return;
+        match self.kind {
+            StorageKind::Unpooled => {}
+            StorageKind::Pooled => {
+                let released = pool().put(buf, max_cached_bytes());
+                drop(released); // released to Metal outside the lock
+            }
+            StorageKind::PrefillScratch => {
+                if max_cached_bytes() == 0 {
+                    drop(buf);
+                    return;
+                }
+                let evicted = {
+                    let mut slot = prefill_scratch_slot();
+                    match slot.take() {
+                        Some(cur) if cur.len() >= buf.len() => {
+                            *slot = Some(cur);
+                            Some(buf)
+                        }
+                        prev => {
+                            *slot = Some(buf);
+                            prev
+                        }
+                    }
+                };
+                drop(evicted);
+            }
         }
-        let released = pool().put(buf, max_cached_bytes());
-        drop(released); // released to Metal outside the lock
     }
 }
 
@@ -314,6 +381,12 @@ pub fn dispatches() -> usize {
 /// diagnostics; dispatches without one may overlap the previous dispatch).
 pub fn barriers() -> usize {
     crate::eval::BARRIERS.load(Ordering::Relaxed)
+}
+
+/// Command buffers `eval` has committed so far (process-wide diagnostics and tests).
+#[doc(hidden)]
+pub fn command_buffers() -> usize {
+    crate::eval::COMMAND_BUFFERS.load(Ordering::Relaxed)
 }
 
 /// GPU execution time of every command buffer `eval` has completed so far, in seconds.
@@ -436,9 +509,9 @@ pub fn reset_peak() {
     PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
-/// Bytes sitting in the free lists.
+/// Bytes sitting in the free lists (including the resident prefill attention scratch slot).
 pub fn cached_bytes() -> usize {
-    pool().bytes
+    pool().bytes + prefill_scratch_slot().as_ref().map_or(0, Buffer::len)
 }
 
 /// Release every cached buffer back to Metal.
@@ -450,6 +523,7 @@ pub fn clear_cache() {
         p.lists.take()
     };
     drop(lists); // released outside the lock
+    clear_prefill_scratch();
 }
 
 /// No fault injection outside unit tests.

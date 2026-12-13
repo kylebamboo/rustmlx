@@ -360,6 +360,9 @@ impl KvCache {
             crate::flash::kv_supported(cfg.window.is_some(), cfg.quant)?;
         }
         let (offset, t) = (self.len, k.shape()[2]);
+        if t <= 4 {
+            crate::alloc::clear_prefill_scratch();
+        }
         let need = offset + t;
         let (hkv, d) = (k.shape()[1], k.shape()[3]);
         if let Some(c) = cfg.chunk()

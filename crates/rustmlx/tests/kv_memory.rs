@@ -326,21 +326,19 @@ fn attention_scratch_counts_only_exact_gpu_attention_and_every_chunk() {
     assert_eq!(flash_win.attention_scratch_bytes, 36 * page(32 * 259 * 130 * 4));
     assert_eq!(flash_win.bytes, exact_win.bytes);
 
-    // chunks of 512 rows: every chunk's nodes are equal, rows = the chunk (within the budget)
+    // chunks of 512 rows (`tq > 4`): every layer reuses the single resident prefill scratch, so
+    // peak attention scratch is 1x the largest chunk (last full chunk at 23 * 512 = 11_776 keys),
+    // saving the old +256 MiB multi-layer overlap below the flush threshold
     let chunked = KvCacheConfig { prefill_chunk: Some(512), ..full };
-    let alive = |s: usize| flush.div_ceil(s).min(36) * s;
-    let per_chunk = (0..12_000).step_by(512).map(|p0: usize| {
-        let tq = 512.min(12_000 - p0);
-        alive(page(tq * 32 * (p0 + tq) * 2) + page(1))
-    });
-    let want = per_chunk.max().unwrap();
-    let last_only = alive(page(512 * 32 * 12_000 * 2) + page(1));
-    assert!(want > last_only + (100 << 20), "the case is live: {want} vs {last_only}");
     let e = estimate(&m4, 12_000, 12_000, &chunked, KvUse::PromptThenDecode);
-    assert!(e.attention_scratch_bytes >= want && e.attention_scratch_bytes <= want + flush, "{} vs {want}", e.attention_scratch_bytes);
-    // here: the full chunks below the flush end at 7680 keys (251.7 MB), counted as 251.7 MB + 256 MiB
-    let s = page(512 * 32 * 7680 * 2) + page(1);
-    assert_eq!(e.attention_scratch_bytes, s + flush);
+    assert_eq!(e.attention_scratch_bytes, page(512 * 32 * 11_776 * 2) + page(1));
+    // chunks of 4 rows (`tq <= 4`, decode schedule): per-node pooled scratch still covers the
+    // non-monotonic below-flush region via `alive_any`
+    let chunk4 = KvCacheConfig { prefill_chunk: Some(4), ..full };
+    let e4 = estimate(&m4, 240_000, 240_000, &chunk4, KvUse::PromptThenDecode);
+    let alive = |s: usize| flush.div_ceil(s).min(36) * s;
+    let max4 = (4..=240_000).step_by(4).map(|tk| alive(page(4 * 32 * tk * 2))).max().unwrap();
+    assert!(e4.attention_scratch_bytes >= max4 && e4.attention_scratch_bytes <= max4 + flush);
 }
 
 /// Measured, for one node: the buffers one exact attention node allocates are the estimate's
@@ -370,6 +368,51 @@ fn attention_scratch_is_measured() {
     let o = Array::attention(&q, &k, &v, 1.0 / (d as f32).sqrt(), mask);
     let peak = peak_of(|| o.eval().unwrap());
     assert_eq!(peak, est + page(tq * h * d * 4), "estimated {est}");
+
+    // 4 dependent exact-attention prefill layers, each needing 314 MB score scratch (> 256 MiB
+    // batch flush) even under a 64 MiB pool cap: all 4 layers share ONE resident scratch buffer,
+    // commit in ONE command buffer (no per-layer flush), match CPU bit-for-bit, and release the
+    // 314 MB resident buffer immediately when a 1-row decode attention runs.
+    let saved_cap = alloc::max_cached_bytes();
+    alloc::clear_cache();
+    alloc::set_max_cached_bytes(64 << 20);
+    let dims4 = KvDims { layers: 4, ..dims };
+    let est4 = estimate(&dims4, tk, tk, &cfg, KvUse::PromptThenDecode).attention_scratch_bytes;
+    assert_eq!(est4, est, "multi-layer prefill shares 1x resident scratch");
+    let ks: Vec<Array> = (0..4).map(|_| Array::from_slice(&data(h * tk * d), &[1, h, tk, d], Device::Gpu).unwrap()).collect();
+    let vs: Vec<Array> = (0..4).map(|_| Array::from_slice(&data(h * tk * d), &[1, h, tk, d], Device::Gpu).unwrap()).collect();
+    for x in ks.iter().chain(&vs) {
+        x.eval().unwrap();
+    }
+    let scale = 1.0 / (d as f32).sqrt();
+    let build = |dev: Device| {
+        let mut cur = q.on(dev);
+        for l in 0..4 {
+            cur = Array::attention(&cur, &ks[l].on(dev), &vs[l].on(dev), scale, mask);
+        }
+        cur
+    };
+    let y_gpu = build(Device::Gpu);
+    let cb0 = alloc::command_buffers();
+    let peak4 = peak_of(|| y_gpu.eval().unwrap());
+    let cbs = alloc::command_buffers() - cb0;
+    assert_eq!(cbs, 1, "resident prefill scratch must not force per-layer flushes");
+    let out_page = page(tq * h * d * 4);
+    assert!(
+        peak4 >= est4 + out_page && peak4 <= est4 + 4 * out_page,
+        "4 layers must allocate 1x scratch ({est4}), got peak {peak4}"
+    );
+    assert!(alloc::cached_bytes() >= page(tq * h * tk * 4), "resident scratch parked across chunks");
+    let y_cpu = build(Device::Cpu);
+    assert_eq!(y_gpu.to_bits().unwrap(), y_cpu.to_bits().unwrap(), "resident scratch barrier parity");
+
+    // Transition to 1-token decode immediately releases the 314 MB resident prefill scratch.
+    let q1 = q.slice(2, tq - 1, tq).contiguous();
+    q1.eval().unwrap();
+    let dec = Array::attention(&q1, &ks[0], &vs[0], scale, rustmlx::AttnMask::Causal { offset: (tk - 1) as u32, window: 0 });
+    dec.eval().unwrap();
+    assert!(alloc::cached_bytes() <= 64 << 20, "decode must release the resident prefill scratch");
+    alloc::set_max_cached_bytes(saved_cap);
 }
 
 /// Flash attention over the 8-bit full cache and the window cache (docs/FP_CONTRACT_FLASH_KV.md)

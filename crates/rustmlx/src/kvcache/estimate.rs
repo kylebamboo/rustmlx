@@ -227,24 +227,39 @@ fn attention_scratch(m: &KvDims, prompt: usize, context: usize, c: usize, capaci
         let prompt_calls = partials(prompt.min(step), prompt).max(partials(prompt % step, prompt));
         return alive_any(prompt_calls.max(partials(later_rows.min(4), context)));
     }
-    // Exact attention: the prompt counts its largest chunk exactly, the full chunks whose
-    // scratch is below the flush by `alive_any` of the largest of them (the scratch grows with
-    // the chunk's keys), and its last partial chunk exactly; decode steps and later calls
-    // (many key counts) by `alive_any` of their largest.
+    // Exact attention: multi-row prefill calls (`tq > 4`) share one resident `(scores, bound)`
+    // scratch pair across all layers of the eval (and across chunks via `PREFILL_SCRATCH`), while
+    // decode calls (`tq <= 4`) allocate pooled per-node scratch bounded by `alive_eq` / `alive_any`.
+    const DECODE_MAX_TQ: usize = 4;
     let max_buffer = crate::context().map_or(usize::MAX, |ctx| ctx.max_buffer_length);
     let bound = |tq: usize, tk: usize| crate::eval::attention_scratch_bound(m.heads, tq.max(1), tk.max(1), m.dt.size(), max_buffer);
+    let one_resident = |s: usize| if m.layers == 0 { 0 } else { s };
     // full chunks j = 0 .. n: `step` rows over (j + 1) · step keys; then `rest` rows
     let (n, rest) = (prompt / step, prompt % step);
     let full = |j: usize| bound(step, (j + 1).saturating_mul(step));
-    let (mut lo, mut hi) = (0, n); // the full chunks below the flush: 0 .. lo
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if full(mid) < EVAL_FLUSH_BYTES { lo = mid + 1 } else { hi = mid }
-    }
-    let below = if lo > 0 { alive_any(full(lo - 1)) } else { 0 };
-    let largest = if n > 0 { alive_eq(full(n - 1)) } else { 0 };
-    let partial = if rest > 0 { alive_eq(bound(rest, prompt)) } else { 0 };
-    below.max(largest).max(partial).max(alive_any(bound(later_rows, context)))
+    let full_peak = if n == 0 {
+        0
+    } else if step > DECODE_MAX_TQ {
+        one_resident(full(n - 1)) // monotonic in keys, one resident scratch across all layers
+    } else {
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if full(mid) < EVAL_FLUSH_BYTES { lo = mid + 1 } else { hi = mid }
+        }
+        let below = if lo > 0 { alive_any(full(lo - 1)) } else { 0 };
+        below.max(alive_eq(full(n - 1)))
+    };
+    let partial = if rest == 0 {
+        0
+    } else if rest > DECODE_MAX_TQ {
+        one_resident(bound(rest, prompt))
+    } else {
+        alive_eq(bound(rest, prompt))
+    };
+    let later_decode = alive_any(bound(later_rows.min(DECODE_MAX_TQ), context));
+    let later_prefill = if later_rows > DECODE_MAX_TQ { one_resident(bound(later_rows, context)) } else { 0 };
+    full_peak.max(partial).max(later_decode).max(later_prefill)
 }
 
 /// Fraction of Metal's recommended working set that weights plus KV may use.

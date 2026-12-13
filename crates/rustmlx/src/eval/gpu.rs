@@ -12,6 +12,7 @@ use kernels::metal::{Error, MTLSize, Result};
 use kernels::{Layout1, Layout2, MAX_DIMS, THREADGROUP};
 use std::sync::Arc;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &NodeEncoder),
     prim: Prim,
@@ -19,6 +20,7 @@ pub(super) fn encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
+    prefill_scratch: Option<(&Storage, &Storage)>,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let n = node.size();
@@ -340,7 +342,8 @@ pub(super) fn encode_gpu(
             dispatches = attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } if inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK => {
-            dispatches = attention::encode_prefill((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
+            let resident = prefill_scratch.ok_or_else(|| Error::Internal("prefill attention without resident scratch".into()))?;
+            dispatches = attention::encode_prefill((ctx, enc), node, inputs, ins, out, resident, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } => {
             dispatches = attention::encode_fused((ctx, enc), &attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?, node, inputs, ins, out)?;

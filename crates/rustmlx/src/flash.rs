@@ -224,6 +224,7 @@ fn encode_with(
         enc.dispatch_threadgroups(MTLSize::new(group_rows.div_ceil(r), kv_groups, 1), MTLSize::x(nt));
         return Ok(1);
     }
+    crate::alloc::clear_prefill_scratch();
     if nseg == 1 {
         enc.set_pipeline(&*ctx.pipeline(&variant(&format!("decode{q8}"), dr, d, name))?);
         bind(enc);
