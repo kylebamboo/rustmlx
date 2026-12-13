@@ -17,6 +17,8 @@ mod eval_ppl;
 mod full_train;
 #[path = "../../examples/generate.rs"]
 mod generate;
+#[path = "../../examples/imatrix.rs"]
+mod imatrix;
 #[path = "../../examples/long_context.rs"]
 mod long_context;
 #[path = "../../examples/lora_merge.rs"]
@@ -41,7 +43,8 @@ subcommands:
   lora-train    (lora_train)     Train a LoRA (bf16/f16/f32) or QLoRA (MLX 4/8-bit, GGUF) adapter
   lora-merge    (lora_merge)     Merge a LoRA adapter into a dense safetensors base checkpoint
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
-  quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q6_K, Q8_0, ...)
+  imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
+  quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q5_K_M, Q3_K_M, ...)
   eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (llama-perplexity method)
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
@@ -58,6 +61,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),
         "full-train" | "full_train" | "finetune" => full_train::run_cli(rest),
+        "imatrix" => imatrix::run_cli(rest),
         "quantize" => {
             quantize::run_cli(rest);
             Ok(())

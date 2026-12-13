@@ -174,8 +174,8 @@ pub struct HybridConfig {
 /// hybrids we do not support.
 pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has_moe: bool) -> Result<Option<HybridConfig>> {
     let mt = t.get("model_type").and_then(Json::as_str).unwrap_or("");
-    if mt == "qwen3_next" || mt.starts_with("qwen3_5_moe") {
-        return Err(Error::Unsupported(format!("model_type {mt:?}: mixture-of-experts hybrid linear attention is not supported (docs/LINEAR_ATTENTION.md)")));
+    if mt == "qwen3_next" {
+        return Err(Error::Unsupported(format!("model_type {mt:?}: qwen3_next hybrid linear attention is not supported (docs/LINEAR_ATTENTION.md)")));
     }
     let Some(lt) = t.get("layer_types").filter(|l| !l.is_null()) else {
         if mt.starts_with("qwen3_5") {
@@ -187,12 +187,15 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
         // transformers v5 writes layer_types for every model (e.g. all "full_attention"
         // for Qwen3): only a linear layer makes a hybrid, which we support for Qwen3.5 only
         if matches!(lt, Json::Array(a) if a.iter().any(|x| x.as_str() == Some("linear_attention"))) {
-            return Err(Error::Unsupported(format!("linear_attention layers in a {mt:?} config: only Qwen3.5 (qwen3_5_text) hybrids are supported")));
+            return Err(Error::Unsupported(format!("linear_attention layers in a {mt:?} config: only Qwen3.5 (qwen3_5_text / qwen3_5_moe_text) hybrids are supported")));
         }
         return Ok(None);
     }
-    if has_moe {
-        return Err(Error::Unsupported("hybrid linear attention with mixture-of-experts layers".into()));
+    let is_moe_type = mt.starts_with("qwen3_5_moe");
+    if has_moe != is_moe_type {
+        return Err(crate::nn::cfg_err(format!(
+            "model_type {mt:?} disagrees with MoE expert keys (has_moe = {has_moe})"
+        )));
     }
     let arr = match lt {
         Json::Array(a) => a,

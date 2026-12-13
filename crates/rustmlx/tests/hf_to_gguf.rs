@@ -87,6 +87,7 @@ fn make_dir(name: &str, arch: HfArch, dt: Dtype, tied: bool) -> PathBuf {
         HfArch::Llama => ("LlamaForCausalLM", "llama"),
         HfArch::Qwen2 => ("Qwen2ForCausalLM", "qwen2"),
         HfArch::Qwen3 => ("Qwen3ForCausalLM", "qwen3"),
+        _ => unreachable!(),
     };
     let head_dim = if arch == HfArch::Qwen2 { String::new() } else { format!("\"head_dim\": {HD}, ") };
     let ids = if arch == HfArch::Llama { "\"bos_token_id\": 0, \"eos_token_id\": [1, 0]" } else { "\"bos_token_id\": 0, \"eos_token_id\": 2" };
@@ -180,11 +181,7 @@ fn converted_models_load_with_bit_identical_logits() {
         assert_eq!(hf_sorted, 1, "{tag}: sorted within each of the two shards");
         // metadata keys in the converter's order
         let keys: Vec<&str> = g.header().metadata.iter().map(|(k, _)| k.as_str()).collect();
-        let a = match arch {
-            HfArch::Llama => "llama",
-            HfArch::Qwen2 => "qwen2",
-            HfArch::Qwen3 => "qwen3",
-        };
+        let a = arch.gguf_name();
         let mut want = vec!["general.architecture".to_string(), "general.type".into()];
         if arch == HfArch::Llama {
             for k in ["top_k", "top_p", "temp"] {

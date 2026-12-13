@@ -16,10 +16,12 @@ use crate::fp::{f16_to_f32, f32_to_f16, flush};
 use crate::gguf::GgufFormat;
 use crate::ops::{add, div, fma, mul, round, sqrt, sub};
 
+mod q3_legacy;
 mod weighted;
 #[cfg(test)]
 mod tests;
 
+pub use q3_legacy::{quantize_q3_k, quantize_q4_0, quantize_q5_1};
 use weighted::quantize_q45_k_weighted;
 
 /// llama.cpp `GROUP_MAX_EPS` (1e-15f, bits 0x26901d7d).
@@ -39,9 +41,12 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::Q4K => quantize_q4_k(row, weights),
         GgufFormat::Q6K => quantize_q6_k(row, weights),
         GgufFormat::Q5K => quantize_q5_k(row, weights),
+        GgufFormat::Q3K => quantize_q3_k(row, weights),
+        GgufFormat::Q4_0 => quantize_q4_0(row, weights),
         GgufFormat::Q5_0 => quantize_q5_0(row, weights),
+        GgufFormat::Q5_1 => quantize_q5_1(row, weights),
         // the other formats can be read (dequantised) but not yet written
-        other => Err(format!("quantising to {} is not implemented (supported: Q8_0, Q5_0, Q4_K, Q5_K, Q6_K)", other.name())),
+        other => Err(format!("quantising to {} is not implemented (supported: Q8_0, Q4_0, Q5_0, Q5_1, Q3_K, Q4_K, Q5_K, Q6_K)", other.name())),
     }
 }
 

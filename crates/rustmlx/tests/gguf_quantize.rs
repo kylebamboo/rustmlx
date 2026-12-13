@@ -144,6 +144,7 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
                     QuantType::Q4K => GgmlType::Q4_K,
                     QuantType::Q6K => GgmlType::Q6_K,
                     QuantType::Q4KM => q4_k_m_type(&spec.name),
+                    _ => unreachable!(),
                 }
             };
             assert_eq!(info.ty, want_ty, "{tag} {}", info.name);

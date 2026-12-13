@@ -24,6 +24,9 @@ use reference::ops::div;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub mod collect;
+pub use collect::{CollectOptions, ImatrixCollector, collect_imatrix};
+
 /// One imatrix entry (one weight matrix, or one stack of expert matrices).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImatrixEntry {
@@ -280,6 +283,63 @@ impl Imatrix {
             w.write_tensor(d)?;
         }
         w.finish()
+    }
+
+    /// Write this imatrix in llama.cpp's legacy `.dat` format (`save_imatrix_legacy`):
+    /// i32 entry count; per entry i32 name length, name bytes, i32 `ncall`
+    /// (`ceil(max_count / chunk_size)` when `format == Gguf` and `chunk_size > 0`, else
+    /// `max_count`), i32 value count, f32 values (`(in_sum2 / count) * ncall` for GGUF entries,
+    /// or `in_sum2` directly for `Legacy` entries); followed by i32 `chunk_count` and optional
+    /// i32-length-prefixed first dataset name. Refuses multi-matrix (`counts.len() > 1`) entries,
+    /// which legacy `.dat` cannot represent per expert.
+    pub fn to_legacy_bytes(&self) -> Result<Vec<u8>> {
+        if self.entries.is_empty() {
+            return Err(Error::InvalidArgument("imatrix: cannot write an empty legacy .dat file".into()));
+        }
+        let n_entries = i32::try_from(self.entries.len()).map_err(|_| Error::InvalidArgument("imatrix: too many entries for legacy .dat".into()))?;
+        let mut out = n_entries.to_le_bytes().to_vec();
+        for (name, e) in &self.entries {
+            if e.counts.len() != 1 || e.in_sum2.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "imatrix entry {name:?}: legacy .dat format supports single-matrix entries only (got {} matrices; write .gguf instead)",
+                    e.counts.len()
+                )));
+            }
+            let nlen = i32::try_from(name.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: name too long")))?;
+            let nval = i32::try_from(e.in_sum2.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: too many values")))?;
+            let count = e.counts[0];
+            let (ncall, vals): (i32, Vec<f32>) = match self.format {
+                ImatrixFormat::Legacy => {
+                    let nc = i32::try_from(count).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: ncall overflow")))?;
+                    (nc, e.in_sum2.clone())
+                }
+                ImatrixFormat::Gguf => {
+                    let cs = i64::from(self.chunk_size.max(1));
+                    let nc_i64 = if count > 0 { (count + cs - 1) / cs } else { 0 };
+                    let nc = i32::try_from(nc_i64).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: ncall overflow")))?;
+                    let v = if count > 0 {
+                        let cf = count as f32;
+                        let nf = nc as f32;
+                        e.in_sum2.iter().map(|&s| reference::ops::mul(div(s, cf), nf)).collect()
+                    } else {
+                        vec![0.0; e.in_sum2.len()]
+                    };
+                    (nc, v)
+                }
+            };
+            out.extend(nlen.to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend(ncall.to_le_bytes());
+            out.extend(nval.to_le_bytes());
+            out.extend(vals.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        out.extend(self.chunk_count.to_le_bytes());
+        if let Some(d) = self.datasets.first() {
+            let dlen = i32::try_from(d.len()).map_err(|_| Error::InvalidArgument("imatrix: dataset name too long".into()))?;
+            out.extend(dlen.to_le_bytes());
+            out.extend(d.as_bytes());
+        }
+        Ok(out)
     }
 }
 

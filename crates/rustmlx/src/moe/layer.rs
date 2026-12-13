@@ -80,6 +80,50 @@ impl Experts {
         Ok(Experts::Dense { w: stacked })
     }
 
+    /// Hugging Face `transformers >= 5.0` fused 3-D dense float expert layout:
+    /// `{prefix}.gate_up_proj[.weight]` (`[E, 2 * I_moe, D]`) and `{prefix}.down_proj[.weight]`
+    /// (`[E, D, I_moe]`), split once along axis 1 into `(gate, up, down)` `Experts::Dense`.
+    pub fn load_hf_fused_v5(w: &Weights, prefix: &str, cfg: &MoeConfig) -> Result<(Experts, Experts, Experts)> {
+        let get_one = |stem: &str| -> Result<Array> {
+            let (bare, wt) = (format!("{prefix}.{stem}"), format!("{prefix}.{stem}.weight"));
+            match (w.contains(&bare), w.contains(&wt)) {
+                (true, true) => Err(Error::Format(format!("{prefix}: ambiguous {bare} and {wt}"))),
+                (true, false) => w.get(&bare),
+                (false, true) => w.get(&wt),
+                (false, false) => Err(Error::Format(format!("{prefix}: missing {bare}"))),
+            }
+        };
+        let gu = get_one("gate_up_proj")?;
+        let dn = get_one("down_proj")?;
+        if !gu.dtype().is_float() || gu.dtype() != dn.dtype() {
+            return Err(Error::Unsupported(format!(
+                "{prefix}: fused experts must be matching float tensors, got {:?} and {:?}",
+                gu.dtype(),
+                dn.dtype()
+            )));
+        }
+        let (&[ge, gi2, gd], &[de, dd, di]) = (gu.shape(), dn.shape()) else {
+            return Err(Error::Format(format!(
+                "{prefix}: fused experts must be 3-D, got gate_up {:?} and down {:?}",
+                gu.shape(),
+                dn.shape()
+            )));
+        };
+        let (e, im) = (cfg.num_experts, cfg.moe_intermediate_size);
+        if ge != e || de != e || gi2 != 2 * im || di != im || gd != dd {
+            return Err(Error::Format(format!(
+                "{prefix}: fused experts gate_up {:?} / down {:?} do not match E={e}, I_moe={im}",
+                gu.shape(),
+                dn.shape()
+            )));
+        }
+        let gate = gu.try_slice(1, 0, im)?.try_contiguous()?;
+        let up = gu.try_slice(1, im, gi2)?.try_contiguous()?;
+        let down = dn.try_contiguous()?;
+        crate::eval(&[&gate, &up, &down])?;
+        Ok((Experts::Dense { w: gate }, Experts::Dense { w: up }, Experts::Dense { w: down }))
+    }
+
     /// The arrays holding the experts (weights, or quantised planes).
     pub fn arrays(&self) -> Vec<Array> {
         match self {
@@ -178,11 +222,11 @@ impl MoeConfig {
             num_experts_per_tok: k,
             moe_intermediate_size: need("moe_intermediate_size")?,
             shared_intermediate_size: int("shared_expert_intermediate_size").filter(|&w| w > 0),
-            // HF's defaults when the key is absent: Qwen3-VL-MoE always renormalises; Qwen3-MoE
-            // and Qwen2-MoE configs default to false
+            // HF's defaults when the key is absent: Qwen3-VL-MoE and Qwen3.5-MoE always
+            // renormalise; Qwen3-MoE and Qwen2-MoE configs default to false
             norm_topk_prob: match t.get("norm_topk_prob") {
                 Some(v) => v.as_bool().ok_or_else(|| Error::Format("config.json: norm_topk_prob must be a boolean".into()))?,
-                None => t.get("model_type").and_then(Json::as_str).is_some_and(|m| m.starts_with("qwen3_vl_moe")),
+                None => t.get("model_type").and_then(Json::as_str).is_some_and(|m| m.starts_with("qwen3_vl_moe") || m.starts_with("qwen3_5_moe")),
             },
             decoder_sparse_step: int("decoder_sparse_step").unwrap_or(1).max(1),
             mlp_only_layers: only,
@@ -223,18 +267,18 @@ impl SparseMoe {
     pub fn load(w: &Weights, p: &str, cfg: &MoeConfig, quant: Option<&Quantization>) -> Result<SparseMoe> {
         let switch_prefix = format!("{p}.switch_mlp.");
         let hf_prefix = format!("{p}.experts.");
-        let fused_v5 = format!("{p}.experts.gate_up_proj");
+        let (v5_gu, v5_gu_w) = (format!("{p}.experts.gate_up_proj"), format!("{p}.experts.gate_up_proj.weight"));
+        let (v5_dn, v5_dn_w) = (format!("{p}.experts.down_proj"), format!("{p}.experts.down_proj.weight"));
+        let is_v5 = |n: &str| n == v5_gu || n == v5_gu_w || n == v5_dn || n == v5_dn_w;
         let has_switch = w.names().any(|n| n.starts_with(&switch_prefix));
-        let has_hf = w.names().any(|n| n.starts_with(&hf_prefix) && !n.starts_with(&fused_v5));
-        if has_switch && has_hf {
-            return Err(Error::Format(format!("{p}: ambiguous MoE weights (both switch_mlp.* and experts.* exist)")));
+        let has_v5 = w.names().any(is_v5);
+        let has_hf = w.names().any(|n| n.starts_with(&hf_prefix) && !is_v5(n));
+        if usize::from(has_switch) + usize::from(has_hf) + usize::from(has_v5) > 1 {
+            return Err(Error::Format(format!("{p}: ambiguous MoE weights (mixed switch_mlp.*, per-expert experts.*, or fused experts.gate_up_proj)")));
         }
-        if !has_switch && !has_hf {
-            if w.contains(&fused_v5) || w.contains(&format!("{fused_v5}.weight")) {
-                return Err(Error::Unsupported(format!("{p}: fused transformers v5 experts.gate_up_proj layout is not supported")));
-            }
+        if !has_switch && !has_hf && !has_v5 {
             return Err(Error::Unsupported(format!(
-                "{p}: MoE experts must use packed {p}.switch_mlp.* or dense per-expert {p}.experts.{{0..{}}}.*",
+                "{p}: MoE experts must use packed {p}.switch_mlp.*, dense per-expert {p}.experts.{{0..{}}}.*, or fused {p}.experts.gate_up_proj",
                 cfg.num_experts
             )));
         }
@@ -242,6 +286,8 @@ impl SparseMoe {
         let (gate, up, down) = if has_switch {
             let ex = |n: &str| Experts::load(w, &format!("{p}.switch_mlp.{n}"), quant);
             (ex("gate_proj")?, ex("up_proj")?, ex("down_proj")?)
+        } else if has_v5 {
+            Experts::load_hf_fused_v5(w, &format!("{p}.experts"), cfg)?
         } else {
             let ep = format!("{p}.experts");
             (

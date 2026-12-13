@@ -28,6 +28,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("qwen3_vl_moe_text", 1.0),
     ("qwen3_5", 0.25),
     ("qwen3_5_text", 0.25),
+    ("qwen3_5_moe", 0.25),
+    ("qwen3_5_moe_text", 0.25),
     // llama.cpp GGUF `general.architecture` names (crate::gguf::Arch)
     ("qwen2moe", 1.0),
     ("qwen3moe", 1.0),

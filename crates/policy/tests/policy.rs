@@ -584,7 +584,7 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     let known = quoted(table);
     assert!(known.contains(&"qwen3".to_string()) && known.contains(&"qwen3_5_text".to_string()), "table parse: {known:?}");
     // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
-    let refused = ["qwen3_next", "qwen3_5_moe", "qwen4"];
+    let refused = ["qwen3_next", "qwen4"];
     let mut v = vec![];
     for f in ["nn.rs", "moe.rs", "moe/layer.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs"] {
         let p = root().join("crates/rustmlx/src").join(f);

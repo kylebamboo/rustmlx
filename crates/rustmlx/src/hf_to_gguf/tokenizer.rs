@@ -14,11 +14,12 @@ use std::path::Path;
 const CHKTXT: &str = "\n \n\n \n\n\n \t \t\t \t\n  \n   \n    \n     \n🚀 (normal) 😶\u{200d}🌫️ (multiple emojis concatenated) ✅ 🦙🦙 3 33 333 3333 33333 333333 3333333 33333333 3.3 3..3 3...3 កាន់តែពិសេសអាច😁 ?我想在apple工作1314151天～ ------======= нещо на Български ''''''```````\"\"\"\"......!!!!!!?????? I've been 'told he's there, 'RE you sure? 'M not sure I'll make it, 'D you like some tea? We'Ve a'lL";
 
 /// Fingerprints of the supported families (`conversion/base.py` `get_vocab_base_pre`).
-const PRE_HASHES: [(&str, &str); 4] = [
+const PRE_HASHES: [(&str, &str); 5] = [
     ("0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5", "llama-bpe"),
     ("e636dc30a262dcc0d8c323492e32ae2b70728f4df7dfe9737d9f920a282b8aea", "qwen2"),
     ("d4540891389ea895b53b399da6ac824becc30f2fba0e9ddbb98f92e55ca0e97c", "qwen2"),
     ("6e040dfe72e4b85855588c53acf4909ac4e98e55bc3a33cd7db499180dc42a78", "qwen2"),
+    ("d30d75d9059f1aa2c19359de71047b3ae408c70875e8a3ccf8c5fba56c9d8af4", "qwen35"),
 ];
 
 /// The converter's fingerprint of a tokenizer: SHA-256 of Python's `str()` of the token ids
@@ -126,9 +127,9 @@ pub(super) fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cf
     let hash = pre_tokenizer_hash(&tok)?;
     let pre = match (PRE_HASHES.iter().find(|(h, _)| *h == hash), pre_override) {
         (Some((_, p)), _) => *p,
-        (None, Some(p @ ("llama-bpe" | "qwen2"))) => p,
-        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe or qwen2)"))),
-        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not llama.cpp's llama-bpe or qwen2"))),
+        (None, Some(p @ ("llama-bpe" | "qwen2" | "qwen35" | "deepseek-r1-qwen"))) => p,
+        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe, qwen2, qwen35 or deepseek-r1-qwen)"))),
+        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not llama.cpp's llama-bpe, qwen2, qwen35 or deepseek-r1-qwen"))),
     };
     let mut tokens = Vec::with_capacity(vocab_size);
     let mut types = Vec::with_capacity(vocab_size);

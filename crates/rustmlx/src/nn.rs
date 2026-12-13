@@ -120,7 +120,8 @@ impl Config {
         // unless it says it is the text-only CausalLM (every published one is a VL checkpoint)
         let archs = root.get("architectures").and_then(Json::as_array).unwrap_or(&[]);
         let arch = |p: &dyn Fn(&str) -> bool| archs.iter().any(|x| x.as_str().is_some_and(p));
-        let causal_35 = root.get("model_type").and_then(Json::as_str) == Some("qwen3_5_text") || arch(&|a| a == "Qwen3_5ForCausalLM");
+        let causal_35 = matches!(root.get("model_type").and_then(Json::as_str), Some("qwen3_5_text" | "qwen3_5_moe_text"))
+            || arch(&|a| matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5MoeForCausalLM"));
         let language_model_prefix = root.get("text_config").is_some_and(|x| !x.is_null()) || arch(&|a| a.ends_with("ForConditionalGeneration")) || (hybrid.is_some() && !causal_35);
         crate::rope::check_config(t, head_dim, hybrid.as_ref().map(|h| h.rotary_dim), &rope_scaling)?;
         crate::nn_config_checks::check(t, num_layers)?;
@@ -128,13 +129,18 @@ impl Config {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
         };
+        let intermediate_size = match (int("intermediate_size"), &moe) {
+            (Some(f), _) => f,
+            (None, Some(m)) if (0..num_layers).all(|i| m.is_sparse(i)) => m.moe_intermediate_size,
+            _ => need("intermediate_size")?,
+        };
         Ok(Config {
             hidden_size,
             num_layers,
             num_heads,
             num_kv_heads: int("num_key_value_heads").unwrap_or(num_heads),
             head_dim,
-            intermediate_size: need("intermediate_size")?,
+            intermediate_size,
             vocab_size: need("vocab_size")?,
             rms_norm_eps: t.get("rms_norm_eps").and_then(Json::as_f64).ok_or_else(|| cfg_err("missing rms_norm_eps"))? as f32,
             rope_theta,

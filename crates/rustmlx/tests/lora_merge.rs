@@ -647,10 +647,12 @@ fn merge_and_hf_moe_refusals_are_fail_closed_and_preserve_model() {
     amb.insert("model.layers.0.mlp.experts.0.gate_proj.weight".into(), Array::from_slice(&vec![0.05f32; D * D], &[D, D], Device::Cpu).unwrap());
     assert!(matches!(LlamaModel::from_weights(moe_cfg.clone(), &Weights::from_arrays(amb), Device::Cpu), Err(Error::Format(_))));
 
-    // Fused transformers v5 experts.gate_up_proj
+    // Fused transformers v5 experts.gate_up_proj: incomplete without down_proj is refused; complete loads
     let mut v5 = mk_base();
     v5.insert("model.layers.0.mlp.experts.gate_up_proj".into(), Array::from_slice(&vec![0.05f32; 2 * 2 * D * D], &[2, 2 * D, D], Device::Cpu).unwrap());
-    assert!(matches!(LlamaModel::from_weights(moe_cfg.clone(), &Weights::from_arrays(v5), Device::Cpu), Err(Error::Unsupported(_))));
+    assert!(matches!(LlamaModel::from_weights(moe_cfg.clone(), &Weights::from_arrays(v5.clone()), Device::Cpu), Err(Error::Format(_))));
+    v5.insert("model.layers.0.mlp.experts.down_proj".into(), Array::from_slice(&vec![0.05f32; 2 * D * D], &[2, D, D], Device::Cpu).unwrap());
+    assert!(LlamaModel::from_weights(moe_cfg.clone(), &Weights::from_arrays(v5), Device::Cpu).is_ok());
 
     // Extra expert `experts.2` when `num_experts == 2`
     let mut extra = mk_base();

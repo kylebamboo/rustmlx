@@ -57,6 +57,13 @@ pub(crate) fn unsupported_hybrids_are_refused() {
     };
     let parse = |s: String| rustmlx::nn::Config::from_json(&rustmlx::json::parse_bytes(s.as_bytes()).unwrap());
     assert!(parse(base("qwen3_5_text", r#"["linear_attention","full_attention"]"#, "")).unwrap().hybrid.is_some());
+    let hyb_moe = parse(base(
+        "qwen3_5_moe_text",
+        r#"["linear_attention","full_attention"]"#,
+        r#","num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":8"#,
+    ))
+    .unwrap();
+    assert!(hyb_moe.hybrid.is_some() && hyb_moe.moe.is_some());
     // transformers v5 writes layer_types for plain models too: not a hybrid
     assert!(parse(base("qwen3", r#"["full_attention","full_attention"]"#, "")).unwrap().hybrid.is_none());
     // and a dense model's partial RoPE is refused, never silently rotated over the full head

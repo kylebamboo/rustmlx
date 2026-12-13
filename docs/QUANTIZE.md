@@ -9,11 +9,11 @@ cargo run --release -p rustmlx --example quantize -- --type q8_0|q6_k|q4_k_m|q4_
   --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2] [--threads N]
 ```
 
-- `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md, "GGUF quantisation (encoder)".
-- `rustmlx::gguf_quantize`: the tensor-type rules and the file driver.
+- `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md ("GGUF quantisation (encoder)") and [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) (`Q4_0`, `Q5_1`, `Q3_K`, K-mix rules, and 3-D per-expert imatrix).
+- `rustmlx::gguf_quantize`: the tensor-type rules and the file driver (`Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`pure`, `Q3_K_M`/`S`/`pure`, `Q5_1`, `Q5_0`, `Q4_0`).
 - `rustmlx::gguf_write`: the GGUF writer.
-- `rustmlx::imatrix`: imatrix files (GGUF and legacy `.dat`), read as `llama-quantize` reads them.
-- `rustmlx::hf_to_gguf`: safetensors directory to GGUF, as `convert_hf_to_gguf.py` writes it.
+- `rustmlx::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustmlx imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
+- `rustmlx::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, and Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`).
 
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.

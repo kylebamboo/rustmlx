@@ -10,7 +10,7 @@ use crate::ops::{add, div, fma, mul, sqrt, sub};
 /// llama.cpp `make_qkx3_quants` for n = 32, rmin = -0.9, rdelta = 0.05, nstep = 36,
 /// use_mad = false, with explicit weights; nmax 15 (Q4_K) or 31 (Q5_K). Writes L, returns
 /// (scale, the_min).
-fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -> (f32, f32) {
+pub(super) fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -> (f32, f32) {
     const RMIN: f32 = -0.9;
     const RDELTA: f32 = 0.05;
     let (mut min, mut max) = (x[0], x[0]);

@@ -35,6 +35,7 @@ use crate::safetensors::SafeTensors;
 use crate::{Device, Error, Result};
 use std::path::{Path, PathBuf};
 
+mod hybrid_moe;
 mod metadata;
 mod tensors;
 mod tokenizer;
@@ -48,6 +49,10 @@ pub enum HfArch {
     Llama,
     Qwen2,
     Qwen3,
+    Qwen2Moe,
+    Qwen3Moe,
+    Qwen35,
+    Qwen35Moe,
 }
 
 impl HfArch {
@@ -57,7 +62,26 @@ impl HfArch {
             HfArch::Llama => "llama",
             HfArch::Qwen2 => "qwen2",
             HfArch::Qwen3 => "qwen3",
+            HfArch::Qwen2Moe => "qwen2moe",
+            HfArch::Qwen3Moe => "qwen3moe",
+            HfArch::Qwen35 => "qwen35",
+            HfArch::Qwen35Moe => "qwen35moe",
         }
+    }
+
+    /// Whether the architecture uses sparse MoE feed-forward layers.
+    pub fn is_moe(self) -> bool {
+        matches!(self, HfArch::Qwen2Moe | HfArch::Qwen3Moe | HfArch::Qwen35Moe)
+    }
+
+    /// Whether the architecture is a Qwen3.5 Gated DeltaNet + gated-attention hybrid.
+    pub fn is_hybrid(self) -> bool {
+        matches!(self, HfArch::Qwen35 | HfArch::Qwen35Moe)
+    }
+
+    /// Whether full-attention layers carry per-head `q_norm` / `k_norm`.
+    pub fn has_qk_norm(self) -> bool {
+        matches!(self, HfArch::Qwen3 | HfArch::Qwen3Moe | HfArch::Qwen35 | HfArch::Qwen35Moe)
     }
 }
 
@@ -118,7 +142,13 @@ pub fn hf_arch(cfg: &Json) -> Result<HfArch> {
         "LlamaForCausalLM" => Ok(HfArch::Llama),
         "Qwen2ForCausalLM" => Ok(HfArch::Qwen2),
         "Qwen3ForCausalLM" => Ok(HfArch::Qwen3),
-        _ => Err(unsup(format!("architecture {a:?} (supported: LlamaForCausalLM, Qwen2ForCausalLM, Qwen3ForCausalLM)"))),
+        "Qwen2MoeForCausalLM" => Ok(HfArch::Qwen2Moe),
+        "Qwen3MoeForCausalLM" => Ok(HfArch::Qwen3Moe),
+        "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => Ok(HfArch::Qwen35),
+        "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration" => Ok(HfArch::Qwen35Moe),
+        _ => Err(unsup(format!(
+            "architecture {a:?} (supported: LlamaForCausalLM, Qwen2ForCausalLM, Qwen3ForCausalLM, Qwen2MoeForCausalLM, Qwen3MoeForCausalLM, Qwen3_5[Moe]ForCausalLM/ForConditionalGeneration)"
+        ))),
     }
 }
 
@@ -187,8 +217,8 @@ fn gguf_tensor_name(hf: &str, arch: HfArch, layers: usize) -> Result<Option<Stri
         "self_attn.k_proj" => "attn_k",
         "self_attn.v_proj" => "attn_v",
         "self_attn.o_proj" => "attn_output",
-        "self_attn.q_norm" if arch == HfArch::Qwen3 => "attn_q_norm",
-        "self_attn.k_norm" if arch == HfArch::Qwen3 => "attn_k_norm",
+        "self_attn.q_norm" if arch.has_qk_norm() => "attn_q_norm",
+        "self_attn.k_norm" if arch.has_qk_norm() => "attn_k_norm",
         "post_attention_layernorm" => "ffn_norm",
         "mlp.gate_proj" => "ffn_gate",
         "mlp.up_proj" => "ffn_up",
@@ -201,7 +231,16 @@ fn gguf_tensor_name(hf: &str, arch: HfArch, layers: usize) -> Result<Option<Stri
 /// The converter's output type for a tensor (`base.py` 1660-1701): F32 for 1-D tensors,
 /// `*_norm.weight` and names not ending in `.weight`; else `outtype`.
 fn tensor_type(name: &str, n_dims: usize, outtype: GgmlType) -> GgmlType {
-    if n_dims <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") { GgmlType::F32 } else { outtype }
+    if n_dims <= 1
+        || name.ends_with("_norm.weight")
+        || !name.ends_with(".weight")
+        || name.contains("ffn_gate_inp")
+        || name.contains("ssm_conv1d.weight")
+    {
+        GgmlType::F32
+    } else {
+        outtype
+    }
 }
 
 /// Hyper-parameters as the converter reads them (`AutoConfig.from_pretrained(dir).to_dict()`),
@@ -220,19 +259,15 @@ struct Hparams {
     vocab_size: usize,
 }
 
-fn hparams(cfg: &Json, arch: HfArch) -> Result<Hparams> {
+fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Result<Hparams> {
     let int = |k: &str| cfg.get(k).filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or_else(|| ferr(format!("config.json {k} is not a non-negative integer"))));
     let need = |k: &str| int(k).unwrap_or_else(|| Err(ferr(format!("config.json lacks {k}")))).map(|v| v as usize);
     let float = |k: &str, d: f64| cfg.get(k).filter(|v| !v.is_null()).map_or(Ok(d), |v| v.as_f64().ok_or_else(|| ferr(format!("config.json {k} is not a number"))));
-    for k in ["rope_scaling", "rope_parameters"] {
-        if let Some(r) = cfg.get(k).filter(|v| !v.is_null()) {
-            let only_theta = r.as_object().is_some_and(|o| o.iter().all(|(k, v)| k == "rope_theta" || (k == "rope_type" && v.as_str() == Some("default"))));
-            if !only_theta {
-                return Err(unsup(format!("{k} {} (RoPE scaling is not converted)", r.to_json())));
-            }
-        }
+    hybrid_moe::check_rope_config(cfg, arch)?;
+    if !arch.is_moe() && cfg.get("num_experts").is_some_and(|v| !v.is_null()) {
+        return Err(unsup("config.json key \"num_experts\""));
     }
-    for k in ["num_local_experts", "num_experts", "n_routed_experts", "layer_norm_eps", "layer_norm_epsilon", "no_rope_layers", "n_layers", "n_layer", "num_layers"] {
+    for k in ["num_local_experts", "n_routed_experts", "layer_norm_eps", "layer_norm_epsilon", "no_rope_layers", "n_layers", "n_layer", "num_layers"] {
         if cfg.get(k).is_some_and(|v| !v.is_null()) {
             return Err(unsup(format!("config.json key {k:?}")));
         }
@@ -255,9 +290,11 @@ fn hparams(cfg: &Json, arch: HfArch) -> Result<Hparams> {
     let head_dim = match arch {
         // LlamaConfig always fills head_dim (hidden / heads)
         HfArch::Llama => Some(raw_head_dim.unwrap_or(hidden / heads)),
-        HfArch::Qwen2 => raw_head_dim,
-        // Qwen3Config defaults head_dim to 128
-        HfArch::Qwen3 => Some(raw_head_dim.ok_or_else(|| ferr("config.json lacks head_dim"))?),
+        HfArch::Qwen2 | HfArch::Qwen2Moe => raw_head_dim,
+        // Qwen3 / Qwen3-MoE / Qwen3.5 require head_dim
+        HfArch::Qwen3 | HfArch::Qwen3Moe | HfArch::Qwen35 | HfArch::Qwen35Moe => {
+            Some(raw_head_dim.ok_or_else(|| ferr("config.json lacks head_dim"))?)
+        }
     };
     let ctx = match int("max_position_embeddings") {
         Some(v) => v?,
@@ -266,11 +303,17 @@ fn hparams(cfg: &Json, arch: HfArch) -> Result<Hparams> {
             _ => 32768,
         },
     };
+    let layers = need("num_hidden_layers")?;
+    let ff = match (int("intermediate_size"), moe) {
+        (Some(v), _) => v?,
+        (None, Some(mc)) if (0..layers).all(|i| mc.is_sparse(i)) => mc.moe_intermediate_size as u64,
+        _ => need("intermediate_size")? as u64,
+    };
     Ok(Hparams {
-        layers: need("num_hidden_layers")?,
+        layers,
         ctx,
         hidden,
-        ff: need("intermediate_size")? as u64,
+        ff,
         heads,
         kv_heads,
         rope_theta: float("rope_theta", cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(Json::as_f64).unwrap_or(10000.0))?,
@@ -344,7 +387,13 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
     let mut dts = std::collections::BTreeSet::new();
     for p in shard_paths(dir)? {
         let st = SafeTensors::open(&p, Device::Cpu)?;
-        for t in st.tensors().iter().filter(|t| t.shape.len() == 2) {
+        for t in st.tensors().iter().filter(|t| {
+            !t.name.starts_with("model.visual.")
+                && !t.name.starts_with("visual.")
+                && !t.name.starts_with("mtp.")
+                && !t.name.starts_with("model.mtp.")
+                && (t.shape.len() == 2 || (t.shape.len() == 3 && !t.name.ends_with(".conv1d.weight")))
+        }) {
             dts.insert(t.dtype.clone());
         }
     }
