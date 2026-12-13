@@ -434,7 +434,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
     // the prefill attention schedule moved to eval/attention.rs
     // +64 B: Prim::GatedDeltaRuleVjp shares the GatedDeltaRule dispatch arms (LoRA on hybrids)
-    ("crates/rustmlx/src/eval.rs", 1731, 87_831),
+    // -27 lines: the decode attention schedule moved to eval/attention.rs (the scratch cap,
+    // whose rule comment cites its measurement)
+    ("crates/rustmlx/src/eval.rs", 1705, 86_340),
     // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE);
     // +446 B: Prim::RouteTopK, RouteWeights, GatherGgufSwiGlu (fused MoE decode nodes)
     // + Prim::GatedDeltaRuleVjp (the gated delta rule's gradient, LoRA on hybrids)
@@ -446,8 +448,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // +877 B: the exp VJP guard (Autodiff) and the link to FP_CONTRACT_LINEAR_ATTENTION_GRAD.md
     // (LoRA on hybrids); +298 B, +3 lines: the KV store dtype in "KV cache modes" (bf16 by
     // default under f32 activations, FP_CONTRACT_KV_DTYPE.md); -9 B merged with the
-    // DeepSeek-Qwen / full fine-tuning / MoE LoRA branch; ceiling = the merged file's measured size
-    ("docs/FP_CONTRACT.md", 1332, 114_909),
+    // DeepSeek-Qwen / full fine-tuning / MoE LoRA branch; +295 B, +2 lines: links to
+    // FP_CONTRACT_ATTENTION_SCRATCH.md (the decode scratch cap); ceiling = the merged file's measured size
+    ("docs/FP_CONTRACT.md", 1334, 115_204),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),

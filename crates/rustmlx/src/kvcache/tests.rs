@@ -201,3 +201,52 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
         }
     }
 }
+
+/// The KV kernels skip rows past the call's (batch index >= B): a pass dispatched over more rows
+/// than a partial query chunk holds (the `heads * c` for `heads * cc` mutant) must not write
+/// into the output's page padding. The output buffer is a pooled one pre-filled with a
+/// sentinel; after a forced-chunk run every padding byte still holds it. Detects the unguarded
+/// kernels under that mutant (an out-of-bounds write the bit tests cannot see).
+#[test]
+fn kv_attention_never_writes_past_its_rows() {
+    let _g = fault::GPU_COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 36 heads (G = 9), 3 query rows, d = 200, f32: 86400 output bytes in a 98304-byte buffer
+    let (h, hkv, tq, d, rows) = (36, 4, 3, 200, 603);
+    let dev = Device::Gpu;
+    let ramp = |n: usize, k: usize| -> Vec<f32> { (0..n).map(|e| ((e * k) % 97) as f32 / 48.0 - 1.0).collect() };
+    let q = Array::from_slice(&ramp(h * tq * d, 7), &[1, h, tq, d], dev).unwrap();
+    let k = Array::from_slice(&ramp(hkv * rows * d, 11), &[1, hkv, rows, d], dev).unwrap();
+    let v = Array::from_slice(&ramp(hkv * rows * d, 13), &[1, hkv, rows, d], dev).unwrap();
+    for a in [&q, &k, &v] {
+        a.eval().unwrap();
+    }
+    let out = h * tq * d * 4;
+    let size = crate::alloc::bucket(out);
+    assert!(size > out + 2 * d * 4, "padding past the output");
+    let row_bytes = rows * 4; // visible keys of the last row: positions 0 ..= 602
+    // query chunks of 2 (the last holds 1 row of each head), passes of 2 * h rows
+    QUERY_CHUNK_ROWS.store(2, std::sync::atomic::Ordering::Relaxed);
+    crate::eval::SCRATCH_CAP_FORCE.store(2 * h * row_bytes, std::sync::atomic::Ordering::Relaxed);
+    let mut checked = false;
+    for _ in 0..5 {
+        crate::alloc::clear_cache();
+        let mut seed = Storage::alloc(out).unwrap();
+        seed.write(0, &vec![0xA5u8; size]).unwrap();
+        drop(seed); // to the pool: the output's allocation (the only one of its size) takes it
+        let o = Array::try_kv_attention(&q, &k, &v, 0.125, 600, KvLayout::FULL, None).unwrap();
+        o.eval().unwrap();
+        let st = o.storage().unwrap();
+        let pad = st.buffer().to_vec::<u8>(out, size - out).unwrap();
+        // the first two padding rows lie before any out-of-bounds row (batch 1, head 0, query 2):
+        // if they lost the sentinel, the buffer came from elsewhere (a concurrent test): retry
+        if pad[..2 * d * 4].iter().any(|&b| b != 0xA5) {
+            continue;
+        }
+        assert!(pad.iter().all(|&b| b == 0xA5), "a KV-attention kernel wrote past its rows");
+        checked = true;
+        break;
+    }
+    QUERY_CHUNK_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    crate::eval::SCRATCH_CAP_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(checked, "the sentinel buffer was never the output's");
+}

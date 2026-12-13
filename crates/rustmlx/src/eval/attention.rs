@@ -1,7 +1,9 @@
-//! The prefill schedule of exact attention (docs/FP_CONTRACT.md "Attention", attention.metal):
+//! The schedules of exact attention (docs/FP_CONTRACT.md "Attention", attention.metal). Prefill:
 //! per pass of query rows, scores (tiled matmul), the softmax tree, then P·V (tiled matmul),
-//! through a score scratch, after the causal-skip predicate. Only the schedule lives here; every
-//! choice in it is a pure function of the shapes and gives the same bits.
+//! through a score scratch, after the causal-skip predicate. Decode: the three-stage kernels per
+//! pass of head rows under the decode cap, or the scratch-free fused kernel when one row is past
+//! it (docs/FP_CONTRACT_ATTENTION_SCRATCH.md). Only the schedule lives here; every choice in it
+//! is a pure function of the shapes and gives the same bits.
 
 use super::NodeEncoder;
 use crate::alloc::Storage;
@@ -85,23 +87,112 @@ pub(crate) fn pass_rows(heads: usize, tq: usize, tk: usize, es: usize, max_buffe
     by_budget.max(MIN_PASS_ROWS).min((fits / row).max(1)).clamp(1, tq.max(1))
 }
 
+/// The decode cap: SCRATCH_CAP (or the test override), at most the largest buffer
+/// (`max_buffer`, the device's `maxBufferLength`, rounded down to a page).
+pub(crate) fn decode_cap(max_buffer: usize) -> usize {
+    let forced = super::SCRATCH_CAP_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = if forced > 0 { forced } else { super::SCRATCH_CAP };
+    cap.min(max_buffer - max_buffer % PAGE_SIZE)
+}
+
+/// Head rows per decode pass: as many of `rows` as keep `row_bytes` each within `cap`, at least
+/// one; `None` when one row is past the cap (the scratch-free kernel runs instead).
+pub(crate) fn decode_pass_rows(rows: usize, row_bytes: usize, cap: usize) -> Option<usize> {
+    (row_bytes <= cap).then(|| (cap / row_bytes.max(1)).clamp(1, rows.max(1)))
+}
+
 /// The most bytes one attention node with `tq` query rows over at most `tk` keys allocates
-/// (`heads` = B·H, `es` bytes per element, `max_buffer` as [`pass_rows`]), as allocated (whole
-/// pages): what `kvcache::estimate` counts. The prefill schedule's score block holds
-/// `pass_rows` rows: at most ATTN_PREFILL_SCRATCH bytes or `min(MIN_PASS_ROWS, tq)` rows,
-/// whichever is larger, at most `tq` rows, and at most `max_buffer` bytes (or one row, if that
-/// is larger), plus a page of causal-skip flags; the decode schedule (Tq <=
-/// ATTN_DECODE_MAX_TQ, eval.rs) holds all its rows (and is not capped by `max_buffer`: a call
-/// past it fails as before). Nondecreasing in `tk`, and in `tq` within each schedule.
+/// (`heads` = B·H, `es` bytes per element of the activation dtype (the scratch's, whatever the
+/// KV store's), `max_buffer` as [`pass_rows`]), as allocated (whole pages): what
+/// `kvcache::estimate` counts. The prefill schedule's score block holds `pass_rows` rows: at
+/// most ATTN_PREFILL_SCRATCH bytes or `min(MIN_PASS_ROWS, tq)` rows, whichever is larger, at
+/// most `tq` rows, and at most `max_buffer` bytes (or one row, if that is larger), plus a page
+/// of causal-skip flags; the decode schedule (Tq <= ATTN_DECODE_MAX_TQ) holds at most all its
+/// rows and at most [`decode_cap`] bytes (none when one row is past it). Nondecreasing in `tk`
+/// and in `tq` (also from the decode to the prefill schedule: `decode_cap <= max_buffer`).
 pub(crate) fn scratch_bound(heads: usize, tq: usize, tk: usize, es: usize, max_buffer: usize) -> usize {
     let row = heads.saturating_mul(tk).saturating_mul(es);
     if tq <= super::ATTN_DECODE_MAX_TQ {
-        return crate::alloc::bucket(row.saturating_mul(tq));
+        return crate::alloc::bucket(row.saturating_mul(tq).min(decode_cap(max_buffer)));
     }
     let floor = row.saturating_mul(MIN_PASS_ROWS.min(tq));
     let fits = max_buffer - max_buffer % PAGE_SIZE;
     let block = row.saturating_mul(tq).min(floor.max(ATTN_PREFILL_SCRATCH)).min(fits.max(row));
     crate::alloc::bucket(block).saturating_add(PAGE_SIZE)
+}
+
+/// Encode one decode attention node (Tq <= ATTN_DECODE_MAX_TQ); returns its dispatch count.
+/// Head rows run in passes of [`decode_pass_rows`] through one scratch of that many rows: scores,
+/// softmax, then P·V per pass. A row past the cap runs [`encode_fused`] (no scratch).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_decode(
+    (ctx, enc): (&kernels::Context, &NodeEncoder),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+    scale_bits: u32,
+    mask: reference::attention::Mask,
+) -> Result<usize> {
+    let p = super::attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
+    let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
+    let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
+    let (tk, es) = (p.tk as usize, node.dtype().size());
+    let row_bytes = tk.checked_mul(es).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
+    let Some(n) = decode_pass_rows(rows, row_bytes, decode_cap(ctx.max_buffer_length)) else {
+        return encode_fused((ctx, enc), &p, node, inputs, ins, out);
+    };
+    let sc = Arc::new(Storage::alloc(row_bytes * n)?); // n * row_bytes <= the cap
+    let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
+    let pbytes = p.to_bytes();
+    let (scores, softmax, pv) = (ctx.pipeline(&format!("attn_scores_{dt}"))?, ctx.pipeline(&format!("attn_softmax_{dt}"))?, ctx.pipeline(&format!("attn_pv_{dt}"))?);
+    // (pipelines are verified to allow >= 256 threads and d <= 256; clamp anyway)
+    let width = (p.d as usize).min(pv.max_total_threads_per_threadgroup());
+    let mut dispatches = 0;
+    for r0 in (0..rows).step_by(n) {
+        let c = n.min(rows - r0);
+        let r0u = r0 as u32; // < rows, which fits u32
+        if tk > 0 {
+            enc.set_pipeline(&scores);
+            enc.set_buffer(0, ins[0].buffer(), qb);
+            enc.set_buffer(1, ins[1].buffer(), kb);
+            enc.set_buffer(2, sc.buffer(), 0);
+            enc.set_bytes(3, &pbytes);
+            enc.set_value(4, r0u);
+            enc.dispatch_threads(MTLSize::new(tk, c, 1), MTLSize::x(THREADGROUP));
+            enc.set_pipeline(&softmax);
+            enc.set_buffer(0, sc.buffer(), 0);
+            enc.set_bytes(1, &pbytes);
+            enc.dispatch_threadgroups(MTLSize::x(c), MTLSize::x(THREADGROUP));
+            dispatches += 2;
+        }
+        enc.set_pipeline(&pv);
+        enc.set_buffer(0, sc.buffer(), 0);
+        enc.set_buffer(1, ins[2].buffer(), vb);
+        enc.set_buffer(2, out.buffer(), 0);
+        enc.set_bytes(3, &pbytes);
+        enc.set_value(4, r0u);
+        enc.dispatch_threads(MTLSize::new(p.d as usize, c, 1), MTLSize::new(width, 1, 1));
+        dispatches += 1;
+    }
+    scratch.push(sc);
+    Ok(dispatches)
+}
+
+/// Encode the single-pass fused kernel (one threadgroup per row, no scratch): Tk = 0 with more
+/// than ATTN_DECODE_MAX_TQ rows, and decode rows past the cap. Returns its dispatch count.
+pub(super) fn encode_fused((ctx, enc): (&kernels::Context, &NodeEncoder), p: &AttnParams, node: &Array, inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
+    enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype())))?);
+    for k in 0..3 {
+        enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * inputs[k].dtype().size());
+    }
+    enc.set_buffer(3, out.buffer(), 0);
+    enc.set_bytes(4, &p.to_bytes());
+    // B*H*Tq fits the validated shape; checked anyway (the kernel indexes in uint)
+    let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))?;
+    enc.dispatch_threadgroups(MTLSize::x(rows as usize), MTLSize::x(THREADGROUP));
+    Ok(1)
 }
 
 /// Encode one prefill attention node; returns its dispatch count.
@@ -239,6 +330,57 @@ mod tests {
         let row = h * tk * es;
         assert!(pass_rows(h, 2048, tk, es, max) * row <= max.max(row));
         assert!(scratch_bound(h, 2048, tk, es, max) <= max.max(row) + PAGE_SIZE);
+    }
+
+    /// The decode passes are the rule's: under SCRATCH_CAP (128 MiB) an 8B decode row (32 heads,
+    /// f32) never splits up to 1M keys, splits into whole head rows beyond, and runs the fused
+    /// kernel past 32M keys; the cap is at most the largest buffer.
+    #[test]
+    fn decode_pass_rows_rule() {
+        let cap = super::super::SCRATCH_CAP;
+        assert_eq!(cap, 128 << 20);
+        assert_eq!(decode_cap(usize::MAX), cap);
+        assert_eq!(decode_cap(60_100), 49_152); // the largest buffer, a whole number of pages
+        assert_eq!(decode_pass_rows(32, 131_072 * 4, cap), Some(32)); // 128k keys: one pass
+        assert_eq!(decode_pass_rows(32, (1 << 20) * 4, cap), Some(32)); // 1M: exactly the cap
+        assert_eq!(decode_pass_rows(32, (1 << 21) * 4, cap), Some(16)); // 2M: two passes
+        assert_eq!(decode_pass_rows(32, 6 << 20, cap), Some(21)); // whole rows: 21 x 6 MiB
+        assert_eq!(decode_pass_rows(32, cap, cap), Some(1)); // one row at the cap
+        assert_eq!(decode_pass_rows(32, cap + 1, cap), None); // past it: the fused kernel
+        assert_eq!(decode_pass_rows(32, (1 << 25) * 4, cap), Some(1)); // 32M keys f32: one row
+        assert_eq!(decode_pass_rows(32, ((1 << 25) + 1) * 4, cap), None);
+        assert_eq!(decode_pass_rows(5, 0, cap), Some(5)); // Tk = 0: one pass, no scores
+    }
+
+    /// `scratch_bound` (what `kvcache::estimate` counts) is nondecreasing in `tq`, across the
+    /// decode / prefill boundary too, and in `tk`; and it covers the decode passes.
+    #[test]
+    fn scratch_bound_is_monotonic() {
+        let real = crate::context().unwrap().max_buffer_length;
+        let tks = [1, 2, 255, 256, 1000, 8192, 131_072, 1 << 19, 1 << 20, 3 << 20, 1 << 22, 1 << 24, (1 << 24) + 1, 1 << 25];
+        let tqs = [1, 2, 3, 4, 5, 6, 8, 100, 255, 256, 257, 2048];
+        for max in [usize::MAX, 9 << 30, real, 100 << 20, 60_100] {
+            for heads in [1, 8, 32, 64] {
+                for es in [2, 4] {
+                    let b = |tq: usize, tk: usize| scratch_bound(heads, tq, tk, es, max);
+                    for tk in tks {
+                        for w in tqs.windows(2) {
+                            assert!(b(w[0], tk) <= b(w[1], tk), "tq {} -> {}: tk {tk} heads {heads} es {es} max {max}", w[0], w[1]);
+                        }
+                    }
+                    for tq in tqs {
+                        for w in tks.windows(2) {
+                            assert!(b(tq, w[0]) <= b(tq, w[1]), "tk {} -> {}: tq {tq} heads {heads} es {es} max {max}", w[0], w[1]);
+                        }
+                    }
+                    for (tq, tk) in [(1, 1 << 20), (4, 1 << 22), (3, 1000), (2, 1 << 24)] {
+                        let (rows, row) = (heads * tq, tk * es);
+                        let pass = decode_pass_rows(rows, row, decode_cap(max)).map_or(0, |n| n * row);
+                        assert!(crate::alloc::bucket(pass) <= b(tq, tk), "tq {tq} tk {tk}");
+                    }
+                }
+            }
+        }
     }
 
     /// The P·V tile is the rule's: 32x64 tiles when 64x64 ones would give fewer than 256

@@ -88,6 +88,9 @@ RX_INSTANTIATE("attention_f32_kvbf16", attention, RxF32, RxBF16)
 // the fused kernel's ops in the same order, so the result is bit-identical; only the
 // parallelism differs: scores use rows * Tk threads instead of one threadgroup per row,
 // and P @ V one serial chain per output element.
+// Row passes: a dispatch covers rows r0 .. r0 + n (row = (b * H + h) * Tq + i), scratch row
+// r - r0, so the scratch stays under the decode cap (docs/FP_CONTRACT_ATTENTION_SCRATCH.md).
+// Rows never interact, so the passes change no bit; a row past the cap runs `attention`.
 
 // Stage 1: S[row, j] = score (the full rounding sequence of rx_attn_score). One thread per
 // (key, query row): Tk * rows-way parallel. (Sharing each key across a GQA group's rows in
@@ -98,11 +101,12 @@ template <typename T, typename KV>
                             device const typename KV::bits* K [[buffer(1)]],
                             device typename T::bits*       S [[buffer(2)]],
                             constant RxAttnParams&         P [[buffer(3)]],
+                            constant uint&                r0 [[buffer(4)]],
                             uint3 gid [[thread_position_in_grid]],
                             uint3 lt  [[thread_position_in_threadgroup]],
                             uint3 tpg [[threads_per_threadgroup]]) {
     threadgroup typename T::bits qs[256];
-    const uint j = gid.x, row = gid.y;
+    const uint j = gid.x, row = r0 + gid.y;
     for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[ulong(row) * P.d + dd];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (j >= P.tk) return;
@@ -118,7 +122,7 @@ template <typename T, typename KV>
         bool vis = j <= pos && (P.window == 0 || pos - j < P.window);
         s = rx_round<T>(s + (vis ? 0.0f : -INFINITY));
     }
-    S[ulong(row) * P.tk + j] = T::store(s);
+    S[ulong(gid.y) * P.tk + j] = T::store(s);
 }
 
 // Stage 2: per row, the fused kernel's max and sum (same per-thread strided order, same
@@ -152,12 +156,13 @@ template <typename T, typename KV>
                         device const typename KV::bits* V [[buffer(1)]],
                         device typename T::bits*       O [[buffer(2)]],
                         constant RxAttnParams&         P [[buffer(3)]],
+                        constant uint&                r0 [[buffer(4)]],
                         uint3 gid [[thread_position_in_grid]]) {
-    const uint dd = gid.x, row = gid.y;
+    const uint dd = gid.x, row = r0 + gid.y;
     if (dd >= P.d) return;
     const uint h = (row / P.tq) % P.h, b = row / (P.tq * P.h);
     const uint hk = h / (P.h / P.hkv);
-    device const typename T::bits* p = S + ulong(row) * P.tk;
+    device const typename T::bits* p = S + ulong(gid.y) * P.tk;
     device const typename KV::bits* v = V + (ulong(b) * P.hkv + hk) * ulong(P.kv_hs) + dd;
     float acc = 0.0f;
     uint j = 0;

@@ -270,16 +270,19 @@ pub struct KvParams {
     pub shift: u32,
     /// `kv_softmax_dots`: keys per row of the dot-product matrix.
     pub nu: u32,
+    /// First row of this pass within the dispatch's `[b, h, c]` rows (the scratch holds rows
+    /// `r0 ..`; docs/FP_CONTRACT_ATTENTION_SCRATCH.md).
+    pub r0: u32,
 }
 
 impl KvParams {
-    pub const MSL_SIZE: usize = 72;
+    pub const MSL_SIZE: usize = 76;
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .u32s(&[self.b, self.h, self.hkv, self.tq, self.d, self.offset, self.sinks, self.window, self.ring, self.tk, self.i0, self.c])
             .0;
         b.extend_from_slice(&self.scale.to_ne_bytes());
-        Bytes(b).u32s(&[self.kv_hs, self.row_len, self.group, self.shift, self.nu]).0
+        Bytes(b).u32s(&[self.kv_hs, self.row_len, self.group, self.shift, self.nu, self.r0]).0
     }
 }
 

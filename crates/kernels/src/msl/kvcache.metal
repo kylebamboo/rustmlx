@@ -23,6 +23,7 @@ struct RxKvParams {
     uint group;                // quantised: values per group
     uint shift;                // ring 0: position j >= sinks at row j - shift (a gathered key range)
     uint nu;                   // kv_softmax_dots: keys per row of the dot-product matrix
+    uint r0;                   // first row of this pass within the [b, h, c] rows (scratch row r - r0)
 };
 
 template <typename T>
@@ -202,9 +203,14 @@ template <typename T, uint BITS>
 
 // ---- attention ------------------------------------------------------------------------------
 
-// Stage 1: S[r, l] = score of the l-th visible key of dispatch row r (the masked-mode rounding
-// sequence of rx_attn_score with a visible mask entry: R(dot), R(* scale), R(+ 0)). Grid
-// (tk, rows): one thread per (key, row).
+// Row passes: a dispatch covers rows r = P.r0 + y (r = (bb * H + hh) * c + il) and holds row r's
+// scores at scratch row y, so the scratch stays under the decode cap
+// (docs/FP_CONTRACT_ATTENTION_SCRATCH.md). Rows never interact: the passes change no bit. A row
+// past the call's rows (batch index >= B) is skipped: never read, written or scored.
+
+// Stage 1: S[y, l] = score of the l-th visible key of row r (the masked-mode rounding sequence
+// of rx_attn_score with a visible mask entry: R(dot), R(* scale), R(+ 0)). Grid (tk, pass
+// rows): one thread per (key, row).
 template <typename T, typename S>
 [[kernel]] void kv_scores(device const typename T::bits* Q  [[buffer(0)]],
                           device const typename S::elem* K  [[buffer(1)]],
@@ -214,14 +220,16 @@ template <typename T, typename S>
                           uint3 lt  [[thread_position_in_threadgroup]],
                           uint3 tpg [[threads_per_threadgroup]]) {
     threadgroup typename T::bits qs[256];
-    const uint l = gid.x, r = gid.y;
+    const uint l = gid.x, r = P.r0 + gid.y;
     const uint il = r % P.c, hh = (r / P.c) % P.h, bb = r / (P.c * P.h);
     const uint i = P.i0 + il;
     const ulong qrow = (ulong(bb) * P.h + hh) * P.tq + i;
-    for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[qrow * P.d + dd];
+    const bool live = bb < P.b;
+    if (live)
+        for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[qrow * P.d + dd];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const RxKvVis v = rx_kv_visible(P.offset + i, P);
-    if (l >= v.n) return;
+    if (!live || l >= v.n) return;
     const uint j = l < v.s_vis ? l : v.w0 + (l - v.s_vis);
     const uint hk = hh / (P.h / P.hkv);
     device const typename S::elem* k = K + (ulong(bb) * P.hkv + hk) * ulong(P.kv_hs) + ulong(rx_kv_row(j, P)) * P.row_len;
@@ -229,7 +237,7 @@ template <typename T, typename S>
     float s = rx_kv_round<T>(acc);
     s = rx_kv_round<T>(s * P.scale);
     s = rx_kv_round<T>(s + 0.0f);
-    Sc[ulong(r) * P.tk + l] = T::store(s);
+    Sc[ulong(gid.y) * P.tk + l] = T::store(s);
 }
 
 // Stage 2: per row, max over the visible scores (a selection: any order), the fixed-tree sum
@@ -238,13 +246,14 @@ template <typename T, typename S>
 template <typename T>
 [[kernel]] void kv_softmax(device typename T::bits* Sc [[buffer(0)]],
                            constant RxKvParams&     P  [[buffer(1)]],
-                           uint r    [[threadgroup_position_in_grid]],
+                           uint y    [[threadgroup_position_in_grid]],
                            uint t    [[thread_position_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    const RxKvVis v = rx_kv_visible(P.offset + P.i0 + r % P.c, P);
-    device typename T::bits* s_row = Sc + ulong(r) * P.tk;
+    if ((P.r0 + y) / (P.c * P.h) >= P.b) return; // the whole threadgroup: no barrier is split
+    const RxKvVis v = rx_kv_visible(P.offset + P.i0 + (P.r0 + y) % P.c, P);
+    device typename T::bits* s_row = Sc + ulong(y) * P.tk;
     float m = -INFINITY;
     for (uint l = t; l < v.n; l += RX_TG) m = rx_max(m, rx_flush(T::load(s_row[l])));
     m = rx_tg_max(m, partial, lane, sg);
@@ -360,14 +369,14 @@ template <typename T, typename S>
                       device typename T::bits*       O  [[buffer(2)]],
                       constant RxKvParams&           P  [[buffer(3)]],
                       uint3 gid [[thread_position_in_grid]]) {
-    const uint dd = gid.x, r = gid.y;
-    if (dd >= P.d) return;
+    const uint dd = gid.x, r = P.r0 + gid.y;
     const uint il = r % P.c, hh = (r / P.c) % P.h, bb = r / (P.c * P.h);
+    if (dd >= P.d || bb >= P.b) return;
     const uint i = P.i0 + il;
     const ulong qrow = (ulong(bb) * P.h + hh) * P.tq + i;
     const RxKvVis v = rx_kv_visible(P.offset + i, P);
     const uint hk = hh / (P.h / P.hkv);
-    device const typename T::bits* p = Sc + ulong(r) * P.tk;
+    device const typename T::bits* p = Sc + ulong(gid.y) * P.tk;
     device const typename S::elem* vh = V + (ulong(bb) * P.hkv + hk) * ulong(P.kv_hs);
     float acc = rx_kv_chain<T, S>(p, vh, 0, 0, v.s_vis, 0.0f, dd, P);
     const uint nw = v.n - v.s_vis;

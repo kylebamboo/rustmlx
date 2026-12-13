@@ -123,8 +123,8 @@ fn exact_attention_over_a_16_bit_store() {
     }
 }
 
-/// The single-pass fused `attention` kernel (Tq > 4 with Tk = 0 today; the decode scratch
-/// cap's fallback will run it for Tk > 0) has the mixed f32-Q / 16-bit-KV instantiations of the
+/// The single-pass fused `attention` kernel (Tq > 4 with Tk = 0; for Tk > 0 it is the decode
+/// scratch cap's fallback, tested over 16-bit stores in tests/attention_scratch.rs) has the mixed f32-Q / 16-bit-KV instantiations of the
 /// staged kernels: GPU == CPU == the f32 op over the widened copies at Tk = 0, every mask, and
 /// both pipelines exist under the names the fused branch picks (`attention_f32_kv{f16,bf16}`).
 #[test]

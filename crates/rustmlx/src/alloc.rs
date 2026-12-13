@@ -379,6 +379,14 @@ pub fn set_attention_chunk_rows(rows: usize) {
     crate::eval::ATTN_CHUNK_ROWS.store(rows, Ordering::Relaxed);
 }
 
+/// Force the decode attention scratch cap in bytes (0 restores SCRATCH_CAP): head rows run in
+/// passes under it, and a row past it runs the scratch-free fused kernel (exact attention) or is
+/// refused (KV-cache attention). Tests: it changes the schedule only, never a bit.
+#[doc(hidden)]
+pub fn set_attention_scratch_cap(bytes: usize) {
+    crate::eval::SCRATCH_CAP_FORCE.store(bytes, Ordering::Relaxed);
+}
+
 /// Force the P·V tile of the prefill attention schedule: 0 the rule, 1 the 64x64 tile, 2 the
 /// 32x64 one. Tests: it changes the schedule only, never a bit.
 #[doc(hidden)]

@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 mod argmax;
 mod attention;
-pub(crate) use attention::{ATTN_CHUNK_ROWS, PV_TILE_FORCE, scratch_bound as attention_scratch_bound};
+pub(crate) use attention::{ATTN_CHUNK_ROWS, PV_TILE_FORCE, decode_cap as attention_decode_cap, decode_pass_rows as attention_decode_pass_rows, scratch_bound as attention_scratch_bound};
 mod argsort;
 pub(crate) mod matmul;
 pub(crate) mod profile;
@@ -117,6 +117,21 @@ pub fn graph_stats(roots: &[&Array]) -> Vec<(String, usize)> {
 /// and intermediates nobody else holds return to the pool.
 const BATCH_MAX_BYTES: usize = 256 << 20;
 const BATCH_MAX_DISPATCHES: usize = 4096;
+
+/// Score scratch bytes one pass of a decode attention node (exact Tq <= ATTN_DECODE_MAX_TQ, and
+/// the KV-cache kernels) may hold: its head rows run in passes under it, and a row past it runs
+/// without scratch (docs/FP_CONTRACT_ATTENTION_SCRATCH.md). Half of BATCH_MAX_BYTES (one node's
+/// scratch never forces a flush by itself); a 32-head f32 decode row stays one pass up to 1M keys.
+/// Measured on M3 Ultra (one decode node, Qwen3-8B shapes, f32 over a bf16 store, medians of 7):
+/// unsplit 2.0 / 6.6 / 27 / 54 ms at 32k / 128k / 512k / 1M keys, the same as before the cap; a
+/// pass costs about a whole node's P·V chains (2 / 4 / 8 passes at 128k: 9.9 / 18.8 / 33.6 ms):
+/// at 64 MiB, 1M keys took 2 passes, 82 ms (+51%), hence 128 MiB. The fused kernel: 66 ms at 128k
+/// (10x; tier 2 only past 32M keys in f32).
+const SCRATCH_CAP: usize = 128 << 20;
+
+/// Test override of SCRATCH_CAP in bytes when nonzero (forces passes and the scratch-free
+/// kernel at small shapes). Only the schedule changes, never a bit.
+pub(crate) static SCRATCH_CAP_FORCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Dispatches after which the open command buffer is committed without waiting (host/GPU
 /// overlap). Only the schedule changes: dispatches run in the same order with the same
@@ -1046,54 +1061,13 @@ fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::Attention { scale_bits, mask } if inputs[0].shape()[2] <= ATTN_DECODE_MAX_TQ => {
-            // decode schedule: scores -> softmax -> P @ V via a [rows, Tk] scratch (the fused
-            // kernel's bits; attention.metal)
-            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-            let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype());
-            let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))? as usize;
-            let tk = p.tk as usize;
-            let s_bytes = rows.checked_mul(tk).and_then(|x| x.checked_mul(node.dtype().size())).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
-            let sc = Arc::new(Storage::alloc(s_bytes)?);
-            let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
-            let pbytes = p.to_bytes();
-            if tk > 0 {
-                enc.set_pipeline(&*ctx.pipeline(&format!("attn_scores_{dt}"))?);
-                enc.set_buffer(0, ins[0].buffer(), qb);
-                enc.set_buffer(1, ins[1].buffer(), kb);
-                enc.set_buffer(2, sc.buffer(), 0);
-                enc.set_bytes(3, &pbytes);
-                enc.dispatch_threads(MTLSize::new(tk, rows, 1), MTLSize::x(THREADGROUP));
-                enc.set_pipeline(&*ctx.pipeline(&format!("attn_softmax_{dt}"))?);
-                enc.set_buffer(0, sc.buffer(), 0);
-                enc.set_bytes(1, &pbytes);
-                enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(THREADGROUP));
-                dispatches += 2;
-            }
-            let pv = ctx.pipeline(&format!("attn_pv_{dt}"))?;
-            enc.set_pipeline(&pv);
-            enc.set_buffer(0, sc.buffer(), 0);
-            enc.set_buffer(1, ins[2].buffer(), vb);
-            enc.set_buffer(2, out.buffer(), 0);
-            enc.set_bytes(3, &pbytes);
-            // (pipelines are verified to allow >= 256 threads and d <= 256; clamp anyway)
-            let width = (p.d as usize).min(pv.max_total_threads_per_threadgroup());
-            enc.dispatch_threads(MTLSize::new(p.d as usize, rows, 1), MTLSize::new(width, 1, 1));
-            scratch.push(sc);
+            dispatches = attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } if inputs[1].shape()[2] >= ATTN_PREFILL_MIN_TK => {
             dispatches = attention::encode_prefill((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask)?;
         }
         Prim::Attention { scale_bits, mask } => {
-            let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("attention_{}", crate::kvcache::kernel_dt(node.dtype(), inputs[1].dtype())))?);
-            for k in 0..3 {
-                enc.set_buffer(k, ins[k].buffer(), inputs[k].offset() * inputs[k].dtype().size());
-            }
-            enc.set_buffer(3, out.buffer(), 0);
-            enc.set_bytes(4, &p.to_bytes());
-            // B*H*Tq fits the validated shape; checked anyway (the kernel indexes in uint)
-            let rows = [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))?;
-            enc.dispatch_threadgroups(MTLSize::x(rows as usize), MTLSize::x(THREADGROUP));
+            dispatches = attention::encode_fused((ctx, enc), &attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?, node, inputs, ins, out)?;
         }
         Prim::Dequantize { group, bits } => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("dequantize size beyond 2^32-1".into()));

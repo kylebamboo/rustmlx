@@ -172,7 +172,8 @@ including every intermediate rounding R = store-then-load in the dtype:
     P @ V chains stop at the last visible key. Each skipped term changes nothing exactly, except that a chain
     ending at -0 becomes +0 when a skipped value has a clear sign bit, as the full chain would; the kernel applies
     that correction. When the check fails, nothing is skipped.
-  - The single-pass fused kernel remains only for Tk = 0.
+  - Decode scratch is bounded: rows run in passes under a fixed cap, and a row past the cap runs the single-pass
+    fused kernel (which also serves Tk = 0): [FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md).
   - GQA maps query head h to kv head `h / (H / Hkv)`.
 - Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16, for no mask,
   causal, KV-cache offsets, sliding windows, GQA/MQA, Tk crossing 256-key blocks, D up to 256, fully masked
@@ -1220,7 +1221,8 @@ once: the old rows, the new rows and zero padding as one concatenation (bit copi
 **Schedules (window mode; any schedule must give the bits above).**
 - Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
   scores per (key, row), the softmax with position tree slots, P·V chains over the visible keys as at most
-  three contiguous storage runs (sinks, ring up to its end, ring from its start).
+  three contiguous storage runs (sinks, ring up to its end, ring from its start). Scratch bound: rows in passes
+  under the decode cap ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)).
 - Several query rows (prefill chunks): the call's key range (the sinks, then the first row's window start to
   the last position) is gathered dense (bit copies; dequantised for a quantised cache, which is its
   definition). The dot products are one `matmul` (each output is exactly `R(dot_chain_d)`); a softmax kernel
