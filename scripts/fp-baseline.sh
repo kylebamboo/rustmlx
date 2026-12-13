@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Collect FP-contract evidence on a (possibly rented) Apple-silicon Mac.
 #
-#   git clone https://github.com/theofficejackpot/rustmlx.git && cd rustmlx
+#   git clone https://github.com/kylebamboo/rustmlx.git && cd rustmlx
 #   scripts/fp-baseline.sh            # fpcheck --full (~10 s after the build)
 #   scripts/fp-baseline.sh --tests    # also the GPU == CPU test suite (a few minutes)
 #

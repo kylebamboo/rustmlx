@@ -13,7 +13,7 @@ GGUF files, evaluates perplexity/KLD, and performs orthogonal Procrustes residua
 Requires Apple silicon (macOS with Metal) and a recent stable Rust toolchain. Zero external crates.
 
 ```sh
-git clone https://github.com/theofficejackpot/rustmlx.git && cd rustmlx
+git clone https://github.com/kylebamboo/rustmlx.git && cd rustmlx
 cargo install --path crates/rustmlx   # or: cargo build --release (-> ./target/release/rustmlx)
 rustmlx device-info                   # verify GPU working set & FP contract
 ```
