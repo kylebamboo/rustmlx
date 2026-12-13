@@ -96,6 +96,70 @@ template <typename T, uint BITS, uint GROUP, typename C, bool PF>
     rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
 }
 
+// Transposed dequantising B-tile loader for `dx = g @ dequantize(W)` (FP_CONTRACT_QMATMUL_T.md):
+// B[nn][c] = R_T(dequant(W)[n0 + nn, col0 + c]) for a BK x BN (16 x 64) tile, where n0 steps the
+// contraction axis N and col0 selects BN consecutive output k columns. Each job is one packed word
+// (PER consecutive k of one row, all in one group), rounded to T as in `dequantize`.
+template <typename T, typename C, uint BITS, uint GROUP>
+struct RxQuantTileT {
+    enum : uint {
+        PER = 32u / BITS,
+        MASK = (1u << BITS) - 1u,
+        WPB = C::BN / PER,                     // words per row of the BN-wide k tile
+        JOBS = C::BK * WPB,
+        JW = (JOBS + C::NT - 1u) / C::NT,      // words per thread
+    };
+    static_assert(C::BN == 64u && GROUP % 32u == 0u && C::BN % PER == 0u && JOBS % C::NT == 0u,
+                  "a word never straddles a group and divides evenly across threads");
+    device const uint* wq;
+    device const typename T::bits* s;
+    device const typename T::bits* b;
+    uint n_rows, k_cols;
+    uint w[JW];
+    float sc[JW], bi[JW];
+
+    void fetch(uint col0, uint n0, uint tid) thread {
+        const uint wpr = k_cols / PER, gpr = k_cols / GROUP;
+        _Pragma("unroll") for (uint jj = 0; jj < JW; ++jj) {
+            const uint j = tid + jj * C::NT, nn = j / WPB, wi = j % WPB;
+            const uint n = n0 + nn, k = col0 + wi * PER;
+            const bool ok = n < n_rows && k < k_cols;
+            w[jj] = ok ? wq[ulong(n) * wpr + k / PER] : 0u;
+            sc[jj] = ok ? T::load(s[ulong(n) * gpr + k / GROUP]) : 0.0f;
+            bi[jj] = ok ? T::load(b[ulong(n) * gpr + k / GROUP]) : 0.0f;
+        }
+    }
+    void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
+        _Pragma("unroll") for (uint jj = 0; jj < JW; ++jj) {
+            const uint j = tid + jj * C::NT, nn = j / WPB, wi = j % WPB;
+            _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
+                const float q = float((w[jj] >> (e * BITS)) & MASK);
+                S[nn][wi * PER + e] = T::load(T::store(fma(sc[jj], q, bi[jj])));
+            }
+        }
+    }
+};
+
+// Y [batch, M, K] = g [batch, M, N] @ dequantize(W [N, K]) (VJP of qmatmul, SEG = 0):
+// P.m = M, P.n = K (output columns), P.k = N (contraction length).
+template <typename T, uint BITS, uint GROUP, typename C, bool PF>
+[[kernel]] void qmatmul_t(device const typename T::bits* A  [[buffer(0)]],
+                          device const uint*             WQ [[buffer(1)]],
+                          device const typename T::bits* S  [[buffer(2)]],
+                          device const typename T::bits* Bz [[buffer(3)]],
+                          device typename T::bits*       Y  [[buffer(4)]],
+                          constant RxMatmulParams&       P  [[buffer(5)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    const uint row0 = tg.y * C::BM, col0 = tg.x * C::BN, bz = tg.z;
+    RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
+    RxQuantTileT<T, C, BITS, GROUP> lb{WQ, S, Bz, P.k, P.n};
+    RxStoreEpi<T> st{Y};
+    RxLinearEpi<T, RxStoreEpi<T>> epi{st, ulong(bz) * P.m * P.n, P.n};
+    rx_mm_tiles<T, C, PF, 0>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
+}
+
 // Matrix-vector form for few rows (decode): Y [rows, N], rows = batch * M. The same
 // definition as qmatmul (each output: 256-element K-segment chains over the f32 weights,
 // each from +0 in k order, folded left in segment order, one store); only the schedule
@@ -289,9 +353,11 @@ template <typename T, uint BITS, uint GROUP>
     rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.a_cs, WQ, S, Bz, P.n, P.k, C, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
-#define RX_INST_QMM(TN, T, BITS, GROUP)                                                         \
-    RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmBig, false)   \
-    RX_INSTANTIATE("qmatmul_small" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSmall, true)
+#define RX_INST_QMM(TN, T, BITS, GROUP)                                                               \
+    RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmBig, false)       \
+    RX_INSTANTIATE("qmatmul_small" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSmall, true) \
+    RX_INSTANTIATE("qmatmul_t" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmBig, false)   \
+    RX_INSTANTIATE("qmatmul_t_small" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmSmall, true)
 #define RX_INST_QUANT(TN, T)                                    \
     RX_INSTANTIATE("dequantize_" #TN, dequantize, T)            \
     RX_INST_QMM(TN, T, 4, 32)                                   \

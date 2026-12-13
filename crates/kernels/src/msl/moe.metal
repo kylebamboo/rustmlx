@@ -336,6 +336,30 @@ template <typename T, uint BITS, uint GROUP, typename C>
     rx_mm_tiles<T, C, false, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
+// Transposed gathered MLX-quantised experts (`dx[r] = g[r] @ dequantize(W[idx[r]])`, SEG = 0):
+// P.n = K_w (output columns), P.k = N_w (contraction length).
+template <typename T, uint BITS, uint GROUP, typename C>
+[[kernel]] void gather_qmatmul_t(device const typename T::bits* A  [[buffer(0)]],
+                                 device const uint*             WQ [[buffer(1)]],
+                                 device const typename T::bits* S  [[buffer(2)]],
+                                 device const typename T::bits* Bz [[buffer(3)]],
+                                 device typename T::bits*       Y  [[buffer(4)]],
+                                 constant RxGatherParams&       P  [[buffer(5)]],
+                                 device const uint*             sc [[buffer(7)]],
+                                 uint3 tg [[threadgroup_position_in_grid]],
+                                 uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    uint e, len;
+    device const uint* rows;
+    if (!rx_gather_item<T, C>(sc, P, Y, tg, lt, e, rows, len)) return;
+    const uint n_rows = P.k, k_cols = P.n;
+    const ulong wpr = k_cols * BITS / 32u, gpr = k_cols / GROUP, nr = ulong(e) * n_rows;
+    RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
+    RxQuantTileT<T, C, BITS, GROUP> lb{WQ + nr * wpr, S + nr * gpr, Bz + nr * gpr, n_rows, k_cols};
+    RxGatherEpi<T> epi{Y, rows, k_cols};
+    rx_mm_tiles<T, C, false, 0>(la, lb, len, k_cols, n_rows, 0, tg.x * C::BN, lt, sm, epi);
+}
+
 // Dense experts: W any strided view (output-column stride w_ns, contraction stride w_ks, so
 // the transposed product x @ W_e used by the backward pass is the same kernel).
 template <typename T, typename C>
@@ -356,10 +380,12 @@ template <typename T, typename C>
     rx_mm_tiles<T, C, false>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
-#define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                              \
-    RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)             \
-    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)         \
-    RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall)
+#define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                  \
+    RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                 \
+    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)        \
+    RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall) \
+    RX_INSTANTIATE("gather_qmatmul_t" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmBig)    \
+    RX_INSTANTIATE("gather_qmatmul_t_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmSmall)
 #define RX_INST_GATHER(TN, T)                                    \
     RX_INSTANTIATE("gather_matmul_" #TN, gather_matmul, T, RxMmBig) \
     RX_INST_GATHER_Q(TN, T, 4, 32)                               \

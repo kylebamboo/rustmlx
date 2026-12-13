@@ -53,25 +53,42 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
             if !need_x {
                 return Ok(vec![None; 5]);
             }
+            // dx[r] = g[r] @ dequantize(W[idx[r]]) read directly from packed experts (docs/FP_CONTRACT_QMATMUL_T.md)
+            let (x, idx, wq, sc, bi) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[4]);
+            let ins = vec![g.clone(), idx.clone(), wq.clone(), sc.clone(), bi.clone()];
+            let dx = Array::op(Prim::GatherQMatmulT { group, bits }, g.dtype(), x.shape().to_vec(), g.device(), ins)?;
+            Ok(vec![Some(dx), None, None, None, None])
+        }
+        Prim::GatherQMatmulT { group, bits } => {
+            if !need_x {
+                return Ok(vec![None; 5]);
+            }
             let (wq, sc, bi) = (&inputs[2], &inputs[3], &inputs[4]);
             let (e, n) = (wq.shape()[0], wq.shape()[1]);
             let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
             let w = Array::try_dequantize(&flat(wq)?, &flat(sc)?, &flat(bi)?, group as usize, bits)?;
             let k = w.shape()[1];
-            let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
-            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None, None])
+            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &w.try_reshape(&[e, n, k])?)?), None, None, None, None])
         }
         Prim::GatherGgufMatmul(fmt) => {
             if !need_x {
                 return Ok(vec![None; 4]);
             }
-            // the stored dequantised experts in g's dtype (as gguf_matmul's VJP), transposed
+            // dx[r] = g[r] @ gguf_dequantize(W[idx[r]]) read directly from packed GGUF planes
+            let (x, idx, qs, meta) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3]);
+            let ins = vec![g.clone(), idx.clone(), qs.clone(), meta.clone()];
+            let dx = Array::op(Prim::GatherGgufMatmulT(fmt), g.dtype(), x.shape().to_vec(), g.device(), ins)?;
+            Ok(vec![Some(dx), None, None, None])
+        }
+        Prim::GatherGgufMatmulT(fmt) => {
+            if !need_x {
+                return Ok(vec![None; 4]);
+            }
             let (qs, meta) = (&inputs[2], &inputs[3]);
             let (e, n, k) = (qs.shape()[0], qs.shape()[1], qs.shape()[2] * fmt.per_word());
             let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
             let w = Array::op(Prim::GgufDequantize(fmt), g.dtype(), vec![e * n, k], g.device(), vec![flat(qs)?, flat(meta)?])?;
-            let wt = w.try_reshape(&[e, n, k])?.try_transpose(&[0, 2, 1])?;
-            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &wt)?), None, None, None])
+            Ok(vec![Some(g.try_gather_matmul(&inputs[1], &w.try_reshape(&[e, n, k])?)?), None, None, None])
         }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
     }

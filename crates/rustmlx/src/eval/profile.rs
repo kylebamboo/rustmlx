@@ -3,7 +3,7 @@
 //! label (`alloc::kernel_profile`); with tracing also on (`alloc::set_kernel_trace`), it is
 //! recorded in dispatch order with a detailed label (`alloc::kernel_trace`).
 
-use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, QMM_SMALL_MAX_M, QMV_MAX_ROWS, Resolved, flush};
+use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, QMM_SMALL_MAX_M, QMV_MAX_ROWS, Resolved, flush, is_qmm_t_small};
 use crate::array::{Array, Prim};
 use kernels::metal::Result;
 use std::sync::atomic::Ordering::Relaxed;
@@ -77,6 +77,10 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, inputs: &[Array]) -
             } else {
                 "qmatmul".into()
             }
+        }
+        Prim::QMatmulT { .. } | Prim::GgufMatmulT(_) => {
+            let g = &inputs[0];
+            if is_qmm_t_small(g.shape()[g.ndim() - 2]) { "qmatmul_t(small)".into() } else { "qmatmul_t".into() }
         }
         Prim::Matmul => super::matmul::label(ctx, inputs),
         Prim::Attention { .. } => {

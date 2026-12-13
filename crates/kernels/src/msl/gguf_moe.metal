@@ -85,11 +85,35 @@ template <typename T, typename F, typename C>
     rx_mm_tiles<T, C, false, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
-#define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                  \
-    RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                           \
-    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)             \
-    RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmBig)                  \
-    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall)
+// Transposed gathered GGUF experts (`dx[r] = g[r] @ gguf_dequantize(W[idx[r]])`, SEG = 0):
+// P.n = K_w (output columns), P.k = N_w (contraction length).
+template <typename T, typename F, typename C>
+[[kernel]] void gather_gguf_qmatmul_t(device const typename T::bits* A  [[buffer(0)]],
+                                      device const uint*             QS [[buffer(1)]],
+                                      device const uint*             MT [[buffer(2)]],
+                                      device typename T::bits*       Y  [[buffer(4)]],
+                                      constant RxGatherParams&       P  [[buffer(5)]],
+                                      device const uint*             sc [[buffer(7)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    uint e, len;
+    device const uint* rows;
+    if (!rx_gather_item<T, C>(sc, P, Y, tg, lt, e, rows, len)) return;
+    const uint n_rows = P.k, k_cols = P.n;
+    RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
+    RxGgufTileT<T, C, F> lb{QS, MT, n_rows, k_cols, e * n_rows};
+    RxGatherEpi<T> epi{Y, rows, k_cols};
+    rx_mm_tiles<T, C, false, 0>(la, lb, len, k_cols, n_rows, 0, tg.x * C::BN, lt, sm, epi);
+}
+
+#define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                    \
+    RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                             \
+    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)               \
+    RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmBig)                    \
+    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall)            \
+    RX_INSTANTIATE("gather_gguf_qmatmul_t_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmBig)                \
+    RX_INSTANTIATE("gather_gguf_qmatmul_t_small_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmSmall)
 #define RX_INST_GATHER_GGUF(FN, F)            \
     RX_INST_GATHER_GGUF1(FN, F, f32, RxF32)   \
     RX_INST_GATHER_GGUF1(FN, F, f16, RxF16)   \

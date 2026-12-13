@@ -2,7 +2,9 @@
 
 This document pins the bit-exact semantics of `Prim::GatherMatmul`'s weight gradient and packed
 Mixture-of-Experts LoRA adapters (`gate_proj`, `up_proj`, `down_proj` on `FeedForward::Moe`
-layers), extending the "LoRA" and "Mixture of experts" sections of [FP_CONTRACT.md](FP_CONTRACT.md).
+layers), extending the "LoRA" and "Mixture of experts" sections of [FP_CONTRACT.md](FP_CONTRACT.md)
+(with packed expert QLoRA `dx` scheduled directly from packed weights via
+[FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)).
 Every op is an existing T2 op, so MoE expert LoRA (dense, MLX affine, and GGUF QLoRA) is
 bit-identical on GPU and CPU and reproducible across runs.
 

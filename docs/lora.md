@@ -180,9 +180,9 @@ file (`tokenizer.ggml.add_bos_token = true`) but not on `tokenizer.json`.
 ## Full dense fine-tuning (`rustmlx::finetune`)
 
 For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
-Qwen3), `rustmlx::finetune::FullTrainer` and `examples/full_train` train every parameter full-rank
-with f32 master weights and export a Hugging Face safetensors checkpoint (single-file or 4 GiB
-sharded) that loads directly into `generate`
+Qwen3, and dense hybrid Qwen3.5), `rustmlx::finetune::FullTrainer` and `examples/full_train` train
+every parameter full-rank with f32 master weights and export a Hugging Face safetensors checkpoint
+(single-file or 4 GiB sharded) that loads directly into `generate`
 ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)):
 
 ```
@@ -192,7 +192,7 @@ cargo run --release -p rustmlx --example generate -- my-model "<prompt>"
 
 ## Limits (v1)
 
-- Training computes in f32 (adapters, master weights, gradients, optimizer); no reduced-precision compute path.
+- Training computes in f32 (adapters, master weights, gradients, optimizer); QLoRA backward reads packed MLX affine and GGUF weights directly ([FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)) without materialising dequantised weights.
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
 - No AdaLoRA or DoRA yet (attention + FFN + packed MoE expert LoRA, Philox dropout,
   `modules_to_save` for decoder RMSNorms and untied dense `lm_head`, and `rustmlx::finetune` full

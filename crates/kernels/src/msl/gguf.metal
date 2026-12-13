@@ -367,6 +367,67 @@ template <typename T, typename F, typename C, bool PF>
     rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
 }
 
+// Transposed dequantising GGUF B-tile loader for `dx = g @ gguf_dequantize(W)`
+// (FP_CONTRACT_QMATMUL_T.md): B[nn][c] = rx_gguf_at<T, F>(QS, MT, c0 + n0 + nn, col0 + c, k_cols)
+// for a BK x BN (16 x 64) tile. Threads 0..63 each stage one 16-element sub-segment
+// (nn = tid / 4 in 0..16, s = tid % 4 in 0..4, k_seg = col0 + s * 16), loading parameters once via
+// F::seg and rounding each element to T (`T::load(T::store(...))`).
+template <typename T, typename C, typename F>
+struct RxGgufTileT {
+    enum : uint {
+        PER = F::PER,
+        WPT = 16u / F::PER,
+    };
+    static_assert(C::BK == 16u && C::BN == 64u && C::NT >= 64u && 16u % F::PER == 0u,
+                  "64 threads cover 16 rows x four 16-element k sub-segments");
+    typedef typename F::Meta Meta;
+    device const uint* QS;
+    device const uint* MT;
+    uint n_rows, k_cols;
+    uint c0;
+    uint w[WPT];
+    Meta m;
+
+    void fetch(uint col0, uint n0, uint tid) thread {
+        const uint nn = tid / 4u, s = tid % 4u;
+        const uint n = n0 + nn, k_seg = col0 + s * 16u;
+        const bool ok = tid < 64u && n < n_rows && k_seg < k_cols;
+        const ulong wi = ulong(c0 + n) * (k_cols / PER) + k_seg / PER;
+        _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
+        if (ok) { m = F::seg(MT, c0 + n, k_seg, k_cols); } else { m = F::none(); }
+    }
+    void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
+        if (tid < 64u) {
+            const uint nn = tid / 4u, s = tid % 4u;
+            _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) {
+                const Meta mw = F::word(m, jj);
+                _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
+                    S[nn][s * 16u + jj * PER + e] = T::load(T::store(F::deq(w[jj], e, mw)));
+                }
+            }
+        }
+    }
+};
+
+// Y [batch, M, K] = g [batch, M, N] @ gguf_dequantize(W [N, K]) (VJP of gguf_qmatmul, SEG = 0):
+// P.m = M, P.n = K (output columns), P.k = N (contraction length).
+template <typename T, typename F, typename C, bool PF>
+[[kernel]] void gguf_qmatmul_t(device const typename T::bits* A  [[buffer(0)]],
+                               device const uint*             QS [[buffer(1)]],
+                               device const uint*             MT [[buffer(2)]],
+                               device typename T::bits*       Y  [[buffer(3)]],
+                               constant RxMatmulParams&       P  [[buffer(4)]],
+                               uint3 tg [[threadgroup_position_in_grid]],
+                               uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMmSmem<C> sm;
+    const uint row0 = tg.y * C::BM, col0 = tg.x * C::BN, bz = tg.z;
+    RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(A, P.a_off + long(bz) * P.a_bs, P.a_rs, P.a_cs, P.m, P.k, true);
+    RxGgufTileT<T, C, F> lb{QS, MT, P.k, P.n, 0u};
+    RxStoreEpi<T> st{Y};
+    RxLinearEpi<T, RxStoreEpi<T>> epi{st, ulong(bz) * P.m * P.n, P.n};
+    rx_mm_tiles<T, C, PF, 0>(la, lb, P.m, P.n, P.k, row0, col0, lt, sm, epi);
+}
+
 // GGUF word source for the matrix-vector schedule (`rx_qmv_row`, quant.metal): a sub-block's
 // RX_QMV_SUB = 16 elements share their parameters, so it loads them once (F::seg).
 template <typename T, typename F>
@@ -410,6 +471,8 @@ template <typename T, typename F>
     RX_INSTANTIATE("gguf_dequantize_" #FN "_" #TN, gguf_dequantize, T, F)                       \
     RX_INSTANTIATE("gguf_qmatmul_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmBig, false)             \
     RX_INSTANTIATE("gguf_qmatmul_small_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmSmall, true)      \
+    RX_INSTANTIATE("gguf_qmatmul_t_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmBig, false)         \
+    RX_INSTANTIATE("gguf_qmatmul_t_small_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmSmall, true)  \
     RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)
 
 RX_INST_GGUF(q8_0, RxGgufQ8_0, f32, RxF32)

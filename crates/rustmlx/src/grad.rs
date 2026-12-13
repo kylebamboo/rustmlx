@@ -226,7 +226,15 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
             vec![Some(gx), None]
         }
-        Prim::TopK { .. } | Prim::RouteTopK { .. } | Prim::RouteWeights { .. } | Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherGgufSwiGlu(_) => {
+        Prim::TopK { .. }
+        | Prim::RouteTopK { .. }
+        | Prim::RouteWeights { .. }
+        | Prim::GatherMatmul
+        | Prim::GatherQMatmul { .. }
+        | Prim::GatherQMatmulT { .. }
+        | Prim::GatherGgufMatmul(_)
+        | Prim::GatherGgufMatmulT(_)
+        | Prim::GatherGgufSwiGlu(_) => {
             let need_x = inputs.first().is_some_and(|a| active.contains(&a.ptr_id()));
             let need_w = inputs.get(2).is_some_and(|a| active.contains(&a.ptr_id()));
             crate::moe::vjp(prim, inputs, g, need_x, need_w)?
@@ -279,16 +287,25 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             vec![Some(sum_to(g.try_matmul(&swap(b)?)?, a)?), Some(sum_to(swap(a)?.try_matmul(g)?, b)?)]
         }
         Prim::QMatmul { group, bits } => {
-            // y = x @ W^T with W = dequantize(...): dx = g @ W; the quantised weights are frozen
+            // y = x @ W^T with W = dequantize(...): dx = g @ W read directly from packed weights
+            // (docs/FP_CONTRACT_QMATMUL_T.md); the quantised weights are frozen
+            let dx = g.try_quantized_matmul_t(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
+            vec![Some(sum_to(dx, &inputs[0])?), None, None, None]
+        }
+        Prim::QMatmulT { group, bits } => {
             let w = Array::try_dequantize(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
-            vec![Some(sum_to(g.try_matmul(&w)?, &inputs[0])?), None, None, None]
+            vec![Some(sum_to(g.try_matmul(&w.t())?, &inputs[0])?), None, None, None]
         }
         Prim::GgufMatmul(fmt) => {
-            // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W; W is frozen
+            // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W read directly from packed planes
+            let dx = g.try_gguf_matmul_t(fmt, &inputs[1], &inputs[2])?;
+            vec![Some(sum_to(dx, &inputs[0])?), None, None]
+        }
+        Prim::GgufMatmulT(fmt) => {
             let (qs, meta) = (&inputs[1], &inputs[2]);
             let shape = vec![qs.shape()[0], qs.shape()[1] * fmt.per_word()];
             let w = Array::op(Prim::GgufDequantize(fmt), inputs[0].dtype(), shape, qs.device(), vec![qs.clone(), meta.clone()])?;
-            vec![Some(sum_to(g.try_matmul(&w)?, &inputs[0])?), None, None]
+            vec![Some(sum_to(g.try_matmul(&w.t())?, &inputs[0])?), None, None]
         }
         Prim::Concat { axis } => {
             let mut start = 0;

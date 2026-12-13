@@ -265,7 +265,11 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
             Ok(1)
         }
-        Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
+        Prim::GatherMatmul
+        | Prim::GatherQMatmul { .. }
+        | Prim::GatherQMatmulT { .. }
+        | Prim::GatherGgufMatmul(_)
+        | Prim::GatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
             let (e, k) = (inputs[2].shape()[0], x.shape()[2]);
@@ -330,8 +334,20 @@ pub(crate) fn encode_gpu(
                         enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                     }
                 }
+                Prim::GatherQMatmulT { group, bits } => {
+                    let kind = if small { "gather_qmatmul_t_small" } else { "gather_qmatmul_t" };
+                    enc.set_pipeline(&*ctx.pipeline(&format!("{kind}{bits}_{group}_{}", dt.name()))?);
+                    for j in 2..5 {
+                        enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+                    }
+                }
                 Prim::GatherGgufMatmul(fmt) => {
                     let kind = if small { "gather_gguf_qmatmul_small" } else { "gather_gguf_qmatmul" };
+                    enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
+                    planes(enc);
+                }
+                Prim::GatherGgufMatmulT(fmt) => {
+                    let kind = if small { "gather_gguf_qmatmul_t_small" } else { "gather_gguf_qmatmul_t" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
                 }
@@ -436,11 +452,18 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let (g, u) = (part(2)?, part(4)?);
             Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
         }
-        Prim::GatherMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) => {
+        Prim::GatherMatmul
+        | Prim::GatherQMatmul { .. }
+        | Prim::GatherQMatmulT { .. }
+        | Prim::GatherGgufMatmul(_)
+        | Prim::GatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?);
             let (t, s, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
             let n = node.shape()[2];
+            let transposed = matches!(prim, Prim::GatherQMatmulT { .. } | Prim::GatherGgufMatmulT(_));
+            // w_rows, w_cols: stored shape [E, w_rows, w_cols] of each expert's matrix
+            let (w_rows, w_cols) = if transposed { (k, n) } else { (n, k) };
             let e_count = inputs[2].shape()[0];
             let st = x.strides();
             let xrow = |r: usize| -> Vec<f32> {
@@ -449,34 +472,34 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 (0..k).map(|c| x.dtype().load(xb[(base + c as isize * st[2]) as usize])).collect()
             };
             let ex: Vec<u32> = (0..t * s).map(|r| ib[idx.offset() + r]).collect();
-            // the weights each used expert needs, as f32 values w[n * K + c]
+            // the weights each used expert needs, as f32 values w[row * w_cols + col]
             let mut used: Vec<usize> = ex.iter().map(|&e| e as usize).filter(|&e| e < e_count).collect();
             used.sort_unstable();
             used.dedup();
+            let round = |v: f32| if transposed { odt.load(odt.store(v)) } else { v };
             let slabs: Vec<Vec<f32>> = match prim {
-                Prim::GatherGgufMatmul(fmt) => {
-                    // expert e's weights are stored rows e*N .. e*N + N-1 of the planes: read only
-                    // the used experts' rows (decode uses k of E), never the whole planes
+                Prim::GatherGgufMatmul(fmt) | Prim::GatherGgufMatmulT(fmt) => {
+                    // expert e's weights are stored rows e*w_rows .. (e+1)*w_rows of the planes
                     let rows = |j: usize, e: usize| {
                         let (a, w) = (&inputs[j], inputs[j].shape()[2]);
-                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * w_rows * w, a.offset() + (e + 1) * w_rows * w)
                     };
                     let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
                         let planes = reference::gguf::Planes { qs: rows(2, used[u])?, meta: rows(3, used[u])? };
-                        Ok((0..n * k).map(|i| reference::gguf::dequant_f32(fmt, &planes, k, i / k, i % k)).collect())
+                        Ok((0..w_rows * w_cols).map(|i| round(reference::gguf::dequant_f32(fmt, &planes, w_cols, i / w_cols, i % w_cols))).collect())
                     })?;
                     per.into_iter().collect::<Result<_>>()?
                 }
-                Prim::GatherQMatmul { group, bits } => {
+                Prim::GatherQMatmul { group, bits } | Prim::GatherQMatmulT { group, bits } => {
                     // only the used experts' rows of the planes, as for GGUF experts
                     let rows = |j: usize, e: usize| {
                         let (a, w) = (&inputs[j], inputs[j].shape()[2]);
-                        ins[j].read_bits_range(a.dtype(), a.offset() + e * n * w, a.offset() + (e + 1) * n * w)
+                        ins[j].read_bits_range(a.dtype(), a.offset() + e * w_rows * w, a.offset() + (e + 1) * w_rows * w)
                     };
-                    let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
+                    let spec = reference::quant::QuantSpec { k: w_cols, group: group as usize, bits, dt: odt };
                     let per = par_map(used.len(), |u| -> Result<Vec<f32>> {
                         let (wq, sc, bi) = (rows(2, used[u])?, rows(3, used[u])?, rows(4, used[u])?);
-                        Ok((0..n * k).map(|i| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, i / k, i % k)).collect())
+                        Ok((0..w_rows * w_cols).map(|i| round(reference::quant::dequant_f32(&spec, &wq, &sc, &bi, i / w_cols, i % w_cols))).collect())
                     })?;
                     per.into_iter().collect::<Result<_>>()?
                 }
@@ -496,14 +519,15 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 }
             };
             let nan = odt.canonical_nan().unwrap_or(0);
-            let quantised = !matches!(prim, Prim::GatherMatmul);
+            let segmented = matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_));
             let rows: Vec<Vec<u32>> = par_map(t * s, |r| {
                 let e = ex[r] as usize;
                 match used.binary_search(&e) {
                     Ok(u) => {
                         let (xr, w) = (xrow(r), &slabs[u]);
-                        // quantised experts: the segmented definition over f32 weights; dense: one chain
-                        if quantised {
+                        if transposed {
+                            (0..n).map(|j| odt.store(reference::linalg::dot_chain(k, |c| xr[c], |c| w[c * w_cols + j]))).collect()
+                        } else if segmented {
                             (0..n).map(|j| odt.store(reference::linalg::seg_dot(k, |c| xr[c], |c| w[j * k + c]))).collect()
                         } else {
                             (0..n).map(|j| odt.store(reference::linalg::dot_chain(k, |c| xr[c], |c| w[j * k + c]))).collect()
