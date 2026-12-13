@@ -1,0 +1,238 @@
+//! Neural-network primitive constructors: SwiGLU, softmax, norms, matmul, RoPE, and attention.
+
+use super::{Array, AttnMask, Dtype, Prim, invalid, or_panic};
+use crate::layout::{broadcast_shapes, collapse_batch, kv_head_stride};
+use kernels::metal::Result;
+
+impl Array {
+    /// SwiGLU, `astype(silu(gate as f32) * (up as f32), dtype)` with
+    /// `silu(x) = x / (1 + exp(-x))`: one kernel, bit-identical to that graph of separate ops
+    /// (see `reference::elementwise::swiglu_f32`).
+    pub fn try_swiglu(gate: &Array, up: &Array) -> Result<Array> {
+        gate.require_float("swiglu")?;
+        if up.shape() != gate.shape() || up.dtype() != gate.dtype() || up.device() != gate.device() {
+            return Err(invalid(format!(
+                "swiglu needs gate and up of one shape, dtype and device: {:?} {:?} vs {:?} {:?}",
+                gate.shape(),
+                gate.dtype(),
+                up.shape(),
+                up.dtype()
+            )));
+        }
+        Array::op(Prim::SwiGlu, gate.dtype(), gate.shape().to_vec(), gate.device(), vec![gate.try_contiguous()?, up.try_contiguous()?])
+    }
+
+    /// # Panics
+    /// As [`Array::try_swiglu`].
+    pub fn swiglu(gate: &Array, up: &Array) -> Array {
+        or_panic(Array::try_swiglu(gate, up))
+    }
+
+    /// Softmax along `axis` (max-subtracted; fixed-tree max and sum; one rounding per element).
+    pub fn try_softmax(&self, axis: isize) -> Result<Array> {
+        self.require_float("softmax")?;
+        let (ax, src) = self.axis_last(axis)?;
+        let y = Array::op(Prim::Softmax, src.dtype(), src.shape().to_vec(), src.device(), vec![src])?;
+        if ax + 1 == self.ndim() {
+            return Ok(y);
+        }
+        // move the last axis back to position `ax`
+        let mut perm: Vec<usize> = (0..self.ndim() - 1).collect();
+        perm.insert(ax, self.ndim() - 1);
+        y.try_transpose(&perm)
+    }
+
+    /// # Panics
+    /// As [`Array::sum`].
+    pub fn softmax(&self, axis: isize) -> Array {
+        or_panic(self.try_softmax(axis))
+    }
+
+    fn check_param(&self, p: &Array, what: &str) -> Result<Array> {
+        let n = self.shape().last().copied().unwrap_or(0);
+        if p.shape() != [n] || p.dtype() != self.dtype() || p.device() != self.device() {
+            return Err(invalid(format!(
+                "{what} must be [{n}] {:?} on {:?}, got {:?} {:?} on {:?}",
+                self.dtype(),
+                self.device(),
+                p.shape(),
+                p.dtype(),
+                p.device()
+            )));
+        }
+        p.try_contiguous()
+    }
+
+    /// RMSNorm over the last axis: `(x * rsqrt(mean(x^2) + eps)) * weight`.
+    pub fn try_rms_norm(&self, weight: &Array, eps: f32) -> Result<Array> {
+        self.require_float("rms_norm")?;
+        if self.ndim() == 0 {
+            return Err(invalid("rms_norm of a 0-d array".into()));
+        }
+        let w = self.check_param(weight, "rms_norm weight")?;
+        let x = self.try_contiguous()?;
+        Array::op(Prim::RmsNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w])
+    }
+
+    /// LayerNorm over the last axis (two-pass variance): `((x - mu) * rsqrt(var + eps)) * w + b`.
+    pub fn try_layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
+        self.require_float("layer_norm")?;
+        if self.ndim() == 0 {
+            return Err(invalid("layer_norm of a 0-d array".into()));
+        }
+        let w = self.check_param(weight, "layer_norm weight")?;
+        let b = self.check_param(bias, "layer_norm bias")?;
+        let x = self.try_contiguous()?;
+        Array::op(Prim::LayerNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w, b])
+    }
+
+    /// # Panics
+    /// If `weight` is not `[last_dim]` with the same dtype and device, or `self` is 0-d.
+    pub fn rms_norm(&self, weight: &Array, eps: f32) -> Array {
+        or_panic(self.try_rms_norm(weight, eps))
+    }
+
+    /// # Panics
+    /// As [`Array::rms_norm`], for both `weight` and `bias`.
+    pub fn layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Array {
+        or_panic(self.try_layer_norm(weight, bias, eps))
+    }
+
+    /// Matrix product `[..., M, K] @ [..., K, N] -> [..., M, N]` (batch dims broadcast).
+    /// Each output is one FMA chain in k order (T2); transposed/strided operands are used in
+    /// place (e.g. `x.matmul(&w.t())` does not copy `w`).
+    pub fn try_matmul(&self, other: &Array) -> Result<Array> {
+        self.require_float("matmul")?;
+        if self.dtype() != other.dtype() || self.device() != other.device() {
+            return Err(invalid(format!(
+                "matmul inputs are {:?} on {:?} and {:?} on {:?}",
+                self.dtype(),
+                self.device(),
+                other.dtype(),
+                other.device()
+            )));
+        }
+        let (an, bn) = (self.ndim(), other.ndim());
+        if an < 2 || bn < 2 {
+            return Err(invalid(format!("matmul needs rank >= 2 operands, got {:?} and {:?}", self.shape(), other.shape())));
+        }
+        let (m, k) = (self.shape()[an - 2], self.shape()[an - 1]);
+        let (k2, n) = (other.shape()[bn - 2], other.shape()[bn - 1]);
+        if k != k2 {
+            return Err(invalid(format!("matmul inner dims differ: {:?} @ {:?}", self.shape(), other.shape())));
+        }
+        if bn == 2 && an > 2 && self.is_row_major() {
+            // A batch-shared 2-D weight: one [rows, K] @ [K, N] matmul over the flattened rows
+            // of a row-major activation. Forward bits are unchanged (each output is the same
+            // K-order FMA chain); the weight's gradient becomes one chain over all rows instead
+            // of per-batch matmuls + a batch reduce (docs/FP_CONTRACT.md, autodiff).
+            let rows = self.size() / k.max(1);
+            let out_shape = [&self.shape()[..an - 1], &[n]].concat();
+            return self.try_reshape(&[rows, k])?.try_matmul(other)?.try_reshape(&out_shape);
+        }
+        let batch = broadcast_shapes(&self.shape()[..an - 2], &other.shape()[..bn - 2])?;
+        let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
+            let v = x.try_broadcast_to(&[batch.clone(), vec![r, c]].concat())?;
+            let nb = batch.len();
+            if collapse_batch(&v.shape()[..nb], &v.strides()[..nb]).is_some() { Ok(v) } else { Ok(v.try_contiguous()?) }
+        };
+        let (a, b) = (operand(self, m, k)?, operand(other, k, n)?);
+        let out_shape = [batch.clone(), vec![m, n]].concat();
+        Array::op(Prim::Matmul, self.dtype(), out_shape, self.device(), vec![a, b])
+    }
+
+    /// # Panics
+    /// On rank < 2, mismatched inner dims, non-broadcastable batches, or dtype/device mismatch.
+    pub fn matmul(&self, other: &Array) -> Array {
+        or_panic(self.try_matmul(other))
+    }
+
+    /// Rotary position embedding over the last two axes `[..., T, D]`, using f32 `cos`/`sin`
+    /// tables of shape `[T, dims/2]` (see [`crate::rope_tables`]). The first `dims` features
+    /// are rotated in pairs, `(i, i + dims/2)` or, if `traditional`, `(2i, 2i+1)`; the rest
+    /// pass through. Computes in f32, stores in `self`'s dtype.
+    pub fn try_rope(&self, cos: &Array, sin: &Array, traditional: bool) -> Result<Array> {
+        self.require_float("rope")?;
+        let nd = self.ndim();
+        if nd < 2 {
+            return Err(invalid(format!("rope needs [..., T, D], got {:?}", self.shape())));
+        }
+        let (t, d) = (self.shape()[nd - 2], self.shape()[nd - 1]);
+        for (name, tab) in [("cos", cos), ("sin", sin)] {
+            if tab.ndim() != 2 || tab.shape()[0] != t || tab.dtype() != Dtype::F32 || tab.device() != self.device() {
+                return Err(invalid(format!(
+                    "rope {name} table must be F32 [{t}, dims/2] on {:?}, got {:?} {:?} on {:?}",
+                    self.device(),
+                    tab.shape(),
+                    tab.dtype(),
+                    tab.device()
+                )));
+            }
+        }
+        if cos.shape() != sin.shape() || 2 * cos.shape()[1] > d {
+            return Err(invalid(format!("rope tables {:?}/{:?} do not fit feature dim {d}", cos.shape(), sin.shape())));
+        }
+        let x = self.try_contiguous()?;
+        Array::op(Prim::Rope { traditional }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, cos.try_contiguous()?, sin.try_contiguous()?])
+    }
+
+    /// # Panics
+    /// As [`Array::try_rope`].
+    pub fn rope(&self, cos: &Array, sin: &Array, traditional: bool) -> Array {
+        or_panic(self.try_rope(cos, sin, traditional))
+    }
+
+    /// Fused scaled dot-product attention, bit-identical to
+    /// `softmax((q @ k^T) * scale + mask) @ v` built from the individual ops (see
+    /// `reference::attention`). `q`: [B, H, Tq, D]; `k`, `v`: [B, Hkv, Tk, D] with H a multiple
+    /// of Hkv (grouped-query attention); D <= 256.
+    pub fn try_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        q.require_float("attention")?;
+        let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
+        if q.ndim() != 4 || !same(k) || !same(v) {
+            return Err(invalid(format!(
+                "attention needs rank-4 q/k/v on one device, k/v of q's dtype (or 16-bit under f32 q), got {:?} {:?} {:?}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        let (qs, ks) = (q.shape(), k.shape());
+        let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
+        let hkv = ks[1];
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 256 || !scale.is_finite() {
+            return Err(invalid(format!(
+                "attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 256, finite scale",
+                v.shape()
+            )));
+        }
+        kernels::row_len(ks[2])?;
+        // the GPU computes query positions offset + i in uint; keep them exact
+        if let AttnMask::Causal { offset, .. } = mask
+            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
+        {
+            return Err(invalid(format!("attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
+        }
+        Array::op(
+            Prim::Attention { scale_bits: scale.to_bits(), mask },
+            q.dtype(),
+            qs.to_vec(),
+            q.device(),
+            {
+                // K/V may stay views of a cache buffer (heads spaced apart, rows contiguous)
+                let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
+                let (k, v) = match (hs(k), hs(v)) {
+                    (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
+                    _ => (k.try_contiguous()?, v.try_contiguous()?),
+                };
+                vec![q.try_contiguous()?, k, v]
+            },
+        )
+    }
+
+    /// # Panics
+    /// As [`Array::try_attention`].
+    pub fn attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {
+        or_panic(Array::try_attention(q, k, v, scale, mask))
+    }
+}

@@ -431,18 +431,6 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    // ordering, liveness, planning and the plan cache moved to eval/order.rs and eval/plan.rs
-    // the prefill attention schedule moved to eval/attention.rs
-    // +64 B: Prim::GatedDeltaRuleVjp shares the GatedDeltaRule dispatch arms (LoRA on hybrids)
-    // -27 lines: the decode attention schedule moved to eval/attention.rs (the scratch cap,
-    // whose rule comment cites its measurement)
-    // -147 lines: quantised / GGUF / transposed-VJP dispatch and CPU reference moved to eval/quant.rs
-    ("crates/rustmlx/src/eval.rs", 1559, 77_730),
-    // + Prim::GatedDeltaRule (hybrid linear attention); + Prim::GatherGgufMatmul (GGUF MoE);
-    // +446 B: Prim::RouteTopK, RouteWeights, GatherGgufSwiGlu (fused MoE decode nodes)
-    // + Prim::GatedDeltaRuleVjp (the gated delta rule's gradient, LoRA on hybrids)
-    // -63 lines: MLX quantise/qmatmul methods moved to array/quant.rs (+ QMatmulT/GgufMatmulT/Gather*T)
-    ("crates/rustmlx/src/array.rs", 1346, 61_611),
     // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
     // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections;
     // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
