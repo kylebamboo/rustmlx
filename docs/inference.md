@@ -238,6 +238,10 @@ an error nothing changed, and calling `forward` again is a clean retry.
 A window of W tokens with S sinks caps this at `S + W + chunk` rows per layer whatever the context:
 for the 4B model with W = 32768, S = 4, chunk 512, 4.9 GB (bf16) or 2.6 GB (q8).
 
+Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN): memory and
+`kv_estimate` accuracy, prefill, decode at depth, needle retrieval, perplexity and bit-exactness are in
+[LONG_CONTEXT_BENCH.md](LONG_CONTEXT_BENCH.md) (`examples/long_context.rs`).
+
 **Measured** (M3 Ultra, 4B model; full table, MoE numbers and method in
 [ROADMAP.md](ROADMAP.md) "Long context"; `examples/bench_long.rs`, `kv_quality.rs`):
 
