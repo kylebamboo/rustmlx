@@ -115,16 +115,16 @@ rustmlx generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | When to use / Guidance |
 |---|---|---|---|---|
-| `<model-dir-or.gguf>` | *(required)* | HF/MLX safetensors dir or `.gguf` (incl. `*-00001-of-0000N.gguf`) | `LlamaModel::load` / `Gguf::open` | Use `.gguf` (`Q4_K_M`/`Q6_K`) or MLX 4-bit for lowest RAM and highest tok/s; use `bf16` safetensors for exact HF parity or before `lora_merge`. For split GGUFs, always pass shard `00001`. |
-| `<prompt>` | *(required)* | UTF-8 string | `Tokenizer::encode` | Automatically wrapped in the model's chat format (ChatML, Llama 3, Llama 4, or DeepSeek-R1 `<｜User｜>...<｜Assistant｜><think>\n`) unless `--raw` is set. |
-| `[max-tokens]` | `64` | `usize >= 0` | `max_new` in `generate_*` | Maximum generated tokens. Upfront memory estimation checks `prompt_len + max_tokens` before running so oversized requests fail cleanly instead of OOM-thrashing. |
-| `--temperature`, `--temp` | `0.0` | Finite `f32 >= 0.0` | `SamplingParams.temperature` | Keep `0.0` for greedy deterministic QA, coding, and benchmarks (bypasses RNG). Use `0.6–0.8` for chat/reasoning (`0.6` is typical for DeepSeek-R1 / Qwen3 thinking) and `0.8–1.0` for creative writing. |
-| `--top-k` | `0` (off) | `usize >= 0` | `SamplingParams.top_k` | Active when `1 <= K < vocab_size` and `--temp > 0`. Use `20–50` to cut off low-probability tail tokens on open-ended tasks; leave `0` if relying purely on `--top-p`. |
-| `--top-p` | `1.0` (off) | `f32` in `[0.0, 1.0]` | `SamplingParams.top_p` | Nucleus sampling (active when `< 1.0` and `--temp > 0`). Pair `--temp 0.7 --top-p 0.9` (or `0.95`) so sampling adapts dynamically to sharp vs flat token distributions. |
-| `--seed` | `0` | `u64` | `random::Key::new(seed)` | Philox-4x32-10 PRNG seed (folded per step `s`). Set explicitly alongside `--temp > 0` whenever you want varied-yet-100%-reproducible outputs across runs or GPU/CPU. |
-| `--raw` | Off | Flag | Skip chat template | Pass when feeding pre-formatted multi-turn transcripts, completion prefixes, code fill-in-the-middle, or base (non-instruct) models without chat tokens. |
-| `--add-special` | Off | Flag *(requires `--raw`)* | `tok.encode(prompt, true)` | Prepends configured BOS/special tokens in `--raw` mode (honours GGUF `add_bos_token` and `tokenizer.json` post-processors). Refused without `--raw` to prevent double-BOS in chat mode. |
-| `--adapter` | `None` | Path to adapter dir | `LoraAdapter::load_into` | Applies a `rustmlx`, PEFT, or Unsloth LoRA adapter (including `modules_to_save` and 3-D or 2-D MoE expert adapters) on the fly without modifying base files on disk. |
+| `<model-dir-or.gguf>` | *(required)* | HF/MLX safetensors dir or `.gguf` (incl. `*-00001-of-0000N.gguf`) | `LlamaModel::load` / `Gguf::open` | Use `.gguf` (`Q4_K_M`/`Q6_K`) or MLX 4-bit for lowest RAM and highest `tok/s`; `bf16` safetensors for HF parity or `lora-merge`. Pass shard `00001` for split GGUFs. |
+| `<prompt>` | *(required)* | UTF-8 string | `Tokenizer::encode` | Auto-wrapped in the model's chat template (ChatML, Llama 3/4, or DeepSeek-R1 `<｜User｜>...<｜Assistant｜><think>\n`) unless `--raw`. |
+| `[max-tokens]` | `64` | `usize >= 0` | `max_new` in `generate_*` | Max generated tokens. Upfront memory estimation checks `prompt_len + max_tokens` before running so oversized requests fail cleanly. |
+| `--temperature`, `--temp` | `0.0` | Finite `f32 >= 0.0` | `SamplingParams.temperature` | `0.0` = greedy argmax (bypasses RNG). Use `0.6–0.8` for chat/reasoning (`0.6` for DeepSeek-R1 / Qwen3 thinking) and `0.8–1.0` for creative writing. |
+| `--top-k` | `0` (off) | `usize >= 0` | `SamplingParams.top_k` | Active when `1 <= K < vocab_size` and `--temp > 0`. Use `20–50` to trim low-probability tails; leave `0` if using `--top-p` alone. |
+| `--top-p` | `1.0` (off) | `f32` in `[0.0, 1.0]` | `SamplingParams.top_p` | Nucleus sampling (`< 1.0` with `--temp > 0`). Pair `--temp 0.7 --top-p 0.9` so sampling adapts to sharp vs flat distributions. |
+| `--seed` | `0` | `u64` | `random::Key::new(seed)` | Philox-4x32-10 PRNG seed (folded per step). Set alongside `--temp > 0` for 100%-reproducible sampling across runs and GPU/CPU. |
+| `--raw` | Off | Flag | Skip chat template | Pass for pre-formatted transcripts, completion prefixes, code FIM, or base models without chat tokens. |
+| `--add-special` | Off | Flag *(requires `--raw`)* | `tok.encode(prompt, true)` | Prepends configured BOS/special tokens in `--raw` mode (refused without `--raw` to prevent double-BOS in chat mode). |
+| `--adapter` | `None` | Path to adapter dir | `LoraAdapter::load_into` | Attaches a `rustmlx`, PEFT, or Unsloth LoRA adapter (incl. `modules_to_save` and 3-D or 2-D MoE expert adapters) on the fly. |
 | `--attn` | `exact` | `exact`, `flash` | `model.attn_impl` (`AttnImpl`) | Keep `exact` for short prompts (`<= 4k`) and T2 baselines. Use `flash` above `~4k–8k` tokens to avoid `O(T^2)` score buffers and accelerate prefill/decode (`flash` refuses `--kv-window` + `--kv-quant` together, and `--kv-quant q4`). |
 | `--kv-dtype` | `default` | `default`, `bf16`, `f16`, `f32` | `KvCacheConfig.store_dtype` | `default` stores KV in `bf16` on `f32`-activation models (GGUF) — halving KV RAM and speeding decode — and matches activation dtype on `bf16`/`f16` safetensors. Pass `f32` only for strict `f32` KV parity checks. Mutually exclusive with `--kv-quant` when setting 16-bit store on `f32` models. |
 | `--kv-quant` | `none` | `none`, `q8` *(and experimental `q4`)* | `KvCacheConfig.quant` (`KvQuant`) | Group-64 affine KV quantisation. Pair `--kv-quant q8` with `--attn flash` at `16k–128k` context when `bf16` KV exceeds RAM (`2x` smaller than `bf16`, `4x` smaller than `f32`, near-zero PPL delta). `q4` is experimental (`exact` only). Refused on Qwen4 and Llama 4. |
@@ -207,15 +207,15 @@ rustmlx lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | When to use / Guidance |
 |---|---|---|---|---|
-| `<model-dir-or.gguf>` | *(required)* | Dense/MLX safetensors dir or `.gguf` | `LlamaModel::load` / `Gguf::open` | Pass a `bf16` safetensors dir for **ordinary LoRA** (exact HF base weights + `--save-merged` support); pass MLX 4-bit or `.gguf` for **QLoRA** (`3x–4x` smaller base RAM). Recorded in `adapter_config.json` as `base_model_name_or_path`. |
-| `--out` | *(required)* | Directory path | `adapter.save` / `save_peft` | Writes PEFT-compatible `adapter_config.json` and `adapter_model.safetensors`. |
-| `--data` | Built-in 3-pair smoke set | JSONL path (`{"prompt": "...", "response": "..."}`) | Chat-wrapped `Batch` + `completion_mask` | Always supply `--data` for real fine-tuning. Each line is wrapped in the model's chat format and loss is computed strictly on assistant response + EOT tokens in deterministic file order. |
-| `--steps` | `60` | `usize >= 0` | Loop count | Number of AdamW optimizer updates (`1` step = `--batch * --accum` sequences). Start with `50–200` for domain style/formatting, `300–1000+` for larger instruction sets. |
-| `--lr` | `1e-3` | Finite `f32` | `LoraTrainer::new(&m, lr, 0.0)` | `1e-3` works well for tiny smoke runs (`r=8`); for real multi-turn instruction datasets at `r=16..32`, prefer **`1e-4` to `3e-4`** (`5e-5` when `--train-norms` or `--train-lm-head` is enabled). |
-| `--rank` | `8` | `usize >= 1` | `LoraConfig.r` | Low-rank dimension `r`. Use `8` for lightweight style/persona tasks or tight memory, **`16`** as the standard general-purpose default, and `32–64` (with `--rslora`) for dense knowledge/code adaptation. |
-| `--alpha` | `16.0` | Finite `f64 > 0.0` | `LoraConfig.alpha` | Scaling numerator (`alpha / r`, or `alpha / sqrt(r)` with `--rslora`). Standard practice is **`alpha = 2 * rank`** (e.g. `--rank 16 --alpha 32`) so effective update magnitude stays invariant when changing `--rank`. |
-| `--rslora` | Off | Flag | `LoraConfig.use_rslora = true` | Rank-stabilised LoRA (`alpha / sqrt(r)`). Recommended whenever **`--rank >= 32`** (or when mixing wide rank disparities in `--rank-pattern`) so high-rank layers don't under-step or explode. |
-| `--dropout` | `0.0` | `f64` in `[0.0, 1.0)` | `LoraConfig.dropout` | Bit-exact Philox-4x32-10 training dropout (automatically disabled at inference). Keep `0.0` for short runs or large datasets; set **`0.05` (or `0.1`)** when iterating multiple epochs over `< 1,000` examples. |
+| `<model-dir-or.gguf>` | *(required)* | Dense/MLX safetensors dir or `.gguf` | `LlamaModel::load` / `Gguf::open` | `bf16` safetensors dir => **ordinary LoRA** (exact HF base + `--save-merged`); MLX 4-bit or `.gguf` => **QLoRA** (`3x–4x` lower base RAM). Saved as `base_model_name_or_path`. |
+| `--out` | *(required)* | Directory path | `adapter.save` / `save_peft` | Writes PEFT `adapter_config.json` + `adapter_model.safetensors`. |
+| `--data` | Built-in 3-pair smoke set | JSONL path (`{"prompt": "...", "response": "..."}`) | Chat-wrapped `Batch` + `completion_mask` | Supply `--data` for real runs; wrapped in the model's chat format with loss masked strictly to assistant response + EOT tokens in file order. |
+| `--steps` | `60` | `usize >= 0` | Loop count | AdamW updates (`1` step = `batch * accum` sequences). Start with `50–200` for style/format, `300–1000+` for broad instruction sets. |
+| `--lr` | `1e-3` | Finite `f32` | `LoraTrainer::new(&m, lr, 0.0)` | `1e-3` suits tiny `r=8` smoke runs; on real datasets at `r=16..32`, prefer **`1e-4` to `3e-4`** (`5e-5` with `--train-norms` / `--train-lm-head`). |
+| `--rank` | `8` | `usize >= 1` | `LoraConfig.r` | Low-rank `r`: `8` for lightweight style or tight RAM, **`16`** general default, `32–64` (with `--rslora`) for dense domain/code adaptation. |
+| `--alpha` | `16.0` | Finite `f64 > 0.0` | `LoraConfig.alpha` | Scale numerator (`alpha / r`, or `alpha / sqrt(r)` with `--rslora`). Standard rule: **`alpha = 2 * rank`** (e.g. `--rank 16 --alpha 32`). |
+| `--rslora` | Off | Flag | `LoraConfig.use_rslora = true` | Rank-stabilised scaling (`alpha / sqrt(r)`). Use whenever **`--rank >= 32`** or mixing wide rank disparities in `--rank-pattern`. |
+| `--dropout` | `0.0` | `f64` in `[0.0, 1.0)` | `LoraConfig.dropout` | Bit-exact Philox training dropout (off at inference). Keep `0.0` on single-epoch runs; set **`0.05`–`0.1`** over multi-epoch `< 1,000`-row sets. |
 | `--targets` | Smart per-model (`LoraConfig::for_model`) | `all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `linear-attn`, or comma list (`q_proj,v_proj,...`) | `LoraConfig::parse_targets` | Default is **`all-linear`** (attention + FFN, plus Gated DeltaNet on Qwen3.5) on dense/hybrid models, and **`attn`** on MoE models. Use `q_proj,v_proj` for minimal RAM; on MoE, opt into **`attn+experts`** when FFN experts need domain adaptation. *(Mutually exclusive with `--mlp` / `--linear-attn`.)* |
 | `--peft-experts` | Off | Flag | `adapter.save_peft(&out)` | **MoE expert interop:** Default `save` writes compact 3-D `mlp.switch_mlp.*` tensors. Pass `--peft-experts` to unstack into standard 2-D `mlp.experts.{0..E}.*` keys for Hugging Face `peft` and Unsloth (`rustmlx` loads both). |
 | `--rank-pattern` | Empty | `KEY:R,...` (e.g. `down_proj:4,q_proj:16`) | `LoraConfig.rank_pattern` | Assign higher rank to high-leverage projections (`o_proj:32,down_proj:32`) and smaller rank elsewhere. Matched in insertion order by trailing dotted module components, matching PEFT. |
@@ -283,7 +283,7 @@ save_merged_checkpoint(&mut model, &ad, "path/to/bf16-model", "merged-model", So
 
 ## 3. Full-parameter dense fine-tuning (`rustmlx full-train`)
 
-`rustmlx::finetune::FullTrainer` and `rustmlx full-train` (`examples/full_train`) update every dense decoder parameter using `f32` master weights (`peak_bytes = 32 * N + model_weight_bytes + trainable_weight_bytes`, checked upfront against 90% of Metal's working set before allocating) and export a crash-safe Hugging Face safetensors directory. Supported on dense `bf16`/`f16`/`f32` Llama, Qwen2/2.5, DeepSeek-R1-Distill-Qwen, Qwen3, and dense hybrid Qwen3.5 checkpoints (including multimodal checkpoints, preserving `model.visual.*` / `mtp.*` passthrough weights).
+`rustmlx::finetune::FullTrainer` and `rustmlx full-train` update every dense decoder parameter via `f32` master weights (`peak = 32*N + model_bytes + trainable_bytes`, checked upfront against 90% of Metal's working set) and export a crash-safe HF safetensors directory. Supports dense `bf16`/`f16`/`f32` Llama, Qwen2/2.5, DeepSeek-R1-Distill-Qwen, Qwen3, and dense hybrid Qwen3.5 (preserving multimodal `model.visual.*` / `mtp.*` passthrough weights).
 
 ```sh
 rustmlx full-train \
@@ -293,16 +293,16 @@ rustmlx full-train \
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | When to use / Guidance |
 |---|---|---|---|---|
-| `<model-dir>` | *(required)* | Dense `bf16`/`f16`/`f32` safetensors dir | `LlamaModel::load` | Choose full fine-tuning on `0.5B–8B` dense models when unified memory holds `~36 bytes/param` (e.g. `~29 GiB` for 0.8B, `~260 GiB` for 7B/8B) and you want unconstrained full-rank updates across every matrix and norm. (For MoE or quantised models, use `lora_train`.) |
-| `--out` | *(required)* | Output checkpoint dir | `finetune::save_checkpoint` | Writes un-fused HF safetensors (4 GiB-sharded automatically when needed) + tokenizer/config metadata. |
-| `--data` | Built-in 3 pairs | JSONL (`prompt` / `response`) | `Batch` + `completion_mask` | Same deterministic JSONL chat format as `lora_train`. |
-| `--steps` | `20` | `usize >= 0` | Loop count | Keep step counts modest (`20–200`) on small datasets; full fine-tuning fits far faster per step than low-rank adapters. |
-| `--lr` | `1e-5` | Finite `f32 >= 0.0` | `FullTrainConfig.lr` | **10x–30x lower than LoRA:** use `5e-6` to `2e-5` (`1e-5` default) so pretrained representations don't catastrophically drift. (`trainer.opt.lr` can also be scheduled per step in Rust.) |
-| `--weight-decay` | `0.0` | Finite `f32 >= 0.0` | `FullTrainConfig.weight_decay` | Decoupled AdamW decay. Set **`0.01`** on multi-epoch full fine-tuning to regularise full-rank weight drift. |
-| `--freeze-embed` | Off | Flag | `FullTrainConfig.freeze_embed` | Freezes `embed_tokens.weight` (and `lm_head` when word embeddings are tied). Strongly recommended on large-vocabulary models (Qwen's 152k–248k vocab): saves `10–25+ GiB` of `f32` master/AdamW state and prevents rare-token embedding collapse. |
-| `--batch` / `--accum` | `1` / `1` | `usize >= 1` | `step_batch` / `step_accum` | Prefer `--batch 1 --accum 4..8` to keep activation buffers minimal alongside `f32` master weights. |
-| `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Bit-exact CPU reference for tiny synthetic checkpoints (`GPU == CPU`). |
-| *Rust API only* | `None` (90% working set) | `Option<u64>` | `FullTrainConfig.memory_budget_bytes` | Override the automatic 90% working-set memory cap when co-scheduling multiple processes. |
+| `<model-dir>` | *(required)* | Dense `bf16`/`f16`/`f32` safetensors dir | `LlamaModel::load` | Use on `0.5B–8B` dense models when RAM holds `~36 B/param` (`~29 GiB` for 0.8B) and you want unconstrained full-rank updates across every matrix and norm. (For MoE or quantised bases, use `lora-train`.) |
+| `--out` | *(required)* | Output checkpoint dir | `finetune::save_checkpoint` | Writes un-fused HF safetensors (auto-sharded at 4 GiB) + tokenizer/config metadata. |
+| `--data` | Built-in 3 pairs | JSONL (`prompt` / `response`) | `Batch` + `completion_mask` | Same deterministic JSONL chat format as `lora-train`. |
+| `--steps` | `20` | `usize >= 0` | Loop count | Keep modest (`20–200`) on small datasets; full fine-tuning converges faster per step than LoRA. |
+| `--lr` | `1e-5` | Finite `f32 >= 0.0` | `FullTrainConfig.lr` | **10x–30x lower than LoRA:** use `5e-6..2e-5` (`1e-5` default) to avoid representation drift (`trainer.opt.lr` is mutable per step in Rust). |
+| `--weight-decay` | `0.0` | Finite `f32 >= 0.0` | `FullTrainConfig.weight_decay` | Decoupled AdamW decay; set **`0.01`** on multi-epoch runs. |
+| `--freeze-embed` | Off | Flag | `FullTrainConfig.freeze_embed` | Freezes `embed_tokens.weight` (+ tied `lm_head`). Recommended on 152k–248k-vocab models: saves `10–25+ GiB` of `f32` master/AdamW RAM and prevents rare-token drift. |
+| `--batch` / `--accum` | `1` / `1` | `usize >= 1` | `step_batch` / `step_accum` | Prefer `--batch 1 --accum 4..8` to minimise activation RAM alongside `f32` masters. |
+| `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Bit-exact CPU reference for tiny synthetic tests (`GPU == CPU`). |
+| *Rust API only* | `None` (90% working set) | `Option<u64>` | `FullTrainConfig.memory_budget_bytes` | Override the automatic 90% working-set cap when co-scheduling processes. |
 
 ---
 
@@ -317,13 +317,13 @@ rustmlx quantize --type q4_k_m --input ./merged-model --output ./merged-q4_k_m.g
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | When to use / Guidance |
 |---|---|---|---|---|
-| `--type` | *(required)* | `q4_k_m` (alias `q4_k`), `q4_k_pure`, `q6_k`, `q8_0`, or HF-only float `bf16`, `f16`, `f32` | `QuantType` / `ConvertOptions.outtype` | **`q4_k_m`** (mixed `Q4_K` + `Q6_K` on sensitive `attn_v`/`ffn_down` tensors): best speed-to-VRAM sweet spot (`~4.8 bpw`). **`q6_k`** (`~6.6 bpw`): near-fp16 reasoning/coding fidelity. **`q8_0`** (`~8.5 bpw`): virtually lossless reference quant & fast QLoRA base. **`q4_k_pure`**: uniform `Q4_K` without `Q6_K` upgrades. **`bf16`/`f16`/`f32`**: lossless HF-dir -> float GGUF conversion. |
-| `--input` | *(required)* | Dense `.gguf` or HF safetensors dir | `quantize_gguf` / `convert_hf_dir` | Accepts unquantised (`F32`/`F16`/`BF16`) `.gguf` files or dense HF directories (for HF + quantised `--type`, streams a temporary lossless `.convert-tmp.gguf` and cleans it up automatically). |
-| `--output` | *(required)* | Output `.gguf` path | Output file | Refuses in-place overwrite of `--input` or source shard files; removes partial files on error. |
-| `--imatrix` | `None` | `llama-imatrix` `.gguf` or legacy `.dat` | `QuantizeOptions.imatrix` (`QuantImatrix::open`) | Importance-weighted quantisation (quantised `--type` only). Strongly recommended for **`q4_k_m` / `q4_k_pure`** on small (`<= 8B`) or reasoning-heavy models to preserve outlier activation channels; optional on `q6_k`/`q8_0`. |
-| `--name` | Auto-derived | String | `ConvertOptions.name` | Sets `general.name` in GGUF metadata when converting an HF directory (auto-read from `README.md` YAML, `config.json`, or directory basename; pass explicitly if `--input .`). |
-| `--pre` | Auto-fingerprinted | `llama-bpe`, `qwen2` | `ConvertOptions.pre_tokenizer` | Fallback GGUF `tokenizer.ggml.pre` label only when converting a custom HF tokenizer whose SHA-256 regex fingerprint isn't already known. |
-| `--threads` | All CPU cores | `usize >= 1` | `QuantizeOptions.threads` | Host encoder thread pool size. Output GGUF bytes are 100% deterministic and identical regardless of `--threads`. |
+| `--type` | *(required)* | `q4_k_m` (`q4_k`), `q4_k_pure`, `q6_k`, `q8_0`, or HF-only `bf16`, `f16`, `f32` | `QuantType` / `ConvertOptions.outtype` | **`q4_k_m`** (`Q4_K` + `Q6_K` on `attn_v`/`ffn_down`, `~4.8 bpw`): best speed/RAM trade-off. **`q6_k`** (`~6.6 bpw`): near-fp16 fidelity. **`q8_0`** (`~8.5 bpw`): reference quant & QLoRA base. **`q4_k_pure`**: uniform `Q4_K`. **`bf16`/`f16`/`f32`**: lossless HF -> float GGUF. |
+| `--input` | *(required)* | Dense `.gguf` or HF safetensors dir | `quantize_gguf` / `convert_hf_dir` | Float (`F32`/`F16`/`BF16`) `.gguf` or dense HF dir (streams & removes `.convert-tmp.gguf` automatically for quantised `--type`). |
+| `--output` | *(required)* | Output `.gguf` path | Output file | Refuses in-place overwrite of `--input` or source shards; deletes partial output on error. |
+| `--imatrix` | `None` | `llama-imatrix` `.gguf` or `.dat` | `QuantizeOptions.imatrix` | Importance weighting (quant types only). Recommended for **`q4_k_m` / `q4_k_pure`** on `<= 8B` or reasoning models to protect outlier channels. |
+| `--name` | Auto-derived | String | `ConvertOptions.name` | `general.name` override for HF dirs (auto-derived from model card, `config.json`, or dir name; pass explicitly if `--input .`). |
+| `--pre` | Auto-fingerprinted | `llama-bpe`, `qwen2` | `ConvertOptions.pre_tokenizer` | Fallback GGUF `tokenizer.ggml.pre` label only if custom HF regex SHA-256 is unknown. |
+| `--threads` | All CPU cores | `usize >= 1` | `QuantizeOptions.threads` | Host encoder threads; output GGUF bytes are identical for any `--threads`. |
 
 *(In Rust, `rustmlx::quantize(&weight_2d, group_size, bits)` also encodes in-memory MLX affine 4-bit or 8-bit `(wq, scales, biases)` tensors for `group_size` in `{32, 64, 128}`.)*
 
@@ -353,11 +353,11 @@ rustmlx eval-ppl \
 | `-c`, `--ctx-size` | `512` | `usize >= 4` | Context window per disjoint chunk (scores the second half `c/2 .. c-1`). Use `512` for standard `llama.cpp` comparisons, `4096–8192` to evaluate long-context KV modes. |
 | `--chunks` | All chunks | `usize >= 1` | Cap evaluated chunks (e.g. `--chunks 10` for quick 3-minute quality checks before a full corpus run). |
 | `--save-logits` | `None` | Output path | Saves lossless raw-`f32` `RXLOGIT1` logits + tokens for exact internal KLD A/B comparisons. |
-| `--kl-divergence-base` | `None` | File path | Without `--kl-divergence`: writes a `llama-perplexity`-compatible `_logits_` base file. With `--kl-divergence`: reads either `_logits_` (from `llama-perplexity` or `eval_ppl`) or `RXLOGIT1` (from `--save-logits`) as the ground-truth distribution. |
-| `--kl-divergence` | Off | Flag *(requires `--kl-divergence-base`)* | Reports PPL, KLD (mean, median, p90, p99, max), RMS `Δp`, and top-1 agreement (`>= 100` scored tokens). |
+| `--kl-divergence-base` | `None` | File path | Without `--kl-divergence`: writes a `llama-perplexity` `_logits_` base file. With `--kl-divergence`: reads `_logits_` or `RXLOGIT1` as the ground-truth distribution. |
+| `--kl-divergence` | Off | Flag *(needs `--kl-divergence-base`)* | Reports PPL, KLD (mean, median, p90, p99, max), RMS `Δp`, and top-1 agreement (`>= 100` scored tokens). |
 | `--tokens-from` | `None` | `_logits_` / `RXLOGIT1` file | Reuses exact token IDs and `n_ctx` from a saved file in plain PPL mode. |
-| `--per-token` | `None` | Output TSV path | Writes `kld\tdp` per scored token in `--kl-divergence` mode for outlier analysis. |
-| `--attn`, `--kv-dtype`, `--kv-quant`, `--kv-window`, `--kv-sinks`, `--prefill-chunk` | Cacheless `f32` if *none* passed | Same values as `generate` | **Key detail:** With *none* of these flags, `eval_ppl` runs cacheless `hidden_states` (`f32` unrounded K/V). Passing *any* KV or `--attn` flag switches to the cached `LlamaModel::forward` path so you can isolate the exact KLD impact of `bf16`/`f16`/`q8` KV, sliding windows, or `flash` attention. |
+| `--per-token` | `None` | Output TSV path | Writes `kld\tdp` per scored token in `--kl-divergence` mode. |
+| `--attn`, `--kv-dtype`, `--kv-quant`, `--kv-window`, `--kv-sinks`, `--prefill-chunk` | Cacheless `f32` if *none* passed | Same values as `generate` | **Key detail:** With *none* passed, `eval-ppl` runs cacheless `hidden_states` (`f32` unrounded K/V). Passing *any* KV or `--attn` flag switches to cached `LlamaModel::forward` to isolate `bf16`/`f16`/`q8` KV, window, or `flash` KLD. |
 | `--cpu` | Off (`Gpu`) | Flag | Runs evaluation on the CPU reference stream. |
 
 ### 5.2 Benchmark & diagnostic tools (`examples/`)
@@ -413,17 +413,36 @@ use rustmlx::steer::{PositionTarget, ProcrustesConfig, ProcrustesMap, ResidualSt
 
 let cfg = ProcrustesConfig { scale: ScaleMode::NormRatio, proper_rotation: true, ..Default::default() };
 let (map, _fit) = ProcrustesMap::fit_arrays(&x_calib, &y_calib, &cfg)?;
-map.save("map.safetensors")?;
+map.save("map.safetensors")?; // reload later via ProcrustesMap::load("map.safetensors", Device::Gpu)?
 
+// Pattern A — Donor-guided blend (`D_in` and `D_out` may differ, e.g. 8B/30B donor -> 4B recipient):
 let target = map.apply(&x_donor_last_tok)?;
 recip.steer = Some(ResidualSteer::new(
     recip_layer,
     PositionTarget::Absolute(prompt_ids.len() - 1), // or All, Range(lo, hi), LastInCall
-    SteerOp::BlendTarget { target, alpha: 0.75 },   // or SteerOp::Transform { map } for same-width in-place
+    SteerOp::BlendTarget { target, alpha: 0.75 },
 )?);
+
+// Pattern B — Standalone in-place Procrustes rotation (`D_in == D_out`, no donor needed at inference):
+// recip.steer = Some(ResidualSteer::new(recip_layer, PositionTarget::LastInCall, SteerOp::Transform { map })?);
+
 let logits = recip.forward(&prompt_ids, &mut recip.new_cache(), true)?;
-recip.steer = None; // zero overhead when detached
+recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when None
 ```
+
+### When to use Procrustes rotation & steering (vs. LoRA)
+
+- **Choosing the steering pattern:**
+  - **`SteerOp::BlendTarget` (cross-model or cross-layer donor transfer, any `D_in -> D_out`):** Use when a larger, less-quantised, or domain-specialist donor (`~85%–92%` depth) carries stronger next-token signal on a prompt and you want to inject it (`alpha = 0.5–0.85`) with zero gradient steps and `+0.07–0.17 ms` GPU latency.
+  - **`SteerOp::Transform` (standalone in-place Procrustes rotation, `D_in == D_out`):** Use when aligning a model's own late-layer coordinate frame (`s · (x - mu_x) R^T + mu_y` with `--proper` `det(R) = +1` and `--scale norm`) across checkpoints or depths without running a donor model at serving time.
+  - **Dense vs. QR-factored Procrustes (`--rank`):** Full-rank dense fits automatically when `N_calib >= min(D_in, D_out)` (`1,100+` prompts at `D = 1024`); QR-factored `U, V` engages automatically when `N_calib < min(D_in, D_out)` (or set `--rank 256..1024` on `D = 2560–5120` to regularise noisy directions and shrink `.safetensors` maps).
+- **What to expect (24 held-out factual swaps, random `R_rand` & mismatch controls at `0.0%`, [STEER_RESULTS.md](docs/STEER_RESULTS.md)):**
+  - **Same-family dense -> dense** (`Qwen3-VL-4B -> 8B`, `2560 -> 4096`): scaling `--calib` from `160 -> 1,800` prompts raises held-out captured variance `0.59 -> 0.94 / 0.87`, moving donor answers from median rank `195 -> 4` (**29.2% top-1 flips** vs `4.2%` at 160 prompts).
+  - **Same-model cross-layer & ceiling** (`0.8B L20 -> L22`): **37.5% top-1 flips** (median rank `63 -> 2.0`); `30B-A3B @ L44` identity ceiling hits **91.7%** (`22/24`).
+  - **Cross-architecture MoE -> dense** (`30B-A3B @ L44 -> 4B/8B @ L32`): moves target rank `~200 -> ~27` (**8.3%–12.5% top-1 flips**).
+- **When NOT to use steering (use `rustmlx lora-train` instead):**
+  - Cross-family / cross-vocabulary pairs (`248k`-vocab hybrid -> `152k`-vocab dense improves median rank `231 -> 30` without reliable top-1 flips) or calibration sets whose held-out captured variance stays `< 0.80`.
+  - Multi-layer circuit adaptation, permanent standalone deployment of new skills without a hook, batched inference (`batch > 1`), or `Qwen4` 4-stream hyper-connection models (refused fail-closed).
 
 ---
 
@@ -431,13 +450,13 @@ recip.steer = None; // zero overhead when detached
 
 | API Function / Type | Default / Behaviour | When to use |
 |---|---|---|
-| `Device::Gpu` / `Device::Cpu`, `array.on(dev)` | Explicit device on every constructor; zero-copy unified-memory view transfer | Run production workloads on `Device::Gpu`; switch any tensor or test to `Device::Cpu` to validate bit-exactness against `crates/reference`. |
-| `rustmlx::verify_fp_contract()` / `rustmlx::device_info()` | Probes FTZ, RNE rounding, FMA, owned `exp`/`log`, and Metal buffer caps | Call at startup in services/harnesses to log hardware capabilities (`max_buffer_length`, `recommended_working_set`) and confirm contract compliance. |
-| `rustmlx::eval(&[&a])` / `rustmlx::eval_with(roots, EvalOptions { fuse })` | Lazy DAG evaluation with elementwise MSL kernel fusion (`fuse: true` default) | Materialise lazy arrays explicitly at step boundaries; toggle `EvalOptions { fuse: false }` when isolating unfused vs fused dispatch performance (bits are identical). |
-| `alloc::set_max_cached_bytes(bytes)` / `alloc::max_cached_bytes()` / `alloc::clear_cache()` | Default idle pool cap `min(4 GiB, RAM / 16)` | Raise (e.g. `8 << 30`) for heavy multi-chunk prefill benchmarks if idle eviction churn appears; call `alloc::clear_cache()` after dropping a large model before loading a second model (as `steer_poc` does). |
-| `alloc::live_bytes()`, `alloc::peak_bytes()`, `alloc::reset_peak()`, `alloc::cached_bytes()` | Page-accurate unified-memory accounting | Call `alloc::reset_peak()` before a training or prefill loop and read `alloc::peak_bytes()` afterward to report exact live buffer high-water marks. |
-| `alloc::set_kernel_profile(true)` / `alloc::kernel_profile()` / `alloc::set_kernel_trace(true)` | Hardware Metal command-buffer GPU timestamps (`gpu_seconds()`, `dispatches()`, `barriers()`) | Diagnose kernel bottlenecks without external Xcode instruments (`kernel_profile()` drains `(kernel_class, count, gpu_secs)` sorted by GPU time). |
-| `rustmlx::fusion_cache_stats()` / `rustmlx::plan_cache_stats()` / `rustmlx::clear_kernel_cache()` | Generated Metal pipeline & evaluation-plan cache counters | Verify steady-state decode/training steps hit cached execution plans (`0` recompiles per step after warmup). |
+| `Device::Gpu` / `Device::Cpu`, `array.on(dev)` | Explicit device per constructor; zero-copy unified-memory transfer | Run workloads on `Device::Gpu`; switch any tensor/test to `Device::Cpu` to verify bit-exactness against `crates/reference`. |
+| `rustmlx::verify_fp_contract()` / `rustmlx::device_info()` | Probes FTZ, RNE, FMA, owned `exp`/`log`, and Metal buffer caps | Call at startup to log GPU caps (`max_buffer_length`, `recommended_working_set`) and verify contract compliance. |
+| `rustmlx::eval(&[&a])` / `rustmlx::eval_with(roots, EvalOptions { fuse })` | Lazy DAG eval with MSL elementwise fusion (`fuse: true` default) | Materialise lazy arrays at step boundaries; toggle `fuse: false` to benchmark unfused vs fused dispatches (bits identical). |
+| `alloc::set_max_cached_bytes(bytes)` / `max_cached_bytes()` / `clear_cache()` | Default idle pool cap `min(4 GiB, RAM / 16)` | Raise (e.g. `8 << 30`) on heavy multi-chunk prefills if eviction churn appears; call `clear_cache()` between sequential model loads. |
+| `alloc::live_bytes()`, `peak_bytes()`, `reset_peak()`, `cached_bytes()` | Page-accurate unified-memory accounting | Call `reset_peak()` before a loop and read `peak_bytes()` after to report exact live buffer high-water marks. |
+| `alloc::set_kernel_profile(true)` / `kernel_profile()` / `set_kernel_trace(true)` | Metal command-buffer GPU timestamps (`gpu_seconds()`, `dispatches()`, `barriers()`) | Profile kernel bottlenecks without Xcode (`kernel_profile()` drains `(class, count, gpu_secs)` sorted by GPU time). |
+| `rustmlx::fusion_cache_stats()` / `plan_cache_stats()` / `clear_kernel_cache()` | Generated Metal pipeline & execution-plan cache counters | Confirm steady-state decode/training steps hit cached plans (`0` recompiles per step after warmup). |
 
 ---
 
