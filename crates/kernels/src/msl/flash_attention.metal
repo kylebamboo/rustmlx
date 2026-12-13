@@ -143,7 +143,12 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename K
                        threadgroup float (*al)[RX_FL_NB], threadgroup float* mg, threadgroup uint* rw) {
     // mg per row: [0] merge a, [1] merge c, [2] merge skip (0/1), [3] L, [4] segment m, [5] segment l
     constexpr uint KR = (R + RX_FL_SG - 1) / RX_FL_SG; // rows per simdgroup (rows sg + 4k)
-    constexpr uint KU = R <= 4 ? 16u : 8u;             // K elements per load batch
+    // 8-element K/V load batches (KU = 8, Phase 3 VU = 8 with unpredicated full-block path):
+    // 16-element batches + predicated Phase 3 half->float loads crossed a register-occupancy cliff
+    // on M3 Ultra (`bench_flash 32 8 30 --f32 --kv-dtype=all`), making f16 KV slower than f32.
+    // At Tq 1 Tk 8192 / 32768 (median us, same bits): f16 280.3 -> 77.9 / 502.9 -> 241.8 (2.1x,
+    // now faster than bf16), bf16 97.8 -> 81.3 / 294.3 -> 253.3, f32 163.7 -> 90.3 / 518.3 -> 404.6.
+    constexpr uint KU = 8u;
     const uint lane = t % RX_SIMD, sg = t / RX_SIMD;   // 1-D threadgroup, 32-wide simdgroups
     const uint G = P.h / P.hkv, rows = G * P.tq, b = bz / P.hkv, hk = bz % P.hkv;
     const uint r0 = chunk * R, nr = min(R, rows - r0), D = P.d;
@@ -280,19 +285,20 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename K
                     _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = keep[r];
                     continue;
                 }
-                for (uint h0 = 0; h0 < je; h0 += 16u) {
-                    float vv[16];
-                    _Pragma("unroll") for (uint u = 0; u < 16u; ++u) vv[u] = h0 + u < je ? KS::at(vb + ulong(rw[blk * RX_FL_B + h0 + u]) * RL, dd, P, F) : 0.0f;
-                    if (full && h0 + 16u <= je) {
-                        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
+                if (full && je == RX_FL_B) {
+                    for (uint h0 = 0; h0 < RX_FL_B; h0 += 8u) {
+                        float vv[8];
+                        _Pragma("unroll") for (uint u = 0; u < 8u; ++u) vv[u] = KS::at(vb + ulong(rw[blk * RX_FL_B + h0 + u]) * RL, dd, P, F);
+                        _Pragma("unroll") for (uint u = 0; u < 8u; ++u) {
                             _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = fma(ps[r][blk * RX_FL_B + h0 + u], vv[u], Os[r]);
                         }
-                    } else {
-                        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
-                            const uint j = jb + h0 + u;
-                            _Pragma("unroll") for (uint r = 0; r < R; ++r)
-                                if (h0 + u < je && rx_fl_vis(vis_r[r], j)) Os[r] = fma(ps[r][blk * RX_FL_B + h0 + u], vv[u], Os[r]);
-                        }
+                    }
+                } else {
+                    for (uint u = 0; u < je; ++u) {
+                        const uint j = jb + u;
+                        const float v = KS::at(vb + ulong(rw[blk * RX_FL_B + u]) * RL, dd, P, F);
+                        _Pragma("unroll") for (uint r = 0; r < R; ++r)
+                            if (rx_fl_vis(vis_r[r], j)) Os[r] = fma(ps[r][blk * RX_FL_B + u], v, Os[r]);
                     }
                 }
                 _Pragma("unroll") for (uint r = 0; r < R; ++r) Os[r] = live[r] ? Os[r] : keep[r];

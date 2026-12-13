@@ -303,8 +303,11 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
 3. The bf16 gap vs HF on Qwen3.5: close it or document the exact divergence.
 4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one.
 5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
-   Follow-up (16-bit KV store): f16 flash decode is 17% slower than f32 (likely the f16 widen
-   path, e.g. subnormal handling in RxF16::load); investigate. bf16 is the default and fast.
+   Follow-up (16-bit KV store, **done**): `f16` flash decode slowdown traced to 16-element K/V load
+   batches + per-element predicated `half -> float` Phase 3 loads crossing a register-occupancy
+   cliff in `rx_fl_body` (`RxF16::load` was already hardware `float(half)`). Hoisting the
+   unpredicated full-block Phase 3 path and using 8-element K/V batches cut 32k `f16` flash decode
+   2.1x (`502.9 -> 241.8 us`, now faster than `bf16` `253.3 us` and `f32` `404.6 us`; identical bits).
 Then decision 4 above (opt-in f32-residual mode for F16/BF16 GGUF).
 
 ## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen LoRA / QLoRA (done)
