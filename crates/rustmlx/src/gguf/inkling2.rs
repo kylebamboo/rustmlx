@@ -439,6 +439,7 @@ impl Gguf {
                 loop_layers,
             })),
             muse: None,
+            gemma4: None,
             f32_residual: opts.f32_residual,
         })
     }

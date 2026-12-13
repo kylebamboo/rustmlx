@@ -2,15 +2,15 @@
 
 A pure-Rust, zero-dependency ML runtime for Apple silicon (Metal) with a **bit-exact** contract:
 every GPU kernel equals a pure-Rust CPU reference bit for bit across inference, calibration, and
-training. Loads Llama, Mistral, DeepSeek-R1-Distill-Qwen, and Qwen models (dense, hybrid
-linear-attention, and sparse MoE) from Hugging Face / MLX safetensors or single/multi-shard GGUF
-files; runs 128k+ inference; fine-tunes ordinary LoRA, QLoRA, and full-parameter checkpoints;
-collects `imatrix` activation stats; exports HF safetensors or `llama-quantize`-identical GGUFs;
-evaluates perplexity/KLD; and runs orthogonal Procrustes residual-stream steering.
+training. Loads Llama (incl. Llama 4), Mistral, DeepSeek-R1-Distill-Qwen, Qwen (dense, hybrid
+linear-attention, sparse MoE, Qwen4), Gemma 4, Muse-Glimmer, and Inkling 2 from HF / MLX safetensors
+or single/multi-shard GGUF files; runs 128k+ inference; fine-tunes ordinary LoRA, QLoRA, and
+full-parameter checkpoints; collects `imatrix` stats; exports HF safetensors or `llama-quantize`-exact
+GGUFs; evaluates perplexity/KLD; and runs orthogonal Procrustes residual-stream steering.
 
 ## Install and quick start
 
-Requires Apple silicon (macOS with Metal) and a recent stable Rust toolchain. Zero external crates.
+Requires Apple silicon (macOS + Metal) and stable Rust. Zero external crates.
 
 ```sh
 git clone https://github.com/kylebamboo/rustmlx.git && cd rustmlx
@@ -18,7 +18,7 @@ cargo install --path crates/rustmlx   # or: cargo build --release (-> ./target/r
 rustmlx device-info                   # verify GPU working set & FP contract
 ```
 
-*(Every `rustmlx <cmd>` also runs via `cargo run --release -p rustmlx -- <cmd> ...` or `--example <cmd_snake_case> -- ...`.)*
+*(Every `rustmlx <cmd>` also runs as `cargo run --release -p rustmlx -- <cmd> ...` or `--example <cmd_snake> -- ...`.)*
 
 ### Most common commands
 
@@ -58,7 +58,7 @@ println!("{}", tok.decode(&out, true)?);
 
 ### Fine-tuning quick start
 
-Training data (`--data train.jsonl`) is one `{"prompt": "...", "response": "..."}` JSON object per line (auto-wrapped in the model's chat template, training only on assistant response tokens; omit `--data` for a 3-pair smoke run):
+Training data (`--data train.jsonl`) is one `{"prompt": "...", "response": "..."}` JSON line per example (auto-wrapped in the model's chat template, training on assistant response tokens; omit `--data` for a 3-pair smoke run):
 
 ```sh
 # QLoRA with gradient accumulation, dropout & cosine decay (add --targets attn+experts on MoE)
@@ -76,11 +76,11 @@ rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-deca
 
 | Capability | Supported |
 |---|---|
-| **Dense architectures** | Llama / Llama 3, Mistral, Qwen2 / Qwen2.5, DeepSeek-R1-Distill-Qwen (7B / 14B), Qwen3 (incl. `Qwen3-VL` text decoder) |
+| **Dense architectures** | Llama / Llama 3, Mistral, Qwen2 / Qwen2.5, DeepSeek-R1-Distill-Qwen (7B / 14B), Qwen3 (incl. `Qwen3-VL` text), Muse-Glimmer-30B (`muse-glimmer` GGUF + QLoRA incl. `attn_gate`, [contract](docs/FP_CONTRACT_MUSE_GLIMMER.md)), Gemma 4 31B (`gemma4` GGUF + QLoRA) |
 | **Hybrid linear attention** | Qwen3.5 / 3.6 / 3.8 & Qwen3.5-MoE (`GatedDeltaNet` + gated partial-RoPE attention + zero-centred RMSNorm; safetensors & GGUF; [details](docs/LINEAR_ATTENTION.md)) |
-| **Sparse MoE architectures** | Qwen2-MoE, Qwen3-MoE, Qwen3.5/3.6-MoE (`qwen3_5_moe` / `qwen35moe`), Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp` GGUF: 4-stream hyper-connections, QSA indexer, N-gram PLE, [contract](docs/FP_CONTRACT_QWEN4.md)), Llama 4 Scout / Maverick (`llama4` GGUF: iRoPE + NoPE temp-scaled attention, sigmoid pre-input routing, [contract](docs/FP_CONTRACT_LLAMA4.md)), Inkling 2 Mini (`inkling2` / `inkling2_loop` GGUF inference: 24L -> 48-slot looped MoE, relative-pos + dynamic-sink attention, 4-tap shortconv, block `attn_res`, [contract](docs/FP_CONTRACT_INKLING2.md)) |
-| **Safetensors & tokenizers** | Dense `f32`/`f16`/`bf16` (single, HF-indexed, or `mlx-lm` shards); MoE in HF 2-D (`experts.{0..E}.*`), v5 fused 3-D (`experts.gate_up_proj`), and `mlx-lm` 3-D (`switch_mlp.*`); MLX affine 4/8-bit (`group_size` 32/64/128); byte-level BPE `tokenizer.json` with built-in zero-crate Unicode 16.0 NFC |
-| **GGUF layouts & quants** | Single and multi-shard (`*-00001-of-0000N.gguf`); pre-tokenizers `llama-bpe`/`llama3`, `llama4`, `inkling2`, `qwen2`, `qwen35`, `qwen4`, `deepseek-r1-qwen`; types `F32`, `F16`, `BF16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `IQ4_NL`, `IQ4_XS` (`NVFP4`/`MXFP4` refused) |
+| **Sparse MoE architectures** | Qwen2-MoE, Qwen3-MoE, Qwen3.5/3.6-MoE (`qwen3_5_moe` / `qwen35moe`), Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp` GGUF + QLoRA: 4-stream HC, QSA indexer, N-gram PLE, [contract](docs/FP_CONTRACT_QWEN4.md)), Llama 4 Scout / Maverick (`llama4` GGUF + QLoRA: iRoPE + NoPE, sigmoid routing, [contract](docs/FP_CONTRACT_LLAMA4.md)), Gemma 4 26B-A4B (`gemma4` GGUF + `attn+mlp` QLoRA: 5:1 SWA/`k_eq_v`, parallel Dense + 128E GeGLU MoE, [contract](docs/FP_CONTRACT_GEMMA4.md)), Inkling 2 Mini (`inkling2` / `inkling2_loop` GGUF inference: 24L -> 48-slot looped MoE, [contract](docs/FP_CONTRACT_INKLING2.md)) |
+| **Safetensors & tokenizers** | Dense `f32`/`f16`/`bf16` (single, HF-indexed, or `mlx-lm` shards); MoE in HF 2-D (`experts.{0..E}.*`), v5 fused 3-D (`experts.gate_up_proj`), and `mlx-lm` 3-D (`switch_mlp.*`); MLX affine 4/8-bit (`group_size` 32/64/128); byte-level BPE `tokenizer.json` with zero-crate Unicode 16.0 NFC |
+| **GGUF layouts & quants** | Single and multi-shard (`*-00001-of-0000N.gguf`); tokenizers `gpt2` (`llama-bpe`/`llama3`, `llama4`, `inkling2`, `qwen2`, `qwen35`, `qwen4`, `deepseek-r1-qwen`) & `gemma4` (SPM-BPE + `<0xXX>`); types `F32`, `F16`, `BF16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `IQ4_NL`, `IQ4_XS` (`NVFP4`/`MXFP4` refused) |
 | **RoPE, precision & long context** | Split-half & partial RoPE; `default`, `linear`, `dynamic`, `llama3`, `yarn` scaling; default `bf16` KV (`f32`/`f16` opt-in), `q8` (and exp. `q4`) KV, sliding-window + sinks, chunked prefill with resident scratch, Flash attention, opt-in `--f32-residual`, and opt-in `--matmul split-k` |
 | **Training, `imatrix` & export** | Ordinary LoRA (`bf16`/`f16`/`f32`), QLoRA (MLX 4/8-bit & GGUF), MoE `attn` / `experts` / `shared-expert` LoRA (`3-D switch_mlp` or `2-D PEFT`), checkpointed chunked cross-entropy (152k–248k vocabs), warmup + cosine/linear LR schedules, Philox dropout, `modules_to_save`, `lora-merge`, `full-train`, native `imatrix`, and `llama-quantize`-identical GGUF export (`Q8_0`, `Q6_K`, `Q5_K_M`/`S`, `Q4_K_M`, `Q3_K_M`/`S`, `Q5_1`, `Q5_0`, `Q4_0`, `BF16`, `F16`, `F32`) |
 | **Steering** | Frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; dense or QR-factored, zero overhead when `steer: None`; [contract](docs/FP_CONTRACT_STEER.md), [results](docs/STEER_RESULTS.md)) |
@@ -114,12 +114,12 @@ rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-deca
 rustmlx generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 ```
 
-*(Valued flags accept `--flag VALUE` or `--flag=VALUE`. Pass `--` before `<model-dir-or.gguf>` if a positional starts with `-`.)*
+*(Valued flags accept `--flag VALUE` or `--flag=VALUE`. Pass `--` before `<model-dir-or.gguf>` if an argument starts with `-`.)*
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | When to use / Human guidance |
 |---|---|---|---|---|
 | `<model-dir-or.gguf>` | *(required)* | HF/MLX safetensors dir or `.gguf` (incl. `*-00001-of-0000N.gguf`) | `LlamaModel::load` / `Gguf::open` | `.gguf` (`Q4_K_M`/`Q5_K_M`/`Q6_K`) or MLX 4-bit for lowest RAM & highest `tok/s`; `bf16` safetensors for HF parity or `lora-merge`. Pass shard `00001` for split GGUFs. |
-| `<prompt>` | *(required)* | UTF-8 string | `Tokenizer::encode` | Auto-wrapped in the model's chat template (ChatML, Llama 3/4, DeepSeek-R1, or Inkling 2) unless `--raw`. |
+| `<prompt>` | *(required)* | UTF-8 string | `Tokenizer::encode` | Auto-wrapped in the model's chat template (ChatML, Llama 3/4, DeepSeek-R1, Muse ATEM, Gemma 4, or Inkling 2) unless `--raw`. |
 | `[max-tokens]` | `64` | `usize >= 0` | `max_new` in `generate_*` | Max new tokens; upfront memory check validates `prompt_len + max_tokens` against 90% of Metal working set. |
 | `--temperature`, `--temp` | `0.0` | Finite `f32 >= 0.0` | `SamplingParams.temperature` | `0.0` = greedy argmax. Use `0.6` for thinking models (R1/Qwen3), `0.7` for chat, `0.8–1.0` for creative writing. |
 | `--top-k` | `0` (off) | `usize >= 0` | `SamplingParams.top_k` | Active when `1 <= K < vocab_size` and `--temp > 0`. Use `20–50` to trim low-prob tails; leave `0` with `--top-p` alone. |
@@ -130,10 +130,10 @@ rustmlx generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 | `--adapter` | `None` | Path to adapter dir | `LoraAdapter::load_into` | Hot-attaches a `rustmlx`, PEFT, or Unsloth LoRA adapter (incl. `modules_to_save`, `shared_expert`, and 3-D/2-D MoE adapters). |
 | `--attn` | `exact` | `exact`, `flash` | `model.attn_impl` (`AttnImpl`) | `exact` for short prompts (`<= 4k`, resident scratch) and T2 baselines; `flash` at `4k–128k+` to avoid `O(T^2)` score buffers (`flash` refuses `--kv-window` + `--kv-quant` together, and `q4`). |
 | `--matmul` | `exact` | `exact`, `split-k` | `model.matmul_impl` (`MatmulImpl`) | Dense matmul schedule ([contract](docs/FP_CONTRACT_DENSE_SPLIT_K.md)). Keep `exact` by default; try `split-k` (256-elem K segments, `GPU == CPU` 0-ULP) on dense models when `M <= 64` and `K >= 1024`. |
-| `--f32-residual` | Off | Flag *(GGUF only)* | `GgufLoadOptions { f32_residual: true }` | Keeps residual stream & norms in `f32` on `F16`/`BF16` `.gguf` files while weights stay 16-bit ([contract](docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md)); eliminates `bf16` gated-attention drift on Qwen3.5. |
+| `--f32-residual` | Off | Flag *(GGUF only)* | `GgufLoadOptions { f32_residual: true }` | Keeps residual stream & norms in `f32` on `F16`/`BF16` `.gguf` files while weights stay 16-bit ([contract](docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md)). |
 | `--kv-dtype` | `default` | `default`, `bf16`, `f16`, `f32` | `KvCacheConfig.store_dtype` | `default` stores KV in `bf16` on `f32`-activation GGUFs (50% less KV RAM, faster decode) and matches activation dtype on safetensors; `f32` for strict `f32` parity. |
-| `--kv-quant` | `none` | `none`, `q8` *(and exp. `q4`)* | `KvCacheConfig.quant` (`KvQuant`) | Group-64 affine KV quantisation. Pair `--kv-quant q8` with `--attn flash` at `16k–128k` (`2x` smaller than `bf16`, near-zero PPL delta). Refused on Qwen4, Llama 4 & Inkling 2. |
-| `--kv-window` | `None` (full) | `usize >= 1` | `KvCacheConfig.window` | Sliding-window ring KV (`O(window)` RAM). Pair `2048–8192` with `--kv-sinks 4` for unbounded chats. Refused on Qwen4, Llama 4 & Inkling 2. |
+| `--kv-quant` | `none` | `none`, `q8` *(exp. `q4`)* | `KvCacheConfig.quant` (`KvQuant`) | Group-64 affine KV quantisation. Pair `--kv-quant q8` with `--attn flash` at `16k–128k` (`2x` smaller than `bf16`, `< 0.01` KLD). Refused on per-layer SWA / QSA models. |
+| `--kv-window` | `None` (full) | `usize >= 1` | `KvCacheConfig.window` | Sliding-window ring KV (`O(window)` RAM). Pair `2048–8192` with `--kv-sinks 4` for unbounded chats. Refused on per-layer SWA / QSA models. |
 | `--kv-sinks` | `0` | `usize >= 0` *(needs `--kv-window` if `> 0`)* | `KvCacheConfig.sinks` | Anchors first `S` prompt tokens before the ring (`--kv-sinks 4` prevents perplexity collapse after wrap-around). |
 | `--prefill-chunk` | `None` (`512` if windowed) | `usize >= 1` | `KvCacheConfig.prefill_chunk` | Splits long prompts into `N`-token chunks (with atomic rollback on error). Use `1024–2048` on `8k–128k` prompts (`512` under tight RAM). |
 | `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Pure-Rust CPU reference (`GPU == CPU` bit-for-bit) for small-model verification and debugging. |
@@ -197,7 +197,7 @@ rustmlx long-context needle ./Qwen3-8B-Q4_K_M.gguf haystack.txt 65536 --depth 0.
 
 ## 2. LoRA, QLoRA & adapter merging
 
-`rustmlx::lora` uses one deterministic `f32` training engine for both **ordinary LoRA** (non-quantised `bf16`/`f16`/`f32` safetensors, including HF `mlp.experts.{0..E}.*`, `transformers >= 5.0` fused `mlp.experts.gate_up_proj`, and `mlx-lm` `switch_mlp.*` dense MoE) and **QLoRA** (MLX 4/8-bit safetensors and GGUF). Cross-entropy loss is activation-checkpointed across 32-token vocabulary chunks (`train::DEFAULT_LOSS_CHUNK`), keeping peak memory flat even on 248k-vocab models.
+`rustmlx::lora` uses one deterministic `f32` training engine for both **ordinary LoRA** (non-quantised `bf16`/`f16`/`f32` safetensors, including HF `mlp.experts.{0..E}.*`, `transformers >= 5.0` fused `mlp.experts.gate_up_proj`, and `mlx-lm` `switch_mlp.*` dense MoE) and **QLoRA** (MLX 4/8-bit safetensors and GGUF). Cross-entropy loss is activation-checkpointed across 128-row vocabulary chunks (`lora::LOSS_CHUNK_ROWS`), keeping peak memory flat even on 248k-vocab models.
 
 ### 2.1 `rustmlx lora-train` CLI reference
 
@@ -212,7 +212,7 @@ rustmlx lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
 | `--data` | Built-in 3-pair smoke set | JSONL path (`{"prompt": "...", "response": "..."}`) | Chat-wrapped `Batch` + `completion_mask` | Supply `--data` for real runs; loss is computed strictly on assistant response + EOT tokens in deterministic file order. |
 | `--steps` | `60` | `usize >= 0` | Loop count | Optimizer updates (`1` step = `batch * accum` examples). Use `50–200` for tone/format, `300–1000+` for domain instruction sets. |
 | `--lr` | `1e-3` | Finite `f32` | `LoraTrainer::new(&m, lr, 0.0)` | Peak learning rate. `1e-3` is tuned for the 3-pair smoke test; for real datasets at `r=16..32`, use **`1e-4` to `3e-4`** (`5e-5` with `--train-norms` / `--train-lm-head`). |
-| `--lr-schedule` | `constant` | `constant`, `cosine`, `linear` | `train::LrSchedule` (`LrDecay`) | `constant` for `< 30`-step probes; **`cosine`** (with `--warmup-steps`) on real runs so late updates settle cleanly. |
+| `--lr-schedule` | `constant` | `constant`, `cosine`, `linear` | `optim::LrSchedule` (`LrScheduleKind`) | `constant` for `< 30`-step probes; **`cosine`** (with `--warmup-steps`) on real runs so late updates settle cleanly. |
 | `--warmup-steps` | `0` | `usize >= 0` | `LrSchedule.warmup_steps` | Linearly ramps `lr / W -> lr` over `W` steps. Set to **`5%–10%` of `--steps`** (`10–20` on 200 steps) to prevent early AdamW overshoot. |
 | `--min-lr` | `0.0` | Finite `f32` (`0 <= min_lr <= lr`) | `LrSchedule.min_lr` | Floor LR at final decay step; **`~10%` of `--lr`** (`--lr 2e-4 --min-lr 2e-5`) keeps tail steps making gentle progress. |
 | `--rank` | `8` | `usize >= 1` | `LoraConfig.r` | Low-rank `r`: `8` for style/tight RAM, **`16`** everyday sweet spot, `32–64` (with `--rslora`) for heavy domain or code knowledge. |
@@ -247,7 +247,7 @@ rustmlx lora-merge [--cpu] [--dtype bf16|f16|f32] --base <base-model-dir> --adap
 
 ```rust
 use rustmlx::lora::{completion_mask, estimate_memory, save_merged_checkpoint, Batch, LoraAdapter, LoraConfig, LoraTrainer};
-use rustmlx::train::{LrDecay, LrSchedule};
+use rustmlx::optim::{LrSchedule, LrScheduleKind};
 use rustmlx::{nn::LlamaModel, Device, Dtype};
 
 let mut model = LlamaModel::load("path/to/bf16-model", Device::Gpu)?;
@@ -256,11 +256,11 @@ let mem = estimate_memory(&model, &cfg)?;
 println!("mode: {}, trainable: {}", if mem.is_qlora { "QLoRA" } else { "LoRA" }, mem.total_trainable_elements);
 
 LoraAdapter::new(&model, cfg)?.install_into(&mut model)?;
-let mut trainer = LoraTrainer::new(&model, 2e-4, 0.0)?; // peak lr, weight_decay (loss_chunk = 32 by default)
-let sched = LrSchedule::new(2e-4, 2e-5, 10, 100, LrDecay::Cosine)?;
+let mut trainer = LoraTrainer::new(&model, 2e-4, 0.0)?; // peak lr, weight_decay (128-row loss chunks)
+let sched = LrSchedule::new(LrScheduleKind::Cosine, 2e-4, 2e-5, 10, 100)?;
 
 for step in 0..100 {
-    trainer.opt.lr = sched.lr_at(step);
+    trainer.set_lr(sched.lr_at(step));
     let batch = Batch::new(vec![(tokens.clone(), completion_mask(prompt_len, tokens.len()))], pad_id)?;
     let _stats = trainer.step_batch(&mut model, &batch)?;
 }
@@ -285,7 +285,7 @@ rustmlx full-train --steps 50 --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --
 | `<model-dir>` / `--out` | *(required)* | Dense safetensors dir -> output dir | `LlamaModel::load` / `save_checkpoint` | Use on `0.5B–8B` dense models (`~29 GiB` RAM for 0.8B) when you want unconstrained full-rank updates across every matrix and norm. |
 | `--data` / `--steps` | 3 pairs / `20` | JSONL / `usize >= 0` | `Batch` / loop count | Full fine-tuning moves weights much faster per step than LoRA; `20–200` steps typically suffice. |
 | `--lr` | `1e-5` | Finite `f32 >= 0.0` | `FullTrainConfig.lr` | **10x–30x lower than LoRA:** keep in `5e-6..2e-5` so pretrained knowledge does not wash out. |
-| `--lr-schedule`, `--warmup-steps`, `--min-lr` | `constant`, `0`, `0.0` | `constant\|cosine\|linear`, `usize`, `f32` | `train::LrSchedule` -> `trainer.opt.lr` | Pair **`--lr-schedule cosine --warmup-steps 5..20`** on multi-epoch runs to avoid early gradient shock on full-rank weights. |
+| `--lr-schedule`, `--warmup-steps`, `--min-lr` | `constant`, `0`, `0.0` | `constant\|cosine\|linear`, `usize`, `f32` | `optim::LrSchedule` -> `trainer.set_lr` | Pair **`--lr-schedule cosine --warmup-steps 5..20`** on multi-epoch runs to avoid early gradient shock on full-rank weights. |
 | `--weight-decay` | `0.0` | Finite `f32 >= 0.0` | `FullTrainConfig.weight_decay` | Decoupled AdamW decay; set **`0.01`** on multi-epoch runs. |
 | `--freeze-embed` | Off | Flag | `FullTrainConfig.freeze_embed` | Freezes `embed_tokens` (+ tied `lm_head`). Strongly recommended on 152k–248k-vocab models: saves `10–25+ GiB` RAM and prevents rare-token drift. |
 | `--batch` / `--accum` | `1` / `1` | `usize >= 1` | `step_batch` / `step_accum` | Prefer `--batch 1 --accum 4..8` to keep activation RAM small next to `f32` master weights. |
@@ -340,7 +340,7 @@ rustmlx quantize --type q4_k_m --imatrix imatrix.gguf --input ./merged-model --o
 
 ### 5.1 `rustmlx eval-ppl` CLI reference
 
-`rustmlx eval-ppl` (`examples/eval_ppl`) implements `llama-perplexity`'s exact chunked scoring method plus full-vocabulary `f64` and `llama-perplexity`-compatible `u16`-coded KL divergence (`docs/EVAL.md`):
+`rustmlx eval-ppl` (`examples/eval_ppl`) implements `llama-perplexity`'s chunked scoring method plus full-vocab `f64` and `llama-perplexity`-compatible `u16`-coded KL divergence (`docs/EVAL.md`):
 
 ```sh
 # 1. Save exact reference logits on WikiText-2 (8k context)

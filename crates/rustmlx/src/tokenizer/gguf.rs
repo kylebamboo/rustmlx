@@ -84,6 +84,9 @@ const PROMOTED_EOG: &[&str] = &[
     "<|end_of_text|>",
     "<｜end▁of▁sentence｜>",
     "<end_of_utterance>",
+    "<eos>",
+    "<turn|>",
+    "<|tool_response>",
 ];
 
 /// Texts llama.cpp always makes user-defined (special, but not control) tokens.
@@ -103,6 +106,7 @@ const QWEN35_PRES: [&str; 2] = ["qwen35", "qwen4"];
 const LLAMA3_PRES: [&str; 3] = ["llama3", "llama-v3", "llama-bpe"];
 const LLAMA4_PRES: [&str; 1] = ["llama4"];
 const INKLING2_PRES: [&str; 1] = ["inkling2"];
+const GEMMA4_PRES: [&str; 1] = ["gemma4"];
 
 impl Tokenizer {
     /// llama.cpp's BOS decision for the vocabulary in GGUF metadata (`llama_vocab_get_add_bos`
@@ -120,11 +124,12 @@ impl Tokenizer {
             get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
         };
         let model = string("tokenizer.ggml.model")?.ok_or_else(|| ferr("missing tokenizer.ggml.model"))?;
-        let pre = string("tokenizer.ggml.pre")?;
+        let pre = string("tokenizer.ggml.pre")?.or(if model == "gemma4" { Some("gemma4") } else { None });
         let add_bos = match get("tokenizer.ggml.add_bos_token") {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
                 Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p)) => false,
+                Some(p) if model == "gemma4" && GEMMA4_PRES.contains(&p) => false,
                 Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
             },
@@ -141,7 +146,7 @@ impl Tokenizer {
         // inkling2 sets special_bos_id = LLAMA_TOKEN_NULL when no valid id is given)
         let bos = match id.filter(|&i| (i as usize) < n) {
             Some(i) => i,
-            None if pre.is_some_and(|p| INKLING2_PRES.contains(&p)) => return Ok(None),
+            None if pre.is_some_and(|p| INKLING2_PRES.contains(&p) || GEMMA4_PRES.contains(&p)) => return Ok(None),
             None if model == "gpt2" => 11,
             None => return Err(unsupported(format!("no usable tokenizer.ggml.bos_token_id, and llama.cpp's default for model {model:?} is not modelled"))),
         };
@@ -164,18 +169,24 @@ impl Tokenizer {
             get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
         };
         let model = string("tokenizer.ggml.model")?.ok_or_else(|| ferr("missing tokenizer.ggml.model"))?;
-        if model != "gpt2" {
-            return Err(unsupported(format!("model {model:?} (only \"gpt2\" byte-level BPE)")));
+        let is_gemma4 = model == "gemma4";
+        if model != "gpt2" && !is_gemma4 {
+            return Err(unsupported(format!("model {model:?} (supported: \"gpt2\" byte-level BPE and \"gemma4\" SPM-BPE)")));
         }
-        let pre = string("tokenizer.ggml.pre")?.ok_or_else(|| unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)"))?;
-        let (pattern, ignore_merges) = match pre {
-            _ if QWEN2_PRES.contains(&pre) => (Pattern::Qwen, false),
-            "qwen35" => (Pattern::Qwen35, false),
-            "qwen4" => (Pattern::Qwen35, true),
-            _ if LLAMA3_PRES.contains(&pre) => (Pattern::Llama3, true),
-            _ if LLAMA4_PRES.contains(&pre) => (Pattern::Gpt4o, false),
-            _ if INKLING2_PRES.contains(&pre) => (Pattern::Gpt4o, true),
-            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2)"))),
+        let pre = match string("tokenizer.ggml.pre")? {
+            Some(p) => p,
+            None if is_gemma4 => "gemma4",
+            None => return Err(unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)")),
+        };
+        let (pattern, ignore_merges, use_spm_bpe) = match pre {
+            _ if !is_gemma4 && QWEN2_PRES.contains(&pre) => (Some(Pattern::Qwen), false, false),
+            "qwen35" if !is_gemma4 => (Some(Pattern::Qwen35), false, false),
+            "qwen4" if !is_gemma4 => (Some(Pattern::Qwen35), true, false),
+            _ if !is_gemma4 && LLAMA3_PRES.contains(&pre) => (Some(Pattern::Llama3), true, false),
+            _ if !is_gemma4 && LLAMA4_PRES.contains(&pre) => (Some(Pattern::Gpt4o), false, false),
+            _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
+            _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
+            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2, gemma4)"))),
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
         let name = string("general.name")?.unwrap_or("").to_lowercase();
@@ -243,6 +254,15 @@ impl Tokenizer {
             found.into_iter().for_each(&mut promote);
         }
         PROMOTED_EOG.iter().filter_map(|t| vocab.get(*t).copied()).for_each(&mut promote);
+        // gemma4 has a normal `</s>` token (llama.cpp: demoted when `<|tool_response>` is an EOG token)
+        if vocab.get("<|tool_response>").is_some_and(|&id| control[id as usize])
+            && let Some(&s_id) = vocab.get("</s>")
+            && types[s_id as usize] != TYPE_CONTROL
+        {
+            special[s_id as usize] = false;
+            control[s_id as usize] = false;
+            unknown[s_id as usize] = false;
+        }
         for t in FORCED_USER_DEFINED {
             if let Some(&i) = vocab.get(*t) {
                 special[i as usize] = true;
@@ -253,16 +273,21 @@ impl Tokenizer {
 
         // merges: "left right", split at the first space after the first byte
         let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
-        let mut merges = HashMap::with_capacity(merge_list.len());
-        for (rank, m) in merge_list.iter().enumerate() {
-            let pos = m.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|p| p + 1).ok_or_else(|| ferr(format!("merge {m:?} has no space")))?;
-            let (a, b) = (&m[..pos], &m[pos + 1..]);
-            let id = |s: &str| vocab.get(s).copied().ok_or_else(|| ferr(format!("merge token {s:?} not in the vocabulary")));
-            let (ia, ib, im) = (id(a)?, id(b)?, id(&format!("{a}{b}"))?);
-            if merges.insert((ia, ib), (rank as u32, im)).is_some() {
-                return Err(ferr(format!("duplicate merge {m:?}")));
+        let (merges, spm_bpe) = if use_spm_bpe {
+            (HashMap::new(), Some(super::spm_bpe::SpmBpe::from_gguf(tokens, &types, &vocab, merge_list)?))
+        } else {
+            let mut merges = HashMap::with_capacity(merge_list.len());
+            for (rank, m) in merge_list.iter().enumerate() {
+                let pos = m.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|p| p + 1).ok_or_else(|| ferr(format!("merge {m:?} has no space")))?;
+                let (a, b) = (&m[..pos], &m[pos + 1..]);
+                let id = |s: &str| vocab.get(s).copied().ok_or_else(|| ferr(format!("merge token {s:?} not in the vocabulary")));
+                let (ia, ib, im) = (id(a)?, id(b)?, id(&format!("{a}{b}"))?);
+                if merges.insert((ia, ib), (rank as u32, im)).is_some() {
+                    return Err(ferr(format!("duplicate merge {m:?}")));
+                }
             }
-        }
+            (merges, None)
+        };
 
         let bc = byte_chars();
         let mut byte_ids = [None; 256];
@@ -304,7 +329,12 @@ impl Tokenizer {
         // decode as llama.cpp's BPE `token_to_piece`: CONTROL and UNKNOWN are skipped unless
         // special tokens are wanted; UNUSED and BYTE decode to nothing
         let special_ids: HashSet<u32> = (0..n as u32).filter(|&i| control[i as usize] || types[i as usize] == TYPE_UNKNOWN).collect();
-        let empty_ids: HashSet<u32> = (0..n as u32).filter(|&i| matches!(types[i as usize], TYPE_UNUSED | TYPE_BYTE) && !special[i as usize]).collect();
+        let empty_ids: HashSet<u32> = (0..n as u32)
+            .filter(|&i| {
+                let is_empty_ty = if use_spm_bpe { types[i as usize] == TYPE_UNUSED } else { matches!(types[i as usize], TYPE_UNUSED | TYPE_BYTE) };
+                is_empty_ty && !special[i as usize]
+            })
+            .collect();
         let verbatim_ids: HashSet<u32> = added.iter().map(|t| t.id).collect();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
@@ -314,7 +344,7 @@ impl Tokenizer {
             byte_ids,
             ignore_merges,
             nfc: false,
-            split: Some(pattern),
+            split: pattern,
             classes: Classes::LlamaCpp,
             special_order: Some(order),
             verbatim_ids,
@@ -331,6 +361,7 @@ impl Tokenizer {
             prefix: bos.into_iter().collect(),
             suffix: if add_eos { vec![eos] } else { vec![] },
             bos,
+            spm_bpe,
         })
     }
 }

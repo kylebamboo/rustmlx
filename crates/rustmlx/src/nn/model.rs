@@ -39,6 +39,8 @@ pub struct LlamaModel {
     pub inkling2: Option<Box<crate::inkling2::Inkling2Extra>>,
     /// Muse-Glimmer (`muse-glimmer`) 4-norm sandwich, 3:1 SWA + RoPE/NoPE, and `attn_gate` decoder.
     pub muse: Option<Box<crate::muse::MuseExtra>>,
+    /// Gemma 4 (`gemma4`) heterogeneous 5:1 SWA / global `k_eq_v` GeGLU (dense or parallel MoE) decoder.
+    pub gemma4: Option<Box<crate::gemma4::Gemma4Extra>>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
 }
@@ -180,6 +182,7 @@ impl LlamaModel {
             llama4: None,
             inkling2: None,
             muse: None,
+            gemma4: None,
             f32_residual: false,
         })
     }
@@ -323,6 +326,13 @@ impl LlamaModel {
                 vocab_slice: None,
             };
         }
+        if let Some(g4) = &self.gemma4 {
+            return crate::muse::HeadPost {
+                logit_scale: None,
+                final_logit_softcap: g4.config.final_logit_softcapping,
+                vocab_slice: None,
+            };
+        }
         crate::muse::HeadPost::default()
     }
 
@@ -366,6 +376,9 @@ impl LlamaModel {
         }
         if let Some(mu) = &self.muse {
             return crate::muse::forward_hidden(self, mu, tokens, b, cache, rope_len);
+        }
+        if let Some(g4) = &self.gemma4 {
+            return crate::gemma4::forward_hidden(self, g4, tokens, b, cache, rope_len);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

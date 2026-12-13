@@ -40,11 +40,14 @@ pub enum Arch {
     /// Muse-Glimmer (`muse-glimmer`, e.g. Muse-Glimmer-30B): 4-norm sandwich, 3:1 SWA + interleaved
     /// RoPE / NoPE schedule, pre-`o_proj` sigmoid attention gate, and scaled + softcapped logits.
     MuseGlimmer,
+    /// Gemma 4 (`gemma4`, e.g. `gemma-4-26B-A4B-it` parallel Dense + 128E MoE and `gemma-4-31B-it`
+    /// dense): heterogeneous 5:1 SWA / global `k_eq_v` GeGLU decoder and proportional RoPE.
+    Gemma4,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 12] = [
+const ARCH_NAMES: [(&str, Arch); 13] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -57,6 +60,7 @@ const ARCH_NAMES: [(&str, Arch); 12] = [
     ("inkling2", Arch::Inkling2),
     ("inkling2_loop", Arch::Inkling2Loop),
     ("muse-glimmer", Arch::MuseGlimmer),
+    ("gemma4", Arch::Gemma4),
 ];
 
 impl Arch {
@@ -128,6 +132,8 @@ pub struct ModelConfig {
     pub inkling2: Option<crate::inkling2::Inkling2Config>,
     /// Muse-Glimmer (`muse-glimmer`) 3:1 SWA + RoPE/NoPE schedule and logit scaling / softcap.
     pub muse: Option<crate::muse::MuseConfig>,
+    /// Gemma 4 (`gemma4`) 5:1 SWA / global `k_eq_v` attention and optional parallel MoE config.
+    pub gemma4: Option<crate::gemma4::Gemma4Config>,
 }
 
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -190,7 +196,14 @@ impl Gguf {
         if num_heads == 0 || hidden_size == 0 {
             return Err(md_err("embedding_length and attention.head_count must be positive"));
         }
-        let num_kv_heads = if arch.is_inkling2() {
+        let g4_kv_heads = if arch == Arch::Gemma4 {
+            Some(self.gemma4_kv_heads(name, num_layers, num_heads)?)
+        } else {
+            None
+        };
+        let num_kv_heads = if let Some(ref kv_list) = g4_kv_heads {
+            kv_list[0]
+        } else if arch.is_inkling2() {
             self.uniform_usize_key(&k("attention.head_count_kv"), Some(num_layers))?.unwrap_or(num_heads)
         } else {
             self.usize_key(&k("attention.head_count_kv"))?.unwrap_or(num_heads)
@@ -217,7 +230,7 @@ impl Gguf {
         {
             return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dimensions)")));
         }
-        if !arch.is_moe() && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
+        if !arch.is_moe() && arch != Arch::Gemma4 && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
             return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
         let ff = self.usize_key(&k("feed_forward_length"))?;
@@ -274,6 +287,10 @@ impl Gguf {
         } else {
             None
         };
+        let gemma4 = match (arch, g4_kv_heads) {
+            (Arch::Gemma4, Some(kv_list)) => Some(self.gemma4_config(name, num_layers, num_heads, head_dim, kv_list, rope_theta)?),
+            _ => None,
+        };
         let rope_scaling = RopeScaling {
             kind: match self.get(&k("rope.scaling.type")) {
                 None => None,
@@ -306,7 +323,7 @@ impl Gguf {
             quantization: None,
             moe,
             // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
-            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2() || arch == Arch::MuseGlimmer,
+            language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2() || arch == Arch::MuseGlimmer || arch == Arch::Gemma4,
             hybrid,
             layer_attn: (arch == Arch::MuseGlimmer).then(|| {
                 vec![
@@ -320,7 +337,7 @@ impl Gguf {
                 ]
             }),
         };
-        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse })
+        Ok(ModelConfig { arch, config, context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64), rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4 })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -343,7 +360,7 @@ impl Gguf {
     /// Load the decoder with explicit [`GgufLoadOptions`] (e.g. `f32_residual: true`).
     pub fn load_model_with(&self, opts: GgufLoadOptions) -> Result<LlamaModel> {
         let mc = self.model_config()?;
-        let rs_check = if mc.arch == Arch::Llama4 {
+        let rs_check = if matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
             RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
         } else {
             mc.rope_scaling.clone()
@@ -353,6 +370,9 @@ impl Gguf {
         }
         if mc.arch.is_inkling2() {
             return self.load_inkling2_model(&mc, opts);
+        }
+        if mc.arch == Arch::Gemma4 {
+            return self.load_gemma4_model(&mc, opts);
         }
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;

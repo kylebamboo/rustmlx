@@ -1298,7 +1298,9 @@ sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). I
 `inkling2_loop`) looped MoE, relative-position + dynamic-sink attention, shortconv, and block attention
 residuals: [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:
-[FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md).
+[FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md). Gemma 4 (`gemma4`) owned `tanh`-GeGLU, heterogeneous
+5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, and SPM-BPE tokenizer / QLoRA:
+[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

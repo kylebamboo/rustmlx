@@ -52,10 +52,25 @@ pub fn scaled_tables_with_freqs(
     let mut inv = reference::rope::inv_freq(dims, base, scaling, seq_len);
     for (iv, &f) in inv.iter_mut().zip(ff) {
         let fd = f64::from(f);
+        if fd.is_infinite() && fd.is_sign_positive() {
+            *iv = 0.0;
+            continue;
+        }
         if !(fd.is_finite() && fd > 0.0) {
             return Err(Error::Format(format!("rope_freqs entry {f} must be finite and > 0")));
         }
         *iv /= fd;
+    }
+    if inv.contains(&0.0) {
+        let amp = scaling.attention_factor();
+        let max_inv = inv.iter().fold(0.0f64, |m, &x| if x > m { x } else { m });
+        let last = if t == 0 { 0.0 } else { offset as f64 + (t - 1) as f64 };
+        if last * max_inv > reference::rope::SIN_COS_MAX_ARG {
+            return Err(Error::InvalidArgument("rope angle out of range".into()));
+        }
+        let (c, s) = reference::rope::tables_from_inv_freq(offset, t, &inv, 1.0, amp);
+        let half = inv.len();
+        return Ok((Array::from_slice(&c, &[t, half], device)?, Array::from_slice(&s, &[t, half], device)?));
     }
     crate::rope::upload(offset, t, &inv, 1.0, scaling.attention_factor(), device)
 }

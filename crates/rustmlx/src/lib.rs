@@ -20,6 +20,7 @@ mod filemap;
 pub mod finetune;
 mod flash;
 mod fuse;
+pub mod gemma4;
 pub mod gguf;
 mod gguf_quant;
 pub mod gguf_quantize;

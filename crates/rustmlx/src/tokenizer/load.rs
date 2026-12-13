@@ -186,6 +186,7 @@ impl Tokenizer {
             prefix,
             suffix,
             bos: None,
+            spm_bpe: None,
         })
     }
 }

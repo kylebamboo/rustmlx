@@ -78,6 +78,9 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.muse.is_some() {
         return Err(Error::Unsupported("imatrix: Muse-Glimmer GGUF models are not supported".into()));
     }
+    if model.gemma4.is_some() {
+        return Err(Error::Unsupported("imatrix: Gemma 4 GGUF models are not supported".into()));
+    }
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
     }

@@ -13,6 +13,7 @@ pub mod dtype;
 pub mod elementwise;
 pub mod flash_attention;
 pub mod fp;
+pub mod gemma4;
 pub mod gguf;
 pub mod gguf_quant;
 pub mod index;

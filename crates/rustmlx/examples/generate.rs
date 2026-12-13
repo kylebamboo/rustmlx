@@ -212,6 +212,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         format!(
             "{bos}<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>{prompt}<|eot|><|start|>assistant"
         )
+    } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
+        let bos = if tok.token_to_id("<bos>").is_some() { "<bos>" } else { "" };
+        let no_think = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
+            "<|channel>thought\n<channel|>"
+        } else {
+            ""
+        };
+        format!("{bos}<|turn>user\n{prompt}<turn|>\n<|turn>model\n{no_think}")
     } else {
         eprintln!("unknown chat format: pass --raw");
         std::process::exit(2);
@@ -233,6 +241,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         "<|end_of_text|>",
         "<｜end▁of▁sentence｜>",
         "<|content_model_end_sampling|>",
+        "<turn|>",
+        "<eos>",
+        "<|tool_response>",
     ]
     .iter()
     .filter_map(|s| tok.token_to_id(s))

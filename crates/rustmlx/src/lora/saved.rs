@@ -168,7 +168,7 @@ pub(crate) fn resolve(entries: &[String], model: &LlamaModel) -> Result<Vec<Save
     }
     let canon: Vec<String> = entries.iter().map(|s| canonical_path(s)).collect();
     let all = candidates(model);
-    let is_hybrid = model.config.hybrid.is_some() || model.qwen4.is_some() || model.muse.is_some();
+    let is_hybrid = model.config.hybrid.is_some() || model.qwen4.is_some() || model.muse.is_some() || model.gemma4.is_some();
     for e in &canon {
         if e.is_empty() {
             return Err(Error::InvalidArgument("empty entry in modules_to_save".into()));
@@ -316,6 +316,25 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
         for ml in &mu.layers {
             lin(&ml.attn_gate, &mut v);
             v.extend([ml.post_attn_norm.weight.clone(), ml.post_ffn_norm.weight.clone()]);
+        }
+    }
+    if let Some(g4) = &model.gemma4 {
+        for gl in &g4.layers {
+            v.extend([gl.post_attn_norm.weight.clone(), gl.post_ffn_norm.weight.clone()]);
+            v.extend(gl.layer_output_scale.iter().cloned());
+            if let Some(moe) = &gl.moe {
+                lin(&moe.router, &mut v);
+                v.push(moe.router_scale.clone());
+                for ex in [&moe.gate_exps, &moe.up_exps, &moe.down_exps] {
+                    v.extend(ex.arrays());
+                }
+                v.extend(moe.down_exps_scale.iter().cloned());
+                v.extend([
+                    moe.pre_ffw_norm_2.weight.clone(),
+                    moe.post_ffw_norm_1.weight.clone(),
+                    moe.post_ffw_norm_2.weight.clone(),
+                ]);
+            }
         }
     }
     v

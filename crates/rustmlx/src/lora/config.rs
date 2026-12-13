@@ -58,7 +58,7 @@ impl Module {
     /// The projections of an MoE layer's shared expert (`mlp.shared_expert.{gate,up,down}_proj`).
     pub const SHARED_EXPERT: [Module; 3] = [Module::SharedGate, Module::SharedUp, Module::SharedDown];
 
-    /// Position in [`Module::ALL`] (0..14).
+    /// Position in [`Module::ALL`] (0..16).
     pub fn index(self) -> usize {
         self as usize
     }

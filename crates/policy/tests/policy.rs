@@ -442,8 +442,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // FP_CONTRACT_ATTENTION_SCRATCH.md (the decode scratch cap); +314 B, +3 lines: links to
     // FP_CONTRACT_QWEN4.md and FP_CONTRACT_LLAMA4.md; +571 B, +5 lines: links to companion
     // LoRA contracts incl. FP_CONTRACT_LORA_MERGE.md; +191 B, +2 lines: link to
-    // FP_CONTRACT_INKLING2.md; +218 B, +2 lines: link to FP_CONTRACT_MUSE_GLIMMER.md
-    ("docs/FP_CONTRACT.md", 1346, 116_498),
+    // FP_CONTRACT_INKLING2.md; +218 B, +2 lines: link to FP_CONTRACT_MUSE_GLIMMER.md;
+    // +215 B, +2 lines: link to FP_CONTRACT_GEMMA4.md
+    ("docs/FP_CONTRACT.md", 1348, 116_713),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),
@@ -591,7 +592,7 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
         let p = root().join("crates/rustmlx/src").join(f);
         for (n, l) in code_lines(&p) {
             for q in quoted(&l) {
-                let model_type = ["qwen", "llama", "mistral", "inkling", "muse"].iter().any(|p| q.starts_with(p)) && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+                let model_type = ["qwen", "llama", "mistral", "inkling", "muse", "gemma"].iter().any(|p| q.starts_with(p)) && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
                 if model_type && !known.contains(&q) && !refused.contains(&q.as_str()) {
                     v.push(format!("crates/rustmlx/src/{f}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));
                 }

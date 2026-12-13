@@ -51,7 +51,7 @@ pub const DEFAULT_WINDOW_CHUNK: usize = 512;
 /// [1, Hkv, G·rows, keys] in the dtype: a call's query rows run in blocks of at most this many
 /// score bytes (the probabilities have the same size). Rows are independent, so only the
 /// schedule changes, never a bit.
-const KV_PREFILL_SCRATCH: usize = 128 << 20;
+pub(crate) const KV_PREFILL_SCRATCH: usize = 128 << 20;
 
 /// Query rows per KV-attention dispatch, and per block of the multi-row window schedule, when
 /// nonzero (tests: forces several dispatches / blocks); 0 = every query row in one dispatch
@@ -445,6 +445,13 @@ impl KvCache {
         let (kb, vb) = (append(pk, &kn)?, append(pv, &vn)?);
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
+            (None, None) if d > 256 => crate::gemma4::attend_large_head_dim(
+                q,
+                &kb.try_slice(2, 0, need)?,
+                &vb.try_slice(2, 0, need)?,
+                scale,
+                AttnMask::Causal { offset: off32, window: layer_window },
+            )?,
             (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: layer_window })?,
             // flash over the 8-bit cache: one node reading the packed rows, any T
             (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,

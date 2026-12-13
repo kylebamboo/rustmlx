@@ -608,6 +608,9 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     if let Some(ink) = &m.inkling2 {
         crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, prompt, context, config, usage);
     }
+    if let Some(g4) = &m.gemma4 {
+        crate::gemma4::adjust_kv_estimate(&mut est, g4, c, dt, m.device, prompt, context, config, usage);
+    }
     if let Some(l4) = &m.llama4
         && l4.config.attn_chunk_size > 0
         && context > l4.config.attn_chunk_size

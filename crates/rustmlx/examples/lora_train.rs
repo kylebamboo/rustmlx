@@ -344,6 +344,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>"
         };
         ((user, "<|eot|><|start|>assistant to=user<|message|>"), "<|eot|>")
+    } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
+        let user = if tok.token_to_id("<bos>").is_some() { "<bos><|turn>user\n" } else { "<|turn>user\n" };
+        let model_hdr = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
+            "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        } else {
+            "<turn|>\n<|turn>model\n"
+        };
+        ((user, model_hdr), "<turn|>")
     } else {
         eprintln!("unknown chat format (no ChatML, Llama 3, or DeepSeek special tokens)");
         std::process::exit(2);

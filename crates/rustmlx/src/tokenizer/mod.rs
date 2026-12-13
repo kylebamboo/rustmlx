@@ -34,6 +34,7 @@ mod load;
 mod nfc;
 mod nfc_tables;
 mod pretokenize;
+mod spm_bpe;
 mod unicode_tables;
 
 use crate::{Error, Result};
@@ -101,6 +102,8 @@ pub struct Tokenizer {
     suffix: Vec<u32>,
     /// GGUF: the BOS id `encode(.., true)` prepends (llama.cpp's `add_bos` rule).
     bos: Option<u32>,
+    /// Gemma 4 SPM-style `▁` space-escaped raw-UTF-8 BPE with `<0xXX>` byte fallback (`None`: byte-level BPE).
+    spm_bpe: Option<spm_bpe::SpmBpe>,
 }
 
 fn fmt_err(m: impl std::fmt::Display) -> Error {
@@ -261,6 +264,9 @@ impl Tokenizer {
         if text.is_empty() {
             return Ok(());
         }
+        if let Some(spm) = &self.spm_bpe {
+            return spm.encode_plain(text, &self.vocab, ids);
+        }
         let mut err = None;
         self.for_each_piece(text, |piece| {
             if err.is_none()
@@ -368,6 +374,10 @@ impl Tokenizer {
             let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
             if self.verbatim_ids.contains(&id) {
                 out.extend_from_slice(tok.as_bytes());
+                continue;
+            }
+            if let Some(spm) = &self.spm_bpe {
+                spm.decode_token(id, tok, &mut out);
                 continue;
             }
             let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();

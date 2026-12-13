@@ -178,6 +178,7 @@ fn hybrid_zero_b_adapters_give_the_base_logits_bit_for_bit() {
             for (i, &lin) in KINDS_H.iter().enumerate() {
                 for mo in Module::ALL {
                     let want = !Module::SHARED_EXPERT.contains(&mo)
+                        && mo != Module::AttnGate
                         && if lin { !matches!(mo, Module::Q | Module::K | Module::V | Module::O) } else { !Module::LINEAR_ATTN.contains(&mo) };
                     assert_eq!(ad.get(i, mo).is_some(), want, "{k:?} layer {i} {mo:?}");
                 }
