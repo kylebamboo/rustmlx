@@ -125,17 +125,20 @@ fn head_kind_of(a: &Array, prim: Prim, inputs: &[Array]) -> Option<HeadKind> {
     if a.device() != crate::Device::Gpu || a.size() == 0 || a.ndim() > MAX_DIMS || matches!(a.dtype(), Dtype::U32) {
         return None;
     }
-    if inputs.iter().any(|i| i.dtype() != a.dtype()) {
-        return None;
-    }
     match prim {
-        Prim::Matmul => crate::eval::matmul_params(&inputs[0], &inputs[1])
-            .ok()
-            .map(|p| match crate::eval::matmul::kernel(&p) {
-                "matvec1" => HeadKind::Matvec1,
-                "matvec4" => HeadKind::Matvec4,
-                _ => HeadKind::Matmul,
-            }),
+        Prim::Matmul => {
+            if inputs.len() != 2 || inputs[0].dtype() != inputs[1].dtype() || !(a.dtype() == inputs[0].dtype() || a.dtype() == Dtype::F32) {
+                return None;
+            }
+            crate::eval::matmul_params(&inputs[0], &inputs[1])
+                .ok()
+                .map(|p| match crate::eval::matmul::kernel(&p) {
+                    "matvec1" => HeadKind::Matvec1,
+                    "matvec4" => HeadKind::Matvec4,
+                    _ => HeadKind::Matmul,
+                })
+        }
+        _ if inputs.iter().any(|i| i.dtype() != a.dtype()) => None,
         Prim::Reduce(op) => {
             let row = *inputs[0].shape().last()?;
             if kernels::row_len(row).is_err() || u32::try_from(inputs[0].offset()).is_err() || row == 0 {
@@ -447,7 +450,7 @@ enum Src {
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
-const GENERATOR_VERSION: u8 = 6;
+const GENERATOR_VERSION: u8 = 7;
 
 /// A generated region kernel: its name, full structural key (its identity: the name is a
 /// hash of it), source if not cached yet, the externals in buffer order with the shape class
@@ -542,7 +545,8 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     }
     key.extend(write.iter().map(|&w| w as u8));
     if let Some((j, h)) = head {
-        key.extend([0xc0, j as u8, h as u8]);
+        let in_dt = members[j].pending().and_then(|(_, ins)| ins.first().map(Array::dtype)).unwrap_or_else(|| members[j].dtype());
+        key.extend([0xc0, j as u8, h as u8, dcode(in_dt)]);
     }
     for g in &ropes {
         key.extend([0xc2, g.member as u8, g.class as u8, g.table_class as u8, g.cos as u8, g.sin as u8]);

@@ -39,13 +39,14 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=bf16|f16|f32|default]"
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
         );
         return Ok(());
     }
     let trace = args.iter().any(|a| a == "--trace");
     let timeline = args.iter().any(|a| a == "--timeline");
     let profile = trace || args.iter().any(|a| a == "--profile");
+    let f32_residual = args.iter().any(|a| a == "--f32-residual");
     // --attn VALUE or --attn=VALUE; any other --flag than --profile is an error
     let attn = match args.iter().position(|a| a == "--attn") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
@@ -59,7 +60,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         Some(v) => rustmlx::kvcache::parse_kv_dtype(v)?,
         None => None,
     };
-    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--attn" && !a.starts_with("--attn=") && !a.starts_with("--kv-dtype=")) {
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--profile" && *a != "--trace" && *a != "--timeline" && *a != "--f32-residual" && *a != "--attn" && !a.starts_with("--attn=") && !a.starts_with("--kv-dtype=")) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
     }
@@ -73,8 +74,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let context: u32 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(20).max(1);
     // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir.as_str()).extension().is_some_and(|e| e == "gguf") {
-        rustmlx::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model()?
+        rustmlx::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
     } else {
+        if f32_residual {
+            return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
         LlamaModel::load(dir.as_str(), Device::Gpu)?
     };
     m.attn_impl = attn;

@@ -38,7 +38,14 @@ impl Linear {
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
         let (y, bias) = match self {
-            Linear::Dense { w, bias } => (x.try_matmul(&w.t())?, bias),
+            Linear::Dense { w, bias } => {
+                let y = if x.dtype() == crate::Dtype::F32 && matches!(w.dtype(), crate::Dtype::F16 | crate::Dtype::BF16) {
+                    x.try_astype(w.dtype())?.try_matmul_f32(&w.t())?
+                } else {
+                    x.try_matmul(&w.t())?
+                };
+                (y, bias)
+            }
             Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
             Linear::Gguf { w, bias } => (x.try_gguf_matmul(w)?, bias),
         };
@@ -168,7 +175,8 @@ impl Linear {
 }
 
 /// Token embedding table (dense or quantised); can serve as a tied output projection.
-pub struct Embedding(pub(crate) Linear);
+/// Second field (`f32_out`): when true (`--f32-residual`), widens `F16`/`BF16` gathered rows to `F32`.
+pub struct Embedding(pub(crate) Linear, pub(crate) bool);
 
 impl Embedding {
     /// The table as a layer (also the tied output projection).
@@ -184,9 +192,13 @@ impl Embedding {
         }
         let idx = Array::from_indices(tokens, &[tokens.len()], device)?;
         match &self.0 {
-            Linear::Dense { w, .. } => w.try_take_rows(&idx),
+            Linear::Dense { w, .. } => {
+                let rows = w.try_take_rows(&idx)?;
+                if self.1 && rows.dtype() != crate::Dtype::F32 { rows.try_astype(crate::Dtype::F32) } else { Ok(rows) }
+            }
             Linear::Quantized { wq, scales, biases, group, bits, .. } => {
-                Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)
+                let rows = Array::try_dequantize(&wq.try_take_rows(&idx)?, &scales.try_take_rows(&idx)?, &biases.try_take_rows(&idx)?, *group, *bits)?;
+                if self.1 && rows.dtype() != crate::Dtype::F32 { rows.try_astype(crate::Dtype::F32) } else { Ok(rows) }
             }
             // GGUF tables: gather the quantised rows, dequantise to f32 (the activation dtype
             // of GGUF models with a quantised embedding, as in llama.cpp)

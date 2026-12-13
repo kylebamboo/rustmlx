@@ -189,26 +189,30 @@ pub(super) fn source(r: &Region) -> Result<String> {
         let _ = writeln!(s, "    return v{x};\n    }}");
     }
     let _ = writeln!(s, "}};");
-    if r.pro_x.is_some() {
+    if let Some(x) = r.pro_x {
         let _ = writeln!(s, "struct {name}_src {{\n    thread const {name}_epi& e;");
-        let _ = writeln!(s, "    {hbits} operator()(ulong gi, bool first) const thread {{ return e.pro(gi, first); }}\n}};");
+        let _ = writeln!(s, "    {} operator()(ulong gi, bool first) const thread {{ return e.pro(gi, first); }}\n}}; ", bits(members[x].dtype()));
     }
     // the kernel: head inputs at slots 0.., then externals, outputs, layout
     let hs = head.map_or(0, |(_, h)| h.slots());
     let _ = write!(s, "kernel void {name}(");
-    let hdt = head.map(|(j, _)| (rx(members[j].dtype()), bits(members[j].dtype())));
+    let hdt = head.map(|(j, _)| {
+        let in_dt = members[j].pending().and_then(|(_, ins)| ins.first().map(Array::dtype)).unwrap_or_else(|| members[j].dtype());
+        let out_dt = members[j].dtype();
+        (rx(in_dt), bits(in_dt), rx(out_dt))
+    });
     // a prologue head's x comes from the region, not from buffer 0
     let x_buf = |hb: &str| if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* X [[buffer(0)]], ") };
     match (head, hdt) {
-        (Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)), Some((_, hb))) => {
+        (Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)), Some((_, hb, _))) => {
             let a = if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* A [[buffer(0)]], ") };
             let _ = write!(s, "{a}device const {hb}* B [[buffer(1)]], constant RxMatmulParams& P [[buffer(2)]], ");
         }
-        (Some((_, HeadKind::RmsNorm)), Some((_, hb))) => {
+        (Some((_, HeadKind::RmsNorm)), Some((_, hb, _))) => {
             let _ = write!(s, "{}constant uint& RN [[buffer(1)]], constant uint& XOFF [[buffer(2)]], ", x_buf(hb));
             let _ = write!(s, "device const {hb}* W [[buffer(3)]], constant uint& WOFF [[buffer(4)]], constant float& NF [[buffer(5)]], constant float& EPS [[buffer(6)]], ");
         }
-        (Some((_, h)), Some((_, hb))) => {
+        (Some((_, h)), Some((_, hb, _))) => {
             let _ = write!(s, "{}constant uint& RN [[buffer(1)]], constant uint& XOFF [[buffer(2)]], ", x_buf(hb));
             if h == HeadKind::Mean {
                 let _ = write!(s, "constant float& NF [[buffer(3)]], ");
@@ -238,20 +242,22 @@ pub(super) fn source(r: &Region) -> Result<String> {
             let _ = writeln!(s, "    if (i >= uint(L[0])) return;");
             let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    epi(i, 0u);\n}}");
         }
-        (Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4))), Some((t, _))) => {
+        (Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4))), Some((t, _, ot))) => {
+            let epi_t = format!("{name}_epi");
+            let src_t = format!("{name}_src");
             let (smem, body) = match (h, r.pro_x.is_some()) {
-                (HeadKind::Matvec1, false) => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1>(A")),
-                (HeadKind::Matvec4, false) => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4>(A")),
-                (HeadKind::Matvec1, true) => (format!("RxMatvecSmem<{t}, 1>"), format!("{src}\n    rx_matvec_src_body<{t}, 1>(src")),
-                (HeadKind::Matvec4, true) => (format!("RxMatvecSmem<{t}, 4>"), format!("{src}\n    rx_matvec_src_body<{t}, 4>(src")),
+                (HeadKind::Matvec1, false) => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1, {epi_t}, {ot}>(A")),
+                (HeadKind::Matvec4, false) => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4, {epi_t}, {ot}>(A")),
+                (HeadKind::Matvec1, true) => (format!("RxMatvecSmem<{t}, 1>"), format!("{src}\n    rx_matvec_src_body<{t}, 1, {src_t}, {epi_t}, {ot}>(src")),
+                (HeadKind::Matvec4, true) => (format!("RxMatvecSmem<{t}, 4>"), format!("{src}\n    rx_matvec_src_body<{t}, 4, {src_t}, {epi_t}, {ot}>(src")),
                 (_, true) => return Err(crate::Error::Internal("a tiled matmul takes no prologue".into())),
-                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}>(A")),
+                _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}, {epi_t}, {ot}>(A")),
             };
             let _ = writeln!(s, "uint3 tg [[threadgroup_position_in_grid]], uint3 lt [[thread_position_in_threadgroup]]) {{");
             let _ = writeln!(s, "    threadgroup {smem} sm;");
             let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    {body}, B, P, tg, lt, sm, epi);\n}}");
         }
-        (Some((_, h)), Some((t, _))) => {
+        (Some((_, h)), Some((t, _, _))) => {
             let _ = writeln!(s, "RX_ROW_ATTRS) {{");
             let _ = writeln!(s, "    threadgroup float partial[RX_TG / RX_SIMD];\n    {name}_epi epi{{{init}}};");
             let call = match (h, r.pro_x.is_some()) {

@@ -113,7 +113,13 @@ impl Experts {
     /// `y[t, j] = x[t, j] @ W[idx[t, j]]^T`.
     pub fn forward(&self, x: &Array, idx: &Array) -> Result<Array> {
         match self {
-            Experts::Dense { w } => x.try_gather_matmul(idx, w),
+            Experts::Dense { w } => {
+                if x.dtype() == Dtype::F32 && matches!(w.dtype(), Dtype::F16 | Dtype::BF16) {
+                    x.try_astype(w.dtype())?.try_gather_matmul_f32(idx, w)
+                } else {
+                    x.try_gather_matmul(idx, w)
+                }
+            }
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
             Experts::Gguf { w } => x.try_gather_gguf_matmul(idx, w),
         }

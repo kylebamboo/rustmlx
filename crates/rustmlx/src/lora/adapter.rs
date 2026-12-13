@@ -219,6 +219,9 @@ impl LoraAdapter {
     /// uniform in (-1/sqrt(in), 1/sqrt(in)) from `Key::new(seed).fold_in(layer).fold_in(m)`.
     /// The model's logits are unchanged until B moves. Evaluated on the model's device.
     pub fn new(model: &LlamaModel, config: LoraConfig) -> Result<LoraAdapter> {
+        if model.is_f32_residual() {
+            return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
+        }
         let c = &model.config;
         config.validate(c)?;
         let dev = model.device;

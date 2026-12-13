@@ -123,12 +123,21 @@ impl Array {
     /// an index >= E gives a row of canonical NaN. Differentiable w.r.t. x and w
     /// (docs/FP_CONTRACT_MOE_LORA.md).
     pub fn try_gather_matmul(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, self.dtype())
+    }
+
+    /// Mixed-output gathered matmul `(T_w, U32, T_w) -> F32` (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
+    pub fn try_gather_matmul_f32(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, Dtype::F32)
+    }
+
+    fn gather_matmul_out(&self, idx: &Array, w: &Array, out_dt: Dtype) -> Result<Array> {
         if w.ndim() != 3 || w.dtype() != self.dtype() || w.device() != self.device() {
             return Err(invalid(format!("gather_matmul: experts {:?} {:?} must be [E, N, K] of x's dtype {:?}", w.shape(), w.dtype(), self.dtype())));
         }
         let (t, s) = self.gather_checks(idx, w.shape()[0], w.shape()[2], "gather_matmul")?;
         let shape = vec![t, s, w.shape()[1]];
-        Array::op(Prim::GatherMatmul, self.dtype(), shape, self.device(), vec![self.clone(), idx.try_contiguous()?, w.clone()])
+        Array::op(Prim::GatherMatmul, out_dt, shape, self.device(), vec![self.clone(), idx.try_contiguous()?, w.clone()])
     }
 
     /// Gathered matmul over MLX-quantised packed experts: `wq` U32 [E, N, K*bits/32],
@@ -459,7 +468,8 @@ pub(crate) fn encode_gpu(
                     let w = &inputs[2];
                     let ws = w.strides();
                     (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
-                    enc.set_pipeline(&*ctx.pipeline(&format!("gather_matmul_{}", dt.name()))?);
+                    let tag = crate::eval::matmul::dtype_tag(x.dtype(), node.dtype());
+                    enc.set_pipeline(&*ctx.pipeline(&format!("gather_matmul_{tag}"))?);
                     enc.set_buffer(1, ins[2].buffer(), 0);
                 }
             }

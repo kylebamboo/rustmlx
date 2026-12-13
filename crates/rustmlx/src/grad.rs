@@ -313,6 +313,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
             vec![Some(gx), None]
         }
+        Prim::GatherMatmul if node.dtype() != inputs[0].dtype() => {
+            return Err(Error::Unsupported("gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)".into()));
+        }
         Prim::TopK { .. }
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
@@ -364,6 +367,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::RmsNorm { eps_bits } => rms_norm_vjp(&inputs[0], &inputs[1], f32::from_bits(eps_bits), g)?,
         Prim::LayerNorm { eps_bits } => layer_norm_vjp(&inputs[0], &inputs[1], &inputs[2], f32::from_bits(eps_bits), g)?,
+        Prim::Matmul if node.dtype() != inputs[0].dtype() => {
+            return Err(Error::Unsupported("gradient of mixed-output matmul_f32 (--f32-residual is inference only)".into()));
+        }
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let swap = |x: &Array| -> Result<Array> {

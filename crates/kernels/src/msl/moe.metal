@@ -399,10 +399,10 @@ template <typename T, uint BITS, uint GROUP, typename C>
 
 // Dense experts: W any strided view (output-column stride w_ns, contraction stride w_ks, so
 // the transposed product x @ W_e used by the backward pass is the same kernel).
-template <typename T, typename C>
+template <typename T, typename C, typename Out = T>
 [[kernel]] void gather_matmul(device const typename T::bits* A  [[buffer(0)]],
                               device const typename T::bits* W  [[buffer(1)]],
-                              device typename T::bits*       Y  [[buffer(4)]],
+                              device typename Out::bits*     Y  [[buffer(4)]],
                               constant RxGatherParams&       P  [[buffer(5)]],
                               device const uint*             sc [[buffer(7)]],
                               uint3 tg [[threadgroup_position_in_grid]],
@@ -410,12 +410,15 @@ template <typename T, typename C>
     threadgroup RxMmSmem<C> sm;
     uint e, len;
     device const uint* rows;
-    if (!rx_gather_item<T, C>(sc, P, Y, tg, lt, e, rows, len)) return;
+    if (!rx_gather_item<Out, C>(sc, P, Y, tg, lt, e, rows, len)) return;
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
     RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(W, P.w_off + long(e) * P.w_es, P.w_ns, P.w_ks, P.n, P.k, true);
-    RxGatherEpi<T> epi{Y, rows, P.n};
+    RxGatherEpi<Out> epi{Y, rows, P.n};
     rx_mm_tiles<T, C, false>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
+
+RX_INSTANTIATE("gather_matmul_f16_f32", gather_matmul, RxF16, RxMmBig, RxF32)
+RX_INSTANTIATE("gather_matmul_bf16_f32", gather_matmul, RxBF16, RxMmBig, RxF32)
 
 #define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                  \
     RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                 \

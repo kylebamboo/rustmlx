@@ -42,7 +42,7 @@ mod moe;
 mod parse;
 mod qwen4;
 
-pub use model::{Arch, ModelConfig, RopeScaling, hf_name, hf_name_for, unpermute_rows};
+pub use model::{Arch, GgufLoadOptions, ModelConfig, RopeScaling, hf_name, hf_name_for, unpermute_rows};
 use parse::parse;
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).

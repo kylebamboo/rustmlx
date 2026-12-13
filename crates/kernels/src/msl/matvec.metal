@@ -149,7 +149,7 @@ static inline void rx_mv_tile(threadgroup const typename T::bits (*W)[Cf::KP], t
     }
 }
 
-template <typename T, typename Cf, typename ASrc, typename Epi>
+template <typename T, typename Cf, typename ASrc, typename Epi, typename Out = T>
 inline void rx_matvec_body_cfg(thread const ASrc& asrc,
                                device const typename T::bits* B,
                                constant RxMatmulParams&       P,
@@ -179,7 +179,7 @@ inline void rx_matvec_body_cfg(thread const ASrc& asrc,
     if (tid < Cf::C && c < P.n) {
         const ulong base = ulong(bz) * P.m * P.n;
         _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i)
-            if (i < P.m) epi(base + ulong(i) * P.n + c, T::store(acc[i]));
+            if (i < P.m) epi(base + ulong(i) * P.n + c, Out::store(acc[i]));
     }
 }
 
@@ -192,7 +192,7 @@ using RxMv = RxMvCfg<T, 32, 256, 256, R>;
 // `threadgroup RxMatvecSmem<T, R> sm; rx_matvec_body<T, R>(A, B, P, tg, lt, sm, epi);`
 template <typename T, uint R>
 using RxMatvecSmem = RxMvSmem<RxMv<T, R>>;
-template <typename T, uint R, typename Epi>
+template <typename T, uint R, typename Epi, typename Out = T>
 inline void rx_matvec_body(device const typename T::bits* A,
                            device const typename T::bits* B,
                            constant RxMatmulParams&       P,
@@ -200,31 +200,31 @@ inline void rx_matvec_body(device const typename T::bits* A,
                            threadgroup RxMatvecSmem<T, R>& sm,
                            thread const Epi& epi) {
     const RxMvBufSrc<T> asrc{A};
-    rx_matvec_body_cfg<T, RxMv<T, R>>(asrc, B, P, tg, lt, sm, epi);
+    rx_matvec_body_cfg<T, RxMv<T, R>, RxMvBufSrc<T>, Epi, Out>(asrc, B, P, tg, lt, sm, epi);
 }
 // x from a fused prologue: `asrc(i, first)` is x's element i (row-major; `first` in column
 // group 0, which stages every element of x once per batch entry)
-template <typename T, uint R, typename ASrc, typename Epi>
+template <typename T, uint R, typename ASrc, typename Epi, typename Out = T>
 inline void rx_matvec_src_body(thread const ASrc& asrc,
                                device const typename T::bits* B,
                                constant RxMatmulParams&       P,
                                uint3 tg, uint3 lt,
                                threadgroup RxMatvecSmem<T, R>& sm,
                                thread const Epi& epi) {
-    rx_matvec_body_cfg<T, RxMv<T, R>>(asrc, B, P, tg, lt, sm, epi);
+    rx_matvec_body_cfg<T, RxMv<T, R>, ASrc, Epi, Out>(asrc, B, P, tg, lt, sm, epi);
 }
 
-template <typename T, typename Cf>
+template <typename T, typename Cf, typename Out = T>
 [[kernel]] void matvec(device const typename T::bits* A [[buffer(0)]],
                        device const typename T::bits* B [[buffer(1)]],
-                       device typename T::bits*       Y [[buffer(2)]],
+                       device typename Out::bits*     Y [[buffer(2)]],
                        constant RxMatmulParams&       P [[buffer(3)]],
                        uint3 tg [[threadgroup_position_in_grid]],
                        uint3 lt [[thread_position_in_threadgroup]]) {
     threadgroup RxMvSmem<Cf> sm;
-    RxStoreEpi<T> epi{Y};
+    RxStoreEpi<Out> epi{Y};
     const RxMvBufSrc<T> asrc{A};
-    rx_matvec_body_cfg<T, Cf>(asrc, B, P, tg, lt, sm, epi);
+    rx_matvec_body_cfg<T, Cf, RxMvBufSrc<T>, RxStoreEpi<Out>, Out>(asrc, B, P, tg, lt, sm, epi);
 }
 
 // matvec1: M = 1 (one chain per consumer); matvec4: M = 2..4 (rows beyond M chain zeros and
@@ -232,9 +232,13 @@ template <typename T, typename Cf>
 RX_INSTANTIATE("matvec1_f32", matvec, RxF32, RxMv<RxF32, 1>)
 RX_INSTANTIATE("matvec1_f16", matvec, RxF16, RxMv<RxF16, 1>)
 RX_INSTANTIATE("matvec1_bf16", matvec, RxBF16, RxMv<RxBF16, 1>)
+RX_INSTANTIATE("matvec1_f16_f32", matvec, RxF16, RxMv<RxF16, 1>, RxF32)
+RX_INSTANTIATE("matvec1_bf16_f32", matvec, RxBF16, RxMv<RxBF16, 1>, RxF32)
 RX_INSTANTIATE("matvec4_f32", matvec, RxF32, RxMv<RxF32, 4>)
 RX_INSTANTIATE("matvec4_f16", matvec, RxF16, RxMv<RxF16, 4>)
 RX_INSTANTIATE("matvec4_bf16", matvec, RxBF16, RxMv<RxBF16, 4>)
+RX_INSTANTIATE("matvec4_f16_f32", matvec, RxF16, RxMv<RxF16, 4>, RxF32)
+RX_INSTANTIATE("matvec4_bf16_f32", matvec, RxBF16, RxMv<RxBF16, 4>, RxF32)
 
 // matvec1n: M = 1 with few columns (the plain kernel only; host rule `matmul::narrow`): 8
 // columns per threadgroup and 1 KiB of each column per tile (KT = 256 for f32, 512 for
@@ -243,3 +247,5 @@ RX_INSTANTIATE("matvec4_bf16", matvec, RxBF16, RxMv<RxBF16, 4>)
 RX_INSTANTIATE("matvec1n_f32", matvec, RxF32, RxMvCfg<RxF32, 8, 1024, 256, 1>)
 RX_INSTANTIATE("matvec1n_f16", matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>)
 RX_INSTANTIATE("matvec1n_bf16", matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>)
+RX_INSTANTIATE("matvec1n_f16_f32", matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>, RxF32)
+RX_INSTANTIATE("matvec1n_bf16_f32", matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>, RxF32)

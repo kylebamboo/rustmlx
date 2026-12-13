@@ -586,7 +586,7 @@ pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Re
 pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
     let c = &m.config;
     let layers = m.layers.iter().filter(|l| l.attn().is_some()).count();
-    let dt = activation_dtype(m.embed.linear());
+    let dt = m.activation_dtype();
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
     let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
     if let Some(q4) = &m.qwen4 {

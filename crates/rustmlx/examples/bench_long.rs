@@ -24,7 +24,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--yarn F]"
+            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
@@ -36,6 +36,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut pos = vec![];
     let mut attn_impl = rustmlx::AttnImpl::Exact;
     let mut yarn: Option<f64> = None;
+    let mut f32_residual = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -47,6 +48,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
             "--kv-dtype" => kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
+            "--f32-residual" => f32_residual = true,
             _ => pos.push(a.clone()),
         }
     }
@@ -57,8 +59,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
-        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model()?
+        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
     } else {
+        if f32_residual {
+            return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
         LlamaModel::load(dir, Device::Gpu)?
     };
     m.attn_impl = attn_impl;

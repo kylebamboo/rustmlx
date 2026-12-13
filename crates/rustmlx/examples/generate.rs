@@ -60,6 +60,7 @@ adapter, attention & long-context KV options:
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
+  --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
   --cpu                            Run on pure-Rust CPU reference stream (identical bits to GPU)
   -h, --help                       Print this help and exit
 
@@ -91,7 +92,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" || a == "--add-special" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" {
             flags.push(a);
         } else {
             // valued flags: `--name value` or `--name=value`
@@ -152,14 +153,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
     let device = if flags.iter().any(|a| a == "--cpu") { Device::Cpu } else { Device::Gpu };
+    let f32_residual = flags.iter().any(|a| a == "--f32-residual");
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
     // a model directory (safetensors + tokenizer.json) or a single .gguf file
     let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(dir, device)?;
-        (Tokenizer::from_gguf(&g)?, g.load_model()?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?)
     } else {
+        if f32_residual {
+            return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
     if let Some(a) = &adapter {

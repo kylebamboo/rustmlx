@@ -56,7 +56,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash]";
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--f32-residual]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -77,6 +77,7 @@ pub struct Args {
     pub kv_sinks: Option<usize>,
     pub prefill_chunk: Option<usize>,
     pub attn: Option<String>,
+    pub f32_residual: bool,
 }
 
 impl Args {
@@ -142,6 +143,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--kv-sinks" => a.kv_sinks = Some(num(val()?)?),
             "--prefill-chunk" => a.prefill_chunk = Some(num(val()?)?),
             "--attn" => a.attn = Some(val()?),
+            "--f32-residual" => a.f32_residual = true,
             _ => return Err(format!("unknown flag {f}")),
         }
     }
@@ -180,6 +182,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             a.kv_sinks.is_some().then_some("--kv-sinks"),
             a.prefill_chunk.is_some().then_some("--prefill-chunk"),
             a.attn.is_some().then_some("--attn"),
+            a.f32_residual.then_some("--f32-residual"),
         ]
         .into_iter()
         .flatten()
@@ -294,7 +297,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         } else {
             Tokenizer::gguf_bos(g.header())?
         };
-        let mut model = g.load_model()?;
+        let mut model = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: a.f32_residual })?;
         // the KV cache mode against this model (refused before any output file is created)
         let kv = match a.kv_mode()? {
             Some((attn, cfg)) => {

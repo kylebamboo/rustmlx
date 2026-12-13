@@ -146,6 +146,9 @@ impl FullTrainer {
     /// Initialise f32 master weights and AdamW state for every trainable dense parameter of `model`,
     /// refusing upfront if estimated peak memory exceeds the budget.
     pub fn new(model: &LlamaModel, config: FullTrainConfig) -> Result<FullTrainer> {
+        if model.is_f32_residual() {
+            return Err(Error::Unsupported("full fine-tuning is not supported on --f32-residual models (inference-only)".into()));
+        }
         if !config.lr.is_finite() || config.lr < 0.0 {
             return Err(Error::InvalidArgument(format!("lr {} must be finite and >= 0", config.lr)));
         }

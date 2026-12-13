@@ -102,6 +102,17 @@ impl Array {
     /// Each output is one FMA chain in k order (T2); transposed/strided operands are used in
     /// place (e.g. `x.matmul(&w.t())` does not copy `w`).
     pub fn try_matmul(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, self.dtype())
+    }
+
+    /// Mixed-output matrix product `(T_w, T_w) -> F32` (`T_w in {F32, BF16, F16}`): identical
+    /// single `f32` FMA chain as [`Array::try_matmul`], stored directly as `Dtype::F32` without
+    /// intermediate rounding to `T_w` (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
+    pub fn try_matmul_f32(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, Dtype::F32)
+    }
+
+    fn matmul_out(&self, other: &Array, out_dt: Dtype) -> Result<Array> {
         self.require_float("matmul")?;
         if self.dtype() != other.dtype() || self.device() != other.device() {
             return Err(invalid(format!(
@@ -128,7 +139,7 @@ impl Array {
             // of per-batch matmuls + a batch reduce (docs/FP_CONTRACT.md, autodiff).
             let rows = self.size() / k.max(1);
             let out_shape = [&self.shape()[..an - 1], &[n]].concat();
-            return self.try_reshape(&[rows, k])?.try_matmul(other)?.try_reshape(&out_shape);
+            return self.try_reshape(&[rows, k])?.matmul_out(other, out_dt)?.try_reshape(&out_shape);
         }
         let batch = broadcast_shapes(&self.shape()[..an - 2], &other.shape()[..bn - 2])?;
         let operand = |x: &Array, r: usize, c: usize| -> Result<Array> {
@@ -138,13 +149,19 @@ impl Array {
         };
         let (a, b) = (operand(self, m, k)?, operand(other, k, n)?);
         let out_shape = [batch.clone(), vec![m, n]].concat();
-        Array::op(Prim::Matmul, self.dtype(), out_shape, self.device(), vec![a, b])
+        Array::op(Prim::Matmul, out_dt, out_shape, self.device(), vec![a, b])
     }
 
     /// # Panics
     /// On rank < 2, mismatched inner dims, non-broadcastable batches, or dtype/device mismatch.
     pub fn matmul(&self, other: &Array) -> Array {
         or_panic(self.try_matmul(other))
+    }
+
+    /// # Panics
+    /// As [`Array::matmul`].
+    pub fn matmul_f32(&self, other: &Array) -> Array {
+        or_panic(self.try_matmul_f32(other))
     }
 
     /// Rotary position embedding over the last two axes `[..., T, D]`, using f32 `cos`/`sin`

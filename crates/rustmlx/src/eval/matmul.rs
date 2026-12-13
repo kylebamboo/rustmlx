@@ -7,6 +7,16 @@ use crate::fuse::HeadKind;
 use kernels::MatmulParams;
 use kernels::metal::{ComputePipeline, Error, MTLSize, Result};
 
+/// Kernel dtype suffix for dense matmul/matvec/gather_matmul (`"f32"`, `"f16"`, `"bf16"`,
+/// `"f16_f32"`, or `"bf16_f32"`).
+pub(crate) fn dtype_tag(in_dt: crate::Dtype, out_dt: crate::Dtype) -> &'static str {
+    match (in_dt, out_dt) {
+        (crate::Dtype::F16, crate::Dtype::F32) => "f16_f32",
+        (crate::Dtype::BF16, crate::Dtype::F32) => "bf16_f32",
+        _ => out_dt.name(),
+    }
+}
+
 /// Whether a dense matmul with these operands runs the matrix-vector schedule: M rows per
 /// batch entry up to `MatmulParams::MV_MAX_M` (decode: one row per sequence).
 pub(crate) fn is_matvec(p: &MatmulParams) -> bool {
@@ -156,9 +166,9 @@ pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) 
 /// Kernel-class label of a plain dense matmul node (profile mode): the kernel
 /// [`plain_pipeline`] binds on the eval's `ctx` (cached pipelines), so a `matvec1n` fallback
 /// shows as `matvec1`.
-pub(crate) fn label(ctx: &kernels::Context, inputs: &[crate::Array]) -> String {
+pub(crate) fn label(ctx: &kernels::Context, inputs: &[crate::Array], out_dt: crate::Dtype) -> String {
     let Ok(p) = super::matmul_params(&inputs[0], &inputs[1]) else { return "matmul".into() };
-    let narrow = plain_choice(ctx, &p, inputs[0].dtype().name()).is_ok_and(|(_, n)| n);
+    let narrow = plain_choice(ctx, &p, dtype_tag(inputs[0].dtype(), out_dt)).is_ok_and(|(_, n)| n);
     if narrow { "matvec1n".into() } else { kernel(&p).into() }
 }
 
@@ -271,9 +281,9 @@ mod tests {
         let ins = [Array::from_slice(&xv, &[1, k], Device::Gpu)?, Array::from_slice(&wv, &[n, k], Device::Gpu)?.t()];
         let limited = {
             let _guard = NarrowGuard::new(Some(MatmulParams::MV_THREADS - 1), false);
-            label(ctx, &ins)
+            label(ctx, &ins, ins[0].dtype())
         };
-        assert_eq!((limited.as_str(), label(ctx, &ins).as_str()), ("matvec1", "matvec1n"));
+        assert_eq!((limited.as_str(), label(ctx, &ins, ins[0].dtype()).as_str()), ("matvec1", "matvec1n"));
         Ok(())
     }
 }

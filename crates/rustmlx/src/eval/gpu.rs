@@ -354,7 +354,8 @@ pub(super) fn encode_gpu(
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
-            let (pso, narrow) = matmul::plain_pipeline(ctx, &p, node.dtype().name())?;
+            let tag = matmul::dtype_tag(inputs[0].dtype(), node.dtype());
+            let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
             enc.set_pipeline(&pso);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), 0);

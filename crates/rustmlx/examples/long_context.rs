@@ -38,6 +38,7 @@ struct Mode {
     kv: KvCacheConfig,
     attn: AttnImpl,
     yarn: Option<(f64, u64)>,
+    f32_residual: bool,
 }
 
 fn usage() -> ! {
@@ -67,6 +68,7 @@ flags:
   --chunk N               Prefill chunk size >= 1 (default: unchunked; 512 if windowed)
   --yarn F                Apply YaRN RoPE scaling factor F > 0
   --yarn-orig N           Original context length for --yarn (default: 32768)
+  --f32-residual          F32 residual stream on F16/BF16 GGUF files
   -h, --help              Print this help and exit";
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
@@ -74,7 +76,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, yarn: None };
+    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, yarn: None, f32_residual: false };
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];
     let mut it = args.iter();
@@ -99,6 +101,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--save-prompt" => save = Some(val()),
             "--no-cpu" => no_cpu = true,
             "--prompt-only" => prompt_only = true,
+            "--f32-residual" => mode.f32_residual = true,
             _ if a.starts_with("--") => usage(),
             _ => pos.push(a.clone()),
         }
@@ -122,8 +125,11 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
     let path = std::path::Path::new(path);
     let (tok, mut m) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, device)?;
-        (Tokenizer::from_gguf(&g)?, g.load_model()?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: mode.f32_residual })?)
     } else {
+        if mode.f32_residual {
+            return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
     m.attn_impl = mode.attn;
@@ -233,7 +239,7 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
-    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, yarn: mode.yarn };
+    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, yarn: mode.yarn, f32_residual: mode.f32_residual };
     check(&m, ctx, 0, &chunked)?;
     warm_up(&m, mode)?;
     let mut cache = m.new_cache_with(mode.kv)?;

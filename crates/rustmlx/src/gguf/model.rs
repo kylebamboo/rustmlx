@@ -109,6 +109,14 @@ pub struct ModelConfig {
     pub llama4: Option<crate::llama4::Llama4Config>,
 }
 
+/// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GgufLoadOptions {
+    /// Run an `F32` residual stream while keeping 2-D and 3-D `F16`/`BF16` projection and expert
+    /// weights in their native file dtype (`--f32-residual`).
+    pub f32_residual: bool,
+}
+
 pub(super) fn md_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("GGUF metadata: {m}"))
 }
@@ -278,6 +286,11 @@ impl Gguf {
     /// Other quantised types (IQ1-IQ3, TQ1_0/TQ2_0, MXFP4, Q8_1, Q8_K, integer types) and
     /// RoPE scaling other than the identity are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
+        self.load_model_with(GgufLoadOptions::default())
+    }
+
+    /// Load the decoder with explicit [`GgufLoadOptions`] (e.g. `f32_residual: true`).
+    pub fn load_model_with(&self, opts: GgufLoadOptions) -> Result<LlamaModel> {
         let mc = self.model_config()?;
         let rs_check = if mc.arch == Arch::Llama4 {
             RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
@@ -290,8 +303,8 @@ impl Gguf {
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;
         // activations: the embedding's dtype; f32 if the embedding is quantised (llama.cpp's
-        // activation dtype)
-        let act = embd.ty.dtype().unwrap_or(Dtype::F32);
+        // activation dtype) or if --f32-residual is requested
+        let act = if opts.f32_residual { Dtype::F32 } else { embd.ty.dtype().unwrap_or(Dtype::F32) };
         let lin = c.hybrid.as_ref().map(|h| h.linear.clone());
         let lin = lin.as_ref();
         let mut arrays = HashMap::new();
@@ -356,11 +369,22 @@ impl Gguf {
                     continue;
                 }
                 let a = self.array(&t.name)?;
-                let a = if whole { a } else { a.try_slice(0, lo, hi)? };
-                // Qwen3.5 / Qwen3.5-MoE: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias)
-                // and the conv keep their stored dtype, as the safetensors path computes them in f32
-                let keep = mc.arch.is_hybrid() && (a.ndim() <= 1 || part == "ssm_conv1d");
-                let mut a = if keep { a } else { a.try_astype(act)? };
+                let mut a = if whole { a } else { a.try_slice(0, lo, hi)? };
+                if part == "ffn_gate_inp_shexp" && a.ndim() == 1 {
+                    a = a.try_reshape(&[1, a.size()])?; // llama.cpp's {n_embd}: a [1, D] Linear
+                }
+                if opts.f32_residual {
+                    if a.ndim() <= 1 || part == "ssm_conv1d" {
+                        a = a.try_astype(Dtype::F32)?;
+                    }
+                } else {
+                    // Qwen3.5 / Qwen3.5-MoE: 1-D tensors (the norms, stored as w + 1 in f32; A; dt_bias)
+                    // and the conv keep their stored dtype, as the safetensors path computes them in f32
+                    let keep = mc.arch.is_hybrid() && (a.ndim() <= 1 || part == "ssm_conv1d");
+                    if !keep {
+                        a = a.try_astype(act)?;
+                    }
+                }
                 if mc.arch == Arch::Llama {
                     if t.name.ends_with("attn_q.weight") || t.name.ends_with("attn_q.bias") {
                         a = unpermute_rows(&a, c.num_heads, c.head_dim)?;
@@ -370,9 +394,6 @@ impl Gguf {
                 }
                 if let Some((l, (start, hd))) = tiled {
                     a = super::hybrid::untile(&a, usize::from(part == "ssm_out"), start, hd, l)?;
-                }
-                if part == "ffn_gate_inp_shexp" && a.ndim() == 1 {
-                    a = a.try_reshape(&[1, a.size()])?; // llama.cpp's {n_embd}: a [1, D] Linear
                 }
                 arrays.insert(hf, a);
             }
@@ -389,7 +410,7 @@ impl Gguf {
         }
         let q4_extra = match &mc.qwen4 {
             Some(q4) => {
-                let extra = self.load_qwen4_extra(c, q4, act)?;
+                let extra = self.load_qwen4_extra(c, q4, act, opts.f32_residual)?;
                 let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;
                 crate::eval(&[&unit])?;
                 arrays.insert("model.norm.weight".into(), unit.clone());
@@ -439,6 +460,10 @@ impl Gguf {
                     g.out_tiled = Some(l.num_k_heads);
                 }
             }
+        }
+        if opts.f32_residual {
+            m.f32_residual = true;
+            m.embed.1 = true;
         }
         Ok(m)
     }

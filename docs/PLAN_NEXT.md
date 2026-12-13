@@ -312,7 +312,7 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    cliff in `rx_fl_body` (`RxF16::load` was already hardware `float(half)`). Hoisting the
    unpredicated full-block Phase 3 path and using 8-element K/V batches cut 32k `f16` flash decode
    2.1x (`502.9 -> 241.8 us`, now faster than `bf16` `253.3 us` and `f32` `404.6 us`; identical bits).
-Then decision 4 above (opt-in f32-residual mode for F16/BF16 GGUF).
+Then decision 4 above (**done**, `docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`: opt-in `--f32-residual` / `GgufLoadOptions { f32_residual: true }` keeps 2-D/3-D `F16`/`BF16` weights zero-copy while running an `F32` residual stream via mixed-output `(T_w, T_w) -> F32` matmul/matvec/gather_matmul).
 
 ## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen LoRA / QLoRA (done)
 

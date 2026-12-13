@@ -116,7 +116,7 @@ impl crate::nn::LlamaModel {
     /// ..Default::default() }` and `AttnImpl::Exact`, a cached forward's rows equal the
     /// cacheless [`crate::nn::LlamaModel::hidden_states`] path bit for bit.
     pub fn activation_dtype(&self) -> Dtype {
-        crate::linear::activation_dtype(self.embed.linear())
+        if self.f32_residual { Dtype::F32 } else { crate::linear::activation_dtype(self.embed.linear()) }
     }
 }
 

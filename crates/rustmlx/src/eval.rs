@@ -315,7 +315,7 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                 }
                 resolved.insert(node.ptr_id(), out);
                 batch.keep_alive.extend(ins);
-                let label = profile_on().then(|| profile::prim_label(ctx, prim, &inputs));
+                let label = profile_on().then(|| profile::prim_label(ctx, prim, &node, &inputs));
                 let detail = label.as_ref().map(|l| profile::node_detail(l, prim, &node));
                 batch.nodes.push(node);
                 if let (Some(label), Some(detail)) = (label, detail) {

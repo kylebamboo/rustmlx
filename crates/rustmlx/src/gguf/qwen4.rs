@@ -180,7 +180,7 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_qwen4_extra(&self, c: &Config, q4: &Qwen4Config, act: Dtype) -> Result<Qwen4Extra> {
+    pub(super) fn load_qwen4_extra(&self, c: &Config, q4: &Qwen4Config, act: Dtype, f32_residual: bool) -> Result<Qwen4Extra> {
         let (d, hc, lr, eps) = (c.hidden_size, q4.hc_count, q4.hc_low_rank, c.rms_norm_eps);
         let hc_dim = hc.checked_mul(d).ok_or_else(|| Error::Format("Qwen4 hc_count * hidden_size overflow".into()))?;
         let lr_plus_hc = lr.checked_add(hc).ok_or_else(|| Error::Format("Qwen4 hc_low_rank + hc_count overflow".into()))?;
@@ -203,7 +203,7 @@ impl Gguf {
                 return Err(Error::Format(format!("GGUF tensor {name:?} has shape {:?}, expected [{out_f}, {in_f}]", t.shape())));
             }
             if t.ty.dtype().is_some() {
-                let w = self.array(name)?.try_astype(act)?.try_copy()?;
+                let w = if f32_residual { self.array(name)?.try_copy()? } else { self.array(name)?.try_astype(act)?.try_copy()? };
                 crate::eval(&[&w])?;
                 return Ok(Linear::Dense { w, bias: None });
             }

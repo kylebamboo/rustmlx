@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N]");
+        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N] [--f32-residual]");
         return Ok(());
     }
     let Some(dir) = args.first() else {
@@ -33,6 +33,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     };
     let profile = args.iter().any(|a| a == "--profile");
+    let f32_residual = args.iter().any(|a| a == "--f32-residual");
     // --pool-gib=N: cap on idle pooled buffers (default: rustmlx::alloc::max_cached_bytes(),
     // min(4 GiB, RAM / 16))
     if let Some(g) = args.iter().find_map(|a| a.strip_prefix("--pool-gib=")) {
@@ -44,8 +45,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let reps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     // a model directory, or a single .gguf file
     let m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
-        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model()?
+        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
     } else {
+        if f32_residual {
+            return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
         LlamaModel::load(dir, Device::Gpu)?
     };
     // warm-up: compile pipelines

@@ -32,6 +32,8 @@ pub struct LlamaModel {
     pub qwen4: Option<Box<crate::qwen4::Qwen4Extra>>,
     /// Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and optional `rope_freqs`.
     pub llama4: Option<Box<crate::llama4::Llama4Extra>>,
+    /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
+    pub(crate) f32_residual: bool,
 }
 
 impl LlamaModel {
@@ -134,7 +136,7 @@ impl LlamaModel {
             (_, Some(h)) => (Some(lin(&h)?), h),
             (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
         };
-        let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?);
+        let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?, false);
         if embed.0.out_features() != config.vocab_size || embed.0.in_features() != config.hidden_size {
             return Err(Error::Format(format!(
                 "embedding is [{}, {}], config has vocab_size {} and hidden_size {}",
@@ -159,7 +161,13 @@ impl LlamaModel {
             lm_head_prefix,
             qwen4: None,
             llama4: None,
+            f32_residual: false,
         })
+    }
+
+    /// Whether this model was loaded in opt-in `--f32-residual` inference mode.
+    pub fn is_f32_residual(&self) -> bool {
+        self.f32_residual
     }
 
     /// An empty cache in the default (full) mode.
