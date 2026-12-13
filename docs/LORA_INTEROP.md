@@ -128,7 +128,9 @@ result = result.to(torch_result_dtype)                 # line 1216
   and rounded **once** to bf16 by `result.to(torch_result_dtype)`.
 - Merging (`merge_and_unload`, `W + scaling · B @ A`, `get_delta_weight`) is mathematically
   equal. In f32 on the fixtures it differs from the unmerged forward by ≤ 2.0e-7 relative
-  (measured). That is within tolerance, so rustmlx may use either form.
+  (measured). `rustmlx` supports both the unmerged `--adapter` forward and deterministic
+  dense merging (`LoraAdapter::merge_into` / `merge_attached`, `save_merged_checkpoint`,
+  `examples/lora_merge`; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)).
 
 ## 4. `adapter_config.json`
 
@@ -249,6 +251,18 @@ Read from unsloth 2026.12.6 / unsloth_zoo 2026.12.5 (same wheels as section 6) a
   projections are included. The regex is saved as a string. rustmlx refuses string `target_modules`; a
   list of names works.
 
+## 8. MoE per-expert PEFT layout (`mlp.experts.{0..E}.*`)
+
+Official Hugging Face `Qwen2MoeForCausalLM` / `Qwen3MoeForCausalLM` safetensors checkpoints
+(before `transformers` v5 fused `experts.gate_up_proj`) store routed experts as `nn.ModuleList`
+of 2-D `nn.Linear` weights `model.layers.{i}.mlp.experts.{e}.{gate,up,down}_proj.weight` (`[out, in]`),
+so PEFT saves 2-D adapter pairs `base_model.model.<prefix>layers.{i}.mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight`
+(`[r, in]` / `[out, r]`). `SparseMoe::load` accepts both `mlx-lm` packed 3-D `switch_mlp.*` and
+official HF dense 2-D `experts.{0..E}.*` safetensors; `LoraAdapter::load` / `load_into` accepts
+both 3-D `switch_mlp.*` and 2-D `experts.{0..E}.*` (requiring uniform `0..E` coverage and rank per
+adapted projection); and `LoraAdapter::save_peft` (`lora_train --peft-experts`) unstacks 3-D expert
+adapters into 2-D PEFT per-expert tensors ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4).
+
 ## Fixtures and harness
 
 `scripts/peft_reference.py` (dev-only; the venv setup is in its docstring) has three
@@ -303,12 +317,21 @@ the adapter logits to differ from the base logits by more than `1e3 × LOGIT_TOL
 
 ## Test
 
-`crates/rustmlx/tests/peft_interop.rs` has:
+`crates/rustmlx/tests/peft_interop.rs` runs seven checks on every `make check`:
 
-- `base_model_matches_pytorch` (active). It loads `base/` with `LlamaModel::load`, checks
-  GPU == CPU bit for bit, and checks the gap to PyTorch is within `LOGIT_TOL`.
-- `adapter_files_have_peft_layout` (active). It checks key names, shapes against the
-  recorded per-module ranks, f32 dtype, nonzero A/B, `format: pt` and the config basics.
-- a commented `adapters_match_peft` (TODO) for the LoRA merge. It is written against
-  `rustmlx::lora::LoraAdapter::load(dir, &model)` and `LlamaModel::adapter`. Run against a
-  snapshot of the in-progress LoRA branch, it passes with gaps ≤ 2.3e-7.
+- `base_model_matches_pytorch`: loads `base/` with `LlamaModel::load`, checks `GPU == CPU` bit for
+  bit, and verifies the gap to PyTorch is within `LOGIT_TOL`.
+- `adapter_files_have_peft_layout`: checks key names, shapes against recorded per-module ranks, f32
+  dtype, nonzero A/B, `format: pt` and config fields.
+- `adapters_match_peft`: loads `lora`, `rslora`, and `rank_pattern` with `LoraAdapter::load`, checks
+  `GPU == CPU` bit for bit, and verifies logits agree with PyTorch + PEFT within `LOGIT_TOL`.
+- `per_module_scales_match_peft`: checks `LoraConfig::scale(r, alpha, use_rslora)` against every
+  recorded `"scales"` entry (including non-dyadic `8/6`).
+- `save_round_trip_matches_peft_files`: saves each fixture with `LoraAdapter::save` and checks exact
+  keys, shapes, f32 bits, and `LoraConfig` round-trip.
+- `merged_adapters_and_exported_checkpoints_match_peft`: merges each fixture into `base/` and exports
+  a standalone checkpoint via `save_merged_checkpoint`, reloads with no adapter, checks `GPU == CPU`
+  bit-exactness, and verifies PyTorch + PEFT agreement within `LOGIT_TOL`.
+- `bf16_ordinary_lora_and_merge_match_peft`: converts `base/` to a `BF16` safetensors checkpoint and
+  verifies `GPU == CPU` bit-exactness plus PyTorch + PEFT agreement for both unmerged (`bf16` base +
+  `f32` adapter) and merged (`bf16` `merge_attached`) forwards.

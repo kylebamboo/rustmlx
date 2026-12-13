@@ -1,15 +1,13 @@
 //! The adapted layer, the adapters of a model, and PEFT-layout save/load (docs/FP_CONTRACT.md
 //! "LoRA").
 
+use super::io::peft_prefix;
 use super::saved::{self, SavedKind, SavedModule};
-use super::{CONFIG_FILE, LoraConfig, Module, PEFT_PREFIX, WEIGHTS_FILE};
-use crate::json;
+use super::{LoraConfig, Module};
 use crate::nn::{FeedForward, LlamaModel};
 use crate::random::Key;
-use crate::safetensors::SafeTensors;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 use std::cell::Cell;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Domain-separation mask for dropout RNG seed (distinct from A initialisation).
@@ -18,7 +16,7 @@ const DROPOUT_SEED_MASK: u64 = 0x4452_4F50_4F55_5400;
 /// Monotonic per-adapter identity (never reused across live or cloned adapters).
 static NEXT_ADAPTER_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_adapter_id() -> u64 {
+pub(super) fn next_adapter_id() -> u64 {
     NEXT_ADAPTER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -42,10 +40,10 @@ thread_local! {
 }
 
 #[derive(Copy, Clone)]
-struct DropoutSlot {
-    adapter_id: u64,
-    layer: u32,
-    module: u32,
+pub(super) struct DropoutSlot {
+    pub(super) adapter_id: u64,
+    pub(super) layer: u32,
+    pub(super) module: u32,
 }
 
 /// RAII guard activating deterministic LoRA dropout for one `(adapter_id, step, micro_batch)`
@@ -68,7 +66,7 @@ pub struct LoraLayer {
     pub a: Array,
     pub b: Array,
     pub scale: f32,
-    slot: Option<DropoutSlot>,
+    pub(super) slot: Option<DropoutSlot>,
 }
 
 impl LoraLayer {
@@ -181,13 +179,13 @@ pub(crate) fn adapt_gathered_all(base: Vec<Array>, x: &Array, idx: &Array, ls: &
 /// any full-rank `modules_to_save` master weights (docs/FP_CONTRACT_MODULES_TO_SAVE.md).
 pub struct LoraAdapter {
     pub config: LoraConfig,
-    layers: Vec<[Option<LoraLayer>; Module::COUNT]>,
-    saved: Vec<SavedModule>,
+    pub(super) layers: Vec<[Option<LoraLayer>; Module::COUNT]>,
+    pub(super) saved: Vec<SavedModule>,
     /// The model's decoder prefix (`model.`, or `model.language_model.` for Qwen3.5): the
     /// saved tensor names and full paths use it, as PEFT names that model's modules.
-    prefix: String,
+    pub(super) prefix: String,
     /// Unique per-adapter identity used to scope thread-local training dropout.
-    id: u64,
+    pub(super) id: u64,
 }
 
 /// A clone is a new adapter (its own dropout scope) that is installed nowhere: its
@@ -234,7 +232,7 @@ impl LoraAdapter {
                 if !config.targets_at(c, i, m) || !m.exists(c, i) {
                     continue;
                 }
-                let (r, alpha) = config.rank_alpha(&m.path_at(c, i));
+                let (r, alpha) = config.rank_alpha_at(c, i, m);
                 let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
                 let (fin, fout) = m.dims_at(c, i);
                 let bound = (1.0 / (fin as f64).sqrt()) as f32;
@@ -523,7 +521,7 @@ impl LoraAdapter {
         Ok(Some(ad))
     }
 
-    fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
+    pub(super) fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
         if self.layers.len() != model.config.num_layers {
             return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), model.config.num_layers)));
         }
@@ -574,179 +572,6 @@ impl LoraAdapter {
         }
         Ok(())
     }
-
-    /// Write `dir/adapter_model.safetensors` (f32 tensors named
-    /// `base_model.model.model.layers.{i}.{self_attn|mlp|mlp.switch_mlp|linear_attn}.{name}.lora_{A|B}.weight`,
-    /// or `model.language_model.layers` for a `*ForConditionalGeneration` model (Qwen3-VL, Qwen3.5):
-    /// the prefix follows the architecture, not the weight names; metadata `format: pt`) and
-    /// `dir/adapter_config.json`, as PEFT's `save_pretrained`.
-    pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
-        let dir = dir.as_ref();
-        std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-        let mut named: Vec<(String, &Array)> = vec![];
-        for (i, l) in self.layers.iter().enumerate() {
-            for m in Module::ALL {
-                if let Some(x) = &l[m.index()] {
-                    let path = if x.num_experts().is_some() {
-                        format!("{}layers.{i}.mlp.switch_mlp.{}", self.prefix, m.name())
-                    } else {
-                        m.path_in(&self.prefix, i)
-                    };
-                    named.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), &x.a));
-                    named.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), &x.b));
-                }
-            }
-        }
-        for s in &self.saved {
-            named.push((s.kind.peft_name(&self.prefix), &s.master));
-        }
-        let refs: Vec<(&str, &Array)> = named.iter().map(|(n, a)| (n.as_str(), *a)).collect();
-        crate::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[("format", "pt")])?;
-        let cfg = dir.join(CONFIG_FILE);
-        std::fs::write(&cfg, self.config.to_json_in(&self.prefix)?).map_err(|e| Error::Io(format!("{}: {e}", cfg.display())))
-    }
-
-    /// Load a PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
-    /// for `model`, on the model's device. Tensors may be f32, f16 or bf16 (widened exactly
-    /// to f32). Refuses adapters with `modules_to_save` before opening the weights file
-    /// (use [`LoraAdapter::load_into`] so saved module weights are installed into `model`).
-    pub fn load(dir: impl AsRef<Path>, model: &LlamaModel) -> Result<LoraAdapter> {
-        Self::load_inner(dir.as_ref(), model, false)
-    }
-
-    /// Load a PEFT adapter directory, restoring any previously attached adapter's
-    /// `modules_to_save` base weights first, then install any new `modules_to_save` weights
-    /// (`R_dt(master)`) into `model` and attach `model.adapter`. Works for both plain LoRA and
-    /// `modules_to_save`; on error `model` is left unchanged.
-    pub fn load_into(dir: impl AsRef<Path>, model: &mut LlamaModel) -> Result<()> {
-        Self::load_inner(dir.as_ref(), model, true)?.install_into(model)
-    }
-
-    fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
-        let cfg_path = dir.join(CONFIG_FILE);
-        let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
-        let config = LoraConfig::from_json(&json::parse_bytes(&text)?)?;
-        let c = &model.config;
-        config.validate(c)?;
-        let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
-        if !allow_saved && !saved_kinds.is_empty() {
-            return Err(Error::InvalidArgument("this adapter has modules_to_save: use LoraAdapter::load_into(dir, &mut model) to install them".into()));
-        }
-        let st = SafeTensors::open(dir.join(WEIGHTS_FILE), model.device)?;
-        let fmt = |m: String| Error::Format(format!("{WEIGHTS_FILE}: {m}"));
-        let mut a_b: Vec<[[Option<Array>; 2]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
-        let mut saved_loaded: std::collections::HashMap<SavedKind, Array> = std::collections::HashMap::new();
-        for name in st.names() {
-            if let Some(kind) = saved::parse_saved_name(name, c.num_layers) {
-                if !saved_kinds.contains(&kind) {
-                    return Err(fmt(format!("tensor {name:?} is for a module not in modules_to_save")));
-                }
-                let want = kind.model_weight(model)?;
-                let t = st.get(name)?;
-                if t.shape() != want.shape() {
-                    return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {:?}", t.shape(), want.shape())));
-                }
-                if !t.dtype().is_float() {
-                    return Err(fmt(format!("tensor {name:?} has dtype {:?}", t.dtype())));
-                }
-                if saved_loaded.insert(kind, t.try_astype(Dtype::F32)?.try_contiguous()?).is_some() {
-                    return Err(fmt(format!("tensor {name:?}: duplicate saved module under another decoder prefix")));
-                }
-                continue;
-            }
-            let (layer, m, which, is_expert) = parse_name(name, c.num_layers).ok_or_else(|| {
-                if ["embed", "lm_head", "magnitude", "modules_to_save", "lora_embedding", "visual.", "mtp.", "conv1d", "shared_expert", ".experts.", ".mlp.gate."].iter().any(|s| name.contains(s)) {
-                    Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?} (only dense/switch_mlp lora_A/lora_B and supported modules_to_save tensors are supported)"))
-                } else {
-                    fmt(format!("unknown tensor {name:?}"))
-                }
-            })?;
-            if is_expert != m.is_moe_expert(c, layer) {
-                return Err(fmt(format!("tensor {name:?} does not match layer {layer}'s {} MLP layout", if m.is_moe_expert(c, layer) { "sparse MoE" } else { "dense" })));
-            }
-            if !config.targets_at(c, layer, m) {
-                return Err(fmt(format!("tensor {name:?} is for a module not in target_modules")));
-            }
-            if !m.exists(c, layer) {
-                return Err(Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?}: layer {layer} has no {}.{}", m.parent(), m.name())));
-            }
-            let (r, _) = config.rank_alpha(&m.path_at(c, layer));
-            let (fin, fout) = m.dims_at(c, layer);
-            let want: Vec<usize> = if is_expert {
-                let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
-                if which == 0 { vec![e, r, fin] } else { vec![e, fout, r] }
-            } else if which == 0 {
-                vec![r, fin]
-            } else {
-                vec![fout, r]
-            };
-            let t = st.get(name)?;
-            if t.shape() != want.as_slice() {
-                return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {want:?} (r = {r})", t.shape())));
-            }
-            if !t.dtype().is_float() {
-                return Err(fmt(format!("tensor {name:?} has dtype {:?}", t.dtype())));
-            }
-            let slot = &mut a_b[layer][m.index()][which];
-            if slot.is_some() {
-                return Err(fmt(format!("tensor {name:?}: the same module is also stored under the other decoder prefix")));
-            }
-            *slot = Some(t.try_astype(Dtype::F32)?.try_contiguous()?);
-        }
-        let prefix = peft_prefix(model);
-        let id = next_adapter_id();
-        let mut layers = vec![];
-        for (i, slots) in a_b.into_iter().enumerate() {
-            let li = u32::try_from(i).map_err(|_| Error::Unsupported("more than 2^32 layers".into()))?;
-            let mut out: [Option<LoraLayer>; Module::COUNT] = Default::default();
-            for (m, [a, b]) in Module::ALL.into_iter().zip(slots) {
-                if !config.targets_at(c, i, m) || !m.exists(c, i) {
-                    continue;
-                }
-                let (r, alpha) = config.rank_alpha(&m.path_at(c, i));
-                let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
-                let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
-                match (a, b) {
-                    (Some(a), Some(b)) => out[m.index()] = Some(LoraLayer { a, b, scale, slot }),
-                    (a, _) => return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_{}.weight", m.path_in_at(c, &prefix, i), if a.is_none() { "A" } else { "B" }))),
-                }
-            }
-            layers.push(out);
-        }
-        let mut saved = Vec::with_capacity(saved_kinds.len());
-        for kind in saved_kinds {
-            let master = saved_loaded.remove(&kind).ok_or_else(|| fmt(format!("missing {}", kind.peft_name(&prefix))))?;
-            let w = kind.model_weight(model)?;
-            saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: None, inherited: None });
-        }
-        let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
-        crate::eval(&all_eval)?;
-        Ok(LoraAdapter { config, layers, saved, prefix, id })
-    }
-}
-
-/// `base_model.model.model.layers.{i}.{parent}.{name}.lora_{A|B}.weight` (or
-/// `model.language_model.layers`, or `mlp.switch_mlp.{gate,up,down}_proj` for packed MoE experts)
-/// -> `(i, module, 0 for A / 1 for B, is_moe_expert)`.
-fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bool)> {
-    let rest = name.strip_prefix(PEFT_PREFIX)?;
-    let rest = rest.strip_prefix("model.layers.").or_else(|| rest.strip_prefix("model.language_model.layers."))?;
-    let (i, rest) = rest.split_once('.')?;
-    if i.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) || (i.len() > 1 && i.starts_with('0')) {
-        return None;
-    }
-    let layer: usize = i.parse().ok().filter(|&l| l < num_layers)?;
-    let (module_path, which) = if let Some(p) = rest.strip_suffix(".lora_A.weight") {
-        (p, 0)
-    } else {
-        (rest.strip_suffix(".lora_B.weight")?, 1)
-    };
-    if let Some(ex) = module_path.strip_prefix("mlp.switch_mlp.") {
-        let m = [Module::Gate, Module::Up, Module::Down].into_iter().find(|m| m.name() == ex)?;
-        return Some((layer, m, which, true));
-    }
-    let m = Module::ALL.into_iter().find(|m| format!("{}.{}", m.parent(), m.name()) == module_path)?;
-    Some((layer, m, which, false))
 }
 
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA adapters (if any).
@@ -819,17 +644,8 @@ fn moe_forward_adapted(moe: &crate::moe::SparseMoe, x: &Array, gate_l: Option<&L
     out.try_reshape(x.shape())
 }
 
-/// The decoder prefix of PEFT's module paths for `model`, from its architecture (never from the
-/// weight file's names, [`crate::nn::Config::language_model_prefix`]): `model.language_model.`
-/// for a `*ForConditionalGeneration` (Qwen3-VL, every published Qwen3.5 checkpoint, also as an
-/// MLX conversion or GGUF file); `model.` for causal LMs (Llama, Qwen2, Qwen3, their MoE, a
-/// text-only `Qwen3_5ForCausalLM`).
-fn peft_prefix(model: &LlamaModel) -> String {
-    if model.config.language_model_prefix { "model.language_model.".into() } else { "model.".into() }
-}
-
 /// Whether saved module `s` is installed in `model` (the model holds its installed weight).
-fn is_installed(s: &SavedModule, model: &LlamaModel) -> bool {
+pub(super) fn is_installed(s: &SavedModule, model: &LlamaModel) -> bool {
     s.installed.as_ref().zip(s.kind.model_weight(model).ok()).is_some_and(|(ins, w)| ins.ptr_id() == w.ptr_id())
 }
 

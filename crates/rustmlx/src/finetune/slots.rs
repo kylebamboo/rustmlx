@@ -434,7 +434,24 @@ impl Slot {
 }
 
 pub(crate) fn check_dense_model(model: &LlamaModel, allow_vl_prefix: bool) -> Result<()> {
-    if model.adapter.is_some() {
+    check_dense_model_inner(model, allow_vl_prefix, false, false)
+}
+
+pub(crate) fn check_exportable_dense_model(
+    model: &LlamaModel,
+    allow_vl_prefix: bool,
+    allow_attached_adapter: bool,
+) -> Result<()> {
+    check_dense_model_inner(model, allow_vl_prefix, true, allow_attached_adapter)
+}
+
+fn check_dense_model_inner(
+    model: &LlamaModel,
+    allow_vl_prefix: bool,
+    allow_dense_moe: bool,
+    allow_attached_adapter: bool,
+) -> Result<()> {
+    if !allow_attached_adapter && model.adapter.is_some() {
         return Err(Error::InvalidArgument("model has a LoRA adapter attached: detach it for full fine-tuning or use LoraTrainer".into()));
     }
     if model.qwen4.is_some() || model.llama4.is_some() {
@@ -508,11 +525,30 @@ pub(crate) fn check_dense_model(model: &LlamaModel, allow_vl_prefix: bool) -> Re
                 check_lin(&la.out, &format!("layer {i} linear_attn.out_proj"))?;
             }
         }
-        let FeedForward::Dense(mlp) = &b.mlp else {
-            return Err(Error::Unsupported(format!("full fine-tuning does not support MoE layer {i}")));
-        };
-        check_proj(&mlp.gate_up, &format!("layer {i} gate_up"))?;
-        check_lin(&mlp.down, &format!("layer {i} down_proj"))?;
+        match &b.mlp {
+            FeedForward::Dense(mlp) => {
+                check_proj(&mlp.gate_up, &format!("layer {i} gate_up"))?;
+                check_lin(&mlp.down, &format!("layer {i} down_proj"))?;
+            }
+            FeedForward::Moe(moe) if allow_dense_moe => {
+                check_lin(&moe.router, &format!("layer {i} mlp.gate"))?;
+                for (en, ex) in [("gate_proj", &moe.gate), ("up_proj", &moe.up), ("down_proj", &moe.down)] {
+                    match ex {
+                        crate::moe::Experts::Dense { w } if w.dtype().is_float() => {}
+                        crate::moe::Experts::Dense { .. } => return Err(Error::Unsupported(format!("layer {i} experts {en} has non-float weight"))),
+                        _ => return Err(Error::Unsupported(format!("checkpoint export requires dense weights (layer {i} experts {en} is quantised or GGUF)"))),
+                    }
+                }
+                if let Some(sh) = &moe.shared {
+                    check_proj(&sh.mlp.gate_up, &format!("layer {i} shared_expert.gate_up"))?;
+                    check_lin(&sh.mlp.down, &format!("layer {i} shared_expert.down_proj"))?;
+                    if let Some(g) = &sh.gate {
+                        check_lin(g, &format!("layer {i} shared_expert_gate"))?;
+                    }
+                }
+            }
+            FeedForward::Moe(_) => return Err(Error::Unsupported(format!("full fine-tuning does not support MoE layer {i}"))),
+        }
     }
     check_norm(&model.norm, "final norm")?;
     if let Some(h) = &model.lm_head {

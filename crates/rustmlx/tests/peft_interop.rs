@@ -139,12 +139,141 @@ fn adapters_match_peft() {
         assert!(gap(&per_device[0], &base) > 1e3 * LOGIT_TOL, "{name}: adapter had no effect");
     }
 }
-//
-// Also worth adding with the merge (the fixtures already cover them):
-// - per-module scales: compare `LoraConfig::scale(r, alpha, use_rslora)` for every module of
-//   the reference's "scales" entry with `scaling as f32` (exact for all values used here;
-//   L1 q_proj in rank_pattern has 8/6, a non-dyadic scale).
-// - save round trip: load each fixture adapter, `save` it to a temp dir, and check the
-//   safetensors keys/shapes/bits equal the PEFT-written file and the config re-parses
-//   to the same LoraConfig.
-// ---------------------------------------------------------------------------------------
+
+/// Per-module effective scales `LoraConfig::scale(r, alpha, use_rslora)` equal PEFT's recorded
+/// `"scales"` entries bit-for-bit once rounded to f32 (including non-dyadic 8/6 on L1 q_proj in
+/// `rank_pattern`).
+#[test]
+fn per_module_scales_match_peft() {
+    let r = reference();
+    let scales = r.get("scales").unwrap();
+    let model = LlamaModel::load(fixtures().join("base"), Device::Cpu).unwrap();
+    for name in ["lora", "rslora", "rank_pattern"] {
+        let adapter = rustmlx::lora::LoraAdapter::load(fixtures().join(name), &model).unwrap();
+        let modules = scales.get(name).unwrap().as_object().unwrap();
+        for (path, s) in modules {
+            let want_r = usize::try_from(s.get("r").unwrap().as_u64().unwrap()).unwrap();
+            let want_a = s.get("alpha").unwrap().as_f64().unwrap();
+            let want_scale = s.get("scaling").unwrap().as_f64().unwrap() as f32;
+            let (got_r, got_a) = adapter.config.rank_alpha(path);
+            assert_eq!(got_r, want_r, "{name} {path}: rank");
+            assert_eq!(got_a, want_a, "{name} {path}: alpha");
+            let got_scale = rustmlx::lora::LoraConfig::scale(got_r, got_a, adapter.config.use_rslora).unwrap();
+            assert_eq!(got_scale.to_bits(), want_scale.to_bits(), "{name} {path}: scale {got_scale} != {want_scale}");
+        }
+    }
+}
+
+/// Saving each PEFT fixture adapter via `LoraAdapter::save` and reloading reproduces the exact
+/// tensor keys, shapes, f32 bits, `LoraConfig`, and forward logits.
+#[test]
+fn save_round_trip_matches_peft_files() {
+    let model = LlamaModel::load(fixtures().join("base"), Device::Cpu).unwrap();
+    for name in ["lora", "rslora", "rank_pattern"] {
+        let orig_dir = fixtures().join(name);
+        let adapter = rustmlx::lora::LoraAdapter::load(&orig_dir, &model).unwrap();
+        let out_dir = std::env::temp_dir().join(format!("rustmlx-peft-rt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        adapter.save(&out_dir).unwrap();
+
+        let orig_st = SafeTensors::open(orig_dir.join("adapter_model.safetensors"), Device::Cpu).unwrap();
+        let saved_st = SafeTensors::open(out_dir.join("adapter_model.safetensors"), Device::Cpu).unwrap();
+        assert!(saved_st.metadata().iter().any(|(k, v)| k == "format" && v == "pt"));
+        let mut orig_keys: Vec<&str> = orig_st.names().collect();
+        let mut saved_keys: Vec<&str> = saved_st.names().collect();
+        orig_keys.sort_unstable();
+        saved_keys.sort_unstable();
+        assert_eq!(saved_keys, orig_keys, "{name}: safetensors keys");
+        for k in orig_keys {
+            let (a, b) = (orig_st.get(k).unwrap(), saved_st.get(k).unwrap());
+            assert_eq!((a.shape(), a.dtype()), (b.shape(), b.dtype()), "{name} {k}");
+            assert_eq!(a.to_bits().unwrap(), b.to_bits().unwrap(), "{name} {k}: bits");
+        }
+        let reloaded = rustmlx::lora::LoraAdapter::load(&out_dir, &model).unwrap();
+        assert_eq!(reloaded.config.r, adapter.config.r);
+        assert_eq!(reloaded.config.alpha, adapter.config.alpha);
+        assert_eq!(reloaded.config.use_rslora, adapter.config.use_rslora);
+        assert_eq!(reloaded.config.rank_pattern, adapter.config.rank_pattern);
+        assert_eq!(reloaded.config.alpha_pattern, adapter.config.alpha_pattern);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}
+
+/// Merging PEFT-written adapters (`lora`, `rslora`, `rank_pattern`) into the base model and
+/// exporting a standalone Hugging Face checkpoint (`save_merged_checkpoint`, loaded back with no
+/// adapter) matches PyTorch + PEFT within `LOGIT_TOL`, with GPU == CPU bit-exactness.
+#[test]
+fn merged_adapters_and_exported_checkpoints_match_peft() {
+    let r = reference();
+    let toks = tokens(&r);
+    let base = ref_logits(&r, "base");
+    let bits = |l: &[Vec<f32>]| l.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for name in ["lora", "rslora", "rank_pattern"] {
+        let want = ref_logits(&r, name);
+        let mut per_device = vec![];
+        for (di, dev) in [Device::Gpu, Device::Cpu].into_iter().enumerate() {
+            let mut model = LlamaModel::load(fixtures().join("base"), dev).unwrap();
+            let adapter = rustmlx::lora::LoraAdapter::load(fixtures().join(name), &model).unwrap();
+            let out_dir = std::env::temp_dir().join(format!("rustmlx-peft-merged-{name}-{di}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out_dir);
+            rustmlx::lora::save_merged_checkpoint(&mut model, &adapter, fixtures().join("base"), &out_dir, None).unwrap();
+            assert!(model.adapter.is_none(), "{name}: merge must clear model.adapter");
+            let in_mem = logits(&model, &toks);
+            let reloaded = LlamaModel::load(&out_dir, dev).unwrap();
+            assert!(reloaded.adapter.is_none());
+            let from_disk = logits(&reloaded, &toks);
+            assert_eq!(bits(&in_mem), bits(&from_disk), "{name} {dev:?}: reloaded merged checkpoint != in-memory merged model");
+            per_device.push(from_disk);
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+        assert_eq!(bits(&per_device[0]), bits(&per_device[1]), "{name}: merged GPU != CPU");
+        let d = gap(&per_device[0], &want);
+        eprintln!("{name} (merged): worst row-normalised gap vs PEFT = {d:.3e} (tolerance {LOGIT_TOL:.0e})");
+        assert!(d <= LOGIT_TOL, "{name}: merged logits differ from PEFT by {d:.3e} > {LOGIT_TOL:.0e}");
+        assert!(gap(&per_device[0], &base) > 1e3 * LOGIT_TOL, "{name}: merged adapter had no effect");
+    }
+}
+
+/// Ordinary `bf16` safetensors LoRA interop: convert the PEFT base fixture to a `bf16`
+/// safetensors checkpoint, run each f32 PEFT adapter both unmerged (`bf16` base + `f32` adapter)
+/// and merged (`bf16` `merge_attached`), verify GPU == CPU bit-exactness in both modes, and
+/// confirm close agreement with PyTorch + PEFT's f32 reference logits.
+#[test]
+fn bf16_ordinary_lora_and_merge_match_peft() {
+    let r = reference();
+    let toks = tokens(&r);
+    let base_ref = ref_logits(&r, "base");
+    let bf16_dir = std::env::temp_dir().join(format!("rustmlx-peft-bf16-base-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bf16_dir);
+    {
+        let mut m = LlamaModel::load(fixtures().join("base"), Device::Gpu).unwrap();
+        let zero_a = rustmlx::lora::LoraAdapter::new(&m, rustmlx::lora::LoraConfig::default()).unwrap();
+        rustmlx::lora::save_merged_checkpoint(&mut m, &zero_a, fixtures().join("base"), &bf16_dir, Some(Dtype::BF16)).unwrap();
+    }
+    let bits = |l: &[Vec<f32>]| l.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for name in ["lora", "rslora", "rank_pattern"] {
+        let want = ref_logits(&r, name);
+        let (mut unmerged_devs, mut merged_devs) = (vec![], vec![]);
+        for dev in [Device::Gpu, Device::Cpu] {
+            let mut m = LlamaModel::load(&bf16_dir, dev).unwrap();
+            assert_eq!(m.activation_dtype(), Dtype::BF16);
+            assert!(m.is_dense_float());
+            assert_eq!(m.weight_kind_summary(), "bf16 dense");
+            rustmlx::lora::LoraAdapter::load_into(fixtures().join(name), &mut m).unwrap();
+            unmerged_devs.push(logits(&m, &toks));
+            rustmlx::lora::LoraAdapter::merge_attached(&mut m, None).unwrap();
+            assert!(m.adapter.is_none());
+            merged_devs.push(logits(&m, &toks));
+        }
+        assert_eq!(bits(&unmerged_devs[0]), bits(&unmerged_devs[1]), "{name}: bf16 unmerged GPU != CPU");
+        assert_eq!(bits(&merged_devs[0]), bits(&merged_devs[1]), "{name}: bf16 merged GPU != CPU");
+        let du = gap(&unmerged_devs[0], &want);
+        let dm = gap(&merged_devs[0], &want);
+        let db = gap(&unmerged_devs[0], &merged_devs[0]);
+        eprintln!("{name} (bf16): unmerged vs PEFT f32 = {du:.3e}, merged vs PEFT f32 = {dm:.3e}, unmerged vs merged = {db:.3e}");
+        // bf16 unit roundoff is 2^-8 ≈ 3.9e-3; 2.5e-2 row-normalised is well below the 6.6e-2..1.7e-1 adapter shift
+        assert!(du <= 2.5e-2 && dm <= 2.5e-2 && db <= 1.5e-2, "{name}: bf16 gaps du={du:.3e} dm={dm:.3e} db={db:.3e}");
+        assert!(gap(&merged_devs[0], &base_ref) > 4e-2, "{name}: bf16 merged adapter had no effect");
+    }
+    let _ = std::fs::remove_dir_all(&bf16_dir);
+}

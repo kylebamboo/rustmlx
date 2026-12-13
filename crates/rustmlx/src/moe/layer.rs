@@ -1,0 +1,329 @@
+//! Sparse MoE layer, packed expert weights, and Hugging Face / `mlx-lm` weight loading.
+
+use super::{MAX_EXPERTS, check_packed, combine, route, sigmoid};
+use crate::GgufWeight;
+use crate::array::Array;
+use crate::nn::{Linear, Mlp, Quantization, Weights};
+use crate::{BinaryOp, Dtype, Error, Result};
+
+/// One projection of every expert, packed: dense [E, N, K], MLX-quantised, or GGUF
+/// block-quantised (an `ffn_*_exps` tensor).
+pub enum Experts {
+    Dense { w: Array },
+    Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32 },
+    Gguf { w: GgufWeight },
+}
+
+impl Experts {
+    /// `{name}.weight` [E, N, K] (+ `.scales` / `.biases` if quantised; group and bits from
+    /// the config's quantisation for `name`).
+    pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Experts> {
+        if let Some(g) = w.gguf(&format!("{name}.weight")) {
+            if g.shape().len() != 3 {
+                return Err(Error::Format(format!("{name}: GGUF packed experts of shape {:?}", g.shape())));
+            }
+            return Ok(Experts::Gguf { w: g.clone() });
+        }
+        let weight = w.get(&format!("{name}.weight"))?;
+        if !w.contains(&format!("{name}.scales")) {
+            if weight.ndim() != 3 {
+                return Err(Error::Format(format!("{name}: packed experts of shape {:?}", weight.shape())));
+            }
+            return Ok(Experts::Dense { w: weight });
+        }
+        let q = quant.ok_or_else(|| Error::Format(format!("{name} is quantised but config.json has no quantization")))?;
+        let (group, bits) = q.for_module(name).ok_or_else(|| Error::Format(format!("{name} is quantised but configured unquantised")))?;
+        let (scales, biases) = (w.get(&format!("{name}.scales"))?, w.get(&format!("{name}.biases"))?);
+        check_packed(&weight, &scales, &biases, group, bits).map_err(|e| Error::Format(format!("{name}: {e}")))?;
+        Ok(Experts::Quantized { wq: weight, scales, biases, group, bits })
+    }
+
+    /// Standard Hugging Face per-expert 2-D dense float tensors
+    /// `{prefix}.{0..num_experts}.{proj}.weight` (`[N, K]`), stacked once in ascending expert
+    /// order into `Experts::Dense { w: [E, N, K] }` (docs/FP_CONTRACT_LORA_MERGE.md §4.1).
+    pub fn load_hf_per_expert(w: &Weights, prefix: &str, proj: &str, num_experts: usize) -> Result<Experts> {
+        if num_experts == 0 {
+            return Err(Error::Format(format!("{prefix}: num_experts must be > 0")));
+        }
+        if w.contains(&format!("{prefix}.{num_experts}.{proj}.weight")) {
+            return Err(Error::Format(format!("{prefix}: found extra expert {num_experts} beyond num_experts {num_experts}")));
+        }
+        let mut planes = Vec::with_capacity(num_experts);
+        let mut want_shape: Option<(usize, usize, Dtype)> = None;
+        for e in 0..num_experts {
+            let base = format!("{prefix}.{e}.{proj}");
+            if w.contains(&format!("{base}.scales")) || w.gguf(&format!("{base}.weight")).is_some() {
+                return Err(Error::Unsupported(format!("{base}: quantised per-expert MoE tensors are not supported (expected dense float or packed switch_mlp)")));
+            }
+            if w.contains(&format!("{base}.bias")) {
+                return Err(Error::Unsupported(format!("{base}: MoE expert bias is not supported")));
+            }
+            let t = w.get(&format!("{base}.weight"))?;
+            let &[n, k] = t.shape() else {
+                return Err(Error::Format(format!("{base}.weight: expected 2-D [N, K], got {:?}", t.shape())));
+            };
+            if !t.dtype().is_float() {
+                return Err(Error::Unsupported(format!("{base}.weight: expected float dtype, got {:?}", t.dtype())));
+            }
+            match want_shape {
+                None => want_shape = Some((n, k, t.dtype())),
+                Some((wn, wk, wdt)) if (n, k, t.dtype()) != (wn, wk, wdt) => {
+                    return Err(Error::Format(format!("{base}.weight is [{n}, {k}] {:?}, expected [{wn}, {wk}] {wdt:?}", t.dtype())));
+                }
+                Some(_) => {}
+            }
+            planes.push(t.try_reshape(&[1, n, k])?);
+        }
+        let refs: Vec<&Array> = planes.iter().collect();
+        let stacked = Array::try_concatenate(&refs, 0)?.try_contiguous()?;
+        crate::eval(&[&stacked])?;
+        Ok(Experts::Dense { w: stacked })
+    }
+
+    /// The arrays holding the experts (weights, or quantised planes).
+    pub fn arrays(&self) -> Vec<Array> {
+        match self {
+            Experts::Dense { w } => vec![w.clone()],
+            Experts::Quantized { wq, scales, biases, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
+            Experts::Gguf { w } => {
+                let (qs, meta) = w.planes();
+                vec![qs.clone(), meta.clone()]
+            }
+        }
+    }
+
+    /// Experts E.
+    pub fn num_experts(&self) -> usize {
+        match self {
+            Experts::Dense { w } => w.shape()[0],
+            Experts::Quantized { wq, .. } => wq.shape()[0],
+            Experts::Gguf { w } => w.shape()[0],
+        }
+    }
+
+    /// (N, K): outputs and inputs per expert.
+    pub fn dims(&self) -> (usize, usize) {
+        match self {
+            Experts::Dense { w } => (w.shape()[1], w.shape()[2]),
+            Experts::Quantized { wq, scales, group, .. } => (wq.shape()[1], scales.shape()[2] * group),
+            Experts::Gguf { w } => (w.shape()[1], w.shape()[2]),
+        }
+    }
+
+    /// `y[t, j] = x[t, j] @ W[idx[t, j]]^T`.
+    pub fn forward(&self, x: &Array, idx: &Array) -> Result<Array> {
+        match self {
+            Experts::Dense { w } => x.try_gather_matmul(idx, w),
+            Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
+            Experts::Gguf { w } => x.try_gather_gguf_matmul(idx, w),
+        }
+    }
+}
+
+/// Shared expert added once after the routed combine: `sigmoid(gate(x)) * mlp(x)` on Qwen2-MoE
+/// / Qwen3.5-MoE / Qwen4, or ungated `mlp(x)` when `gate` is `None` (Llama 4).
+pub struct SharedExpert {
+    pub mlp: Mlp,
+    /// Optional `shared_expert_gate`, `[1, D]`.
+    pub gate: Option<Linear>,
+}
+
+/// MoE hyper-parameters (`config.json`, or its `text_config`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeConfig {
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+    pub norm_topk_prob: bool,
+    /// Layer i is sparse iff i is not in `mlp_only_layers` and (i + 1) % step == 0 (HF).
+    pub decoder_sparse_step: usize,
+    pub mlp_only_layers: Vec<usize>,
+    /// Llama 4 routing: `top_k` on raw logits, `sigmoid` weight applied to the expert input before
+    /// `gate_proj`/`up_proj` rather than after `down_proj` (docs/FP_CONTRACT_LLAMA4.md §2).
+    pub sigmoid_pre_input: bool,
+}
+
+impl MoeConfig {
+    /// `None` if the config has no `num_experts` (or 0): a dense model.
+    pub fn from_json(t: &crate::json::Json) -> Result<Option<MoeConfig>> {
+        use crate::json::Json;
+        let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
+        let Some(num_experts) = int("num_experts").filter(|&e| e > 0) else { return Ok(None) };
+        if num_experts > MAX_EXPERTS {
+            return Err(Error::Unsupported(format!("config.json: {num_experts} experts (at most {MAX_EXPERTS})")));
+        }
+        let need = |k: &str| int(k).ok_or_else(|| Error::Format(format!("config.json: MoE model without integer {k}")));
+        let k = need("num_experts_per_tok")?;
+        if k == 0 || k > num_experts {
+            return Err(Error::Format(format!("config.json: num_experts_per_tok {k} with {num_experts} experts")));
+        }
+        let only = match t.get("mlp_only_layers") {
+            Some(Json::Array(v)) => v.iter().map(|x| x.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| Error::Format("config.json: mlp_only_layers".into()))).collect::<Result<_>>()?,
+            _ => vec![],
+        };
+        Ok(Some(MoeConfig {
+            num_experts,
+            num_experts_per_tok: k,
+            moe_intermediate_size: need("moe_intermediate_size")?,
+            // HF's defaults when the key is absent: Qwen3-VL-MoE always renormalises; Qwen3-MoE
+            // and Qwen2-MoE configs default to false
+            norm_topk_prob: match t.get("norm_topk_prob") {
+                Some(v) => v.as_bool().ok_or_else(|| Error::Format("config.json: norm_topk_prob must be a boolean".into()))?,
+                None => t.get("model_type").and_then(Json::as_str).is_some_and(|m| m.starts_with("qwen3_vl_moe")),
+            },
+            decoder_sparse_step: int("decoder_sparse_step").unwrap_or(1).max(1),
+            mlp_only_layers: only,
+            sigmoid_pre_input: false,
+        }))
+    }
+
+    /// Whether layer `i` is a sparse MoE layer.
+    pub fn is_sparse(&self, i: usize) -> bool {
+        !self.mlp_only_layers.contains(&i) && (i + 1).is_multiple_of(self.decoder_sparse_step)
+    }
+}
+
+/// A sparse MoE feed-forward layer (Qwen3-MoE; Qwen2-MoE with its shared expert).
+pub struct SparseMoe {
+    /// Router `gate`: [E, D].
+    pub router: Linear,
+    pub gate: Experts,
+    pub up: Experts,
+    pub down: Experts,
+    pub top_k: usize,
+    pub norm_topk_prob: bool,
+    pub sigmoid_pre_input: bool,
+    pub shared: Option<SharedExpert>,
+}
+
+/// The intermediate arrays of one MoE forward (tests, diagnostics).
+pub struct MoeTrace {
+    pub idx: Array,
+    pub weights: Array,
+    pub out: Array,
+}
+
+impl SparseMoe {
+    /// `mlx-lm` / `mlx-vlm` packed layout (`{p}.switch_mlp.{gate,up,down}_proj`) or standard
+    /// Hugging Face dense per-expert 2-D layout (`{p}.experts.{0..E}.{gate,up,down}_proj`),
+    /// with `{p}.gate` (router) and optional `{p}.shared_expert.*` + `{p}.shared_expert_gate`.
+    pub fn load(w: &Weights, p: &str, cfg: &MoeConfig, quant: Option<&Quantization>) -> Result<SparseMoe> {
+        let switch_prefix = format!("{p}.switch_mlp.");
+        let hf_prefix = format!("{p}.experts.");
+        let fused_v5 = format!("{p}.experts.gate_up_proj");
+        let has_switch = w.names().any(|n| n.starts_with(&switch_prefix));
+        let has_hf = w.names().any(|n| n.starts_with(&hf_prefix) && !n.starts_with(&fused_v5));
+        if has_switch && has_hf {
+            return Err(Error::Format(format!("{p}: ambiguous MoE weights (both switch_mlp.* and experts.* exist)")));
+        }
+        if !has_switch && !has_hf {
+            if w.contains(&fused_v5) || w.contains(&format!("{fused_v5}.weight")) {
+                return Err(Error::Unsupported(format!("{p}: fused transformers v5 experts.gate_up_proj layout is not supported")));
+            }
+            return Err(Error::Unsupported(format!(
+                "{p}: MoE experts must use packed {p}.switch_mlp.* or dense per-expert {p}.experts.{{0..{}}}.*",
+                cfg.num_experts
+            )));
+        }
+        let lin = |n: &str| Linear::load(w, n, quant);
+        let (gate, up, down) = if has_switch {
+            let ex = |n: &str| Experts::load(w, &format!("{p}.switch_mlp.{n}"), quant);
+            (ex("gate_proj")?, ex("up_proj")?, ex("down_proj")?)
+        } else {
+            let ep = format!("{p}.experts");
+            (
+                Experts::load_hf_per_expert(w, &ep, "gate_proj", cfg.num_experts)?,
+                Experts::load_hf_per_expert(w, &ep, "up_proj", cfg.num_experts)?,
+                Experts::load_hf_per_expert(w, &ep, "down_proj", cfg.num_experts)?,
+            )
+        };
+        let shared = if w.contains(&format!("{p}.shared_expert.gate_proj.weight")) {
+            let (gp, up, dn) = (lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?, lin(&format!("{p}.shared_expert.down_proj"))?);
+            let g = if w.contains(&format!("{p}.shared_expert_gate.weight")) {
+                Some(lin(&format!("{p}.shared_expert_gate"))?)
+            } else {
+                None
+            };
+            // shapes against the router's input width D, checked here rather than at the
+            // first forward
+            let d = lin(&format!("{p}.gate"))?.in_features();
+            let si = gp.out_features();
+            let g_ok = g.as_ref().is_none_or(|gl| gl.in_features() == d && gl.out_features() == 1);
+            if gp.in_features() != d || up.in_features() != d || up.out_features() != si || dn.in_features() != si || dn.out_features() != d || !g_ok {
+                return Err(Error::Format(format!("{p}: shared expert shapes do not match hidden size {d}")));
+            }
+            Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
+        } else {
+            None
+        };
+        let m = SparseMoe {
+            router: lin(&format!("{p}.gate"))?,
+            gate,
+            up,
+            down,
+            top_k: cfg.num_experts_per_tok,
+            norm_topk_prob: cfg.norm_topk_prob,
+            sigmoid_pre_input: cfg.sigmoid_pre_input,
+            shared,
+        };
+        let e = m.router.out_features();
+        let (i, d) = m.gate.dims();
+        let ok = e == cfg.num_experts
+            && [&m.gate, &m.up, &m.down].iter().all(|x| x.num_experts() == e)
+            && m.up.dims() == (i, d)
+            && m.down.dims() == (d, i)
+            && i == cfg.moe_intermediate_size
+            && m.router.in_features() == d;
+        if !ok {
+            return Err(Error::Format(format!("{p}: router [{e}, {}] and experts gate {:?} up {:?} down {:?} do not match num_experts {} / moe_intermediate_size {}", m.router.in_features(), m.gate.dims(), m.up.dims(), m.down.dims(), cfg.num_experts, cfg.moe_intermediate_size)));
+        }
+        Ok(m)
+    }
+
+    /// The layer on `x` [.., D] (same shape out).
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        Ok(self.forward_traced(x)?.out)
+    }
+
+    /// As [`SparseMoe::forward`], also returning the routing.
+    pub fn forward_traced(&self, x: &Array) -> Result<MoeTrace> {
+        let d = x.shape().last().copied().unwrap_or(0);
+        let t = x.size().checked_div(d).unwrap_or(0);
+        let h = x.try_reshape(&[t, d])?;
+        let dt = h.dtype();
+        let logits = self.router.forward(&h)?;
+        let (idx, w, hb) = if self.sigmoid_pre_input {
+            let l32 = logits.try_astype(Dtype::F32)?;
+            let idx = l32.try_top_k(self.top_k)?;
+            let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
+            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?.try_binary(&w.try_reshape(&[t, self.top_k, 1])?, BinaryOp::Mul)?;
+            (idx, w, hb)
+        } else {
+            let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
+            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
+            (idx, w, hb)
+        };
+        let a = match (&self.gate, &self.up) {
+            (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
+            _ => Array::try_swiglu(&self.gate.forward(&hb, &idx)?, &self.up.forward(&hb, &idx)?)?,
+        };
+        let y = self.down.forward(&a, &idx)?;
+        let mut out = if self.sigmoid_pre_input {
+            let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+            for s in 1..self.top_k {
+                acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+            }
+            acc
+        } else {
+            combine(&w, &y)?
+        };
+        if let Some(s) = &self.shared {
+            let mut sh = s.mlp.forward(&h)?;
+            if let Some(g) = &s.gate {
+                sh = sigmoid(&g.forward(&h)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+            }
+            out = out.try_binary(&sh, BinaryOp::Add)?;
+        }
+        Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })
+    }
+}

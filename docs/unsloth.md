@@ -26,7 +26,9 @@ What loads:
 - `layers_to_transform`, which Unsloth often sets;
 - `target_modules` as leaf names, full paths, or `"all-linear"`;
 - `modules_to_save` for decoder RMSNorms (`input_layernorm`, `post_attention_layernorm`, `q_norm`,
-  `k_norm`, `norm`) and untied dense `lm_head` via `LoraAdapter::load_into`.
+  `k_norm`, `norm`) and untied dense `lm_head` via `LoraAdapter::load_into`;
+- PEFT/Unsloth 2-D per-expert MoE adapters (`mlp.experts.{0..E}.{gate,up,down}_proj`, when every
+  expert `0..E-1` of an adapted projection is targeted with a uniform rank across experts).
 
 What is refused, with a clear error rather than wrong output:
 - DoRA;
@@ -34,17 +36,28 @@ What is refused, with a clear error rather than wrong output:
   zero-centred norms);
 - `fan_in_fan_out`;
 - adapters whose initialisation needs a modified base (PiSSA, OLoRA, CorDA, LoftQ);
-- per-expert HF `experts.N.*` adapters, router (`mlp.gate`), and `shared_expert` adapters.
-  (rustmlx's opt-in 3-D packed `switch_mlp.{gate,up,down}_proj` expert adapters are **rustmlx-only**
-  and not loadable by PEFT/Unsloth, which would silently ignore `switch_mlp.*` keys; use
-  attention-only `--targets attn`, the MoE default, for PEFT/Unsloth interop — see
+- partial per-expert subsets (only some experts `e` adapted), router (`mlp.gate`), and
+  `shared_expert` adapters.
+  (On MoE models, `LoraAdapter::save` writes packed 3-D `switch_mlp.{gate,up,down}_proj` keys by
+  default; pass `--peft-experts` to `lora_train` or call `LoraAdapter::save_peft` to emit standard
+  2-D `mlp.experts.{0..E}.*` keys for PEFT/Unsloth — see
+  [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) and
   [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md).)
 
-## A rustmlx adapter in Unsloth or PEFT
+## A rustmlx adapter (or merged checkpoint) in Unsloth or PEFT
 
-`lora_train` (or `LoraAdapter::save`) writes exactly PEFT's layout and `adapter_config.json` fields,
-including `base_model_name_or_path`. Load it with `PeftModel.from_pretrained(base, "my-adapter")`, or
-with Unsloth's loader on the same base model.
+`lora_train` (or `LoraAdapter::save`, and `LoraAdapter::save_peft` / `--peft-experts` for MoE expert
+adapters) writes PEFT's layout and `adapter_config.json` fields, including `base_model_name_or_path`.
+Load it with `PeftModel.from_pretrained(base, "my-adapter")`, or with Unsloth's loader on the same
+base model.
+
+On a dense `bf16`/`f16`/`f32` safetensors base model (including official Hugging Face per-expert
+`mlp.experts.{0..E}.*` MoE checkpoints), `examples/lora_merge` (`--base ... --adapter ... --out ...`)
+or `lora_train --save-merged DIR` (`lora::save_merged_checkpoint`) merges `W + (B @ A) * scale` into
+a standalone Hugging Face safetensors directory (matching `PeftModel.merge_and_unload()`, verified
+against PyTorch + PEFT in `tests/peft_interop.rs`) that `transformers.AutoModelForCausalLM`, vLLM,
+Unsloth (`merged_16bit`), or `rustmlx` (`LlamaModel::load`, `quantize`) load directly with no
+adapter attached.
 
 ## How close the results are
 

@@ -26,11 +26,41 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
+    run_cli(std::env::args().skip(1).collect())
+}
+
+const HELP: &str = "\
+rustmlx full-train — full-parameter dense fine-tuning with f32 master weights & HF safetensors export
+
+usage:
+  rustmlx full-train [OPTIONS] --out <checkpoint-dir> <dense-model-dir>
+
+options:
+  --out DIR            Output Hugging Face safetensors checkpoint directory (required)
+  --data FILE.jsonl    JSONL {\"prompt\": ..., \"response\": ...} dataset (default: 3 built-in pairs)
+  --steps N            AdamW optimiser steps (default: 20)
+  --lr X               AdamW learning rate >= 0 (default: 1e-5)
+  --weight-decay W     Decoupled AdamW weight decay >= 0 (default: 0.0; 0.01 typical for multi-epoch runs)
+  --freeze-embed       Freeze embed_tokens.weight (and tied lm_head) to save 32 * V * D bytes of RAM
+  --batch B            Sequences per micro-batch (default: 1)
+  --accum N            Gradient accumulation micro-batches per step (default: 1)
+  --cpu                Run on CPU reference stream (bit-identical to GPU)
+  -h, --help           Print this help and exit
+
+example:
+  rustmlx full-train --lr 1e-5 --weight-decay 0.01 --freeze-embed --accum 8 --steps 50 --data train.jsonl --out ./ft ./Qwen3.5-0.8B";
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let (mut steps, mut batch, mut accum) = (20usize, 1usize, 1usize);
     let mut cfg = FullTrainConfig::default();
     let (mut cpu, mut data, mut out, mut model_path) = (false, None::<String>, None::<String>, None::<String>);
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
             args.next().unwrap_or_else(|| {

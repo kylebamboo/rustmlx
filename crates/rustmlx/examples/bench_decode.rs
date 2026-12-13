@@ -31,8 +31,18 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(std::env::args().skip(1).collect())
+}
+
+pub fn run_cli(args: Vec<String>) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=bf16|f16|f32|default]"
+        );
+        return Ok(());
+    }
     let trace = args.iter().any(|a| a == "--trace");
     let timeline = args.iter().any(|a| a == "--timeline");
     let profile = trace || args.iter().any(|a| a == "--profile");

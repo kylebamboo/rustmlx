@@ -268,6 +268,34 @@ fn check_pattern_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_decimal(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parse a canonical per-expert PEFT target entry:
+/// `model.layers.{i}.mlp.experts.{e}.{gate|up|down}_proj` -> `(Some(i), e, Module)`
+/// or `[mlp.]experts.{e}.{gate|up|down}_proj` -> `(None, e, Module)`.
+pub(crate) fn parse_peft_expert_target(t: &str) -> Option<(Option<usize>, usize, Module)> {
+    let parse_tail = |rest: &str| -> Option<(usize, Module)> {
+        let (es, proj) = rest.split_once('.')?;
+        let e = parse_decimal(es)?;
+        let m = [Module::Gate, Module::Up, Module::Down].into_iter().find(|m| m.name() == proj)?;
+        Some((e, m))
+    };
+    if let Some(after) = t.strip_prefix("model.layers.") {
+        let (ls, rest) = after.split_once(".mlp.experts.")?;
+        let i = parse_decimal(ls)?;
+        let (e, m) = parse_tail(rest)?;
+        return Some((Some(i), e, m));
+    }
+    let rest = t.strip_prefix("mlp.experts.").or_else(|| t.strip_prefix("experts."))?;
+    let (e, m) = parse_tail(rest)?;
+    Some((None, e, m))
+}
+
 /// Paths PEFT would see that we never adapt (refused when targeted).
 const UNSUPPORTED_PATHS: [&str; 2] = ["model.embed_tokens", "lm_head"];
 
@@ -406,10 +434,38 @@ impl LoraConfig {
         self.targets_path(layer, &module.path(layer))
     }
 
-    /// Is `module` of block `layer` of `c` adapted? (Uses `mlp.switch_mlp.{name}` on sparse MoE
-    /// layers, matching leaf names like `"gate_proj"`, `"switch_mlp.gate_proj"`, or full paths.)
+    /// Is `module` of block `layer` of `c` adapted? (Matches `mlp.switch_mlp.{name}`, leaf names
+    /// like `"gate_proj"`, or PEFT's per-expert `mlp.experts.{0..E}.{name}` on sparse MoE layers.)
     pub fn targets_at(&self, c: &Config, layer: usize, module: Module) -> bool {
-        self.targets_path(layer, &module.path_at(c, layer))
+        if self.targets_path(layer, &module.path_at(c, layer)) {
+            return true;
+        }
+        if module.is_moe_expert(c, layer) {
+            let peft_p0 = format!("model.layers.{layer}.mlp.experts.0.{}", module.name());
+            return self.targets_path(layer, &peft_p0);
+        }
+        false
+    }
+
+    /// `(r, alpha)` of `module` at block `layer` of `c`, preserving PEFT's first-match-wins
+    /// pattern order across both `mlp.switch_mlp.{name}` and `mlp.experts.{e}.{name}`.
+    pub fn rank_alpha_at(&self, c: &Config, layer: usize, module: Module) -> (usize, f64) {
+        self.rank_alpha_expert(c, layer, module, 0)
+    }
+
+    fn rank_alpha_expert(&self, c: &Config, layer: usize, module: Module, expert: usize) -> (usize, f64) {
+        let sw = module.path_at(c, layer);
+        if !module.is_moe_expert(c, layer) {
+            return self.rank_alpha(&sw);
+        }
+        let ex = format!("model.layers.{layer}.mlp.experts.{expert}.{}", module.name());
+        let hit = |raw_k: &str| {
+            let ck = canonical_path(raw_k);
+            pattern_matches(&ck, &sw) || pattern_matches(&ck, &ex)
+        };
+        let r = self.rank_pattern.iter().find(|(k, _)| hit(k)).map_or(self.r, |p| p.1);
+        let a = self.alpha_pattern.iter().find(|(k, _)| hit(k)).map_or(self.alpha, |p| p.1);
+        (r, a)
     }
 
     fn targets_path(&self, layer: usize, path: &str) -> bool {
@@ -496,18 +552,52 @@ impl LoraConfig {
             if list.is_empty() {
                 return Err(Error::InvalidArgument("target_modules is empty".into()));
             }
-            for t in &list.iter().map(|t| canonical_path(t)).collect::<Vec<_>>() {
+            let canon_list: Vec<String> = list.iter().map(|t| canonical_path(t)).collect();
+            let mut per_expert_hits: std::collections::HashMap<(usize, Module), std::collections::HashSet<usize>> = std::collections::HashMap::new();
+            for t in &canon_list {
                 if UNSUPPORTED_PATHS.iter().any(|p| target_matches(t, p)) {
                     return Err(Error::Unsupported(format!("target module {t:?}: adapters on the embedding or the output head are not supported")));
                 }
                 let parts: Vec<&str> = t.split('.').collect();
+                if parts.contains(&"experts") {
+                    let Some((opt_l, e, m)) = parse_peft_expert_target(t) else {
+                        return Err(Error::Unsupported(format!("target module {t:?}: unrecognized MoE expert target path")));
+                    };
+                    let Some(mc) = &c.moe else {
+                        return Err(Error::Unsupported(format!("target module {t:?}: model has no MoE layers")));
+                    };
+                    if e >= mc.num_experts {
+                        return Err(Error::Format(format!("target module {t:?}: expert {e} >= num_experts {}", mc.num_experts)));
+                    }
+                    match opt_l {
+                        Some(i) => {
+                            if i >= num_layers || !m.is_moe_expert(c, i) {
+                                return Err(Error::Format(format!("target module {t:?}: layer {i} is not a sparse MoE layer")));
+                            }
+                            per_expert_hits.entry((i, m)).or_default().insert(e);
+                        }
+                        None => {
+                            let mut any_sparse = false;
+                            for i in 0..num_layers {
+                                if m.is_moe_expert(c, i) && self.layer_selected(i) {
+                                    any_sparse = true;
+                                    per_expert_hits.entry((i, m)).or_default().insert(e);
+                                }
+                            }
+                            if !any_sparse {
+                                return Err(Error::InvalidArgument(format!("target module {t:?} matches no selected sparse MoE layer")));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if parts.last() == Some(&"conv1d")
-                    || parts.iter().any(|p| ["visual", "mtp", "shared_expert", "shared_experts", "shared_expert_gate", "experts"].contains(p))
+                    || parts.iter().any(|p| ["visual", "mtp", "shared_expert", "shared_experts", "shared_expert_gate"].contains(p))
                     || parts.ends_with(&["mlp", "gate"])
                     || *t == "gate"
                 {
                     return Err(Error::Unsupported(format!(
-                        "target module {t:?}: only attention, MLP/packed switch_mlp experts, and linear-attention projections of the text decoder can carry adapters (not conv1d, router gate, per-expert experts.N.*, shared_expert, vision tower, or MTP head)"
+                        "target module {t:?}: only attention, MLP/MoE experts, and linear-attention projections of the text decoder can carry adapters (not conv1d, router gate, shared_expert, vision tower, or MTP head)"
                     )));
                 }
                 // a full path naming a projection its layer does not have (e.g. self_attn.q_proj of a linear-attention layer)
@@ -519,6 +609,46 @@ impl LoraConfig {
                     return Err(Error::InvalidArgument(format!("target module {t:?} matches no projection (q/k/v/o/gate/up/down_proj, switch_mlp.{{gate,up,down}}_proj, or in_proj_qkv/z/b/a and out_proj of a linear-attention layer) of this {num_layers}-layer model")));
                 }
             }
+            if let Some(mc) = &c.moe {
+                for ((i, m), seen) in &per_expert_hits {
+                    if !self.targets_path(*i, &m.path_at(c, *i)) && seen.len() != mc.num_experts {
+                        return Err(Error::Unsupported(format!(
+                            "layer {i} {}: per-expert target_modules lists {} of {} experts (partial expert subsets are not supported)",
+                            m.name(),
+                            seen.len(),
+                            mc.num_experts
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(mc) = &c.moe {
+            for i in 0..num_layers {
+                for m in [Module::Gate, Module::Up, Module::Down] {
+                    if m.is_moe_expert(c, i) && self.targets_at(c, i, m) {
+                        let base_ra = self.rank_alpha_expert(c, i, m, 0);
+                        let raw_ex0 = self.rank_alpha(&format!("model.layers.{i}.mlp.experts.0.{}", m.name()));
+                        let has_exp_pat = self.rank_pattern.iter().any(|(k, _)| k.contains("experts."))
+                            || self.alpha_pattern.iter().any(|(k, _)| k.contains("experts."));
+                        if has_exp_pat && raw_ex0 != base_ra {
+                            return Err(Error::Unsupported(format!(
+                                "layer {i} {}: conflicting switch_mlp and experts.N rank/alpha patterns ({base_ra:?} vs {raw_ex0:?})",
+                                m.name()
+                            )));
+                        }
+                        for e in 1..mc.num_experts {
+                            let ra = self.rank_alpha_expert(c, i, m, e);
+                            let raw_e = self.rank_alpha(&format!("model.layers.{i}.mlp.experts.{e}.{}", m.name()));
+                            if ra != base_ra || (has_exp_pat && raw_e != raw_ex0) {
+                                return Err(Error::Unsupported(format!(
+                                    "layer {i} {}: non-uniform per-expert rank/alpha ({base_ra:?} vs {ra:?} at expert {e}) is not supported",
+                                    m.name()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !(0..num_layers).any(|i| modules(i).any(|m| self.targets_at(c, i, m))) {
             return Err(Error::InvalidArgument("the configuration adapts no layer".into()));
@@ -526,7 +656,7 @@ impl LoraConfig {
         for i in 0..num_layers {
             for m in modules(i) {
                 if self.targets_at(c, i, m) {
-                    let (r, a) = self.rank_alpha(&m.path_at(c, i));
+                    let (r, a) = self.rank_alpha_at(c, i, m);
                     LoraConfig::scale(r, a, self.use_rslora).map_err(|e| Error::InvalidArgument(format!("{}: {e}", m.path_at(c, i))))?;
                 }
             }

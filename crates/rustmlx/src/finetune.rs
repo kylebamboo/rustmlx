@@ -11,7 +11,7 @@ mod export;
 mod slots;
 
 pub use export::{DEFAULT_SHARD_BYTES, save_checkpoint, save_safetensors, save_safetensors_sharded};
-pub(crate) use slots::check_dense_model;
+pub(crate) use export::{precheck_merged_export, save_checkpoint_merged, save_safetensors_merged};
 use slots::{PreparedSlot, Slot, collect_slots};
 
 /// Hyper-parameters for [`FullTrainer`].

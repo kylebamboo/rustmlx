@@ -11,14 +11,17 @@ adapter bits on every run, on the GPU or the CPU. The arithmetic is pinned in
 ```
 cargo run --release -p rustmlx --example lora_train -- --steps 60 --out my-adapter <model-dir or .gguf>
 cargo run --release -p rustmlx --example generate -- --adapter my-adapter <model-dir or .gguf> "<prompt>"
+# On a dense bf16/f16/f32 safetensors model, optionally merge into a standalone HF checkpoint:
+cargo run --release -p rustmlx --example lora_merge -- --base <model-dir> --adapter my-adapter --out my-merged-model
 ```
 
 `lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
 pair is wrapped in the model's chat format (ChatML, Llama 3 headers, or DeepSeek-R1-Distill
 `<｜begin▁of▁sentence｜><｜User｜>...<｜Assistant｜><think>\n...<｜end▁of▁sentence｜>`), and only the response tokens (plus the end-of-turn token)
 are trained on. By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
-hybrid models, and **attention only** on MoE models (opt in to packed MoE experts via `--targets attn+experts`,
-`--targets experts`, or `--targets all-linear`; note 3-D `switch_mlp` expert adapters are rustmlx-only).
+hybrid models, and **attention only** on MoE models (opt in to MoE experts via `--targets attn+experts`,
+`--targets experts`, or `--targets all-linear`; pass `--peft-experts` to save 2-D `mlp.experts.{0..E}.*`
+PEFT/Unsloth keys instead of packed 3-D `switch_mlp.*`).
 Flags: `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
 `attn+experts`, `linear-attn`, or comma-separated names like `q_proj,v_proj,gate_proj,up_proj,down_proj`),
 `--rank R`, `--alpha A`, `--dropout P` (bit-exact Philox-4x32-10 training dropout,
@@ -26,6 +29,9 @@ Flags: `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
 `--alpha-pattern K:A,...`, `--layers SPEC` (e.g. `0,1` or `12..28`), `--train-norms`,
 `--train-lm-head`, `--modules-to-save LIST` (train decoder RMSNorms and/or untied dense `lm_head`
 full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)),
+`--peft-experts` (write 2-D `mlp.experts.{0..E}.*` keys on MoE expert adapters),
+`--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
+safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
 `--batch B`, `--accum N`,
 `--rslora`, `--lr X`, `--seed S`, `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
@@ -52,7 +58,7 @@ Add `with_norms()`, `with_all_norms(&model)` (includes `q_norm`/`k_norm` when pr
 `with_lm_head()` to `LoraConfig` (or pass `--train-norms` / `--train-lm-head` /
 `--modules-to-save norms,lm_head` to `lora_train`) to train decoder RMSNorms and/or an untied dense
 `lm_head` full-rank with f32 master weights alongside LoRA adapters
-([FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)). Use
+([FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)).
 `LoraAdapter::load_into(dir, &mut model)` (used automatically by `generate --adapter`) restores any
 previously attached `modules_to_save` base weights and installs the new saved weights; use
 `LoraAdapter::detach_from(&mut model)` to detach and restore the base model cleanly. Plain
@@ -177,6 +183,45 @@ file (`tokenizer.ggml.add_bos_token = true`) but not on `tokenizer.json`.
   update's scale stable as r grows.
 - Per-module ranks: `rank_pattern` (e.g. `{"mlp.down_proj": 4}`) and `alpha_pattern`, as in PEFT.
 
+## Ordinary LoRA (`bf16`/`f16`/`f32` safetensors) vs QLoRA, and merging adapters
+
+`rustmlx::lora` uses the same deterministic `f32` low-rank training engine across both modes
+(`lora_train` logs which mode is active at startup via `LlamaModel::is_dense_float()` and
+`lora::estimate_memory`):
+
+- **Ordinary LoRA** (non-quantised `bf16`/`f16`/`f32` safetensors directory, including dense MoE in
+  either standard Hugging Face `mlp.experts.{0..E}.*` or `mlx-lm` `mlp.switch_mlp.*` layout):
+  trains directly against the exact published floating-point weights with zero quantisation noise,
+  simplifies parity checks against Hugging Face `transformers` + `peft` / Unsloth `bf16` LoRA, and
+  supports **deterministic adapter merging (`merge_and_unload`)** into a standalone Hugging Face
+  safetensors checkpoint (or subsequent `quantize` to GGUF).
+- **QLoRA** (MLX affine 4/8-bit safetensors or GGUF `Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/...): keeps base
+  weights compressed (roughly `3x–4x` smaller resident base footprint) and computes backward passes
+  directly over packed blocks ([FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)). QLoRA adapters
+  run via `--adapter` (merging into a quantised base is refused fail-closed, because re-quantising
+  would alter frozen blocks; to merge a QLoRA adapter, load the matching `bf16` Hugging Face base
+  checkpoint and run `lora_merge`).
+
+To merge an adapter into a dense base model ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)):
+
+```sh
+# Standalone merge + export (preserves base dtype by default, or convert with --dtype bf16|f16|f32):
+cargo run --release -p rustmlx --example lora_merge -- \
+  --base path/to/bf16-model --adapter my-adapter --out merged-model --dtype bf16
+
+# Or merge directly at the end of lora_train:
+cargo run --release -p rustmlx --example lora_train -- \
+  --steps 50 --out my-adapter --save-merged merged-model path/to/bf16-model
+```
+
+```rust
+use rustmlx::{Dtype, lora::{LoraAdapter, save_merged_checkpoint}};
+// In-memory merge_and_unload (clears model.adapter = None):
+LoraAdapter::merge_attached(&mut model, None)?;
+// Or merge an adapter and atomically export a standalone HF safetensors directory:
+save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtype::BF16))?;
+```
+
 ## Full dense fine-tuning (`rustmlx::finetune`)
 
 For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
@@ -194,7 +239,8 @@ cargo run --release -p rustmlx --example generate -- my-model "<prompt>"
 
 - Training computes in f32 (adapters, master weights, gradients, optimizer); QLoRA backward reads packed MLX affine and GGUF weights directly ([FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)) without materialising dequantised weights.
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
-- No AdaLoRA or DoRA yet (attention + FFN + packed MoE expert LoRA, Philox dropout,
-  `modules_to_save` for decoder RMSNorms and untied dense `lm_head`, and `rustmlx::finetune` full
-  dense fine-tuning are all supported). Adapters are never merged
-  into the base weights (a merged quantised weight would no longer be the frozen base).
+- No AdaLoRA or DoRA yet (attention + FFN + MoE expert LoRA, Philox dropout,
+  `modules_to_save` for decoder RMSNorms and untied dense `lm_head`, deterministic dense LoRA
+  merging/export, and `rustmlx::finetune` full dense fine-tuning are all supported). Merging into
+  quantised (MLX affine or GGUF) base weights is refused fail-closed; merge against the dense
+  `bf16`/`f16`/`f32` safetensors base instead.

@@ -4,9 +4,13 @@
 
 Qwen3-MoE and Qwen2-MoE models (including the Qwen3-VL-MoE text decoder) load from a model directory
 like any other model, with `LlamaModel::load(dir, Device::Gpu)` or the `generate` example. Experts
-must be stored **packed**, as mlx-lm / mlx-vlm checkpoints do (`mlp.switch_mlp.{gate,up,down}_proj`).
-Hugging Face's per-expert layout (`mlp.experts.N.*`) is refused with a clear error. GGUF MoE files
-(llama.cpp `qwen3moe` and `qwen2moe`) load with `Gguf::open(path, dev)?.load_model()` (below).
+may be stored either **packed** (`mlx-lm` / `mlx-vlm` `mlp.switch_mlp.{gate,up,down}_proj`, dense or
+MLX 4/8-bit) or in standard **Hugging Face dense per-expert 2-D layout**
+(`mlp.experts.{0..E}.{gate,up,down}_proj.weight`, `bf16`/`f16`/`f32`, stacked once in ascending
+expert order; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4.1; fused `transformers` v5
+`experts.gate_up_proj` is refused). GGUF MoE files
+(llama.cpp `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, and `llama4`, single-file or multi-shard)
+load with `Gguf::open(path, dev)?.load_model()` (below).
 
 Routing follows Hugging Face's definition. The router softmax is computed in f32, top-k ties go to
 the lower expert index, the selected weights are renormalised when the config says so, and the
@@ -160,14 +164,18 @@ stands.
 ## Fine-tuning MoE models
 
 By default, `lora_train` on MoE models adapts **attention only** (`q_proj`, `k_proj`, `v_proj`,
-`o_proj`) so saved adapters stay low-memory and Hugging Face PEFT/Unsloth-interoperable. Opt in to
-packed MoE expert LoRA with `--targets attn+experts`, `--targets experts`, or `--targets all-linear`
-(`mlp.switch_mlp.{gate,up,down}_proj` as 3-D `[E, r, in]` / `[E, out, r]` f32 adapters;
-[FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)). Packed 3-D `switch_mlp` expert adapters are
-**rustmlx-only** (Hugging Face PEFT expects per-expert 2-D `experts.N.*` keys and silently ignores
-`switch_mlp.*`). Expert base weights (dense, MLX 4/8-bit, or GGUF Q8_0/Q4_K/Q6_K), the router
-(`mlp.gate`), and any `shared_expert` stay frozen; training (including dropout, batching, gradient
-accumulation, and `modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora.rs`).
+`o_proj`) so saved adapters stay compact and Hugging Face PEFT/Unsloth-interoperable. Opt in to
+MoE expert LoRA with `--targets attn+experts`, `--targets experts`, or `--targets all-linear`
+(`mlp.switch_mlp.{gate,up,down}_proj` in memory as 3-D `[E, r, in]` / `[E, out, r]` f32 adapters;
+[FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)). By default `LoraAdapter::save` writes packed 3-D
+`switch_mlp.*` keys; pass `--peft-experts` to `lora_train` (or call `LoraAdapter::save_peft`) to write
+standard 2-D `mlp.experts.{0..E}.*` keys for Hugging Face PEFT/Unsloth, and `LoraAdapter::load` /
+`load_into` accepts both forms ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4). On dense
+`bf16`/`f16`/`f32` MoE checkpoints, `lora_merge` / `--save-merged` merges adapters back into
+standalone safetensors (`mlp.experts.{0..E}.*` or `mlp.switch_mlp.*`, matching the source directory).
+Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and any `shared_expert`
+stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
+`modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora.rs`, `tests/lora_merge.rs`).
 
-Not supported yet: router training (with load-balancing loss), `shared_expert` LoRA, and GGUF
-`qwen35moe` (Qwen3.5-MoE) files.
+Not supported yet: router training (with load-balancing loss), `shared_expert` LoRA, and full-parameter
+MoE fine-tuning via `FullTrainer` (use LoRA + `lora_merge` on dense MoE instead).

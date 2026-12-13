@@ -31,7 +31,35 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+#[allow(dead_code)]
 fn main() {
+    run_cli(std::env::args().skip(1).collect());
+}
+
+const HELP: &str = "\
+rustmlx quantize — Hugging Face safetensors -> GGUF conversion & llama-quantize-identical GGUF quantiser
+
+usage:
+  rustmlx quantize --type <TYPE> --input <model.gguf|hf-dir> --output <out.gguf> [OPTIONS]
+
+options:
+  --type TYPE              q4_k_m (alias q4_k) | q4_k_pure | q6_k | q8_0 | bf16 | f16 | f32 (required)
+  --input PATH             Dense (.gguf or HF safetensors directory) input model (required)
+  --output FILE.gguf       Output .gguf path (required; refuses in-place overwrite)
+  --imatrix FILE           Optional llama-imatrix (.gguf or legacy .dat) importance matrix (quant types only)
+  --name NAME              general.name metadata override for HF directory inputs
+  --pre llama-bpe|qwen2    Fallback GGUF pre-tokenizer label when custom HF regex fingerprint is unknown
+  --threads N              Encoder thread count >= 1 (default: all cores; output bytes are thread-count invariant)
+  -h, --help               Print this help and exit
+
+example:
+  rustmlx quantize --type q4_k_m --input ./merged-model --output ./merged-q4_k_m.gguf";
+
+pub fn run_cli(raw_args: Vec<String>) {
+    if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return;
+    }
     let usage = || -> ! {
         eprintln!(
             "usage: quantize --type q8_0|q6_k|q4_k_m|q4_k|q4_k_pure|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2] [--threads N]\n\
@@ -43,7 +71,7 @@ fn main() {
     };
     let (mut ty, mut input, mut output, mut name, mut pre) = (None, None, None, None, None);
     let mut opts = QuantizeOptions::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {

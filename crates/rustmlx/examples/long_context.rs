@@ -45,8 +45,35 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(std::env::args().skip(1).collect())
+}
+
+const HELP: &str = "\
+rustmlx long-context — 32k-128k+ benchmark, needle-in-a-haystack, bit-exactness & profiler harness
+
+usage:
+  rustmlx long-context bench   <model> <context> [steps=32] [FLAGS]
+  rustmlx long-context needle  <model> <haystack.txt> <tokens> [--depth F=0.1] [--save-prompt FILE [--prompt-only]] [FLAGS]
+  rustmlx long-context exact   <model> <text.txt> <tokens> [steps=3] [--no-cpu] [FLAGS]
+  rustmlx long-context profile <model> <context> <chunk> [samples=8] [FLAGS]
+
+flags:
+  --attn exact|flash      Attention kernel (default: exact)
+  --quant q8|q4           Group-64 affine KV quantisation (default: none)
+  --window N              Sliding-window ring KV capacity >= 1
+  --sinks S               Pinned attention sink tokens >= 0 (requires --window)
+  --chunk N               Prefill chunk size >= 1 (default: unchunked; 512 if windowed)
+  --yarn F                Apply YaRN RoPE scaling factor F > 0
+  --yarn-orig N           Original context length for --yarn (default: 32768)
+  -h, --help              Print this help and exit";
+
+pub fn run_cli(args: Vec<String>) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, yarn: None };
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];

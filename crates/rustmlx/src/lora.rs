@@ -38,9 +38,12 @@ pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 
 mod adapter;
 mod config;
+mod io;
+mod merge;
 mod saved;
 mod train;
 pub use adapter::*;
 pub use config::*;
+pub use merge::*;
 pub use saved::{SavedKind, base_arrays};
 pub use train::*;

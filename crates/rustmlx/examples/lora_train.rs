@@ -6,14 +6,18 @@
 //! cargo run --release -p rustmlx --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
 //!     [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...]
 //!     [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp]
-//!     [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl]
-//!     --out <adapter-dir> <model>
+//!     [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32]
+//!     [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <adapter-dir> <model>
 //!
 //! By default adapts attention and FFN (`all-linear`) on dense and hybrid models, and
 //! attention-only on MoE models (PEFT/Unsloth-interoperable). Override with `--targets`
 //! (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `linear-attn`, or a
-//! comma-separated list such as `q_proj,v_proj,gate_proj,up_proj,down_proj`). Note that packed
-//! 3-D MoE expert adapters (`switch_mlp.*`) are rustmlx-only and not loadable by Hugging Face PEFT.
+//! comma-separated list such as `q_proj,v_proj,gate_proj,up_proj,down_proj`). On MoE models with
+//! expert adapters, `--peft-experts` saves 2-D per-expert `mlp.experts.{0..E}.*` tensors for direct
+//! PEFT/Unsloth loading (without it, packed 3-D `switch_mlp.*` tensors are written). On dense
+//! (`bf16`/`f16`/`f32`) safetensors base models, `--save-merged DIR` also merges the trained
+//! adapter (`W + (B @ A) * scale`) and exports a standalone Hugging Face safetensors checkpoint
+//! (refused upfront on quantised/GGUF QLoRA bases; see also `examples/lora_merge.rs`).
 //! Legacy `--mlp` / `--linear-attn` flags select `q/k/v/o` plus those projections (mutually
 //! exclusive with `--targets`). `--dropout P` enables bit-exact Philox-4x32-10 LoRA dropout
 //! during training (never applied at inference). `--train-norms`, `--train-lm-head`, and
@@ -32,7 +36,10 @@
 //! `generate --adapter <adapter-dir> <model> "<prompt>"`.
 
 use rustmlx::json;
-use rustmlx::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask};
+use rustmlx::lora::{
+    Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask, estimate_memory, parse_merge_dtype,
+    save_merged_checkpoint,
+};
 use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
@@ -46,7 +53,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--steps N] [--lr X] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -86,13 +93,63 @@ fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
+    run_cli(std::env::args().skip(1).collect())
+}
+
+const HELP: &str = "\
+rustmlx lora-train — deterministic LoRA (bf16/f16/f32 safetensors) & QLoRA (MLX 4/8-bit, GGUF) fine-tuning
+
+usage:
+  rustmlx lora-train [OPTIONS] --out <adapter-dir> <model-dir-or.gguf>
+
+training & optimiser options:
+  --out DIR                        Output PEFT adapter directory (required)
+  --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ...} dataset (default: 3 built-in pairs)
+  --steps N                        AdamW optimiser steps (default: 60)
+  --lr X                           AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
+  --batch B                        Sequences per micro-batch, right-padded (default: 1)
+  --accum N                        Gradient accumulation micro-batches per step (default: 1)
+  --seed S                         Philox seed for A init and training dropout (default: 0)
+  --cpu                            Run on CPU reference stream (bit-identical to GPU)
+
+adapter rank, targets & PEFT options:
+  --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)
+  --alpha A                        LoRA alpha > 0 (default: 16.0; typically 2 * rank)
+  --rslora                         Rank-stabilised scaling alpha / sqrt(r) (recommended for rank >= 32)
+  --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
+  --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | linear-attn | a,b
+                                   (default: all-linear on dense/hybrid; attn on MoE)
+  --rank-pattern K:R,...           Per-module rank overrides in PEFT first-match order
+  --alpha-pattern K:A,...          Per-module alpha overrides in PEFT first-match order
+  --layers SPEC                    Restrict suffix targets to layers (e.g. 16..32 or 0,1,31)
+  --train-norms                    Train decoder RMSNorms full-rank via f32 masters (modules_to_save)
+  --train-lm-head                  Train untied dense lm_head full-rank via f32 master (modules_to_save)
+  --modules-to-save LIST           Explicit modules_to_save list (e.g. model.norm,lm_head)
+  --peft-experts                   Save MoE expert adapters as 2-D mlp.experts.{0..E}.* for HF PEFT / Unsloth
+
+standalone merge & export (dense bf16/f16/f32 base directories only):
+  --save-merged DIR                Merge W + (B @ A) * scale after training and export standalone HF checkpoint
+  --merged-dtype bf16|f16|f32      Convert dense decoder weights during --save-merged (default: keep base dtype)
+  -h, --help                       Print this help and exit
+
+examples:
+  rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out adapter model.gguf
+  rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out adapter --save-merged merged bf16-dir";
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
     let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
-    let mut args = std::env::args().skip(1);
+    let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
             args.next().unwrap_or_else(|| {
@@ -117,6 +174,9 @@ fn main() -> Result<()> {
             "--mlp" => mlp = true,
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
+            "--peft-experts" => peft_experts = true,
+            "--save-merged" => save_merged = Some(val("a directory")),
+            "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => lr = num(val("a number")) as f32,
             "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
@@ -167,6 +227,10 @@ fn main() -> Result<()> {
         }
     }
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
+    if merged_dtype.is_some() && save_merged.is_none() {
+        eprintln!("--merged-dtype requires --save-merged <dir>");
+        usage();
+    }
     if targets_spec.is_some() && (mlp || linear_attn) {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
@@ -192,7 +256,7 @@ fn main() -> Result<()> {
     if let Some(spec) = &targets_spec {
         cfg.target_modules = LoraConfig::parse_targets(spec)?;
     } else if !mlp && !linear_attn {
-        // Default: attention + FFN / packed MoE experts (`all-linear`).
+        // Default: all-linear on dense/hybrid models; attention-only on MoE models.
         cfg.target_modules = LoraConfig::for_model(&model.config).target_modules;
     } else {
         if mlp {
@@ -215,7 +279,26 @@ fn main() -> Result<()> {
             cfg.modules_to_save.push(entry.clone());
         }
     }
-    eprintln!("loaded in {:.2?} ({} layers, {device:?})", t0.elapsed(), model.config.num_layers);
+    if save_merged.is_some() {
+        if !path.is_dir() {
+            return Err(rustmlx::Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
+        }
+        if !model.is_dense_float() {
+            return Err(rustmlx::Error::Unsupported(format!(
+                "--save-merged requires a non-quantised dense (bf16/f16/f32) base model (loaded base is {})",
+                model.weight_kind_summary()
+            )));
+        }
+    }
+    let mem_est = estimate_memory(&model, &cfg)?;
+    let mode_tag = if mem_est.is_qlora { "QLoRA" } else { "LoRA" };
+    eprintln!(
+        "loaded in {:.2?} ({} layers, {device:?}, {mode_tag} on {} base, {:.2} GiB base weights)",
+        t0.elapsed(),
+        model.config.num_layers,
+        mem_est.base_summary,
+        mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
+    );
 
     let pairs: Vec<(String, String)> = match &data {
         None => BUILTIN.iter().map(|(p, r)| (p.to_string(), r.to_string())).collect(),
@@ -266,8 +349,8 @@ fn main() -> Result<()> {
     let n_params: usize = adapter.params().iter().map(|p| p.size()).sum();
     let est_mb = (n_params as f64 * 12.0) / (1u64 << 20) as f64; // f32 params + AdamW m/v
     eprintln!("trainable: {:.2}M params (~{est_mb:.1} MiB f32 params + AdamW state)", n_params as f64 / 1e6);
-    if adapter.has_moe_experts() {
-        eprintln!("note: packed switch_mlp MoE expert adapters are rustmlx-only (use --targets attn for PEFT/Unsloth interop)");
+    if adapter.has_moe_experts() && !peft_experts {
+        eprintln!("note: saving packed 3-D switch_mlp MoE expert adapters (pass --peft-experts for 2-D PEFT/Unsloth per-expert keys, or --targets attn)");
     }
     model.adapter = Some(adapter);
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
@@ -308,8 +391,19 @@ fn main() -> Result<()> {
         rustmlx::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
     if let Some(a) = &model.adapter {
-        a.save(&out)?;
+        if peft_experts {
+            a.save_peft(&out)?;
+        } else {
+            a.save(&out)?;
+        }
     }
     eprintln!("adapter saved to {out}");
+    if let Some(merged_dir) = &save_merged {
+        let Some(ad) = LoraAdapter::detach_from(&mut model)? else {
+            return Err(rustmlx::Error::Internal("missing trained adapter before --save-merged".into()));
+        };
+        let shards = save_merged_checkpoint(&mut model, &ad, path, merged_dir, merged_dtype)?;
+        eprintln!("merged checkpoint saved to {merged_dir} ({} shard(s))", shards.len());
+    }
     Ok(())
 }

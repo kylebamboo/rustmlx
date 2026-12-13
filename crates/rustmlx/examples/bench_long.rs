@@ -16,8 +16,18 @@ use rustmlx::nn::LlamaModel;
 use rustmlx::{Device, Result, alloc};
 use std::time::Instant;
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(std::env::args().skip(1).collect())
+}
+
+pub fn run_cli(args: Vec<String>) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--yarn F]"
+        );
+        return Ok(());
+    }
     let usage = || -> ! {
         eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]");
         std::process::exit(2)

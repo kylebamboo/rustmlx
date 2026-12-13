@@ -943,6 +943,11 @@ on both streams by construction. These definitions pin the graph.
   of the multiply by `div(1, n)`, a partial accumulation kept after a failed `step_accum`. Not testable
   without fault injection: an optimizer advanced by an evaluation that fails (the trainer advances a copy
   and commits it only after the evaluation succeeds).
+- **Companion LoRA contracts:** Philox training dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md);
+  `modules_to_save` full-rank norms and `lm_head`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md);
+  packed MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md); transposed quantised matmul VJPs:
+  [FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md); deterministic dense LoRA `merge_into`, merged safetensors
+  export, and HF `bf16` MoE / PEFT per-expert interop: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 Sampling is integer arithmetic plus exact selections plus graphs of the ops above, so seeded sampling gives

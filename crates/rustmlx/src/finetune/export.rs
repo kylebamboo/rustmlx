@@ -1,7 +1,7 @@
 //! Streaming, atomic Hugging Face safetensors checkpoint export for dense `LlamaModel`
 //! checkpoints (docs/FP_CONTRACT_FULL_FINETUNE.md).
 
-use super::check_dense_model;
+use super::slots::{check_dense_model, check_exportable_dense_model};
 use crate::json;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm, Weights};
 use crate::{Array, Dtype, Error, Result};
@@ -12,6 +12,22 @@ use std::rc::Rc;
 
 /// Default maximum shard size for [`save_safetensors`] (4 GiB, under Hugging Face's 5 GB default).
 pub const DEFAULT_SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+const METADATA_FILES: [&str; 13] = [
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer.model",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    "chat_template.json",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+];
 
 enum ExportTensor {
     Computed {
@@ -116,8 +132,18 @@ fn push_proj_export(out: &mut Vec<ExportTensor>, names: &[String], p: &Projectio
     Ok(())
 }
 
-fn export_decoder_tensors(model: &LlamaModel, allow_vl_prefix: bool) -> Result<Vec<ExportTensor>> {
-    check_dense_model(model, allow_vl_prefix)?;
+fn export_decoder_tensors(
+    model: &LlamaModel,
+    allow_vl_prefix: bool,
+    allow_moe: bool,
+    packed_moe: bool,
+    allow_attached_adapter: bool,
+) -> Result<Vec<ExportTensor>> {
+    if allow_moe {
+        check_exportable_dense_model(model, allow_vl_prefix, allow_attached_adapter)?;
+    } else {
+        check_dense_model(model, allow_vl_prefix)?;
+    }
     let prefix = &model.decoder_prefix;
     let mut out = vec![];
     push_linear_export(&mut out, &format!("{prefix}embed_tokens"), &model.embed.0)?;
@@ -153,12 +179,45 @@ fn export_decoder_tensors(model: &LlamaModel, allow_vl_prefix: bool) -> Result<V
             }
         }
         push_norm_export(&mut out, format!("{lp}.post_attention_layernorm.weight"), &b.post_attn_norm)?;
-        let FeedForward::Dense(mlp) = &b.mlp else {
-            return Err(Error::Unsupported(format!("checkpoint export does not support MoE layer {i}")));
-        };
-        let gu_names = [format!("{lp}.mlp.gate_proj"), format!("{lp}.mlp.up_proj")];
-        push_proj_export(&mut out, &gu_names, &mlp.gate_up)?;
-        push_linear_export(&mut out, &format!("{lp}.mlp.down_proj"), &mlp.down)?;
+        match &b.mlp {
+            FeedForward::Dense(mlp) => {
+                let gu_names = [format!("{lp}.mlp.gate_proj"), format!("{lp}.mlp.up_proj")];
+                push_proj_export(&mut out, &gu_names, &mlp.gate_up)?;
+                push_linear_export(&mut out, &format!("{lp}.mlp.down_proj"), &mlp.down)?;
+            }
+            FeedForward::Moe(moe) => {
+                push_linear_export(&mut out, &format!("{lp}.mlp.gate"), &moe.router)?;
+                let exs = [("gate_proj", &moe.gate), ("up_proj", &moe.up), ("down_proj", &moe.down)];
+                if packed_moe {
+                    for (en, ex) in exs {
+                        let crate::moe::Experts::Dense { w } = ex else {
+                            return Err(Error::Unsupported(format!("checkpoint export requires dense experts ({lp}.mlp.switch_mlp.{en})")));
+                        };
+                        push_computed(&mut out, format!("{lp}.mlp.switch_mlp.{en}.weight"), w.try_contiguous()?);
+                    }
+                } else {
+                    let num_e = moe.gate.num_experts();
+                    for e in 0..num_e {
+                        for (en, ex) in exs {
+                            let crate::moe::Experts::Dense { w } = ex else {
+                                return Err(Error::Unsupported(format!("checkpoint export requires dense experts ({lp}.mlp.experts.{e}.{en})")));
+                            };
+                            let (rows, cols) = (w.shape()[1], w.shape()[2]);
+                            let sl = w.try_slice(0, e, e + 1)?.try_reshape(&[rows, cols])?.try_contiguous()?;
+                            push_computed(&mut out, format!("{lp}.mlp.experts.{e}.{en}.weight"), sl);
+                        }
+                    }
+                }
+                if let Some(sh) = &moe.shared {
+                    let sgu = [format!("{lp}.mlp.shared_expert.gate_proj"), format!("{lp}.mlp.shared_expert.up_proj")];
+                    push_proj_export(&mut out, &sgu, &sh.mlp.gate_up)?;
+                    push_linear_export(&mut out, &format!("{lp}.mlp.shared_expert.down_proj"), &sh.mlp.down)?;
+                    if let Some(g) = &sh.gate {
+                        push_linear_export(&mut out, &format!("{lp}.mlp.shared_expert_gate"), g)?;
+                    }
+                }
+            }
+        }
     }
     push_norm_export(&mut out, format!("{prefix}norm.weight"), &model.norm)?;
     if let Some(h) = &model.lm_head {
@@ -169,24 +228,58 @@ fn export_decoder_tensors(model: &LlamaModel, allow_vl_prefix: bool) -> Result<V
 
 /// Append any non-decoder tensors present in `src_dir` (e.g. `model.visual.*`, `mtp.*`) after
 /// `tensors` in sorted name order. Required when `model.config.language_model_prefix` is `true`.
-fn append_src_passthrough(model: &LlamaModel, src_dir: &Path, tensors: &mut Vec<ExportTensor>) -> Result<()> {
-    let src_w = match Weights::open_dir(src_dir, model.device) {
-        Ok(w) => Rc::new(w),
-        Err(Error::InvalidArgument(_)) if !model.config.language_model_prefix => return Ok(()),
-        Err(Error::InvalidArgument(_)) => {
+/// Note: when an `mlx-lm` `switch_mlp` source directory is exported to standard HF `experts.{e}.*`
+/// (or vice versa), any superseded MoE expert keys from `src_dir` are excluded automatically.
+fn append_src_passthrough(
+    model: &LlamaModel,
+    src_dir: &Path,
+    src_w: Option<Rc<Weights>>,
+    tensors: &mut Vec<ExportTensor>,
+) -> Result<()> {
+    if let Ok(cfg_bytes) = std::fs::read(src_dir.join("config.json"))
+        && let Ok(j) = json::parse_bytes(&cfg_bytes)
+        && (j.get("quantization").is_some()
+            || j.get("quantization_config").is_some()
+            || j.get("text_config").is_some_and(|t| t.get("quantization").is_some() || t.get("quantization_config").is_some()))
+    {
+        return Err(Error::Unsupported(format!(
+            "{}: source directory config.json declares quantised weights; pass the dense safetensors source directory",
+            src_dir.display()
+        )));
+    }
+    let Some(src_w) = src_w else {
+        if model.config.language_model_prefix {
             return Err(Error::Unsupported(format!(
                 "{}: multimodal language_model_prefix checkpoint export requires source .safetensors weights in src_dir so non-decoder weights are preserved",
                 src_dir.display()
             )));
         }
-        Err(e) => return Err(e),
+        return Ok(());
     };
     let want_embed = format!("{}embed_tokens.weight", model.decoder_prefix);
     if !src_w.contains(&want_embed) {
         return Err(Error::InvalidArgument(format!("{}: source weights do not contain {want_embed:?}", src_dir.display())));
     }
+    for qp in [
+        format!("{}embed_tokens.scales", model.decoder_prefix),
+        format!("{}embed_tokens.biases", model.decoder_prefix),
+        format!("{}.scales", model.lm_head_prefix),
+        format!("{}.biases", model.lm_head_prefix),
+    ] {
+        if src_w.contains(&qp) {
+            return Err(Error::Unsupported(format!(
+                "{}: source directory contains quantisation plane {qp:?}; pass the dense safetensors source directory",
+                src_dir.display()
+            )));
+        }
+    }
     let exported: HashSet<String> = tensors.iter().map(|t| t.name().to_string()).collect();
-    let mut extra_names: Vec<String> = src_w.names().filter(|n| !exported.contains(*n)).map(str::to_string).collect();
+    let dec_layers = format!("{}layers.", model.decoder_prefix);
+    let mut extra_names: Vec<String> = src_w
+        .names()
+        .filter(|n| !exported.contains(*n) && !n.starts_with(&dec_layers) && *n != format!("{}norm.weight", model.decoder_prefix) && *n != format!("{}.weight", model.lm_head_prefix))
+        .map(str::to_string)
+        .collect();
     extra_names.sort();
     for name in extra_names {
         let info = src_w.file_entry(&name).ok_or_else(|| Error::Format(format!("{}: missing header entry for {name:?}", src_dir.display())))?;
@@ -438,11 +531,40 @@ pub fn save_safetensors(model: &LlamaModel, out_dir: impl AsRef<Path>) -> Result
 
 /// Like [`save_safetensors`], with an explicit shard size cap in bytes.
 pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, max_shard_bytes: usize) -> Result<Vec<PathBuf>> {
+    save_safetensors_inner(model, out_dir.as_ref(), max_shard_bytes, false)
+}
+
+pub(crate) fn save_safetensors_merged(model: &LlamaModel, out_dir: &Path) -> Result<Vec<PathBuf>> {
+    save_safetensors_inner(model, out_dir, DEFAULT_SHARD_BYTES, true)
+}
+
+pub(crate) fn precheck_merged_export(model: &LlamaModel, src_dir: Option<&Path>, out_dir: &Path) -> Result<()> {
+    if let Some(src) = src_dir {
+        if !src.is_dir() {
+            return Err(Error::InvalidArgument(format!("{} is not a model directory", src.display())));
+        }
+        let src_cfg = src.join("config.json");
+        if !src_cfg.is_file() {
+            return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
+        }
+        let same_dir = std::fs::canonicalize(src).ok().zip(std::fs::canonicalize(out_dir).ok()).is_some_and(|(a, b)| a == b);
+        if !same_dir {
+            for name in METADATA_FILES {
+                let f = src.join(name);
+                if f.is_file() {
+                    std::fs::File::open(&f).map_err(|e| Error::Io(format!("{}: {e}", f.display())))?;
+                }
+            }
+        }
+    }
+    preflight_inner(model, src_dir, out_dir, true, true).map(|_| ())
+}
+
+fn save_safetensors_inner(model: &LlamaModel, out_dir: &Path, max_shard_bytes: usize, allow_moe: bool) -> Result<Vec<PathBuf>> {
     if max_shard_bytes == 0 {
         return Err(Error::InvalidArgument("max_shard_bytes must be > 0".into()));
     }
-    let out_dir = out_dir.as_ref();
-    let (tensors, state) = preflight(model, None, out_dir)?;
+    let (tensors, state) = preflight(model, None, out_dir, allow_moe)?;
     save_prepared(out_dir, max_shard_bytes, &tensors, &state)
 }
 
@@ -557,10 +679,29 @@ fn save_prepared(out_dir: &Path, max_shard_bytes: usize, tensors: &[ExportTensor
 
 /// Validate `model` (plus optional `src_dir` passthrough weights) and `out_dir` without writing
 /// anything: the tensors to export and the directory's (supported) state.
-fn preflight(model: &LlamaModel, src_dir: Option<&Path>, out_dir: &Path) -> Result<(Vec<ExportTensor>, DirState)> {
-    let mut tensors = export_decoder_tensors(model, src_dir.is_some())?;
+fn preflight(model: &LlamaModel, src_dir: Option<&Path>, out_dir: &Path, allow_moe: bool) -> Result<(Vec<ExportTensor>, DirState)> {
+    preflight_inner(model, src_dir, out_dir, allow_moe, false)
+}
+
+fn preflight_inner(
+    model: &LlamaModel,
+    src_dir: Option<&Path>,
+    out_dir: &Path,
+    allow_moe: bool,
+    allow_attached_adapter: bool,
+) -> Result<(Vec<ExportTensor>, DirState)> {
+    let src_w = match src_dir {
+        Some(d) => match Weights::open_dir(d, model.device) {
+            Ok(w) => Some(Rc::new(w)),
+            Err(Error::InvalidArgument(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    let packed_moe = src_w.as_ref().is_some_and(|w| w.names().any(|n| n.contains(".mlp.switch_mlp.")));
+    let mut tensors = export_decoder_tensors(model, src_dir.is_some(), allow_moe, packed_moe, allow_attached_adapter)?;
     if let Some(src) = src_dir {
-        append_src_passthrough(model, src, &mut tensors)?;
+        append_src_passthrough(model, src, src_w, &mut tensors)?;
     }
     let state = dir_state(out_dir)?;
     ensure_no_unwritten_tensors(out_dir, &tensors, model.device)?;
@@ -596,8 +737,14 @@ fn shard_file_names(out_dir: &Path, n: usize) -> Result<Vec<String>> {
 /// crash between the weight commit and those renames) leaves the new weights beside some previous
 /// metadata files; any other `Err` means the previous checkpoint is unchanged.
 pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
-    let src_dir = src_dir.as_ref();
-    let out_dir = out_dir.as_ref();
+    save_checkpoint_inner(model, src_dir.as_ref(), out_dir.as_ref(), false)
+}
+
+pub(crate) fn save_checkpoint_merged(model: &LlamaModel, src_dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
+    save_checkpoint_inner(model, src_dir, out_dir, true)
+}
+
+fn save_checkpoint_inner(model: &LlamaModel, src_dir: &Path, out_dir: &Path, allow_moe: bool) -> Result<Vec<PathBuf>> {
     if !src_dir.is_dir() {
         return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
     }
@@ -605,7 +752,7 @@ pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: i
     if !src_cfg.is_file() {
         return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
     }
-    let (tensors, state) = preflight(model, Some(src_dir), out_dir)?;
+    let (tensors, state) = preflight(model, Some(src_dir), out_dir, allow_moe)?;
     let same_dir = std::fs::canonicalize(src_dir).ok().zip(std::fs::canonicalize(out_dir).ok()).is_some_and(|(a, b)| a == b);
     // Metadata is copied to temporary names first and renamed (each file atomically) only after
     // the weights commit, so a failure never leaves new metadata beside old weights or a torn file.
@@ -617,23 +764,8 @@ pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: i
     };
     let mut sources: Vec<&str> = vec![];
     if !same_dir {
-        const FILES: [&str; 13] = [
-            "config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "generation_config.json",
-            "special_tokens_map.json",
-            "added_tokens.json",
-            "tokenizer.model",
-            "vocab.json",
-            "merges.txt",
-            "chat_template.jinja",
-            "chat_template.json",
-            "preprocessor_config.json",
-            "video_preprocessor_config.json",
-        ];
         // every metadata source must be readable before out_dir is created
-        for name in FILES {
+        for name in METADATA_FILES {
             let src = src_dir.join(name);
             if src.is_file() {
                 std::fs::File::open(&src).map_err(|e| Error::Io(format!("{}: {e}", src.display())))?;

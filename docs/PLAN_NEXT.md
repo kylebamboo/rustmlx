@@ -383,3 +383,13 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
   - `Qwen35-MoE GGUF` (`qwen35moe`, single-file and multi-shard `*-00001-of-0000N.gguf`, `qwen35`/`qwen4` GGUF pre-tokenizer) — supported (inference, LoRA/QLoRA, `SparseMoe` + packed expert LoRA).
   - `Qwen4-35B-A3B` (`qwen4exp` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`) — supported: 4-stream low-rank hyper-connections (`hc_*`, `output_hc_*`), QSA lightning-indexer sparse attention (`indexer.*`), demand-paged sliced 160M-row N-gram `per_layer_token_embd` (`ple_*`), `sigmoid`-gated Gated DeltaNet, `SparseMoe`, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_QWEN4.md`, `crates/rustmlx/tests/qwen4.rs`).
   - `Llama-4-Scout-17B-16E` (`llama4` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`, `"llama4"` GPT-4o pre-tokenizer) — supported: iRoPE (`3` interleaved-RoPE + post-RoPE Q/K RMSNorm + 8192-chunk local attention + `1` NoPE with temperature scaling), `rope_freqs.weight`, sigmoid pre-input MoE routing (`weight_before_ffn`), ungated shared expert, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_LLAMA4.md`, `crates/rustmlx/tests/llama4.rs`).
+- **Ordinary (`bf16`/`f16`/`f32` safetensors) LoRA, deterministic `merge_into` / `lora_merge`, & HF per-expert MoE interop (done):**
+  - `LoraAdapter::merge_into`, `LoraAdapter::merge_attached`, `lora::save_merged_checkpoint`,
+    `lora::save_merged_safetensors`, `LlamaModel::is_dense_float`, `lora::estimate_memory`,
+    `examples/lora_merge`, and `lora_train --save-merged` / `--merged-dtype`
+    (`docs/FP_CONTRACT_LORA_MERGE.md`), matching PEFT `merge_and_unload` within `LOGIT_TOL = 1e-5`
+    and refusing quantised/GGUF bases fail-closed without mutating `model`.
+  - Official Hugging Face dense per-expert 2-D MoE safetensors (`mlp.experts.{0..E}.{gate,up,down}_proj.weight`)
+    loading & merged-checkpoint export, plus 2-D PEFT per-expert MoE adapter load and export
+    (`LoraAdapter::save_peft`, `lora_train --peft-experts`; `crates/rustmlx/tests/lora_merge.rs`,
+    `crates/rustmlx/tests/peft_interop.rs`).

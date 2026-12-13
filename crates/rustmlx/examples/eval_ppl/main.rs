@@ -249,8 +249,17 @@ impl Source {
     }
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let a = match parse_args(std::env::args().skip(1)) {
+    run_cli(std::env::args().skip(1).collect())
+}
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("rustmlx eval-ppl — chunked perplexity & KL-divergence evaluation (llama-perplexity method)\n\n{USAGE}");
+        return Ok(());
+    }
+    let a = match parse_args(raw_args) {
         Ok(a) => a,
         Err(m) => {
             eprintln!("eval_ppl: {m}\n{USAGE}");

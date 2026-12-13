@@ -54,9 +54,8 @@ struct SweepCtx<'a> {
 
 fn inv(m: impl Into<String>) -> Error { Error::InvalidArgument(m.into()) }
 
-fn usage() {
-    eprintln!("\
-usage: steer_poc --mode identity|cross-layer|cross-model [OPTIONS]
+const HELP: &str = "\
+usage: rustmlx steer --mode identity|cross-layer|cross-model [OPTIONS]
 Modes & models (safetensors dir or .gguf):
   --mode identity|cross-layer|cross-model
   --model PATH | --layer L             Model & layer (identity; cross-layer uses --model)
@@ -78,10 +77,13 @@ Procrustes, controls & runtime:
   --save-map PATH | --load-map PATH    Save/load ProcrustesMap safetensors
   --cpu | --attn exact|flash           Device (default GPU), attention (default exact)
   --bench-iters N | --verify-cpu       Latency iters (5; 0 skips), two-point GPU vs CPU check
-  -h, --help                           Show this help");
+  -h, --help                           Show this help";
+
+fn usage() {
+    eprintln!("{HELP}");
 }
 
-fn parse_args() -> std::result::Result<Args, String> {
+fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, String> {
     let (mut mode, mut model, mut donor, mut recip) = (None, None, None, None);
     let (mut layer, mut dl, mut rl) = (None, None, None);
     let (mut calib, mut eval, mut save_map, mut load_map) = (None, None, None, None);
@@ -96,9 +98,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         Some(x) => Err(format!("{n}: bad bool {x:?}")),
     };
     let bare = |n: &str, v: &Option<String>| if v.is_some() { Err(format!("{n} does not take a value")) } else { Ok(()) };
-    let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "-h" || a == "--help" { usage(); std::process::exit(0); }
+        if a == "-h" || a == "--help" { println!("{HELP}"); std::process::exit(0); }
         let (n, inl) = match a.split_once('=') { Some((k, v)) => (k.to_string(), Some(v.to_string())), None => (a, None) };
         let mut val = || inl.clone().or_else(|| it.next()).ok_or_else(|| format!("{n} needs a value"));
         match n.as_str() {
@@ -524,8 +525,13 @@ fn print_diag(args: &Args, d: &DonorData, d_out: usize, map: Option<&ProcrustesM
     Ok(())
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let args = match parse_args() { Ok(a) => a, Err(e) => { eprintln!("error: {e}\n"); usage(); std::process::exit(2); } };
+    run_cli(std::env::args().skip(1).collect())
+}
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    let args = match parse_args(raw_args.into_iter()) { Ok(a) => a, Err(e) => { eprintln!("error: {e}\n"); usage(); std::process::exit(2); } };
     let read = |p: &Option<PathBuf>, def: &str| match p {
         Some(q) => std::fs::read_to_string(q).map_err(|e| inv(format!("read {}: {e}", q.display()))),
         None => Ok(def.into()),

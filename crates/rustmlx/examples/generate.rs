@@ -33,10 +33,45 @@ use rustmlx::{Device, Result};
 use std::io::Write;
 use std::time::Instant;
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
+    run_cli(std::env::args().skip(1).collect())
+}
+
+const HELP: &str = "\
+rustmlx generate — chat and raw text generation (safetensors dir or .gguf, GPU == CPU bit-exact)
+
+usage:
+  rustmlx generate [OPTIONS] [--] <model-dir-or.gguf> <prompt> [max-tokens=64]
+
+sampling & prompt options:
+  --temperature, --temp T          Sampling temperature >= 0 (default: 0.0 = greedy argmax)
+  --top-k K                        Keep top K logits when temperature > 0 (default: 0 = disabled)
+  --top-p P                        Nucleus cumulative probability in [0, 1] (default: 1.0 = disabled)
+  --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
+  --raw                            Skip automatic chat template wrapping
+  --add-special                    Prepend configured BOS/special tokens (requires --raw)
+
+adapter, attention & long-context KV options:
+  --adapter DIR                    Attach a PEFT / Unsloth / rustmlx LoRA adapter directory
+  --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
+  --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
+  --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none; q8 pairs with flash)
+  --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
+  --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
+  --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
+  --cpu                            Run on pure-Rust CPU reference stream (identical bits to GPU)
+  -h, --help                       Print this help and exit
+
+examples:
+  rustmlx generate model.gguf \"What is the capital of France?\" 256
+  rustmlx generate --adapter ./my-adapter --temp 0.7 --top-p 0.9 --seed 42 model.gguf \"Hello!\" 256
+  rustmlx generate --attn flash --kv-quant q8 --prefill-chunk 2048 model.gguf \"$(cat doc.txt)\" 256";
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]"
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustmlx generate --help` for full option details."
         );
         std::process::exit(2)
     };
@@ -47,9 +82,12 @@ fn main() -> Result<()> {
     let mut kv = KvCacheConfig::default();
     let mut attn = rustmlx::AttnImpl::Exact;
     let mut only_pos = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
-        if only_pos || !a.starts_with("--") {
+        if !only_pos && (a == "-h" || a == "--help") {
+            println!("{HELP}");
+            return Ok(());
+        } else if only_pos || !a.starts_with("--") {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;

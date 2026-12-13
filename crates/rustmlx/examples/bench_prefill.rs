@@ -18,8 +18,16 @@ fn fnv(bits: &[u32]) -> u64 {
     h
 }
 
+#[allow(dead_code)]
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(std::env::args().skip(1).collect())
+}
+
+pub fn run_cli(args: Vec<String>) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N]");
+        return Ok(());
+    }
     let Some(dir) = args.first() else {
         eprintln!("usage: bench_prefill <model-dir|file.gguf> [lengths] [reps] [--profile]");
         std::process::exit(2);
