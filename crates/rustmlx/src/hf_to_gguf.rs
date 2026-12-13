@@ -122,15 +122,23 @@ pub fn hf_arch(cfg: &Json) -> Result<HfArch> {
     }
 }
 
-/// The safetensors shards in the converter's order: the files named by
-/// `model.safetensors.index.json`'s `weight_map` (sorted, deduplicated), else every
-/// `model*.safetensors`, sorted.
+/// The safetensors shards in the converter's order, chosen as `Weights::open_dir` does: the files
+/// named by `model.safetensors.index.json`'s `weight_map` (sorted, deduplicated) when they all
+/// exist, else `model.safetensors`, else every `model*.safetensors`, sorted.
 fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     let index = dir.join("model.safetensors.index.json");
-    let mut names: Vec<String> = if index.is_file() {
+    let from_index: Option<Vec<String>> = if index.is_file() {
         let j = read_json(&index)?;
         let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| ferr("index without weight_map"))?;
-        map.iter().map(|(_, f)| f.as_str().map(str::to_string).ok_or_else(|| ferr("weight_map value is not a string"))).collect::<Result<_>>()?
+        let v: Vec<String> = map.iter().map(|(_, f)| f.as_str().map(str::to_string).ok_or_else(|| ferr("weight_map value is not a string"))).collect::<Result<_>>()?;
+        v.iter().all(|n| dir.join(n).is_file()).then_some(v)
+    } else {
+        None
+    };
+    let mut names: Vec<String> = if let Some(v) = from_index {
+        v
+    } else if dir.join("model.safetensors").is_file() {
+        vec!["model.safetensors".to_string()]
     } else {
         std::fs::read_dir(dir)
             .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
@@ -357,6 +365,28 @@ mod tests {
         let raw: Vec<u8> = (0..8).collect();
         let p = permute_rows(&raw, 8, 2).unwrap();
         assert_eq!(p, [0, 2, 1, 3, 4, 6, 5, 7]);
+    }
+
+    #[test]
+    fn shard_paths_follow_the_loader() {
+        let d = std::env::temp_dir().join(format!("rustmlx-shard-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let touch = |n: &str| std::fs::write(d.join(n), b"").unwrap();
+        let names = || shard_paths(&d).unwrap().iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_string()).collect::<Vec<_>>();
+        touch("model-00001-of-00002.safetensors");
+        touch("model-00002-of-00002.safetensors");
+        assert_eq!(names(), ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]);
+        // model.safetensors wins over the glob
+        touch("model.safetensors");
+        assert_eq!(names(), ["model.safetensors"]);
+        // a complete index wins over model.safetensors; an index naming a missing file is ignored
+        let idx = |f: &str| std::fs::write(d.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{"a":"{f}"}}}}"#)).unwrap();
+        idx("model-00002-of-00002.safetensors");
+        assert_eq!(names(), ["model-00002-of-00002.safetensors"]);
+        idx("model-00009-of-00009.safetensors");
+        assert_eq!(names(), ["model.safetensors"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

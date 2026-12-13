@@ -207,28 +207,99 @@ fn ensure_no_unwritten_tensors(out_dir: &Path, exported: &[(String, Array)], dev
     Ok(())
 }
 
-/// Remove stale `model*.safetensors` shards (not in `written`) and, for single-file saves, any
-/// stale `model.safetensors.index.json`, so `LlamaModel::load` never reads old shards.
-fn cleanup_stale_weights(out_dir: &Path, written: &[PathBuf], sharded: bool) -> Result<()> {
+/// Best-effort removal of stale `model*.safetensors` shards (not in `written`) after the new
+/// checkpoint is committed: the loader no longer reads them, so a failure here leaves only
+/// unused files and is not an error.
+fn cleanup_stale_shards(out_dir: &Path, written: &[PathBuf]) {
     let keep: std::collections::HashSet<&std::ffi::OsStr> = written.iter().filter_map(|p| p.file_name()).collect();
-    if !sharded {
-        let idx = out_dir.join("model.safetensors.index.json");
-        if idx.exists() {
-            std::fs::remove_file(&idx).map_err(|e| Error::Io(format!("{}: {e}", idx.display())))?;
-        }
-    }
-    for entry in std::fs::read_dir(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))? {
-        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
+    let Ok(entries) = std::fs::read_dir(out_dir) else { return };
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s.starts_with("model") && s.ends_with(".safetensors") && !keep.contains(name.as_os_str()) {
-            let p = entry.path();
-            if p.is_file() {
-                std::fs::remove_file(&p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-            }
+        let p = entry.path();
+        if is_weight_file(s) && !keep.contains(name.as_os_str()) && p.is_file() {
+            let _ = std::fs::remove_file(&p);
         }
     }
+}
+
+/// Whether `name` is a weight file the loader's fallback glob reads (`model*.safetensors`).
+fn is_weight_file(name: &str) -> bool {
+    name.starts_with("model") && name.ends_with(".safetensors")
+}
+
+/// Whether `out_dir` has a `model.safetensors.index.json` the loader would use (parsable and
+/// naming only files that exist), as `Weights::open_dir` decides.
+fn index_is_complete(out_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read(out_dir.join("model.safetensors.index.json")) else { return false };
+    let Ok(j) = json::parse_bytes(&text) else { return false };
+    let Some(map) = j.get("weight_map").and_then(json::Json::as_object) else { return false };
+    map.iter().all(|(_, f)| f.as_str().is_some_and(|f| !f.contains('/') && !f.contains('\\') && !f.starts_with('.') && out_dir.join(f).is_file()))
+}
+
+/// The text of a `model.safetensors.index.json` for `weight_map` (sorted by tensor name).
+fn index_text(weight_map: &[(String, String)], total_size: u64) -> String {
+    let mut t = String::from("{\n  \"metadata\": {\n    \"total_size\": ");
+    t.push_str(&total_size.to_string());
+    t.push_str("\n  },\n  \"weight_map\": {\n");
+    for (i, (k, v)) in weight_map.iter().enumerate() {
+        t.push_str("    ");
+        json::write_string(k, &mut t);
+        t.push_str(": ");
+        json::write_string(v, &mut t);
+        t.push_str(if i + 1 < weight_map.len() { ",\n" } else { "\n" });
+    }
+    t.push_str("  }\n}\n");
+    t
+}
+
+/// Write `text` to `path` atomically (temporary file, then rename).
+fn write_atomic(path: &Path, tmp: &Path, text: &str) -> Result<()> {
+    if let Err(e) = std::fs::write(tmp, text).and_then(|()| std::fs::rename(tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(Error::Io(format!("{}: {e}", path.display())));
+    }
     Ok(())
+}
+
+/// When the loader would read `out_dir` through its `model*.safetensors` glob (no complete index
+/// and no `model.safetensors`), pin the existing shards with an index first, so new shards renamed
+/// in before the commit can never join the old checkpoint's glob. Existing shards that already
+/// collide (an unloadable directory) are left as they are.
+fn pin_globbed_shards(out_dir: &Path, device: crate::Device, pid: u32) -> Result<()> {
+    if index_is_complete(out_dir) || out_dir.join("model.safetensors").exists() {
+        return Ok(());
+    }
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", out_dir.display()));
+    let mut files: Vec<String> = vec![];
+    for entry in std::fs::read_dir(out_dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if let Some(s) = entry.file_name().to_str()
+            && is_weight_file(s)
+            && entry.path().is_file()
+        {
+            files.push(s.to_string());
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort();
+    let mut weight_map: Vec<(String, String)> = vec![];
+    let mut total_size = 0u64;
+    for f in &files {
+        let st = crate::safetensors::SafeTensors::open(out_dir.join(f), device)?;
+        for t in st.tensors() {
+            weight_map.push((t.name.to_string(), f.clone()));
+            total_size = total_size.saturating_add((t.end - t.begin) as u64);
+        }
+    }
+    weight_map.sort_by(|a, b| a.0.cmp(&b.0));
+    if weight_map.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Ok(());
+    }
+    let idx = out_dir.join("model.safetensors.index.json");
+    write_atomic(&idx, &out_dir.join(format!(".model.safetensors.index.json.pin-{pid}")), &index_text(&weight_map, total_size))
 }
 
 /// Write every dense weight of `model` to `out_dir` in Hugging Face safetensors layout (splitting
@@ -288,7 +359,12 @@ pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, m
             Error::Io(format!("{}: {e}", final_path.display()))
         })?;
         written.push(final_path);
-        cleanup_stale_weights(out_dir, &written, false)?;
+        // A complete index still wins over model.safetensors: removing it commits the new weights
+        let idx = out_dir.join("model.safetensors.index.json");
+        if idx.exists() {
+            std::fs::remove_file(&idx).map_err(|e| Error::Io(format!("{}: {e}", idx.display())))?;
+        }
+        cleanup_stale_shards(out_dir, &written);
         return Ok(written);
     }
     let n_shards = shards.len();
@@ -311,17 +387,7 @@ pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, m
         written.push(final_path);
     }
     weight_map.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut idx_text = String::from("{\n  \"metadata\": {\n    \"total_size\": ");
-    idx_text.push_str(&total_size.to_string());
-    idx_text.push_str("\n  },\n  \"weight_map\": {\n");
-    for (i, (k, v)) in weight_map.iter().enumerate() {
-        idx_text.push_str("    ");
-        json::write_string(k, &mut idx_text);
-        idx_text.push_str(": ");
-        json::write_string(v, &mut idx_text);
-        idx_text.push_str(if i + 1 < weight_map.len() { ",\n" } else { "\n" });
-    }
-    idx_text.push_str("  }\n}\n");
+    let idx_text = index_text(&weight_map, total_size);
     let idx_path = out_dir.join("model.safetensors.index.json");
     let idx_tmp = out_dir.join(format!(".model.safetensors.index.json.tmp-{pid}"));
     if let Err(e) = std::fs::write(&idx_tmp, idx_text) {
@@ -331,7 +397,13 @@ pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, m
     }
     // Shards land under names no existing file uses, so renaming them never touches the old
     // checkpoint; the single index rename is the commit point (the loader resolves shards through
-    // the index), and old shards are deleted only after the new index is in place.
+    // the index), and old shards are deleted only after the new index is in place. A directory
+    // the loader reads through its glob gets an index for its existing shards first.
+    if let Err(e) = pin_globbed_shards(out_dir, model.device, pid) {
+        cleanup_staged(&staged);
+        let _ = std::fs::remove_file(&idx_tmp);
+        return Err(e);
+    }
     for (k, (tmp, dst)) in staged.iter().enumerate() {
         if let Err(e) = std::fs::rename(tmp, dst) {
             for (_, done) in &staged[..k] {
@@ -349,7 +421,7 @@ pub fn save_safetensors_sharded(model: &LlamaModel, out_dir: impl AsRef<Path>, m
         let _ = std::fs::remove_file(&idx_tmp);
         return Err(Error::Io(format!("{}: {e}", idx_path.display())));
     }
-    cleanup_stale_weights(out_dir, &written, true)?;
+    cleanup_stale_shards(out_dir, &written);
     Ok(written)
 }
 
@@ -386,9 +458,17 @@ pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: i
     if !src_cfg.is_file() {
         return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
     }
-    let written = save_safetensors(model, out_dir)?;
     let same_dir = std::fs::canonicalize(src_dir).ok().zip(std::fs::canonicalize(out_dir).ok()).is_some_and(|(a, b)| a == b);
+    // Metadata is copied to temporary names first and renamed (each file atomically) only after
+    // the weights commit, so a failure never leaves new metadata beside old weights or a torn file.
+    let mut staged: Vec<(PathBuf, PathBuf)> = vec![];
+    let drop_staged = |staged: &[(PathBuf, PathBuf)]| {
+        for (tmp, _) in staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
     if !same_dir {
+        std::fs::create_dir_all(out_dir).map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
         const FILES: [&str; 10] = [
             "config.json",
             "tokenizer.json",
@@ -401,13 +481,112 @@ pub fn save_checkpoint(model: &LlamaModel, src_dir: impl AsRef<Path>, out_dir: i
             "merges.txt",
             "chat_template.jinja",
         ];
+        let pid = std::process::id();
         for name in FILES {
             let src = src_dir.join(name);
             if src.is_file() {
-                let dst = out_dir.join(name);
-                std::fs::copy(&src, &dst).map_err(|e| Error::Io(format!("{} -> {}: {e}", src.display(), dst.display())))?;
+                let tmp = out_dir.join(format!(".{name}.tmp-{pid}"));
+                if let Err(e) = std::fs::copy(&src, &tmp) {
+                    let _ = std::fs::remove_file(&tmp);
+                    drop_staged(&staged);
+                    return Err(Error::Io(format!("{} -> {}: {e}", src.display(), tmp.display())));
+                }
+                staged.push((tmp, out_dir.join(name)));
             }
         }
     }
+    let written = match save_safetensors(model, out_dir) {
+        Ok(w) => w,
+        Err(e) => {
+            drop_staged(&staged);
+            return Err(e);
+        }
+    };
+    for (k, (tmp, dst)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, dst) {
+            drop_staged(&staged[k..]);
+            return Err(Error::Io(format!("{}: {e}", dst.display())));
+        }
+    }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::Device;
+    use crate::nn::Weights;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rustmlx-export-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn arr(v: f32) -> Array {
+        Array::from_slice(&[v, v], &[2], Device::Cpu).unwrap()
+    }
+
+    /// A directory the loader globs (mlx-lm style, no index): pinning its shards with an index
+    /// keeps the old checkpoint loadable when new shards land beside it before the commit.
+    #[test]
+    fn pinned_glob_dir_survives_new_shards_before_the_commit() {
+        for pin in [false, true] {
+            let d = tmp(&format!("pin-{pin}"));
+            crate::safetensors::save(d.join("model-00001-of-00002.safetensors"), &[("a", &arr(1.0))], &[]).unwrap();
+            crate::safetensors::save(d.join("model-00002-of-00002.safetensors"), &[("b", &arr(2.0))], &[]).unwrap();
+            if pin {
+                pin_globbed_shards(&d, Device::Cpu, 7).unwrap();
+                assert!(index_is_complete(&d));
+            }
+            // crash window: new shards renamed in, new index not yet committed
+            crate::safetensors::save(d.join("model-00001-of-00001-g1.safetensors"), &[("a", &arr(3.0)), ("b", &arr(4.0))], &[]).unwrap();
+            let w = Weights::open_dir(&d, Device::Cpu);
+            if pin {
+                let w = w.unwrap();
+                assert_eq!(w.get("a").unwrap().to_vec().unwrap(), [1.0, 1.0], "old checkpoint must still load");
+                assert_eq!(w.get("b").unwrap().to_vec().unwrap(), [2.0, 2.0]);
+            } else {
+                assert!(w.is_err(), "unpinned glob dir should be the failure the pin prevents");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn pinning_leaves_indexed_single_file_and_colliding_dirs_alone() {
+        // model.safetensors wins over the glob: no index is written
+        let d = tmp("pin-single");
+        crate::safetensors::save(d.join("model.safetensors"), &[("a", &arr(1.0))], &[]).unwrap();
+        crate::safetensors::save(d.join("model-00001-of-00001.safetensors"), &[("a", &arr(2.0))], &[]).unwrap();
+        pin_globbed_shards(&d, Device::Cpu, 7).unwrap();
+        assert!(!d.join("model.safetensors.index.json").exists());
+        // colliding shards (already unloadable): left as they are
+        std::fs::remove_file(d.join("model.safetensors")).unwrap();
+        crate::safetensors::save(d.join("model-00002-of-00002.safetensors"), &[("a", &arr(3.0))], &[]).unwrap();
+        pin_globbed_shards(&d, Device::Cpu, 7).unwrap();
+        assert!(!d.join("model.safetensors.index.json").exists());
+        // an empty directory: nothing to pin
+        let e = tmp("pin-empty");
+        pin_globbed_shards(&e, Device::Cpu, 7).unwrap();
+        assert!(!e.join("model.safetensors.index.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&e);
+    }
+
+    #[test]
+    fn stale_shard_cleanup_is_best_effort() {
+        let d = tmp("cleanup");
+        let keep = d.join("model-00001-of-00001.safetensors");
+        std::fs::write(&keep, b"").unwrap();
+        std::fs::write(d.join("model-old.safetensors"), b"").unwrap();
+        // a stale "shard" that cannot be removed as a file (a directory) is skipped, not an error
+        std::fs::create_dir_all(d.join("model-dir.safetensors")).unwrap();
+        cleanup_stale_shards(&d, std::slice::from_ref(&keep));
+        assert!(keep.exists() && !d.join("model-old.safetensors").exists() && d.join("model-dir.safetensors").exists());
+        cleanup_stale_shards(&d.join("missing"), &[]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

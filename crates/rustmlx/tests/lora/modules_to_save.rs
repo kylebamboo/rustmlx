@@ -206,9 +206,8 @@ fn modules_to_save_identity_and_refusals() {
     let plain_dir = files::tmp_dir("plain-restore");
     m_plain_ref.adapter.as_ref().unwrap().save(&plain_dir).unwrap();
 
-    let mut restored_ad = detached.clone();
-    restored_ad.install_into(&mut m1).unwrap();
-    m1.adapter = Some(restored_ad);
+    detached.clone().install_into(&mut m1).unwrap();
+    assert!(m1.adapter.is_some(), "install_into attaches");
     assert_eq!(logits(&m1, &TOKENS), trained_logits);
     LoraAdapter::load_into(&plain_dir, &mut m1).unwrap();
     assert_eq!(logits(&m1, &TOKENS), plain_logits, "load_into(plain) leaked previous modules_to_save weights");
@@ -220,10 +219,8 @@ fn modules_to_save_identity_and_refusals() {
     assert!(matches!(m2.forward(&TOKENS, &mut m2.new_cache(), false), Err(Error::InvalidArgument(_))));
     assert!(matches!(LoraTrainer::new(&m2, 1e-2, 0.0), Err(Error::InvalidArgument(_))));
 
-    // Installing makes it valid and bit-identical to m1
-    let mut ad2 = cloned;
-    ad2.install_into(&mut m2).unwrap();
-    m2.adapter = Some(ad2);
+    // Installing (which replaces the stale attached clone) makes it valid and bit-identical to m1
+    cloned.install_into(&mut m2).unwrap();
     assert_eq!(logits(&m2, &TOKENS), trained_logits, "install_into did not reproduce trained logits");
     let saved_dir = files::tmp_dir("m2s-trained-reinstall");
     m2.adapter.as_ref().unwrap().save(&saved_dir).unwrap();
@@ -235,26 +232,36 @@ fn modules_to_save_identity_and_refusals() {
     LoraAdapter::load_into(&plain_dir, &mut m3).unwrap();
     assert_eq!(logits(&m3, &TOKENS), plain_logits, "replacing a stale adapter changed base weights");
 
-    // Re-installing an already installed adapter keeps the recorded base original
+    // Re-installing an already installed adapter (taken out of model.adapter) keeps the recorded
+    // base original
     let mut m4 = build(Kind::Qwen2Bf16, Device::Gpu);
-    let mut ad4 = m2.adapter.as_ref().unwrap().clone();
+    m2.adapter.as_ref().unwrap().clone().install_into(&mut m4).unwrap();
+    let ad4 = m4.adapter.take().unwrap();
     ad4.install_into(&mut m4).unwrap();
-    ad4.install_into(&mut m4).unwrap();
-    m4.adapter = Some(ad4);
     assert_eq!(logits(&m4, &TOKENS), trained_logits);
     LoraAdapter::detach_from(&mut m4).unwrap().unwrap();
     assert_eq!(logits(&m4, &TOKENS), base_logits, "re-install captured trained weights as the original");
 
-    // While model.adapter has installed modules_to_save weights, new modules_to_save adapters and
-    // install_into refuse (they would capture trained weights as base); plain LoRA stays allowed
+    // While model.adapter has installed modules_to_save weights, new modules_to_save adapters
+    // refuse (they would capture trained weights as base); plain LoRA stays allowed
     let mut m5 = build(Kind::Qwen2Bf16, Device::Gpu);
     LoraAdapter::load_into(&saved_dir, &mut m5).unwrap();
     assert_eq!(logits(&m5, &TOKENS), trained_logits);
     assert!(matches!(LoraAdapter::new(&m5, LoraConfig::default().with_norms()), Err(Error::InvalidArgument(_))));
     assert!(LoraAdapter::new(&m5, LoraConfig::default()).is_ok());
-    let mut other = LoraAdapter::new(&build(Kind::Qwen2Bf16, Device::Gpu), LoraConfig::default().with_norms()).unwrap();
-    assert!(matches!(other.install_into(&mut m5), Err(Error::InvalidArgument(_))));
-    assert_eq!(logits(&m5, &TOKENS), trained_logits, "refused install_into changed the model");
+    // install_into replaces the attached adapter, restoring its base weights first, so a fresh
+    // norms adapter (B = 0, masters = base norms) reproduces the base model and detaches to it
+    let other = LoraAdapter::new(&build(Kind::Qwen2Bf16, Device::Gpu), LoraConfig::default().with_norms()).unwrap();
+    other.install_into(&mut m5).unwrap();
+    assert_eq!(logits(&m5, &TOKENS), base_logits, "install_into kept the previous adapter's weights");
+    LoraAdapter::detach_from(&mut m5).unwrap().unwrap();
+    assert_eq!(logits(&m5, &TOKENS), base_logits, "install_into captured trained weights as the original");
+    // An adapter whose saved weights are not installed in a model cannot set them there
+    let mut stray = m2.adapter.as_ref().unwrap().clone();
+    let p = stray.params();
+    assert!(matches!(stray.set_params_into(p, &mut m5), Err(Error::InvalidArgument(_))));
+    assert_eq!(logits(&m5, &TOKENS), base_logits, "refused set_params_into changed the model");
+    LoraAdapter::load_into(&saved_dir, &mut m5).unwrap();
 
     // A failed load_into leaves the previous adapter attached and installed
     let bad_dir = files::tmp_dir("m2s-bad-reinstall");
@@ -789,7 +796,7 @@ fn modules_to_save_f16_prefixes_and_edge_guards() {
     assert_eq!(bits(&m_f32.norm.weight), f32_norm_before, "failed set_params_into mutated target model");
 
     let m_2l = build(Kind::Qwen2Bf16, Device::Cpu);
-    let mut ad_2l = LoraAdapter::new(&m_2l, LoraConfig { modules_to_save: vec!["norm".into()], ..LoraConfig::default() }).unwrap();
+    let ad_2l = LoraAdapter::new(&m_2l, LoraConfig { modules_to_save: vec!["norm".into()], ..LoraConfig::default() }).unwrap();
     let mut m_1l = build_one_layer_qwen2_bf16(Device::Cpu);
     let m1l_norm_before = bits(&m_1l.norm.weight);
     assert!(matches!(ad_2l.install_into(&mut m_1l), Err(Error::InvalidArgument(_))));

@@ -343,10 +343,12 @@ impl LoraAdapter {
     }
 
     /// Replace all trainable parameters (LoRA A/B + `modules_to_save` f32 master weights) and
-    /// install `R_dt(master)` into `model` (all evaluated together). Validates adapter and model
-    /// compatibility before evaluating or mutating `model`.
+    /// install `R_dt(master)` into `model` (all evaluated together). The adapter must already be
+    /// installed in `model` ([`Self::check_model`]; typically taken out of `model.adapter` for the
+    /// call and put back). Validates adapter and model compatibility before evaluating or mutating
+    /// `model`.
     pub fn set_params_into(&mut self, params: Vec<Array>, model: &mut LlamaModel) -> Result<()> {
-        self.check_lora_layers(model)?;
+        self.check_model(model)?;
         let old = self.params();
         if params.len() != old.len() || params.iter().zip(&old).any(|(p, o)| p.shape() != o.shape() || p.dtype() != Dtype::F32 || p.device() != o.device()) {
             return Err(Error::InvalidArgument("LoRA parameters do not match the adapter".into()));
@@ -414,18 +416,28 @@ impl LoraAdapter {
         Ok(())
     }
 
-    /// Install this adapter's `modules_to_save` weights (`R_dt(master)`) into `model`, capturing
-    /// `model`'s current weights as originals (so [`LoraAdapter::detach_from`] / [`Self::restore_into`]
-    /// can restore the base model cleanly). A slot already installed in `model` keeps its recorded
-    /// original (the model holds this adapter's trained weight there, not the base weight).
-    /// Refuses while `model.adapter` has installed `modules_to_save` weights (detach it first).
-    /// Validates LoRA layers and saved shapes/dtypes/device before mutating `model`.
-    pub fn install_into(&mut self, model: &mut LlamaModel) -> Result<()> {
-        if !self.saved.is_empty() && attached_has_installed(model) {
-            return Err(Error::InvalidArgument("model.adapter has installed modules_to_save weights: detach it first with LoraAdapter::detach_from".into()));
-        }
+    /// Install this adapter's `modules_to_save` weights (`R_dt(master)`) into `model` and attach it
+    /// as `model.adapter`, first detaching any attached adapter (restoring its base weights, as
+    /// [`LoraAdapter::detach_from`]). The current weights are captured as originals, except that a
+    /// slot already installed in `model` keeps its recorded original (the model holds this
+    /// adapter's trained weight there). An installed adapter is always the attached one: take
+    /// `model.adapter` out only transiently (as around [`Self::set_params_into`]) and detach it
+    /// with [`LoraAdapter::detach_from`]. Every check and evaluation runs before `model` changes;
+    /// on error `model` and `model.adapter` are unchanged and `self` is dropped (clone it first to
+    /// keep it).
+    pub fn install_into(mut self, model: &mut LlamaModel) -> Result<()> {
         let ws = self.prepare_install(model)?;
-        self.commit_install(model, ws)
+        let prev = Self::detach_from(model)?;
+        if let Err(e) = self.commit_install(model, ws) {
+            if let Some(old) = prev
+                && let Err(e2) = old.install_into(model)
+            {
+                return Err(Error::Internal(format!("{e}; reinstalling the previous adapter also failed: {e2}")));
+            }
+            return Err(e);
+        }
+        model.adapter = Some(self);
+        Ok(())
     }
 
     /// Validate this adapter against `model` and evaluate the `R_dt(master)` weights
@@ -598,21 +610,7 @@ impl LoraAdapter {
     /// (`R_dt(master)`) into `model` and attach `model.adapter`. Works for both plain LoRA and
     /// `modules_to_save`; on error `model` is left unchanged.
     pub fn load_into(dir: impl AsRef<Path>, model: &mut LlamaModel) -> Result<()> {
-        let mut ad = Self::load_inner(dir.as_ref(), model, true)?;
-        // Every fallible check and evaluation happens before `model` changes
-        let ws = ad.prepare_install(model)?;
-        let prev = Self::detach_from(model)?;
-        if let Err(e) = ad.commit_install(model, ws) {
-            if let Some(mut old) = prev {
-                if let Err(e2) = old.install_into(model) {
-                    return Err(Error::Internal(format!("{e}; reinstalling the previous adapter also failed: {e2}")));
-                }
-                model.adapter = Some(old);
-            }
-            return Err(e);
-        }
-        model.adapter = Some(ad);
-        Ok(())
+        Self::load_inner(dir.as_ref(), model, true)?.install_into(model)
     }
 
     fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {

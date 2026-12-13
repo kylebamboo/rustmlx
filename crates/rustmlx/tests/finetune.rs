@@ -695,6 +695,18 @@ fn full_finetune_checkpoint_round_trip_and_master_mutation() {
             safetensors::save(extra_dir.join("model-00001-of-00001.safetensors"), &[("visual.patch_embed.weight", &dummy)], &[]).unwrap();
             assert!(matches!(save_safetensors(&m, &extra_dir), Err(Error::Unsupported(_))));
             assert!(extra_dir.join("model-00001-of-00001.safetensors").exists(), "refused save deleted existing shard!");
+            // save_checkpoint stages metadata copies: a refused save leaves no new metadata and no
+            // temporary files beside the old weights
+            std::fs::write(src.join("tokenizer.json"), b"{}").unwrap();
+            assert!(matches!(save_checkpoint(&m, &src, &extra_dir), Err(Error::Unsupported(_))));
+            let left: Vec<String> = std::fs::read_dir(&extra_dir).unwrap().map(|e| e.unwrap().file_name().to_str().unwrap().to_string()).collect();
+            assert_eq!(left, ["model-00001-of-00001.safetensors"], "refused save_checkpoint left metadata or temporaries");
+            let ok_dir = tmp_dir("staged-meta");
+            save_checkpoint(&m, &src, &ok_dir).unwrap();
+            let mut got: Vec<String> = std::fs::read_dir(&ok_dir).unwrap().map(|e| e.unwrap().file_name().to_str().unwrap().to_string()).collect();
+            got.sort();
+            assert_eq!(got, ["config.json", "model.safetensors", "tokenizer.json"]);
+            std::fs::remove_file(src.join("tokenizer.json")).unwrap();
 
             // P1 regression: overwriting a sharded dir in-place with a single-file save_checkpoint
             // must remove the stale index and old shards so LlamaModel::load reads the new weights!

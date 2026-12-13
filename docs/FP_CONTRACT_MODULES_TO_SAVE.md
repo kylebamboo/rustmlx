@@ -54,9 +54,11 @@ and an f32 master weight `master` stored in `LoraAdapter`:
   adapter restores the base norms/`lm_head` bit for bit). `LoraAdapter::detach_from(&mut model)`
   detaches the adapter and restores original base weights (slots whose installed weight is not in
   `model`, such as a clone attached without `install_into`, are dropped without restoring).
-  Re-installing an installed adapter keeps its recorded originals, and `LoraAdapter::new` with
-  `modules_to_save` and `install_into` refuse while `model.adapter` has installed saved weights
-  (they would capture trained weights as the base). `LoraAdapter::load(dir, &model)`
+  `install_into(model)` installs and attaches, detaching (and restoring) any attached adapter
+  first, so an installed adapter is always `model.adapter` (take it out only transiently, e.g.
+  around `set_params_into`, which refuses an adapter not installed in `model`). Re-installing an
+  installed adapter keeps its recorded originals, and `LoraAdapter::new` with `modules_to_save`
+  refuses while `model.adapter` has installed saved weights (they would be captured as the base). `LoraAdapter::load(dir, &model)`
   (immutable `&LlamaModel`) refuses any adapter with `modules_to_save` (`Error::InvalidArgument`),
   and `check_model` refuses to run a forward if `model`'s weights do not match the adapter's
   installed weights.
