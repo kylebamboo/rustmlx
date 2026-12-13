@@ -25,7 +25,28 @@ fn main() -> ExitCode {
 }
 
 fn run() -> kernels::metal::Result<ExitCode> {
-    let full = std::env::args().any(|a| a == "--full");
+    let mut full = false;
+    let mut out_dir: Option<std::path::PathBuf> = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "-h" || a == "--help" {
+            println!("usage: fpcheck [--full] [--out-dir <DIR>]");
+            return Ok(ExitCode::SUCCESS);
+        } else if a == "--full" {
+            full = true;
+        } else if a == "--out-dir" {
+            let Some(d) = it.next() else {
+                eprintln!("fpcheck: --out-dir needs a directory path");
+                return Ok(ExitCode::from(2));
+            };
+            out_dir = Some(std::path::PathBuf::from(d));
+        } else if let Some(d) = a.strip_prefix("--out-dir=") {
+            out_dir = Some(std::path::PathBuf::from(d));
+        } else {
+            eprintln!("fpcheck: unknown option {a:?} (usage: fpcheck [--full] [--out-dir <DIR>])");
+            return Ok(ExitCode::from(2));
+        }
+    }
     let ctx = Context::new()?;
     let env = probe::environment(&ctx);
 
@@ -57,7 +78,14 @@ fn run() -> kernels::metal::Result<ExitCode> {
     print!("{report}");
 
     let slug = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/fp-baselines");
+    let dir = match out_dir {
+        Some(d) => d,
+        None => match std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
+            Some(m) => m.join("../../docs/fp-baselines"),
+            None if std::path::Path::new("docs/fp-baselines").is_dir() => std::path::PathBuf::from("docs/fp-baselines"),
+            None => std::path::PathBuf::from("."),
+        },
+    };
     let path = dir.join(format!("{}__macos-{}-{}{}.txt", slug(&env.gpu), env.macos, env.os_build, if full { "" } else { ".fast" }));
     let wrote = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &report)) {
         Ok(()) => {
