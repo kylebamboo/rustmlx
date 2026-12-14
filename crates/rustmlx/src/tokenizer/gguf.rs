@@ -119,6 +119,9 @@ impl Tokenizer {
     /// for "gpt2" vocabularies with the pre-tokenizers above only: others are
     /// `Error::Unsupported`, as is a missing BOS id outside "gpt2".
     pub fn gguf_bos(h: &Header) -> Result<Option<u32>> {
+        if let Some(bos) = super::wordpiece::WordPiece::gguf_bos(h)? {
+            return Ok(bos);
+        }
         let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v);
         let string = |k: &str| -> Result<Option<&str>> {
             get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
@@ -164,6 +167,9 @@ impl Tokenizer {
     /// The tokenizer described by GGUF metadata, with llama.cpp's semantics (module docs of
     /// `tokenizer::gguf`). Unsupported models and pre-tokenizers are `Error::Unsupported`.
     pub fn from_gguf_header(h: &Header) -> Result<Tokenizer> {
+        if let Some(wp) = super::wordpiece::WordPiece::from_gguf_header(h)? {
+            return Ok(wp);
+        }
         let get = |k: &str| h.metadata.iter().find(|(key, _)| key == k).map(|(_, v)| v);
         let string = |k: &str| -> Result<Option<&str>> {
             get(k).map(|v| v.as_str().ok_or_else(|| ferr(format!("{k} must be a string, got {}", v.type_name())))).transpose()
@@ -362,6 +368,7 @@ impl Tokenizer {
             suffix: if add_eos { vec![eos] } else { vec![] },
             bos,
             spm_bpe,
+            wordpiece: None,
         })
     }
 }

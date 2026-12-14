@@ -1,6 +1,8 @@
 # Build output
 /target/
 **/*.rs.bk
+__pycache__/
+*.py[cod]
 
 # Metal build artifacts (if offline compilation is ever used)
 *.air

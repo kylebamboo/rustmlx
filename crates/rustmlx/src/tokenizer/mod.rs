@@ -36,6 +36,8 @@ mod nfc_tables;
 mod pretokenize;
 mod spm_bpe;
 mod unicode_tables;
+mod wordpiece;
+mod wordpiece_tables;
 
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -104,6 +106,8 @@ pub struct Tokenizer {
     bos: Option<u32>,
     /// Gemma 4 SPM-style `▁` space-escaped raw-UTF-8 BPE with `<0xXX>` byte fallback (`None`: byte-level BPE).
     spm_bpe: Option<spm_bpe::SpmBpe>,
+    /// BERT / `nomic-bert` WordPiece (`tokenizer.json` `"WordPiece"` or GGUF `"bert"` / `"wpm"`).
+    wordpiece: Option<wordpiece::WordPiece>,
 }
 
 fn fmt_err(m: impl std::fmt::Display) -> Error {
@@ -162,7 +166,13 @@ impl Tokenizer {
             for frag in self.split_specials(text, &order) {
                 match frag {
                     Ok(id) => ids.push(id),
-                    Err(t) => self.encode_plain(t, &mut ids)?,
+                    Err(t) => {
+                        if let Some(wp) = &self.wordpiece {
+                            wp.encode_plain(&wp.normalize(t), &self.vocab, &mut ids)?;
+                        } else {
+                            self.encode_plain(t, &mut ids)?;
+                        }
+                    }
                 }
             }
             if add_special_tokens {
@@ -235,7 +245,13 @@ impl Tokenizer {
         if text.is_empty() {
             return Ok(());
         }
-        let norm = if self.nfc { nfc::normalize_nfc(text) } else { Cow::Borrowed(text) };
+        let norm = if let Some(wp) = &self.wordpiece {
+            Cow::Owned(wp.normalize(text))
+        } else if self.nfc {
+            nfc::normalize_nfc(text)
+        } else {
+            Cow::Borrowed(text)
+        };
         if self.norm_added_by_first.is_empty() {
             return self.encode_plain(&norm, ids);
         }
@@ -266,6 +282,9 @@ impl Tokenizer {
         }
         if let Some(spm) = &self.spm_bpe {
             return spm.encode_plain(text, &self.vocab, ids);
+        }
+        if let Some(wp) = &self.wordpiece {
+            return wp.encode_plain(text, &self.vocab, ids);
         }
         let mut err = None;
         self.for_each_piece(text, |piece| {
@@ -308,6 +327,9 @@ impl Tokenizer {
     /// Pre-tokenizer output for `text` in byte-level form (as HF's
     /// `pre_tokenizer.pre_tokenize_str`: no normalisation, no added-token matching).
     pub fn pre_tokenize(&self, text: &str) -> Vec<String> {
+        if let Some(wp) = &self.wordpiece {
+            return wp.pre_tokenize_words(text).into_iter().map(str::to_string).collect();
+        }
         let mut out = vec![];
         self.for_each_piece(text, |p| out.push(p.bytes().map(|b| self.byte_chars[b as usize]).collect()));
         out
@@ -366,6 +388,17 @@ impl Tokenizer {
     /// Bytes of `ids`. As HF's ByteLevel decoder, per token (added tokens included): its
     /// characters mapped back to bytes if all are in the byte map, else its raw UTF-8.
     pub fn decode_bytes(&self, ids: &[u32], skip_special_tokens: bool) -> Result<Vec<u8>> {
+        if let Some(wp) = &self.wordpiece {
+            let mut pieces = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if (skip_special_tokens && self.special_ids.contains(&id)) || self.empty_ids.contains(&id) {
+                    continue;
+                }
+                let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
+                pieces.push((tok, self.verbatim_ids.contains(&id)));
+            }
+            return Ok(wp.decode_tokens(&pieces));
+        }
         let mut out = vec![];
         for &id in ids {
             if (skip_special_tokens && self.special_ids.contains(&id)) || self.empty_ids.contains(&id) {

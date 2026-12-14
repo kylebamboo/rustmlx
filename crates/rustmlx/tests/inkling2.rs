@@ -670,7 +670,7 @@ fn tokenizer_and_fail_closed_refusals() {
     assert!(matches!(FullTrainer::new(&m, FullTrainConfig::default()), Err(Error::Unsupported(_))));
 
     // Single canonical unsupported-architecture error for any non-contracted GGUF architecture tag.
-    for bad_arch in ["gemma3", "phi3", "deepseek2", "mamba"] {
+    for bad_arch in ["gemma3", "falcon", "deepseek2", "mamba"] {
         let p_bad = tmp.join(format!("arch_{bad_arch}.gguf"));
         write_synth_inkling_gguf(&p_bad, &SynthInklingOpts { arch: bad_arch, ..Default::default() });
         let g = Gguf::open(&p_bad, Device::Cpu).unwrap();

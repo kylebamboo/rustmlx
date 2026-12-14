@@ -1,9 +1,9 @@
 # Post-training: LoRA, QLoRA, LoRA+, DoRA / QDoRA, IA³, DPO / SimPO / ORPO & full fine-tuning
 
 `rustmlx::lora` and `rustmlx::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
-(Llama, Llama 4, Mistral, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
+(Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
 Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2), whatever the base
-weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/...).
+weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`/...).
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
 [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md)).

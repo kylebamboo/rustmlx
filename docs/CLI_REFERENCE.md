@@ -354,3 +354,19 @@ recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when
 - **When NOT to steer (use `lora-train` or `dpo-train`):** Cross-vocab pairs (`248k -> 152k`), variance `< 0.80`, multi-layer skill learning, hook-free deploy, `batch > 1`, or `Qwen4` / `Inkling 2` (multi-stream HC / looped stacks fail closed on steering; both support QLoRA, QDoRA, LoRA+, IA³, and DPO).
 
 ---
+
+## 7. Bidirectional Embeddings (`rustmlx::bert`) & C11 / Python API (`crates/capi`)
+
+- **Bidirectional BERT & `nomic-bert` encoders (`rustmlx::bert::BertModel`, [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md)):** Loads standard BERT (`learned` position + token-type embeddings, owned 2-region `erf_f32`/`gelu_erf_f32`) and `nomic-bert` (`NeoX` RoPE + `SwiGLU` + post-LayerNorm) from SafeTensors (including `sentence-transformers` `1_Pooling` / `2_Dense`) or GGUF (any supported quant type incl. `IQ3_XXS`/`IQ3_S`), paired with HF `WordPiece` (`tokenizer.json`) or GGUF `bert`/`wpm` (`▁` phantom-space) tokenizers:
+  ```rust
+  use rustmlx::{bert::{BertModel, Pooling}, gguf::Gguf, tokenizer::Tokenizer, Device};
+
+  let g = Gguf::open("nomic-embed-text-v1.5.Q8_0.gguf", Device::Gpu)?;
+  let (tok, bert) = (Tokenizer::from_gguf(&g)?, BertModel::from_gguf(&g)?);
+  let ids = tok.encode("search_document: zero-dependency Metal ML runtime", true)?;
+  let emb = bert.embed_truncated(&ids, Pooling::Mean, Some(256), true)?; // Matryoshka 256-D + L2 norm
+  let batch_h = bert.forward_batch(&[ids.clone(), vec![101, 2054, 102]], 0)?; // right-padded == single 0-ULP
+  ```
+- **Zero-dependency C11 ABI & Python `ctypes` bindings (`crates/capi`, [capi.md](capi.md)):** Build `librustmlx_capi` via `cargo build --release -p rustmlx-capi`, include `crates/capi/include/rustmlx.h` from C11/C++17, or run with `PYTHONPATH=crates/capi/python` in Python 3 (`rx.Array`, `rx.Tokenizer`, `rx.LlamaModel`, `rx.KvCache`, `rx.BertModel`).
+
+---

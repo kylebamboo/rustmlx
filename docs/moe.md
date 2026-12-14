@@ -2,15 +2,16 @@
 
 ## Loading
 
-Qwen3-MoE and Qwen2-MoE models (including the Qwen3-VL-MoE text decoder) load from a model directory
-like any other model, with `LlamaModel::load(dir, Device::Gpu)` or the `generate` example. Experts
-may be stored either **packed** (`mlx-lm` / `mlx-vlm` `mlp.switch_mlp.{gate,up,down}_proj`, dense or
-MLX 4/8-bit) or in standard **Hugging Face dense per-expert 2-D layout**
-(`mlp.experts.{0..E}.{gate,up,down}_proj.weight`, `bf16`/`f16`/`f32`, stacked once in ascending
-expert order; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4.1; fused `transformers` v5
-`experts.gate_up_proj` is refused). GGUF MoE files
-(llama.cpp `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, and `llama4`, single-file or multi-shard)
-load with `Gguf::open(path, dev)?.load_model()` (below).
+Qwen3-MoE, Qwen2-MoE (including the Qwen3-VL-MoE text decoder), and Mixtral (`MixtralForCausalLM`)
+models load from a model directory like any other model, with `LlamaModel::load(dir, Device::Gpu)`
+or `rustmlx generate`. Experts may be stored:
+- **packed** (`mlx-lm` / `mlx-vlm` `mlp.switch_mlp.{gate,up,down}_proj` or `block_sparse_moe.switch_mlp.*`, dense or MLX 4/8-bit),
+- in standard **Hugging Face per-expert 2-D layout** (`mlp.experts.{0..E}.{gate,up,down}_proj` or Mixtral `block_sparse_moe.experts.{0..E}.w{1,3,2}`, dense `bf16`/`f16`/`f32` or MLX 4/8-bit, stacked once in ascending expert order; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4.1, [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), or
+- in **`transformers` v5 fused 3-D layout** (`experts.gate_up_proj` `[E, 2 * I, D]` + `experts.down_proj` `[E, D, I]` on `mixtral`, `qwen2_moe`, and `qwen3_moe`).
+
+GGUF MoE files (llama.cpp `llama` Mixtral, `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, `gemma4`,
+`inkling2` / `inkling2_loop`, and `llama4`, single-file or multi-shard) load with
+`Gguf::open(path, dev)?.load_model()` (below).
 
 Routing follows Hugging Face's definition. The router softmax is computed in f32, top-k ties go to
 the lower expert index, the selected weights are renormalised when the config says so, and the
@@ -40,13 +41,13 @@ Code: `crates/rustmlx/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` 
 | GGUF | rustmlx (mlx-lm names) | shape (row-major) |
 |---|---|---|
 | `blk.N.ffn_gate_inp.weight` | `mlp.gate` (router) | [E, D], F32 in llama.cpp's files |
-| `blk.N.ffn_gate_exps.weight`, `ffn_up_exps` | `mlp.switch_mlp.gate_proj`, `up_proj` | [E, I, D] |
-| `blk.N.ffn_down_exps.weight` | `mlp.switch_mlp.down_proj` | [E, D, I] |
+| `blk.N.ffn_gate_exps.weight`, `ffn_up_exps` *(or legacy split `ffn_{gate,up}.{0..E}.weight`)* | `mlp.switch_mlp.gate_proj`, `up_proj` | [E, I, D] |
+| `blk.N.ffn_down_exps.weight` *(or legacy split `ffn_down.{0..E}.weight`)* | `mlp.switch_mlp.down_proj` | [E, D, I] |
 | `blk.N.ffn_{gate,up,down}_shexp.weight` | `mlp.shared_expert.*_proj` (Qwen2-MoE) | [SI, D], [SI, D], [D, SI] |
 | `blk.N.ffn_gate_inp_shexp.weight` | `mlp.shared_expert_gate` | llama.cpp `{n_embd}`: [D] or [1, D] -> [1, D] |
 | `{arch}.expert_count`, `expert_used_count` | E, k | |
-| `{arch}.expert_feed_forward_length` | I (absent: `feed_forward_length / k`, llama.cpp's fallback) | |
-| `{arch}.expert_weights_norm` | renormalise the top-k weights (absent: true for `qwen3moe`, false for `qwen2moe`) | |
+| `{arch}.expert_feed_forward_length` | I (absent: `feed_forward_length` directly on `llama` Mixtral, or `feed_forward_length / k` on `qwen*moe`, matching llama.cpp) | |
+| `{arch}.expert_weights_norm` | renormalise the top-k weights (absent: true for `llama` Mixtral and `qwen3moe`, false for `qwen2moe`) | |
 | `{arch}.expert_shared_feed_forward_length` | SI (informational; the tensors decide) | |
 
 Refused: `expert_gating_func` other than softmax (1), `expert_weights_scale` other than 0 or 1,

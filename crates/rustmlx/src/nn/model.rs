@@ -1,6 +1,6 @@
 use super::{
     Attention, Block, Config, Embedding, FeedForward, KvCache, KvCacheConfig, LayerKind, Linear,
-    Mixer, Mlp, Projections, RmsNorm, Weights,
+    Mixer, RmsNorm, Weights,
 };
 use crate::json;
 use crate::linear::Call;
@@ -103,13 +103,8 @@ impl LlamaModel {
                 }
                 LayerKind::Full => {
                     let output_gate = config.hybrid.as_ref().is_some_and(|h| h.attn_output_gate);
-                    let q = lin(&format!("{l}.self_attn.q_proj"))?;
-                    let want = config.num_heads * config.head_dim * if output_gate { 2 } else { 1 };
-                    if output_gate && q.out_features() != want {
-                        return Err(Error::Format(format!("{l}.self_attn.q_proj has {} outputs; a gated attention needs {want}", q.out_features())));
-                    }
                     Mixer::Attention(Attention {
-                        qkv: Projections::new(vec![q, lin(&format!("{l}.self_attn.k_proj"))?, lin(&format!("{l}.self_attn.v_proj"))?])?,
+                        qkv: super::mixtral_phi::load_attention_qkv(w, &l, &config, output_gate, g)?,
                         o: lin(&format!("{l}.self_attn.o_proj"))?,
                         q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
                         k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
@@ -120,11 +115,8 @@ impl LlamaModel {
             layers.push(Block {
                 mixer,
                 mlp: match &config.moe {
-                    Some(mc) if mc.is_sparse(i) => FeedForward::Moe(Box::new(crate::moe::SparseMoe::load(w, &format!("{l}.mlp"), mc, g)?)),
-                    _ => FeedForward::Dense(Mlp {
-                        gate_up: Projections::new(vec![lin(&format!("{l}.mlp.gate_proj"))?, lin(&format!("{l}.mlp.up_proj"))?])?,
-                        down: lin(&format!("{l}.mlp.down_proj"))?,
-                    }),
+                    Some(mc) if mc.is_sparse(i) => FeedForward::Moe(Box::new(super::mixtral_phi::load_layer_moe(w, &l, &config, mc, g)?)),
+                    _ => FeedForward::Dense(super::mixtral_phi::load_dense_mlp(w, &l, &config, g)?),
                 },
                 input_norm: norm(&format!("{l}.input_layernorm"))?,
                 post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,

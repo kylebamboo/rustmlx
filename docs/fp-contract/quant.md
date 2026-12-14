@@ -141,6 +141,17 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     bytes, as Q4_0): element `j < 16` is the low nibble of `qs[j]`, element `j + 16` its high nibble.
     **Q5_0** (22 bytes: `d`, `qh[4]`, `qs[16]`), **Q5_1** (24 bytes: `d`, `m`, `qh[4]`, `qs[16]`): the same
     nibbles, plus the fifth bit of element `e` = bit `e` of `qh` read as a LE u32.
+  - **IQ3_XXS**: QK = 256, 98 bytes: `d` (f16), `qs[64]` (64 8-bit grid indices into `iq3xxs_grid[256]`, one per
+    4 weights), `scales_and_signs[32]` (8 LE u32 words `aux32`, one per 32-weight sub-block). Bits 28..31 of
+    `aux32` hold the 4-bit sub-block scale `l_s`, and bits `7l .. 7l+6` (l in 0..4) hold the low 7 sign bits `s7`
+    of 8 weights, completed to 8 bits with even total popcount (`signs8 = s7 | ((popcount(s7) & 1) << 7)`,
+    llama.cpp's `ksigns_iq2xs[s7]`). Each `u32` entry of `iq3xxs_grid[256]` packs four positive magnitudes from
+    `{4, 12, 20, 28, 36, 44, 52, 62}` in LE byte order.
+  - **IQ3_S**: QK = 256, 110 bytes: `d` (f16), `qs[64]` (low 8 bits of 64 9-bit grid indices into
+    `iq3s_grid[512]`, one per 4 weights), `qh[8]` (bit `g mod 8` of `qh[g / 8]` is bit 8 of group `g`'s index),
+    `signs[32]` (bit `e mod 8` of `signs[e / 8]` is element `e`'s sign bit), `scales[4]` (4-bit scale `sc` per
+    32-weight sub-block `b`: low nibble for even `b`, high nibble for odd `b`). Each `u32` entry of
+    `iq3s_grid[512]` packs four positive magnitudes from `{1, 3, 5, 7, 9, 11, 13, 15}` in LE byte order.
   - **IQ4_XS**: QK = 256, 136 bytes: `d` (f16), `scales_h` (LE u16), `scales_l[4]`, `qs[128]`. Element
     `e = 32b + 16u + j` (b in 0..8, u in 0..2, j in 0..16) is nibble u (low, then high) of `qs[16b + j]`; the
     6-bit scale of sub-block b is `ls = ((scales_l[b / 2] >> 4(b mod 2)) & 0xF) | (((scales_h >> 2b) & 3) << 4)`.
@@ -159,6 +170,11 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   - Q2_K: `dl = mul(d, u→f32(sc & 0xF))`, `ml = mul(dmin, u→f32(sc >> 4))`, `w = R(sub(mul(dl, u→f32(q)), ml))`.
   - Q4_0: `w = R(mul(i→f32(q - 8), d))`; Q5_0: `w = R(mul(i→f32(q - 16), d))` (llama.cpp: `x0*d`).
   - Q4_1, Q5_1: `w = R(add(mul(u→f32(q), d), m))` (llama.cpp: `x0*d + m`; an add, and `m` is the f16 min itself).
+  - IQ3_XXS: `db = mul(mul(d, add(0.5, u→f32(aux32 >> 28))), 0.5)`,
+    `w = R(mul(mul(db, u→f32(grid8)), neg ? -1.0 : 1.0))` (llama.cpp: `db = d * (0.5f + (aux32 >> 28)) * 0.5f`,
+    `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
+  - IQ3_S: `db = mul(d, u→f32(1 + 2 * sc))`, `w = R(mul(mul(db, u→f32(grid9)), neg ? -1.0 : 1.0))`
+    (llama.cpp: `db = d * (1 + 2 * sc)`, `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
     `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
   - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
@@ -187,6 +203,11 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
       never subnormal). A contracted `fma(q, d, m)` (clang contracts `x0*d + m` on arm64 by default) is
       therefore an equivalent form; `sub(mul(q, d), -m)` is identical too. Not equivalent: rounding `q·d`
       to f16 first, or adding `m` before scaling.
+    - IQ3_XXS, IQ3_S: `0.5 + (aux32 >> 28)` = `(1 + 2·l_s) · 0.5` ≤ 5 bits (`> 0`), `1 + 2·sc` ≤ 5 bits (`> 0`),
+      grid magnitudes `g` ∈ `{4..62}` (≤ 6 bits, `> 0`) or `{1..15}` (≤ 4 bits, `> 0`), so `db·g` needs ≤ 20 / 19
+      significant bits, **exact in f32**; every nonzero value has `|w| ≥ 2^-24` (never subnormal), and because all
+      scale multipliers and grid magnitudes are strictly positive, `inf · 0` never occurs even for `d = ±inf`; R is
+      the only rounding.
     - IQ4_NL: table values ≤ 7 bits: ≤ 18, exact. IQ4_XS: 11 + 5 + 7 = 23 bits ≤ 24: **exact in f32**, R the
       only rounding; the other association is equivalent.
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
@@ -210,7 +231,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   Q5_0: `d` (zero-extended), then `qh` (24 bytes against GGUF's 22: 6.0 against 5.5 bpw). Q5_1: `d | m << 16`,
   `qh` (24). Q2_K: 2-bit `qs`; meta `d | dmin << 16` and `scales` as four LE words (84). Q3_K: 2-bit `qs`;
   meta `d` (zero-extended), `scales` as three LE words, 8 `hmask` words (112 against 110: 3.5 against 3.4375
-  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ4_XS: `d | scales_h << 16`,
+  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ3_XXS: `qs` as 16 LE words (`PER` 16,
+  4 grid bytes per word); meta `d` (zero-extended) and 8 `aux32` words (100 against 98: 3.125 against 3.0625 bpw).
+  IQ3_S: `qs` as 16 LE words (`PER` 16); meta `d` (zero-extended), `scales` as one LE word, 2 `qh` words, 8 `signs`
+  words (112 against 110: 3.5 against 3.4375 bpw). IQ4_XS: `d | scales_h << 16`,
   `scales_l` as one LE word (136). Every quant word lies in one scale group, so each kernel loads one word and
   its group's parameters.
 - **Agreement with llama.cpp (a bound, not a promise).** In f32, `dequantize_row_q8_0/q4_K/q6_K` round

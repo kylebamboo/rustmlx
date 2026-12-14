@@ -146,8 +146,10 @@ Done:
   | Q4_0 | supported | 4.5; 4.5 | 86 us |
   | IQ4_NL | supported | 4.5; 4.5 | 90 us |
   | IQ4_XS | supported | 4.25; 4.25 | 92 us |
+  | IQ3_S | supported | 3.5; 3.4375 | — (D4-lattice 512-grid + 13-bit scales) |
+  | IQ3_XXS | supported | 3.125; 3.0625 | — (D4-lattice 256-grid + `ksigns_iq2xs`) |
   | F32, F16, BF16 | supported (dense) | | MLX affine 4-bit 80 us, 8-bit 104 us |
-  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | `Unsupported` | | |
+  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S | `Unsupported` | | |
   | TQ1_0, TQ2_0, MXFP4 | `Unsupported` | | |
   | Q8_1, Q8_K | `Unsupported` (llama.cpp-internal activation types; not found in model files) | | |
   | I8, I16, I32, I64, F64 | `Unsupported` as weights | | |
@@ -157,8 +159,8 @@ Done:
   interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
 
 Left:
-- The remaining GGUF types: the IQ1/IQ2/IQ3 grid types (lookup tables of 256-2048 entries plus
-  sign tables; each needs its table pinned and copied into MSL), TQ1_0/TQ2_0 (ternary) and
+- The remaining GGUF types: the IQ1/IQ2 grid types (lookup tables of 256-2048 entries plus
+  sign tables; `IQ3_XXS` and `IQ3_S` are now supported), TQ1_0/TQ2_0 (ternary) and
   MXFP4 (E8M0 scale, E2M1 values). Faster decode for Q5_K (its matvec re-parses the 6-bit
   scales per word; slower than Q6_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits
   unchanged).
@@ -338,10 +340,11 @@ Open issues:
 - Window-mode multi-row memory grows with W x chunk; a smaller chunk bounds it.
 - Compaction (defrag): not needed; capacity shrink planned in [COMPACTION.md](COMPACTION.md).
 - Full-mode prefill attention at very long contexts is quadratic (existing prefill schedule).
-- **Paged attention for multi-sequence serving (plan E): out of scope.** It needs the `KvPool`
-  design review (shared pool, block tables, copy-on-write prefixes) first.
-- **The `qwen4exp` architecture: out of scope.** A local GGUF of it is a hybrid SSM + sparse-attention
-  MoE: its own architecture work (SSM layers have no KV cache).
+- **Paged attention for multi-sequence serving (plan E):** multi-slot serving with Copy-on-Write
+  Radix prefix KV reuse (`RadixPrefixCache`) and lossless Prompt-Lookup verification is now live in
+  `rustmlx serve`; general block-table paged KV pools remain a later option.
+- **The `qwen4exp` architecture: done** ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md): 4-stream
+  hyper-connections, QSA lightning-indexer sparse attention, sliced `mmap` N-gram PLE, and QLoRA).
 
 ## Mixture of experts (v1: frozen experts; done)
 
@@ -353,9 +356,9 @@ Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustmlx:
 `shared: Option<SharedExpert>`, `forward`, `forward_traced`). `Config.moe: Option<MoeConfig>`
 (`num_experts`, `num_experts_per_tok`, `moe_intermediate_size`, `norm_topk_prob`,
 `decoder_sparse_step`, `mlp_only_layers`); `Block.mlp` is now `FeedForward::{Dense(Mlp), Moe(Box<SparseMoe>)}`.
-Checkpoints: the mlx-lm / mlx-vlm layout (`mlp.gate`, `mlp.switch_mlp.{gate,up,down}_proj` packed,
-optional `mlp.shared_expert.*` + `mlp.shared_expert_gate`). HF's per-expert layout
-(`mlp.experts.N.*`) is refused with a clear error (stacking it would be a load-time copy).
+Checkpoints: `mlx-lm` / `mlx-vlm` packed `mlp.switch_mlp.{gate,up,down}_proj`, Hugging Face per-expert
+2-D (`mlp.experts.{0..E}.*` and Mixtral `block_sparse_moe.experts.{0..E}.w{1,3,2}`), and `transformers`
+v5 fused 3-D (`experts.gate_up_proj`), plus GGUF stacked `_exps` and legacy split-expert tensors.
 
 Kernels (`moe.metal`): `moe_topk` (one threadgroup per row: rank by counting, no sort);
 `gather_qmatvec` (decode: qmatvec's producer/consumer schedule per (token, slot), reading only
@@ -385,48 +388,20 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
   one short sentence, through all 48 MoE layers: loss 2.516 -> 2.323 -> 2.192 -> 2.049 -> 1.871,
   gradient norm 0.717, 0.608, 0.583, 0.606, 0.718; about 1.0 s per step.
 
-### LoRA (attention-only) on MoE models: how to attach after the LoRA merge
-- **Adaptable `Linear`s, per block: `attn.qkv` (q, k, v) and `attn.o`, exactly as in dense
-  models.** `Block.attn` is untouched by MoE. q/k/v are stacked into one `Projections::Fused`
-  layer when possible, so an adapter either un-stacks them (`Projections::Separate`) or adds
-  its low-rank output into the stacked output's [q | k | v] column ranges, in that order.
-- **Not adaptable in v1:** everything inside `FeedForward::Moe`. The experts are `Experts` (packed
-  tensors, not `Linear`s, and their VJP is x-only). The router `SparseMoe.router` is a `Linear`, but
-  adapting it changes routing, a piecewise-constant function. Qwen2-MoE's `SharedExpert.mlp` and
-  `shared_expert_gate` are also out (they could later be treated like the dense MLP). PEFT target
-  names: `q_proj, k_proj, v_proj, o_proj` only; exclude `mlp.gate`, `mlp.switch_mlp.*` /
-  `mlp.experts.*`, `shared_expert*`.
-- **Merge points:** code that reads `layer.mlp` as an `Mlp` must match `FeedForward::Dense(m)`
-  (and skip `Moe`); `Config` gained the `moe` field (struct literals need `moe: None`).
-- **Gradient path:** adapter gradients reach attention through the MoE layers via the gathered
-  matmul's x-VJP (dequantised experts, transposed) and through the routing weights (gather_last,
-  renormalisation, softmax, router input). Both are covered here: frozen-expert, finite-difference,
-  hand-built-graph and training tests. The LoRA-specific check (B = 0: dA exactly 0, dB nonzero)
-  belongs to the merge.
+*(Historical v1 MoE LoRA merge notes & resolved v1 issues moved to [roadmap-history.md](roadmap-history.md#mixture-of-experts-v1-merge--historical-open-issue-log); full MoE guide & expert LoRA/QLoRA in [moe.md](moe.md).)*
 
-### Open issues
-- **Decode speed.** Fuse the routing chain (cast, softmax, top-k, gather, sum, divide, cast: 7
-  small dispatches per layer) and gate+up+SwiGLU into one gathered kernel that reads both planes.
-  The matvec chains themselves are the limit (T2: one chain per output), as for dense models.
-- **Prefill.** One bucketing per layer instead of per projection (it is recomputed 3x). The
-  bucket kernel is a single threadgroup, O(rows x experts / 256) per thread (a few percent at
-  512 tokens). Gate+up fusion.
-- **Backward through quantised experts** dequantises all E experts of a projection (400 MB bf16
-  per projection per layer on the 30B model, transient). A transposed gathered *quantised* kernel
-  (contraction over N, dequantising on the fly) would read only the selected experts.
-- **GGUF MoE: done** (`qwen3moe`, `qwen2moe`; `gather_gguf_matmul`). Mapping, routing against
-  llama.cpp and Qwen3-30B-A3B Q4_K_M results: docs/moe.md "GGUF files". Open: a fused routing chain
-  and gate+up kernel for GGUF experts too; `qwen35moe` (Qwen3.5-MoE) files.
-- **Router training and the load-balancing loss (out of scope).** The MLX checkpoint's router
-  is 4-bit (frozen). With a dense router, gradients flow through the combine weights (tested
-  by finite differences), never through the selection. HF's auxiliary loss
-  (`router_aux_loss_coef` x `load_balancing_loss_func` over all layers' router logits) is not
-  implemented. It needs per-layer router probabilities (`forward_traced` exposes the routing) and
-  per-expert selection counts (a scatter of `idx`), both expressible with existing ops.
-- **Semantics vs mlx-vlm** (the checkpoint's native runtime): it rounds probabilities to bf16
-  before `argpartition` (more ties, unspecified order) and rounds each weighted product to bf16
-  before summing over k. Ours follows HF's f32 routing and combines in one f32 chain, so greedy
-  outputs may differ from mlx-vlm's at near-ties.
+## Wave 2: IQ3 quants, Mixtral & Phi-4, BERT / WordPiece, and C11 / Python bindings (done)
+
+- **`IQ3_XXS` & `IQ3_S` GGUF quant decoders** ([fp-contract/quant.md](fp-contract/quant.md), `reference::gguf::iq3`, `gguf_iq3.metal`):
+  pinned `IQ3XXS_GRID[256]` and `IQ3S_GRID[512]` D4-lattice codebooks and parity-derived `ksigns_iq2xs` sign masks, repacked to 32-bit word planes (`pad = 2`) with all 36 dense + MoE Metal pipelines per format. Verified 0-ULP bit-identical to `llama.cpp`'s `dequantize_row_iq3_xxs` / `dequantize_row_iq3_s` (`libggml-base.dylib`) and across `GPU == CPU` inference + QLoRA training.
+- **Mixtral & Phi-4 model loaders** ([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md), `nn/mixtral_phi.rs`, `gguf/{model,moe}.rs`, `tests/mixtral_phi4.rs`):
+  - **Mixtral (`MixtralForCausalLM` / `llama` MoE):** SafeTensors HF per-expert `block_sparse_moe.experts.{0..E}.w{1,3,2}` (dense & MLX 4/8-bit), `switch_mlp`, and HF v5 `experts.gate_up_proj`; GGUF `llama` stacked `ffn_{gate,up,down}_exps.weight` and legacy split `blk.{i}.ffn_{gate,up,down}.{0..E}.weight` (with `llama.feed_forward_length` direct per-expert width and `norm_topk_prob = true`).
+  - **Phi-4 (`Phi3ForCausalLM` / `phi3`):** SafeTensors fused `self_attn.qkv_proj` (`[Q + 2·KV, D]`) and `mlp.gate_up_proj` (`[2·I, D]`), plus GGUF `general.architecture = "phi3"` (`blk.{i}.attn_qkv` unpermuted NeoX RoPE, `blk.{i}.ffn_up` split into gate + up; LongRoPE `rope_factors_{long,short}.weight` refused fail-closed).
+- **BERT & `nomic-bert` bidirectional encoders + WordPiece tokenizer** ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), `rustmlx::bert`, `tokenizer/wordpiece.rs`, `tests/bert.rs`):
+  - **WordPiece:** HF `tokenizer.json` (`"WordPiece"` + `BertNormalizer` NFC/NFD-strip-accents/lowercase/clean-text/CJK + `BertPreTokenizer` + `BertProcessing`) and GGUF `LLAMA_VOCAB_TYPE_WPM` (`"bert"` / `"wpm"` `▁` phantom-space prefixing).
+  - **Encoders:** classic `bert` (learned position + token-type embeddings, owned 2-region Chebyshev + A&S 7.1.26 `erf_f32`/`gelu_erf_f32` `<= 3` ULP) and `nomic-bert` (NeoX RoPE + SwiGLU `fc11`/`fc12` + post-LayerNorm) from SafeTensors (incl. `sentence-transformers` `1_Pooling` / `2_Dense`) and GGUF; `Pooling::{Mean, Cls, Last}`, Matryoshka truncation, L2 norm, and right-padded `forward_batch` (`GPU == CPU` 0-ULP).
+- **Zero-dependency C11 ABI & Python `ctypes` bindings** ([capi.md](capi.md), `crates/capi`):
+  `librustmlx_capi` (`cdylib` + `staticlib`), C11/C++17 header `crates/capi/include/rustmlx.h`, and pure-stdlib Python `ctypes` package `crates/capi/python/rustmlx` with generation-safe opaque `u64` handle registries, `catch_unwind` at every `extern "C"` boundary, thread-local `rx_last_error()`, and `cc -std=c11 -Wall -Wextra -Werror` + Python 3 end-to-end 0-ULP parity tests.
 
 ## Hybrid linear attention (Qwen3.5; v1 done)
 
@@ -506,8 +481,8 @@ None of this needs async runtimes (no Tokio) or external crates.
   or `std::thread::scope`, is enough. This does not affect the T2 contract.
 - **Host-side overlap (very late):** double-buffering or multiple command queues, so the
   CPU prepares the next batch while the GPU runs.
-- **Python/other bindings (if ever added):** the binding layer might want async; that sits
-  outside the core library.
+- **Python/C bindings (done in `crates/capi`; [capi.md](capi.md)):** synchronous C11 ABI and
+  zero-dep Python `ctypes` bindings are shipped; async wrappers, if wanted, sit outside the core library.
 
 ## Much later: tensor parallelism
 

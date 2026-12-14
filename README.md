@@ -2,12 +2,14 @@
 
 A pure-Rust, zero-dependency ML runtime for Apple silicon (Metal) with a **bit-exact** contract:
 every GPU kernel equals a pure-Rust CPU reference bit for bit across inference, calibration, and
-training. Loads Llama (incl. Llama 4), Mistral, DeepSeek-R1-Distill-Qwen, Qwen (dense, hybrid
-linear-attention, sparse MoE, Qwen4), Gemma 4, Muse-Glimmer, and Inkling 2 from HF / MLX safetensors
-or single/multi-shard GGUF files; runs 128k+ inference; trains **LoRA, QLoRA, LoRA+, DoRA, QDoRA,
-IA³, DPO / SimPO / ORPO preference adapters, and full-parameter checkpoints**; collects `imatrix`
-stats; exports HF safetensors or `llama-quantize`-exact GGUFs; evaluates perplexity/KLD; and runs
-orthogonal Procrustes residual-stream steering.
+training. Loads Llama (incl. Llama 4), Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen
+(dense, hybrid linear-attention, sparse MoE, Qwen4), Gemma 4, Muse-Glimmer, Inkling 2, and
+BERT / `nomic-bert` encoders from HF / MLX safetensors or single/multi-shard GGUF files; runs
+128k+ inference and Matryoshka embeddings; trains **LoRA, QLoRA, LoRA+, DoRA, QDoRA, IA³,
+DPO / SimPO / ORPO preference adapters, and full-parameter checkpoints**; collects `imatrix`
+stats; exports HF safetensors or `llama-quantize`-exact GGUFs; evaluates perplexity/KLD; runs
+orthogonal Procrustes residual-stream steering; and ships a zero-dep **C11 ABI + Python `ctypes`
+binding** (`crates/capi`).
 
 ## Size
 
@@ -87,19 +89,21 @@ rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-deca
 
 ## Supported architectures & formats
 
-**Fail-closed architecture contract:** `rustmlx` supports only the contracted architectures below — covering both ordinary and looped (`inkling2_loop`) stacks under the same Tier T2 (`GPU == CPU` 0-ULP) contract. Contracted GGUF `general.architecture` tags: `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `muse-glimmer`, `inkling2`, `inkling2_loop`, `llama`, `llama4`. **Any other GGUF architecture is refused upfront with a clear `unsupported GGUF architecture "<arch>" (supported: ...)` error.**
+**Fail-closed architecture contract:** `rustmlx` supports only the contracted architectures below — covering causal decoders, looped (`inkling2_loop`) stacks, and bidirectional BERT encoders (`BertModel`) under the same Tier T2 (`GPU == CPU` 0-ULP) contract. Contracted causal GGUF `general.architecture` tags (`Gguf::load_model`): `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `muse-glimmer`, `inkling2`, `inkling2_loop`, `llama`, `llama4`, `phi3`; contracted encoder GGUF tags (`BertModel::from_gguf`): `bert`, `nomic-bert`. **Any other GGUF architecture is refused upfront with a clear `unsupported GGUF architecture "<arch>" (supported: ...)` error.**
 
 | Capability | Supported |
 |---|---|
-| **Dense architectures** | Qwen2 / Qwen2.5, Qwen3 (incl. `Qwen3-VL` text), DeepSeek-R1-Distill-Qwen (7B / 14B), Gemma 4 31B (`gemma4` GGUF + QLoRA), Muse-Glimmer-30B (`muse-glimmer` GGUF + QLoRA incl. `attn_gate`, [contract](docs/FP_CONTRACT_MUSE_GLIMMER.md)), Llama / Llama 3, Mistral |
+| **Dense architectures** | Qwen2 / Qwen2.5, Qwen3 (incl. `Qwen3-VL` text), DeepSeek-R1-Distill-Qwen (7B / 14B), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF + QLoRA, [contract](docs/FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 31B (`gemma4` GGUF + QLoRA), Muse-Glimmer-30B (`muse-glimmer` GGUF + QLoRA incl. `attn_gate`, [contract](docs/FP_CONTRACT_MUSE_GLIMMER.md)), Llama / Llama 3, Mistral |
 | **Hybrid linear attention** | Qwen3.5 / 3.6 / 3.8 & Qwen3.5-MoE (`GatedDeltaNet` + gated partial-RoPE attention + zero-centred RMSNorm; safetensors & GGUF; [details](docs/LINEAR_ATTENTION.md)) |
-| **Sparse & looped MoE** | Qwen2-MoE, Qwen3-MoE, Qwen3.5/3.6-MoE (`qwen3_5_moe` / `qwen35moe`), Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp` GGUF + QLoRA: 4-stream HC, QSA indexer, N-gram PLE, [contract](docs/FP_CONTRACT_QWEN4.md)), Gemma 4 26B-A4B (`gemma4` GGUF + `attn+mlp` QLoRA: 5:1 SWA/`k_eq_v`, parallel Dense + 128E GeGLU MoE, [contract](docs/FP_CONTRACT_GEMMA4.md)), Inkling 2 Mini (`inkling2` / `inkling2_loop` GGUF + looped QLoRA: 24L -> 48-slot looped MoE, [contract](docs/FP_CONTRACT_INKLING2.md)), Llama 4 Scout / Maverick (`llama4` GGUF + QLoRA: iRoPE + NoPE, sigmoid routing, [contract](docs/FP_CONTRACT_LLAMA4.md)) |
-| **Safetensors & tokenizers** | Dense `f32`/`f16`/`bf16` (single, HF-indexed, or `mlx-lm` shards); MoE in HF 2-D (`experts.{0..E}.*`), v5 fused 3-D (`experts.gate_up_proj`), and `mlx-lm` 3-D (`switch_mlp.*`); MLX affine 4/8-bit (`group_size` 32/64/128); byte-level BPE `tokenizer.json` with zero-crate Unicode 16.0 NFC |
-| **GGUF layouts & quants** | Single and multi-shard (`*-00001-of-0000N.gguf`); tokenizers `gpt2` (`llama-bpe`/`llama3`, `llama4`, `inkling2`, `qwen2`, `qwen35`, `qwen4`, `deepseek-r1-qwen`) & `gemma4` (SPM-BPE + `<0xXX>`); types `F32`, `F16`, `BF16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `IQ4_NL`, `IQ4_XS` (`NVFP4`/`MXFP4` refused) |
+| **Sparse & looped MoE** | Mixtral 8x7B / 8x22B (`MixtralForCausalLM` safetensors `w1/w3/w2`, `switch_mlp`, v5 `experts.gate_up_proj` & `llama` stacked/split-expert GGUF + QLoRA, [contract](docs/FP_CONTRACT_MIXTRAL_PHI4.md)), Qwen2-MoE, Qwen3-MoE, Qwen3.5/3.6-MoE (`qwen3_5_moe` / `qwen35moe`), Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp` GGUF + QLoRA: 4-stream HC, QSA indexer, N-gram PLE, [contract](docs/FP_CONTRACT_QWEN4.md)), Gemma 4 26B-A4B (`gemma4` GGUF + `attn+mlp` QLoRA: 5:1 SWA/`k_eq_v`, parallel Dense + 128E GeGLU MoE, [contract](docs/FP_CONTRACT_GEMMA4.md)), Inkling 2 Mini (`inkling2` / `inkling2_loop` GGUF + looped QLoRA: 24L -> 48-slot looped MoE, [contract](docs/FP_CONTRACT_INKLING2.md)), Llama 4 Scout / Maverick (`llama4` GGUF + QLoRA: iRoPE + NoPE, sigmoid routing, [contract](docs/FP_CONTRACT_LLAMA4.md)) |
+| **Bidirectional encoders** | BERT (`bert` / `BertModel` / `BertForMaskedLM`, learned positional + token-type embeddings, owned 2-region `erf`/`gelu_erf`) & `nomic-bert` (`nomic-bert` / `nomic_bert`, NeoX RoPE + SwiGLU + post-LN) from SafeTensors (incl. `sentence-transformers` `1_Pooling` / `2_Dense`) & GGUF; `Pooling::{Mean, Cls, Last}`, Matryoshka truncation + L2 norm, right-padded `forward_batch` ([contract](docs/FP_CONTRACT_BERT.md)) |
+| **Safetensors & tokenizers** | Dense `f32`/`f16`/`bf16` (single, HF-indexed, or `mlx-lm` shards); MoE in HF 2-D (`experts.{0..E}.*`, `block_sparse_moe.experts.{0..E}.w{1,2,3}`), v5 fused 3-D (`experts.gate_up_proj`), and `mlx-lm` 3-D (`switch_mlp.*`); MLX affine 4/8-bit (`group_size` 32/64/128); byte-level BPE & `WordPiece` (`BertNormalizer` + `BertPreTokenizer` + `BertProcessing`) `tokenizer.json` with zero-crate Unicode 16.0 NFC |
+| **GGUF layouts & quants** | Single and multi-shard (`*-00001-of-0000N.gguf`); tokenizers `gpt2` (`llama-bpe`/`llama3`, `llama4`, `inkling2`, `qwen2`, `qwen35`, `qwen4`, `deepseek-r1-qwen`), `gemma4` (SPM-BPE + `<0xXX>`), & `bert`/`wpm` (`▁` phantom-space WordPiece); types `F32`, `F16`, `BF16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S` (`NVFP4`/`MXFP4` refused) |
 | **RoPE, precision & long context** | Split-half & partial RoPE; `default`, `linear`, `dynamic`, `llama3`, `yarn` scaling; default `bf16` KV (`f32`/`f16` opt-in), `q8` (and exp. `q4`) KV, sliding-window + sinks, chunked prefill with resident scratch, Flash attention, opt-in `--f32-residual`, and opt-in `--matmul split-k` |
 | **Sampling & HTTP serving** | Full `llama.cpp`-order Philox sampler chain (`--min-p`, `--top-n-sigma`, `--typical-p`, `--xtc-probability`/`--xtc-threshold`, `--dry-*`, `--repeat-penalty`/`--frequency-penalty`/`--presence-penalty`, `--mirostat 2`; `GPU == CPU` 0-ULP, [contract](docs/FP_CONTRACT_SAMPLING_EXT.md)); `rustmlx serve` (`server`, `llama-server`) multi-slot OpenAI HTTP/SSE daemon with cross-slot Copy-on-Write Radix KV prefix caching (`system`, `cache_control`, `cache_prefix_tokens`, automatic LCP learning) and lossless Prompt-Lookup speculative verification (`M <= 4`, `0 B` extra VRAM) |
 | **Training, `imatrix` & export** | Ordinary LoRA (`bf16`/`f16`/`f32`), QLoRA (MLX 4/8-bit & GGUF), **LoRA+** (`--loraplus-lr-ratio`), **DoRA & QDoRA** (`--dora`, `lora_magnitude_vector`), **IA³** (`--ia3`, `ia3_l`), **DPO / SimPO / ORPO** (`rustmlx dpo-train`), MoE `attn` / `experts` / `shared-expert` (`3-D switch_mlp` or `2-D PEFT`, fast MoE-LoRA decode + single-dispatch bucketed `GatherMatmulDw` backward), 128-row checkpointed cross-entropy, warmup + cosine/linear LR, Philox dropout, `modules_to_save`, `lora-merge`, `full-train`, native `imatrix`, and `llama-quantize`-identical GGUF export (`Q8_0`, `Q6_K`, `Q5_K_M`/`S`, `Q4_K_M`, `Q3_K_M`/`S`, `Q2_K`, `Q2_K_S` w/ `--imatrix`, `IQ4_NL`, `IQ4_XS`, `Q5_1`, `Q5_0`, `Q4_0`, `BF16`, `F16`, `F32`) |
 | **Steering** | Frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; dense or QR-factored, zero overhead when `steer: None`; [contract](docs/FP_CONTRACT_STEER.md), [results](docs/STEER_RESULTS.md)) |
+| **C11 ABI & Python bindings** | `crates/capi` (`librustmlx_capi` `cdylib`/`staticlib`, C11/C++17 `include/rustmlx.h`, zero-dep Python `ctypes` package `crates/capi/python/rustmlx`: opaque `u64` handle registries, `catch_unwind`, `Array` + `Tokenizer` + `LlamaModel`/`KvCache` + `BertModel`; [guide](docs/capi.md)) |
 
 ---
 
@@ -155,7 +159,8 @@ Every subcommand runs via the single `rustmlx` binary (full flag tables, Rust AP
 ## Guides & specifications
 
 - [CLI & Rust API reference](docs/CLI_REFERENCE.md) — complete flag tables and code examples for all `rustmlx` commands
-- [Inference & long context](docs/inference.md) — safetensors & GGUF loading, KV cache modes, memory limits
+- [C11 ABI & Python bindings](docs/capi.md) — `librustmlx_capi`, `include/rustmlx.h`, and zero-dependency Python `ctypes` usage
+- [Inference & long context](docs/inference.md) — safetensors & GGUF loading, BERT embeddings, KV cache modes, memory limits
 - [LoRA, QLoRA & merging](docs/lora.md) — `bf16` LoRA vs QLoRA, DoRA, LoRA+, IA³, DPO, `lora-merge`, full fine-tuning
 - [Unsloth & PEFT interop](docs/unsloth.md) & [PEFT technical reference](docs/LORA_INTEROP.md) — exchanging adapters and merged checkpoints with HF `peft` and Unsloth
 - [Mixture of experts](docs/moe.md) — MoE safetensors & GGUF loading, routing, and MoE LoRA / QLoRA

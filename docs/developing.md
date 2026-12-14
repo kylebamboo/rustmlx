@@ -2,17 +2,20 @@
 
 ## Crates
 
-- `crates/metal`: the FFI boundary and the only crate allowed `unsafe`. It has a private Objective-C
-  runtime module, plus safe RAII wrappers: device, queue, bounds-checked buffers (zero-copy
-  included), runtime MSL compilation, pipelines, encoders, and sysctl queries.
+- `crates/metal`: the Metal FFI boundary (one of only two FFI crates allowed `unsafe`, alongside
+  `crates/capi`). It has a private Objective-C runtime module, plus safe RAII wrappers: device, queue,
+  bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders, and sysctl
+  queries.
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
   binary.
 - `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`).
 - `crates/rustmlx`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
-  GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `moe`, `lora`,
-  GGUF and safetensors I/O, and the tokenizer.
+  GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `bert`/`BertModel`,
+  `moe`, `lora`, GGUF and safetensors I/O, and the BPE / SPM-BPE / WordPiece tokenizers.
+- `crates/capi`: zero-dependency C11 ABI (`librustmlx_capi` `cdylib`/`staticlib`, `include/rustmlx.h`)
+  and Python `ctypes` wrapper (`crates/capi/python/rustmlx`); see [capi.md](capi.md).
 
 ```rust
 use rustmlx::{Array, Device};
@@ -31,10 +34,12 @@ path-only dependencies, `objc_msgSend` confined to one file, no Metal math-libra
 and reference math only through `ops`.
 
 - **Zero external crates**, including macros. Small local declarative macros are fine.
-- **`unsafe` lives only in `crates/metal`** (`unsafe_code = "deny"` everywhere else). Raw `objc_msgSend` is
-  reinterpreted in one private module, and no raw object pointer reaches the public API. Every unsafe block
-  has a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`). Each `Send`/`Sync` impl is justified in
-  the crate-level thread-safety audit.
+- **`unsafe` lives only at the two FFI boundaries (`crates/metal` and `crates/capi`)** (`unsafe_code = "deny"`
+  everywhere else, enforced by `crates/policy`). Raw `objc_msgSend` is reinterpreted in one private module of
+  `crates/metal`, and `crates/capi` exposes only generation-safe `u64` handles (never raw Rust pointers),
+  catching panics at every `extern "C"` entry point. Every unsafe block has a `// SAFETY:` comment
+  (`clippy::undocumented_unsafe_blocks`). Each `Send`/`Sync` impl is justified in the crate-level
+  thread-safety audit.
 - **Errors are `Result`**, with no `unwrap`/`expect` in library code (`clippy::unwrap_used`, `expect_used`).
   Shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do;
   every op has a `try_*` form.
