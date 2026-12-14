@@ -155,7 +155,7 @@ pub(super) fn encode_decode(
     let [qb, kb, vb] = [0, 1, 2].map(|k| inputs[k].offset() * inputs[k].dtype().size());
     let pbytes = p.to_bytes();
     let (scores, softmax, pv) = (ctx.pipeline(&format!("attn_scores_{dt}"))?, ctx.pipeline(&format!("attn_softmax_{dt}"))?, ctx.pipeline(&format!("attn_pv_{dt}"))?);
-    // (pipelines are verified to allow >= 256 threads and d <= 256; clamp anyway)
+    // (pipelines are verified to allow >= 256 threads and d <= 512; clamp anyway)
     let width = (p.d as usize).min(pv.max_total_threads_per_threadgroup());
     let mut dispatches = 0;
     for r0 in (0..rows).step_by(n) {

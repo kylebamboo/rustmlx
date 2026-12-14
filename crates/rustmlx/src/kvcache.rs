@@ -627,14 +627,16 @@ impl KvCache {
         let (kb, vb) = (append(pk, &kn)?, append(pv, &vn)?);
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
-            (None, None) if d > 256 => crate::gemma4::attend_large_head_dim(
-                q,
-                &kb.try_slice(2, 0, need)?,
-                &vb.try_slice(2, 0, need)?,
-                scale,
-                AttnMask::Causal { offset: off32, window: layer_window },
-            )?,
-            (None, None) => attn.attend(q, &kb.try_slice(2, 0, need)?, &vb.try_slice(2, 0, need)?, scale, AttnMask::Causal { offset: off32, window: layer_window })?,
+            (None, None) => {
+                let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
+                let w0 = match (layer_window as usize, eff) {
+                    (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
+                    (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
+                    _ => 0,
+                };
+                let sub_off = u32_of(offset - w0, "context")?;
+                eff.attend(q, &kb.try_slice(2, w0, need)?, &vb.try_slice(2, w0, need)?, scale, AttnMask::Causal { offset: sub_off, window: layer_window })?
+            }
             // flash over the 8-bit cache: one node reading the packed rows, any T
             (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
             (None, Some(qz)) if t > 1 => {

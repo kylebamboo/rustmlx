@@ -58,9 +58,10 @@ impl Array {
             crate::flash::kv_supported(layout.window != 0, quant)?;
         }
         let (qs, ks) = (q.shape(), k.shape());
-        let shapes = q.ndim() == 4 && k.ndim() == 4 && ks == v.shape() && qs[0] == ks[0] && ks[1] > 0 && qs[1] % ks[1] == 0 && qs[3] <= 256 && qs[3] > 0;
+        let max_d = if flash { 256 } else { 512 };
+        let shapes = q.ndim() == 4 && k.ndim() == 4 && ks == v.shape() && qs[0] == ks[0] && ks[1] > 0 && qs[1] % ks[1] == 0 && qs[3] <= max_d && qs[3] > 0;
         if !shapes || q.device() != k.device() || q.device() != v.device() || k.dtype() != v.dtype() || !scale.is_finite() {
-            return Err(invalid(format!("kv_attention: q {qs:?}, k {ks:?}, v {:?}: need [B, H, Tq, D] and two equal [B, Hkv, rows, E], H % Hkv == 0, 0 < D <= 256", v.shape())));
+            return Err(invalid(format!("kv_attention: q {qs:?}, k {ks:?}, v {:?}: need [B, H, Tq, D] and two equal [B, Hkv, rows, E], H % Hkv == 0, 0 < D <= {max_d}", v.shape())));
         }
         let d = qs[3];
         let (want_dt, want_e) = match quant {
@@ -112,7 +113,7 @@ impl Array {
             && tq > 0
             && ds[2] % tq == 0
             && vs[3] > 0
-            && vs[3] <= 256
+            && vs[3] <= 512
             && layout.ring == 0
             && scale.is_finite();
         if !ok {

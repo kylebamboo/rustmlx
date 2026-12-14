@@ -279,7 +279,7 @@ impl Array {
     /// Fused scaled dot-product attention, bit-identical to
     /// `softmax((q @ k^T) * scale + mask) @ v` built from the individual ops (see
     /// `reference::attention`). `q`: [B, H, Tq, D]; `k`, `v`: [B, Hkv, Tk, D] with H a multiple
-    /// of Hkv (grouped-query attention); D <= 256.
+    /// of Hkv (grouped-query attention); D <= 512.
     pub fn try_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         q.require_float("attention")?;
         let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
@@ -294,9 +294,9 @@ impl Array {
         let (qs, ks) = (q.shape(), k.shape());
         let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
         let hkv = ks[1];
-        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 256 || !scale.is_finite() {
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 512 || !scale.is_finite() {
             return Err(invalid(format!(
-                "attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 256, finite scale",
+                "attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 512, finite scale",
                 v.shape()
             )));
         }

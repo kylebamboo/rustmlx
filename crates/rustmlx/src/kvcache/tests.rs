@@ -259,3 +259,53 @@ fn kv_attention_never_writes_past_its_rows() {
     }
     assert!(checked, "the sentinel buffer was never the output's");
 }
+
+/// 256-aligned (`Exact`) and 128-aligned (`Flash`) zero-copy SWA window views in
+/// `KvCache::attend_window`: cached prefill + 1-by-1 decode past 512 tokens (`w0 = 256`, `512`)
+/// matches full `[0..need]` causal-window attention bit-for-bit on both `Exact` and `Flash`, and
+/// `D = 512` runs natively on `Exact` (even when `Flash` is requested).
+#[test]
+fn attend_window_aligned_slicing_and_d512_match_full_history() {
+    let mut rng = reference::rng::Rng::new(7788);
+    let mut vals = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform(-1.2, 1.2)).collect() };
+    let (h, hkv, total, win) = (4usize, 2usize, 560usize, 40u32);
+    for (d, attn) in [(64usize, crate::AttnImpl::Exact), (64, crate::AttnImpl::Flash), (512, crate::AttnImpl::Flash)] {
+        let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
+        let (q_all, k_all, v_all) = (vals(h * total * d), vals(hkv * total * d), vals(hkv * total * d));
+        let q_full = Array::from_slice(&q_all, &[1, h, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let k_full = Array::from_slice(&k_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let v_full = Array::from_slice(&v_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let want_all = eff
+            .attend(&q_full, &k_full, &v_full, 0.125, AttnMask::Causal { offset: 0, window: win })
+            .unwrap()
+            .to_bits()
+            .unwrap();
+
+        let mut cache = KvCache::new(1, KvCacheConfig { store_dtype: Some(Dtype::BF16), ..Default::default() });
+        let pre = 520usize;
+        let (o_pre, kv_pre) = cache
+            .attend_window(0, &q_full.slice(2, 0, pre), &k_full.slice(2, 0, pre), &v_full.slice(2, 0, pre), 0.125, win, attn)
+            .unwrap();
+        cache.commit(vec![Some(kv_pre)], vec![None], pre);
+        let pre_bits = o_pre.to_bits().unwrap();
+        for pos in 0..pre {
+            for hh in 0..h {
+                let a = (hh * pre + pos) * d;
+                let b = (hh * total + pos) * d;
+                assert_eq!(&pre_bits[a..a + d], &want_all[b..b + d], "d={d} {attn:?} prefill pos={pos} h={hh}");
+            }
+        }
+        for pos in pre..total {
+            let (o_step, kv_step) = cache
+                .attend_window(0, &q_full.slice(2, pos, pos + 1), &k_full.slice(2, pos, pos + 1), &v_full.slice(2, pos, pos + 1), 0.125, win, attn)
+                .unwrap();
+            cache.commit(vec![Some(kv_step)], vec![None], 1);
+            let step_bits = o_step.to_bits().unwrap();
+            for hh in 0..h {
+                let a = hh * d;
+                let b = (hh * total + pos) * d;
+                assert_eq!(&step_bits[a..a + d], &want_all[b..b + d], "d={d} {attn:?} decode pos={pos} h={hh}");
+            }
+        }
+    }
+}

@@ -2,13 +2,14 @@
 // op, to softmax((q @ k^T) * scale + mask) @ v built from the unfused kernels, including
 // the dtype rounding of every intermediate (R = T::load(T::store(.))).
 // One threadgroup (256 threads) per query row; q/o row-major [B, H, Tq, D]; k/v [B, Hkv, Tk, D]
-// with rows contiguous and heads kv_hs elements apart (views of a cache buffer); D <= 256.
+// with rows contiguous and heads kv_hs elements apart (views of a cache buffer); D <= 512.
 // KV: the storage type of K and V (T, or f16/bf16 under f32 T: a 16-bit KV cache store,
 // docs/FP_CONTRACT_KV_DTYPE.md), widened exactly by KV::load where T would load them.
 // Three passes over keys (max, sum, output) recompute scores: same inputs and ops -> same
 // bits, so there is no context-length limit from threadgroup memory.
 
 // Must match `kernels::AttnParams::to_bytes`.
+#define RX_ATTN_MAX_D 512u
 struct RxAttnParams {
     uint b, h, hkv, tq, tk, d, offset, window, masked;
     float scale; // already rounded to the dtype on the host
@@ -61,18 +62,23 @@ template <typename T, typename KV>
     for (uint j = t; j < P.tk; j += RX_TG) s = s + rx_exp(rx_attn_score<T, KV>(q, k, j, i, P) - m);
     s = rx_tg_sum(s, partial, lane, sg);
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (uint j0 = 0; j0 < P.tk; j0 += RX_TG) {
         uint j = j0 + t;
         pblk[t] = j < P.tk ? rx_round<T>(rx_exp(rx_attn_score<T, KV>(q, k, j, i, P) - m) / s) : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint jmax = min(RX_TG, P.tk - j0); // never fma against padding
         if (t < P.d) {
-            uint jmax = min(RX_TG, P.tk - j0); // never fma against padding
-            for (uint jj = 0; jj < jmax; ++jj) acc = fma(pblk[jj], KV::load(v[ulong(j0 + jj) * P.d + t]), acc);
+            for (uint jj = 0; jj < jmax; ++jj) acc0 = fma(pblk[jj], KV::load(v[ulong(j0 + jj) * P.d + t]), acc0);
+        }
+        if (t + RX_TG < P.d) {
+            for (uint jj = 0; jj < jmax; ++jj) acc1 = fma(pblk[jj], KV::load(v[ulong(j0 + jj) * P.d + t + RX_TG]), acc1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (t < P.d) O[ulong(row) * P.d + t] = T::store(acc);
+    if (t < P.d) O[ulong(row) * P.d + t] = T::store(acc0);
+    if (t + RX_TG < P.d) O[ulong(row) * P.d + t + RX_TG] = T::store(acc1);
 }
 
 RX_INSTANTIATE("attention_f32", attention, RxF32, RxF32)
@@ -105,7 +111,7 @@ template <typename T, typename KV>
                             uint3 gid [[thread_position_in_grid]],
                             uint3 lt  [[thread_position_in_threadgroup]],
                             uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup typename T::bits qs[256];
+    threadgroup typename T::bits qs[RX_ATTN_MAX_D];
     const uint j = gid.x, row = r0 + gid.y;
     for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[ulong(row) * P.d + dd];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -260,8 +266,8 @@ template <typename T, typename KV>
 }
 
 // Stage 2 of 2: flag[0] = 1 iff `safe` (see above). One threadgroup of RX_TG threads.
-// limit: 1e37 (f32, bf16) or 16384 (f16): with D <= 256 the chain grows by at most
-// (1 + 2^-24)^256 and each rounding by one part in 2^8, so every score stays finite.
+// limit: 1e37 (f32, bf16) or 16384 (f16): with D <= 512 the chain grows by at most
+// (1 + 2^-24)^512 and each rounding by one part in 2^8, so every score stays finite.
 [[kernel]] void attn_bound_final(device const uint* part [[buffer(0)]],
                                  device uint*       flag [[buffer(1)]],
                                  constant RxAttnParams& P [[buffer(2)]],

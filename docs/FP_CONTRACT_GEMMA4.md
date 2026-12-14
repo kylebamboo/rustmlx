@@ -85,14 +85,19 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
 5. **Unit-scale causal / SWA attention (`scale = 1.0_f32`)**:
    `attn_q_norm` absorbs query scaling, so SDPA uses $s = 1.0_{\text{f32}}$ and mask
    `AttnMask::Causal { offset, window: w_i }` ($w_i = W$ if $\mathrm{is\_swa}[i]$ else $0$).
-   - When $d_i \le 256$: evaluates via `Prim::Attention` (or `AttnImpl::Flash` when opted in during
-     inference).
-   - When $d_i > 256$ (e.g. $d_i = 512$ on global layers): evaluates via query-chunked contracted
-     unfused matmul + softmax attention (`softmax((q @ k^T) * 1.0 + mask) @ v` over widened K/V
-     rows), which is **0-ULP bit-identical** to `reference::attention::attention_row` by definition
-     ([FP_CONTRACT.md](FP_CONTRACT.md) "Attention") and natively differentiable. If
-     `AttnImpl::Flash` is opted in on a model with $d_i > 256$, SWA layers ($d_i \le 256$) may use
-     Flash while $d_i > 256$ layers use exact chunked matmul+softmax attention.
+   - Per-layer $0 < d_i \le 512$ evaluates directly via `Prim::Attention` (`attention.metal`,
+     `RX_ATTN_MAX_D = 512`), reading 16-bit `BF16` / `F16` KV cache buffers in place without `F32`
+     widening copies (0-ULP bit-identical to `reference::attention::attention_row`, and natively
+     differentiable through `grad::unfused_attention`).
+   - On cached SWA layers ($w_i = W > 0$) over flat KV storage (`ring = 0`), `KvCache::attend_window`
+     normatively slices the KV view starting at $w_0 = \max(0, \text{offset} + 1 - W) \mathbin{\&} \neg 255$
+     (`Exact`, preserving $(j - w_0) \equiv j \pmod{256}$ 256-lane `rx_tg_sum` tree congruence) or
+     $\mathbin{\&} \neg 127$ (`Flash`, preserving 128-key segment alignment) with relative query
+     offset $\text{offset} - w_0$ — 0-ULP bit-identical to scanning $[0, \text{need})$ (for finite
+     non-overflowing evicted K/V on `Exact`; unconditionally on `Flash`) while bounding SWA decode
+     reads to $< W + 256$ keys at any context length.
+   - If `AttnImpl::Flash` is opted in on a model with $d_i > 256$, SWA layers ($d_i \le 256$) run
+     `Flash` while $d_i > 256$ layers run `AttnImpl::Exact` (`Prim::Attention`).
 6. **Output projection, post-attention norm, and residual**:
    $$u = R_{\mathrm{dt}}\!\left(x^{(i)} + \mathrm{rms\_norm}\bigl(\mathcal{L}_{O, i}(a),\, w_{\mathrm{post\_attn\_norm}, i},\, \varepsilon\bigr)\right)$$
 

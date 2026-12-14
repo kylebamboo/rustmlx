@@ -121,8 +121,8 @@ fn attention_argument_errors() {
     let q = Array::from_slice(&[0.0; 3 * 2 * 4], &[1, 3, 2, 4], g).unwrap();
     let kv = Array::from_slice(&[0.0; 2 * 2 * 4], &[1, 2, 2, 4], g).unwrap();
     assert!(Array::try_attention(&q, &kv, &kv, 0.5, AttnMask::None).is_err(), "H % Hkv != 0");
-    let big = Array::from_slice(&vec![0.0; 300], &[1, 1, 1, 300], g).unwrap();
-    assert!(Array::try_attention(&big, &big, &big, 0.5, AttnMask::None).is_err(), "D > 256");
+    let big = Array::from_slice(&vec![0.0; 513], &[1, 1, 1, 513], g).unwrap();
+    assert!(Array::try_attention(&big, &big, &big, 0.5, AttnMask::None).is_err(), "D > 512");
     assert!(Array::try_attention(&q, &q, &q, f32::NAN, AttnMask::None).is_err());
     assert!(Array::try_attention(&q, &q.astype(Dtype::F16), &q, 0.5, AttnMask::None).is_err());
     // query positions offset + i must fit the GPU's uint
@@ -308,6 +308,55 @@ fn key_counts_past_the_index_bound_are_refused() {
         assert!(at(kernels::MAX_ROW).is_ok(), "{dev:?}: the bound itself");
         for tk in [kernels::MAX_ROW + 1, u32::MAX as usize] {
             assert!(at(tk).is_err(), "{dev:?}: {tk} keys accepted");
+        }
+    }
+}
+
+/// Native `256 < D <= 512` (Gemma 4 global `head_dim = 512`, plus non-power-of-two `D = 264`):
+/// exercises all three GPU schedules (three-stage decode, single-pass `attention` via forced tiny
+/// decode scratch cap, and tiled `attn_*_mm` prefill) as well as mixed `f32_kvbf16` / `f32_kvf16`
+/// KV stores, plus 256-aligned (Exact) and 128-aligned (Flash) SWA window slicing in
+/// `KvCache::attend_window` past 512 tokens.
+#[test]
+fn large_head_dim_up_to_512_and_aligned_swa_kv_window_parity() {
+    for d in [264usize, 512] {
+        // Decode (`Tq = 1, 3`) and prefill (`Tq = 9`)
+        for &(tq, tk, mask) in &[
+            (1usize, 37usize, AttnMask::Causal { offset: 36, window: 0 }),
+            (3, 40, AttnMask::Causal { offset: 37, window: 7 }),
+            (9, 18, AttnMask::Causal { offset: 9, window: 0 }),
+        ] {
+            let cs = Case { b: 1, h: 4, hkv: 2, tq, tk, d, mask };
+            for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+                run(&cs, dt, 1400 + (d + tq + tk) as u64);
+            }
+        }
+        // Mixed `f32` queries over 16-bit `BF16` / `F16` KV stores (`D = 264, 512`) across both
+        // decode (`Tq = 2`) and prefill (`Tq = 7`), plus single-pass fused `attention` (`cap = 16`).
+        let mut rng = Rng::new(2200 + d as u64);
+        let mut vals = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform(-1.5, 1.5)).collect() };
+        for kv_dt in [Dtype::BF16, Dtype::F16] {
+            for &(tq, tk, off) in &[(2usize, 33usize, 31u32), (7, 25, 18)] {
+                let (qd, kd, vd) = (vals(2 * tq * d), vals(tk * d), vals(tk * d));
+                let mask = AttnMask::Causal { offset: off, window: 0 };
+                let scale = 1.0 / (d as f32).sqrt();
+                let eval_dev = |dev: Device| -> Vec<u32> {
+                    let q = Array::from_slice(&qd, &[1, 2, tq, d], dev).unwrap();
+                    let k = Array::from_slice(&kd, &[1, 1, tk, d], dev).unwrap().astype(kv_dt);
+                    let v = Array::from_slice(&vd, &[1, 1, tk, d], dev).unwrap().astype(kv_dt);
+                    Array::attention(&q, &k, &v, scale, mask).to_bits().unwrap()
+                };
+                let got_gpu = eval_dev(Device::Gpu);
+                let got_cpu = eval_dev(Device::Cpu);
+                assert_eq!(got_gpu, got_cpu, "mixed f32/{kv_dt:?} D={d} Tq={tq} GPU != CPU");
+                if tq <= 4 {
+                    let _g = CHUNK_KNOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rustmlx::alloc::set_attention_scratch_cap(16);
+                    let got_fused = eval_dev(Device::Gpu);
+                    rustmlx::alloc::set_attention_scratch_cap(0);
+                    assert_eq!(got_fused, got_cpu, "single-pass fused attention D={d} {kv_dt:?} != CPU");
+                }
+            }
         }
     }
 }

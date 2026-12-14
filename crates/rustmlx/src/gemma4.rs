@@ -4,7 +4,7 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 use crate::inkling2::tanh_f32;
-use crate::kvcache::{KV_PREFILL_SCRATCH, KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse, store};
+use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};
 use crate::llama4::scaled_tables_with_freqs;
 use crate::moe::{Experts, combine, route};
 use crate::nn::{Config, FeedForward, Linear, LlamaModel, Mixer, RmsNorm};
@@ -93,61 +93,6 @@ pub struct Gemma4Extra {
     pub layers: Vec<Gemma4LayerExtra>,
 }
 
-/// Query-chunked contracted unfused attention for `head_dim > 256` (`docs/FP_CONTRACT_GEMMA4.md` §2.3):
-/// bit-identical to `reference::attention::attention_row` for any `head_dim`, bounded by
-/// [`KV_PREFILL_SCRATCH`] and natively differentiable.
-pub(crate) fn attend_large_head_dim(
-    q: &Array,
-    k_store: &Array,
-    v_store: &Array,
-    scale: f32,
-    mask: AttnMask,
-) -> Result<Array> {
-    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
-    let (hkv, tk) = (k_store.shape()[1], k_store.shape()[2]);
-    if k_store.shape()[0] != b || k_store.shape()[3] != d || v_store.shape() != k_store.shape() || hkv == 0 || !h.is_multiple_of(hkv) {
-        return Err(Error::InvalidArgument(format!(
-            "large-head attention shape mismatch q {:?}, k {:?}, v {:?}",
-            q.shape(),
-            k_store.shape(),
-            v_store.shape()
-        )));
-    }
-    let dt = q.dtype();
-    let dev = q.device();
-    let ku = if k_store.dtype() == dt { k_store.clone() } else { store::widened(k_store, dt)? };
-    let vu = if v_store.dtype() == dt { v_store.clone() } else { store::widened(v_store, dt)? };
-    let gq = h / hkv;
-    let kt = ku.try_reshape(&[b, hkv, 1, tk, d])?.try_transpose(&[0, 1, 2, 4, 3])?;
-    let v5 = vu.try_reshape(&[b, hkv, 1, tk, d])?;
-    let sc = Array::scalar(scale, dev)?.try_astype(dt)?;
-    let row_bytes = (b * h * tk * dt.size()).max(1);
-    let block = (KV_PREFILL_SCRATCH / row_bytes).clamp(1, tq.max(1));
-    let mut outs = Vec::with_capacity(tq.div_ceil(block));
-    for i0 in (0..tq).step_by(block) {
-        let tb = block.min(tq - i0);
-        let qc = if tb == tq { q.clone() } else { q.try_slice(2, i0, i0 + tb)? };
-        let q5 = qc.try_reshape(&[b, hkv, gq, tb, d])?;
-        let mut s = q5.try_matmul(&kt)?.try_binary(&sc, BinaryOp::Mul)?;
-        if let AttnMask::Causal { offset, window } = mask {
-            let sub_off = u32::try_from(offset as usize + i0).map_err(|_| Error::Unsupported("attention offset beyond 2^32".into()))?;
-            let sub_mask = AttnMask::Causal { offset: sub_off, window };
-            let m: Vec<f32> = (0..tb * tk)
-                .map(|e| if sub_mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY })
-                .collect();
-            s = s.try_binary(&Array::from_slice(&m, &[tb, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
-        }
-        let o5 = s.try_softmax(-1)?.try_matmul(&v5)?;
-        outs.push(o5.try_reshape(&[b, h, tb, d])?);
-    }
-    if outs.len() == 1 {
-        Ok(outs.swap_remove(0))
-    } else {
-        let refs: Vec<&Array> = outs.iter().collect();
-        Array::try_concatenate(&refs, 2)
-    }
-}
-
 /// Adjust [`KvEstimate`] for Gemma 4's heterogeneous SWA (`head_dim_swa`, `H_kv_swa`) and global
 /// (`head_dim_global`, `H_kv_global`) KV cache layers.
 #[allow(clippy::too_many_arguments)]
@@ -157,6 +102,7 @@ pub(crate) fn adjust_kv_estimate(
     c: &Config,
     dt: Dtype,
     device: Device,
+    attn: AttnImpl,
     prompt: usize,
     context: usize,
     config: &KvCacheConfig,
@@ -175,21 +121,27 @@ pub(crate) fn adjust_kv_estimate(
             hkv_glo = g4.config.num_kv_heads_per_layer[i];
         }
     }
-    let e_swa = crate::kvcache::estimate(
-        &KvDims {
-            layers: n_swa,
-            heads: c.num_heads,
-            kv_heads: hkv_swa.max(1),
-            head_dim: g4.config.head_dim_swa,
-            dt,
-            device,
-            attn: AttnImpl::Exact,
-        },
-        prompt,
-        context,
-        config,
-        usage,
-    );
+    let attn_swa = if g4.config.head_dim_swa > 256 { AttnImpl::Exact } else { attn };
+    let attn_glo = if g4.config.head_dim_global > 256 { AttnImpl::Exact } else { attn };
+    let swa_dims = KvDims {
+        layers: n_swa,
+        heads: c.num_heads,
+        kv_heads: hkv_swa.max(1),
+        head_dim: g4.config.head_dim_swa,
+        dt,
+        device,
+        attn: attn_swa,
+    };
+    let e_swa = crate::kvcache::estimate(&swa_dims, prompt, context, config, usage);
+    let swa_scratch = if device == Device::Gpu && g4.config.sliding_window > 0 && config.window.is_none() && config.quant.is_none() {
+        let align_pad = if attn_swa == AttnImpl::Flash { 127 } else { 255 };
+        let call_max = config.chunk().unwrap_or(if usage == KvUse::PromptThenDecode { prompt } else { context }).max(1);
+        let swa_ctx = context.min(g4.config.sliding_window.saturating_add(align_pad).saturating_add(call_max));
+        let swa_usage = if prompt > swa_ctx { KvUse::MultiTurn } else { usage };
+        crate::kvcache::estimate(&swa_dims, prompt.min(swa_ctx), swa_ctx, config, swa_usage).attention_scratch_bytes
+    } else {
+        e_swa.attention_scratch_bytes
+    };
     let e_glo = crate::kvcache::estimate(
         &KvDims {
             layers: n_glo,
@@ -198,7 +150,7 @@ pub(crate) fn adjust_kv_estimate(
             head_dim: g4.config.head_dim_global,
             dt,
             device,
-            attn: AttnImpl::Exact,
+            attn: attn_glo,
         },
         prompt,
         context,
@@ -207,9 +159,17 @@ pub(crate) fn adjust_kv_estimate(
     );
     est.bytes_per_token = (if n_swa > 0 { e_swa.bytes_per_token } else { 0 }) + (if n_glo > 0 { e_glo.bytes_per_token } else { 0 });
     est.bytes = (if n_swa > 0 { e_swa.bytes } else { 0 }) + (if n_glo > 0 { e_glo.bytes } else { 0 });
+    est.growth_bytes = (if n_swa > 0 { e_swa.growth_bytes } else { 0 }) + (if n_glo > 0 { e_glo.growth_bytes } else { 0 });
     est.checkpoint_bytes = (if n_swa > 0 { e_swa.checkpoint_bytes } else { 0 }) + (if n_glo > 0 { e_glo.checkpoint_bytes } else { 0 });
-    est.transient_bytes = e_swa.transient_bytes.max(e_glo.transient_bytes);
-    est.peak_bytes = est.bytes.saturating_add(est.checkpoint_bytes).saturating_add(est.transient_bytes);
+    est.transient_bytes = (if n_swa > 0 { e_swa.transient_bytes } else { 0 }).max(if n_glo > 0 { e_glo.transient_bytes } else { 0 });
+    est.attention_scratch_bytes = (if n_swa > 0 { swa_scratch } else { 0 })
+        .max(if n_glo > 0 { e_glo.attention_scratch_bytes } else { 0 });
+    est.peak_bytes = est
+        .bytes
+        .saturating_add(est.growth_bytes)
+        .saturating_add(est.checkpoint_bytes)
+        .saturating_add(est.transient_bytes)
+        .saturating_add(est.attention_scratch_bytes);
 }
 
 /// Gemma 4 decoder hidden forward returning pre-final-norm `[b * T, hidden_size]`.
@@ -341,7 +301,6 @@ pub(crate) fn forward_hidden_tapped(
 
         let window = if is_swa { swa_w } else { 0 };
         let o = match cache.as_deref() {
-            None if hd > 256 => attend_large_head_dim(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?,
             None => AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?,
             Some(ca) => {
                 let (o, kv) = ca.attend_window(i, &q, &k, &v, 1.0, window, model.attn_impl)?;

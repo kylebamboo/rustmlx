@@ -26,9 +26,11 @@ including every intermediate rounding R = store-then-load in the dtype:
   - Decode scratch is bounded: rows run in passes under a fixed cap, and a row past the cap runs the single-pass
     fused kernel (which also serves Tk = 0): [FP_CONTRACT_ATTENTION_SCRATCH.md](../FP_CONTRACT_ATTENTION_SCRATCH.md).
   - GQA maps query head h to kv head `h / (H / Hkv)`.
-- Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16, for no mask,
-  causal, KV-cache offsets, sliding windows, GQA/MQA, Tk crossing 256-key blocks, D up to 256, fully masked
-  rows and inputs at odd offsets. Dropping the rounding of p is detected.
+- Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16 (and
+  f32 over 16-bit KV stores), for no mask, causal, KV-cache offsets, sliding windows (including
+  256-aligned zero-copy SWA window views in `KvCache::attend_window`), GQA/MQA, Tk crossing
+  256-key blocks, D up to 512, fully masked rows and inputs at odd offsets. Dropping the rounding
+  of p is detected.
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 

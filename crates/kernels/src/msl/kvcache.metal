@@ -219,7 +219,7 @@ template <typename T, typename S>
                           uint3 gid [[thread_position_in_grid]],
                           uint3 lt  [[thread_position_in_threadgroup]],
                           uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup typename T::bits qs[256];
+    threadgroup typename T::bits qs[512];
     const uint l = gid.x, r = P.r0 + gid.y;
     const uint il = r % P.c, hh = (r / P.c) % P.h, bb = r / (P.c * P.h);
     const uint i = P.i0 + il;

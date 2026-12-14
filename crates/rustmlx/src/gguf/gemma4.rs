@@ -142,8 +142,8 @@ impl Gguf {
             return Err(md_err(format!("{} must be >= 1 when SWA layers are active", k("attention.sliding_window"))));
         }
         let head_dim_swa = self.usize_key(&k("attention.key_length_swa"))?.unwrap_or(head_dim_global);
-        if head_dim_swa == 0 || !head_dim_swa.is_multiple_of(2) || !head_dim_global.is_multiple_of(2) {
-            return Err(md_err("Gemma 4 key_length and key_length_swa must be positive and even"));
+        if head_dim_swa == 0 || head_dim_swa > 512 || head_dim_global > 512 || !head_dim_swa.is_multiple_of(2) || !head_dim_global.is_multiple_of(2) {
+            return Err(md_err("Gemma 4 key_length and key_length_swa must be positive, even, and <= 512"));
         }
         if let Some(vswa) = self.usize_key(&k("attention.value_length_swa"))?
             && vswa != head_dim_swa
