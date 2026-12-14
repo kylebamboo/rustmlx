@@ -118,6 +118,10 @@ impl MatmulParams {
     pub const TILE_N: usize = 64;
     pub const THREADS_X: usize = 16;
     pub const THREADS_Y: usize = 8;
+    /// Segmented `64 x 64` tiled matmul (`RxMmSeg64` in matmul.metal: `16 x 16 = 256` threads,
+    /// `4 x 4` outputs per thread so dual `acc + tot` segment accumulators stay at 32 registers
+    /// without spilling on M3 Ultra).
+    pub const SEG_THREADS_Y: usize = 16;
     /// The small configuration (`RxMmSmall`, the `qmatmul_small*` kernels).
     pub const SMALL_TILE_M: usize = 32;
     pub const SMALL_TILE_N: usize = 64;

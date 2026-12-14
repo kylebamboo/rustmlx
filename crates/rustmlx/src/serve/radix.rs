@@ -589,7 +589,7 @@ pub(super) fn step_slot(
                 slot.cached_tokens.truncate(keep);
                 if i > 0 {
                     let mtp_in = batch_hc.try_slice(1, 0, i)?;
-                    let _ = mtp.forward_step(model, &mtp_in, &draft[..i], Some(ms), false)?;
+                    mtp.populate_state_only(model, &mtp_in, &draft[..i], ms)?;
                 }
                 let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
                 {
@@ -612,7 +612,7 @@ pub(super) fn step_slot(
         slot.cache.clear_speculative();
         let n_d = draft.len();
         let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
-        let _ = mtp.forward_step(model, &mtp_in, &draft, Some(ms), false)?;
+        mtp.populate_state_only(model, &mtp_in, &draft, ms)?;
         let lhc = batch_hc.try_slice(1, n_d, n_d + 1)?.try_contiguous()?;
         let last_row = all_logits.try_slice(0, n_d, n_d + 1)?.try_contiguous()?;
         {

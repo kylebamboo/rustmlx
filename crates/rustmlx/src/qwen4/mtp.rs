@@ -302,6 +302,93 @@ impl Qwen4MtpHead {
         Ok((res_hc, Some(logits)))
     }
 
+    /// Populate `state`'s 1-layer QSA KV, `idx_k`, and `idx_pool` caches across `(res_hc_prev, next_tokens)`
+    /// (`0-ULP` identical cache state to `forward_step(..., Some(state), false)`), skipping `yq`/`gate`,
+    /// `indexer.q_proj` + `QsaSelect`, `QsaAttention`, `o_proj`, `hc_ffn`, and `blk.N`'s `SparseMoe` FFN.
+    pub fn populate_state_only(
+        &self,
+        model: &LlamaModel,
+        res_hc_prev: &Array,
+        next_tokens: &[u32],
+        state: &mut Qwen4MtpState,
+    ) -> Result<()> {
+        let &[b, t, hc, d] = res_hc_prev.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "Qwen4MtpHead expects res_hc_prev [B, T, Hc, D], got {:?}",
+                res_hc_prev.shape()
+            )));
+        };
+        if b == 0 || t == 0 || next_tokens.len() != b * t {
+            return Err(Error::InvalidArgument(format!(
+                "Qwen4MtpHead: next_tokens len {} != B * T ({})",
+                next_tokens.len(),
+                b * t
+            )));
+        }
+        let c = &model.config;
+        let dev = model.device;
+        let offset = state.len();
+        let off32 = u32::try_from(offset)
+            .map_err(|_| Error::Unsupported("MTP context beyond 2^32 tokens".into()))?;
+        let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
+        let end = (offset + t) as u64;
+        let (cos, sin) =
+            crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
+
+        let h_norm = grouped_rms_norm(res_hc_prev, &self.hnorm_w, self.eps)?;
+        let emb = model.embed.forward(next_tokens, dev)?.try_reshape(&[b, t, d])?;
+        let e_norm = self
+            .enorm
+            .forward(&emb)?
+            .try_reshape(&[b, t, 1, d])?
+            .try_broadcast_to(&[b, t, hc, d])?;
+        let eh_in = Array::try_concatenate(&[&e_norm, &h_norm], 3)?;
+        let res_hc = self.eh_proj.forward_with(&eh_in, model.matmul_impl)?;
+        let (h_attn, _) = self.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
+
+        let (idx_buf, pool_buf) = match &self.indexer {
+            Some(idx) => idx.record_keys_only(
+                &h_attn,
+                state.idx_k.as_ref(),
+                state.idx_pool.as_ref(),
+                &state.config,
+                offset,
+                rotary,
+                c.rope_theta,
+                &c.rope_scaling,
+                end,
+                model.matmul_impl,
+            )?,
+            None => (None, None),
+        };
+        let kv = self.attn.qkv.forward_from(1, &h_attn, model.matmul_impl)?;
+        let [yk, yv] = kv.as_slice() else {
+            return Err(Error::Internal("MTP qkv tail yields K and V outputs".into()));
+        };
+        let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+            let y = y.try_reshape(&[b, t, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+            match norm {
+                Some(nm) => nm.forward(&y),
+                None => Ok(y),
+            }
+        };
+        let k = heads(yk, c.num_kv_heads, &self.attn.k_norm)?.try_rope(&cos, &sin, false)?;
+        let v = heads(yv, c.num_kv_heads, &None)?;
+        let need = offset + t;
+        let target = state.config.rows_at(need);
+        let (kn, vn) = (state.store_rows(&k)?, state.store_rows(&v)?);
+        let (pk, pv) = state.kv.as_ref().map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
+        let (kb, vb) = (
+            append_kv_4d(pk, &kn, offset, target)?,
+            append_kv_4d(pv, &vn, offset, target)?,
+        );
+        state.kv = Some((kb, vb));
+        state.idx_k = idx_buf;
+        state.idx_pool = pool_buf;
+        state.len = need;
+        Ok(())
+    }
+
     /// Propose up to `max_draft` greedy draft tokens after `verified_tok` (`res_hc_last`: `[1, 1, H_c, D]`
     /// from main-decoder position `L - 1`, committing cell `L - 1` into `state` so `state.len()`
     /// advances to `L`, and restoring `state.truncate(L)` after any chained `k >= 2` step).
@@ -315,7 +402,7 @@ impl Qwen4MtpHead {
         max_draft: usize,
     ) -> Result<Vec<u32>> {
         if max_draft == 0 {
-            let (_, _) = self.forward_step(model, res_hc_last, &[verified_tok], Some(state), false)?;
+            self.populate_state_only(model, res_hc_last, &[verified_tok], state)?;
             crate::eval(&state.arrays())?;
             return Ok(Vec::new());
         }
@@ -386,7 +473,7 @@ impl Qwen4MtpHead {
             None => {
                 if t > 1 {
                     let hc_in = chunk_res_hc.try_slice(1, 0, t - 1)?;
-                    let _ = self.forward_step(model, &hc_in, &chunk_tokens[1..], Some(state), false)?;
+                    self.populate_state_only(model, &hc_in, &chunk_tokens[1..], state)?;
                 }
             }
             Some(prev) => {
@@ -396,7 +483,7 @@ impl Qwen4MtpHead {
                     let prefix = chunk_res_hc.try_slice(1, 0, t - 1)?;
                     Array::try_concatenate(&[prev, &prefix], 1)?
                 };
-                let _ = self.forward_step(model, &hc_in, chunk_tokens, Some(state), false)?;
+                self.populate_state_only(model, &hc_in, chunk_tokens, state)?;
             }
         }
         chunk_res_hc.try_slice(1, t - 1, t)?.try_contiguous()
@@ -586,13 +673,7 @@ impl Qwen4MtpHead {
                         }
                         if i > 0 {
                             let mtp_hc_in = batch_hc.try_slice(1, 0, i)?;
-                            let _ = self.forward_step(
-                                model,
-                                &mtp_hc_in,
-                                &draft[..i],
-                                Some(mtp_state),
-                                false,
-                            )?;
+                            self.populate_state_only(model, &mtp_hc_in, &draft[..i], mtp_state)?;
                         }
                         last_hc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
                         {
@@ -612,7 +693,7 @@ impl Qwen4MtpHead {
                     cache.clear_speculative();
                     let n_d = draft.len();
                     let mtp_hc_in = batch_hc.try_slice(1, 0, n_d)?;
-                    let _ = self.forward_step(model, &mtp_hc_in, &draft, Some(mtp_state), false)?;
+                    self.populate_state_only(model, &mtp_hc_in, &draft, mtp_state)?;
                     last_hc = batch_hc.try_slice(1, n_d, n_d + 1)?.try_contiguous()?;
                     next = all_logits.try_slice(0, n_d, n_d + 1)?.try_contiguous()?;
                     {

@@ -325,7 +325,15 @@ pub(crate) fn encode_gpu(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(MatmulParams::TILE_N), max_items, 1), MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+            let seg = matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherSegMatmul);
+            let (tx, ty) = if small {
+                (MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y)
+            } else if seg {
+                (MatmulParams::THREADS_X, MatmulParams::SEG_THREADS_Y)
+            } else {
+                (MatmulParams::THREADS_X, MatmulParams::THREADS_Y)
+            };
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(MatmulParams::TILE_N), max_items, 1), MTLSize::new(tx, ty, 1));
             Ok(built + 1)
         }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),

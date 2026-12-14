@@ -158,6 +158,9 @@ struct RxQsaAttnParams {
 // Stage 1: S[((b * H + h) * q_c + il) * max_keys + m] = R_T(R_T(dot(q, K[idx])) * scale)
 // for `0 <= m < counts[b, i]`, sharing each `K[idx]` load across `gc_cur <= 8` query heads.
 // Dispatched as 3-D `(ceil(max_keys / RX_TG), B * Hkv * q_c, ceil(G / gc))` threadgroups of `RX_TG`.
+// Each simdgroup cooperatively stages 16-column slices of its 32 selected K rows into padded
+// threadgroup SRAM (`kt[8][32][17]`) via two 16-lane coalesced cache-sector reads per step, cutting
+// L2/DRAM cache-line transactions 16x while accumulating `dd = 0..P.d-1` in exact `dot_chain` order.
 template <typename T, typename KV>
 [[kernel]] void qsa_scores(device const typename T::bits*  Q       [[buffer(0)]],
                            device const typename KV::bits* K       [[buffer(1)]],
@@ -165,9 +168,12 @@ template <typename T, typename KV>
                            device const uint*              counts  [[buffer(3)]],
                            device typename T::bits*        S       [[buffer(4)]],
                            constant RxQsaAttnParams&       P       [[buffer(5)]],
-                           uint3 tg [[threadgroup_position_in_grid]],
-                           uint3 lt [[thread_position_in_threadgroup]]) {
+                           uint3 tg   [[threadgroup_position_in_grid]],
+                           uint3 lt   [[thread_position_in_threadgroup]],
+                           uint  lane [[thread_index_in_simdgroup]],
+                           uint  sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup typename T::bits qs[8][256];
+    threadgroup typename KV::bits kt[RX_TG / RX_SIMD][RX_SIMD][17];
     const uint G = P.h / P.hkv;
     const uint g_base = P.g0 + tg.z * P.gc;
     if (g_base >= G) return;
@@ -191,28 +197,63 @@ template <typename T, typename KV>
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint cnt = min(counts[ulong(b) * P.tq + i], P.max_keys);
-    if (m >= cnt) return;
-    const uint idx = key_idx[(ulong(b) * P.tq + i) * P.max_keys + m];
-    if (idx >= P.cap) {
-        for (uint g = 0u; g < gc_cur; ++g) {
-            const uint h = hk * G + g_base + g;
-            S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(as_type<float>(CANONICAL_NAN_F32));
+    if (tg.x * RX_TG + sg * RX_SIMD >= cnt) return; // uniform over simdgroup `sg`
+    const bool valid_m = m < cnt;
+    const uint idx = valid_m ? key_idx[(ulong(b) * P.tq + i) * P.max_keys + m] : P.cap;
+    const bool valid_k = valid_m && (idx < P.cap);
+    device const typename KV::bits* k_base = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint sub_k = lane >> 4;
+    const uint sub_d = lane & 15u;
+    for (uint dd0 = 0u; dd0 < P.d; dd0 += 16u) {
+        const uint d_chunk = min(16u, P.d - dd0);
+        _Pragma("unroll") for (uint step = 0u; step < 16u; ++step) {
+            const uint k0 = simd_shuffle(idx, ushort(2u * step));
+            const uint k1 = simd_shuffle(idx, ushort(2u * step + 1u));
+            const uint k_idx = sub_k == 0u ? k0 : k1;
+            kt[sg][2u * step + sub_k][sub_d] = (k_idx < P.cap && sub_d < d_chunk)
+                ? k_base[ulong(k_idx) * P.d + dd0 + sub_d]
+                : typename KV::bits(0);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid_k) {
+            if (d_chunk == 16u) {
+                _Pragma("unroll") for (uint dr = 0u; dr < 16u; ++dr) {
+                    const float kv = KV::load(kt[sg][lane][dr]);
+                    const uint dd = dd0 + dr;
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(T::load(qs[g][dd]), kv, acc[g]);
+                    }
+                }
+            } else {
+                for (uint dr = 0u; dr < d_chunk; ++dr) {
+                    const float kv = KV::load(kt[sg][lane][dr]);
+                    const uint dd = dd0 + dr;
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(T::load(qs[g][dd]), kv, acc[g]);
+                    }
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!valid_m) return;
+    if (!valid_k) {
+        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+            if (g < gc_cur) {
+                const uint h = hk * G + g_base + g;
+                S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(as_type<float>(CANONICAL_NAN_F32));
+            }
         }
         return;
     }
-    device const typename KV::bits* k_ptr = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(idx) * P.d;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint dd = 0u; dd < P.d; ++dd) {
-        const float kv = KV::load(k_ptr[dd]);
-        for (uint g = 0u; g < gc_cur; ++g) {
-            acc[g] = fma(T::load(qs[g][dd]), kv, acc[g]);
+    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+        if (g < gc_cur) {
+            float s = rx_round<T>(acc[g]);
+            s = rx_round<T>(s * P.scale);
+            const uint h = hk * G + g_base + g;
+            S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(s);
         }
-    }
-    for (uint g = 0u; g < gc_cur; ++g) {
-        float s = rx_round<T>(acc[g]);
-        s = rx_round<T>(s * P.scale);
-        const uint h = hk * G + g_base + g;
-        S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(s);
     }
 }
 
@@ -283,35 +324,105 @@ template <typename T, typename KV>
     const ulong p_stride = ulong(P.q_c) * P.max_keys;
     device const typename T::bits* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_keys;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
-        const uint m_lane = m0 + lane;
-        const uint idx_lane = m_lane < cnt ? idx_row[m_lane] : 0u;
-        float p_lane[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (m_lane < cnt) {
-            for (uint g = 0u; g < gc_cur; ++g) {
-                p_lane[g] = T::load(p0[ulong(g) * p_stride + m_lane]);
+    if (gc_cur == 1u) {
+        for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
+            const uint m_lane = m0 + lane;
+            const uint idx_lane = m_lane < cnt ? idx_row[m_lane] : 0u;
+            const float p0_lane = m_lane < cnt ? T::load(p0[m_lane]) : 0.0f;
+            const uint chunk = min(uint(RX_SIMD), cnt - m0);
+            if (chunk == RX_SIMD) {
+                // Compile-time immediate `simd_shuffle` lanes + 16-way independent V load prefetch
+                // hide memory latency at 128-simdgroup decode occupancy while folding `u = 0..31`
+                // in exact `dot_chain` order (`0-ULP`).
+                _Pragma("unroll") for (uint half_c = 0u; half_c < 2u; ++half_c) {
+                    uint idx_b[16];
+                    float p_b[16];
+                    _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                        const ushort sl = ushort(half_c * 16u + u);
+                        idx_b[u] = simd_shuffle(idx_lane, sl);
+                        p_b[u] = simd_shuffle(p0_lane, sl);
+                    }
+                    if (dd < P.d) {
+                        float vv_b[16];
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            vv_b[u] = idx_b[u] < P.cap
+                                ? KV::load(v_head[ulong(idx_b[u]) * P.d + dd])
+                                : as_type<float>(CANONICAL_NAN_F32);
+                        }
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            acc[0] = fma(p_b[u], vv_b[u], acc[0]);
+                        }
+                    }
+                }
+            } else {
+                for (uint u = 0u; u < chunk; ++u) {
+                    const uint idx = simd_shuffle(idx_lane, ushort(u));
+                    const float p0_u = simd_shuffle(p0_lane, ushort(u));
+                    if (dd < P.d) {
+                        const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
+                                                     : as_type<float>(CANONICAL_NAN_F32);
+                        acc[0] = fma(p0_u, vv, acc[0]);
+                    }
+                }
             }
         }
-        const uint chunk = min(uint(RX_SIMD), cnt - m0);
-        for (uint u = 0u; u < chunk; ++u) {
-            const uint idx = simd_shuffle(idx_lane, ushort(u));
-            float p_u[8];
-            for (uint g = 0u; g < gc_cur; ++g) {
-                p_u[g] = simd_shuffle(p_lane[g], ushort(u));
+    } else {
+        for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
+            const uint m_lane = m0 + lane;
+            const uint idx_lane = m_lane < cnt ? idx_row[m_lane] : 0u;
+            float p_lane[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (m_lane < cnt) {
+                _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                    if (g < gc_cur) p_lane[g] = T::load(p0[ulong(g) * p_stride + m_lane]);
+                }
             }
-            if (dd < P.d) {
-                const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
-                                             : as_type<float>(CANONICAL_NAN_F32);
-                for (uint g = 0u; g < gc_cur; ++g) {
-                    acc[g] = fma(p_u[g], vv, acc[g]);
+            const uint chunk = min(uint(RX_SIMD), cnt - m0);
+            if (chunk == RX_SIMD) {
+                _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                    uint idx_b[8];
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        idx_b[u] = simd_shuffle(idx_lane, ushort(batch * 8u + u));
+                    }
+                    float vv_b[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    if (dd < P.d) {
+                        _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                            vv_b[u] = idx_b[u] < P.cap
+                                ? KV::load(v_head[ulong(idx_b[u]) * P.d + dd])
+                                : as_type<float>(CANONICAL_NAN_F32);
+                        }
+                    }
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const ushort sl = ushort(batch * 8u + u);
+                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                            const float pg = g < gc_cur ? simd_shuffle(p_lane[g], sl) : 0.0f;
+                            if (dd < P.d && g < gc_cur) acc[g] = fma(pg, vv_b[u], acc[g]);
+                        }
+                    }
+                }
+            } else {
+                for (uint u = 0u; u < chunk; ++u) {
+                    const uint idx = simd_shuffle(idx_lane, ushort(u));
+                    float p_u[8];
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        p_u[g] = g < gc_cur ? simd_shuffle(p_lane[g], ushort(u)) : 0.0f;
+                    }
+                    if (dd < P.d) {
+                        const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
+                                                     : as_type<float>(CANONICAL_NAN_F32);
+                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                            if (g < gc_cur) acc[g] = fma(p_u[g], vv, acc[g]);
+                        }
+                    }
                 }
             }
         }
     }
     if (dd < P.d) {
-        for (uint g = 0u; g < gc_cur; ++g) {
-            const uint h = hk * G + g_base + g;
-            O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc[g]);
+        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+            if (g < gc_cur) {
+                const uint h = hk * G + g_base + g;
+                O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc[g]);
+            }
         }
     }
 }

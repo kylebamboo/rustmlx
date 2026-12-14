@@ -17,8 +17,12 @@ const QSA_GROUP_SLICE: usize = 8;
 const QSA_PV_SIMD: usize = 32;
 /// Minimum total threadgroups targeted by `qsa_scores` (saturates an 80-core Apple M3 Ultra at `Tq = 1`).
 const QSA_SCORES_MIN_TGS: usize = 64;
-/// Minimum total threadgroups targeted by 32-lane `qsa_pv` (expands `Tq = 1` decode from 2 TGs to 128 TGs).
-const QSA_PV_MIN_TGS: usize = 128;
+/// Minimum total 32-lane threadgroups targeted by `qsa_pv` before grouping `gc >= 2` GQA heads.
+/// Measured on M3 Ultra (`Qwen4-35B-A3B` `[B=1, H=16, Hkv=2, D=256, max_keys=2051]`): `gc = 1`
+/// (`128` 32-lane TGs) runs in `164.3 us` vs `508.2 us` for `gc = 2` (`64` TGs), so `Tq <= 4`
+/// (single-token decode and `M <= 4` MTP verification) keeps `gc = 1` (`128..512` simdgroups across
+/// 80 GPU cores) while `Tq >= 32` prefill switches to `gc = 8`.
+const QSA_PV_MIN_TGS: usize = 512;
 
 /// Static GQA head-slice width (`1..=8`) for 3-D `qsa_scores` / `qsa_pv` dispatches: chooses the
 /// widest `gc` (maximising K/V cache-line reuse across query heads) whose 3-D grid launches at
@@ -374,16 +378,18 @@ mod tests {
         //   `qsa_pv` has `xy = 8 * 2 = 16` -> chooses `gc = 1` (`128` TGs >= 128).
         assert_eq!(choose_qsa_gc(9 * 2, 8, QSA_SCORES_MIN_TGS), 2);
         assert_eq!(choose_qsa_gc(8 * 2, 8, QSA_PV_MIN_TGS), 1);
-        // - MTP verify (`Tq = 4 -> q_groups = 8`):
-        //   `qsa_scores` has `xy = 9 * 8 = 72` -> chooses `gc = 8` (`72` TGs >= 64).
-        //   `qsa_pv` has `xy = 8 * 8 = 64` -> chooses `gc = 4` (`128` TGs >= 128).
+        // - MTP verify (`Tq = 3..4 -> q_groups = 6..8`):
+        //   `qsa_scores` has `xy = 9 * 8 = 72` -> chooses `gc = 8` (`72` 256-thread TGs >= 64).
+        //   `qsa_pv` has `xy = 8 * 8 = 64` -> chooses `gc = 1` (`512` 32-lane TGs >= 512, keeping
+        //   all `Tq <= 4` decode and MTP verify steps on the unrolled `gc == 1` fast path).
         assert_eq!(choose_qsa_gc(9 * 8, 8, QSA_SCORES_MIN_TGS), 8);
-        assert_eq!(choose_qsa_gc(8 * 8, 8, QSA_PV_MIN_TGS), 4);
-        // - Prefill (`Tq >= 8 -> q_groups >= 16`): full 8-head K/V reuse on both kernels.
-        assert_eq!(choose_qsa_gc(9 * 16, 8, QSA_SCORES_MIN_TGS), 8);
-        assert_eq!(choose_qsa_gc(8 * 16, 8, QSA_PV_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(8 * 6, 8, QSA_PV_MIN_TGS), 1);
+        assert_eq!(choose_qsa_gc(8 * 8, 8, QSA_PV_MIN_TGS), 1);
+        // - Prefill (`Tq >= 32 -> q_groups >= 64`): full 8-head K/V reuse on both kernels.
+        assert_eq!(choose_qsa_gc(9 * 64, 8, QSA_SCORES_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(8 * 64, 8, QSA_PV_MIN_TGS), 8);
         // - Non-power-of-two GQA (`G = 10`, `G = 1`): bounded to `1..=8`.
-        assert_eq!(choose_qsa_gc(9 * 16, 10, QSA_SCORES_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(9 * 64, 10, QSA_SCORES_MIN_TGS), 8);
         assert_eq!(choose_qsa_gc(8 * 2, 1, QSA_PV_MIN_TGS), 1);
     }
 }

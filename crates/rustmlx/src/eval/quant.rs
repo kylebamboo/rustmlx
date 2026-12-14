@@ -181,8 +181,9 @@ pub(crate) fn qmv_threads(k: usize) -> usize {
     32 * k.div_ceil(reference::linalg::QSEG).clamp(1, QMV_SG_MAX)
 }
 
-/// The grid of a quantised matmul family node: matrix-vector (`32` output columns x one
-/// simdgroup per K segment, a threadgroup per `1`, `2`, or `4` rows), or `32`- or `64`-row tiles.
+/// The grid of a forward (`SEG = 256`) quantised matmul family node: matrix-vector (`32` output
+/// columns x one simdgroup per K segment, a threadgroup per `1`, `2`, or `4` rows), `32 x 64`
+/// (`RxMmSmall`, `16 x 8` threads), or `64 x 64` (`RxMmSeg64`, `16 x 16` threads).
 fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, sched: QmmSchedule) {
     let (n, m, b) = (p.n as usize, p.m as usize, p.batch as usize);
     match sched {
@@ -201,8 +202,20 @@ fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, sched: QmmSche
         }
         QmmSchedule::TiledBig => {
             let groups = MTLSize::new(n.div_ceil(MatmulParams::TILE_N), m.div_ceil(MatmulParams::TILE_M), b);
-            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::SEG_THREADS_Y, 1));
         }
+    }
+}
+
+/// The grid of a transposed (`SEG = 0`) quantised matmul node (`RxMmSmall` `16 x 8` or `RxMmBig` `16 x 8`).
+fn dispatch_qmm_t(enc: &NodeEncoder, p: &MatmulParams, small: bool) {
+    let (n, m, b) = (p.n as usize, p.m as usize, p.batch as usize);
+    if small {
+        let groups = MTLSize::new(n.div_ceil(MatmulParams::SMALL_TILE_N), m.div_ceil(MatmulParams::SMALL_TILE_M), b);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
+    } else {
+        let groups = MTLSize::new(n.div_ceil(MatmulParams::TILE_N), m.div_ceil(MatmulParams::TILE_M), b);
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
     }
 }
 
@@ -294,7 +307,6 @@ pub(super) fn encode_gpu(
         Prim::QMatmulT { group, bits } => {
             let k_cols = inputs[2].shape()[1] * group as usize;
             let p = qmatmul_t_params(&inputs[0], inputs[1].shape()[0], k_cols)?;
-            let rows = p.m as usize * p.batch as usize;
             let small = is_qmm_t_small(p.m as usize);
             let kernel = if small { format!("qmatmul_t_small{bits}_{group}") } else { format!("qmatmul_t{bits}_{group}") };
             enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", node.dtype().name()))?);
@@ -304,7 +316,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
-            dispatch_qmm(enc, &p, rows, if small { QmmSchedule::TiledSmall } else { QmmSchedule::TiledBig });
+            dispatch_qmm_t(enc, &p, small);
         }
         Prim::GgufDequantize(fmt) => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gguf dequantize size beyond 2^32-1".into()));
@@ -337,13 +349,13 @@ pub(super) fn encode_gpu(
                 p.b_cs = p.k as i64;
                 p.b_bs = 0;
                 p.b_off = 0;
-                let pso = ctx.pipeline("seg_matmul_f32")?;
+                let pso = ctx.pipeline(&format!("{}_f32", super::matmul::seg_kernel(&p, true)))?;
                 enc.set_pipeline(&pso);
                 enc.set_buffer(0, ins[0].buffer(), 0);
                 enc.set_buffer(1, deq.buffer(), 0);
                 enc.set_buffer(2, out.buffer(), 0);
                 enc.set_bytes(3, &p.to_bytes());
-                super::matmul::dispatch_seg(enc, &p, false, pso.max_total_threads_per_threadgroup())?;
+                super::matmul::dispatch_seg(enc, &p, true, pso.max_total_threads_per_threadgroup())?;
                 return Ok(2);
             }
             let rows = p.m as usize * p.batch as usize;
@@ -367,7 +379,6 @@ pub(super) fn encode_gpu(
         Prim::GgufMatmulT(fmt) => {
             let k_cols = inputs[1].shape()[1] * fmt.per_word();
             let p = qmatmul_t_params(&inputs[0], inputs[1].shape()[0], k_cols)?;
-            let rows = p.m as usize * p.batch as usize;
             let small = is_qmm_t_small(p.m as usize);
             let kind = if small { "qmatmul_t_small" } else { "qmatmul_t" };
             enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
@@ -377,7 +388,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            dispatch_qmm(enc, &p, rows, if small { QmmSchedule::TiledSmall } else { QmmSchedule::TiledBig });
+            dispatch_qmm_t(enc, &p, small);
         }
         p => return Err(Error::Internal(format!("{p:?} is not a quant prim"))),
     }
@@ -512,6 +523,17 @@ mod tests {
                     assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");
                 }
             }
+            // Non-collapsible strided batch (`[2048, 3, k]` sliced from `[2048, 4, k]` -> `total_rows = 6144 > 4096`
+            // while `p.m = 3 <= SEG_MV_MAX_M`) must bind `seg_matvec4_f32`, not `seg_matmul_f32`.
+            let xb_vals: Vec<f32> = (0..2048 * 4 * k).map(|i| ((i as f32) * 0.053).sin() * 0.8).collect();
+            let xg_b = Array::from_slice(&xb_vals, &[2048, 4, k], Device::Gpu).unwrap().try_slice(1, 0, 3).unwrap();
+            let xc_b = Array::from_slice(&xb_vals, &[2048, 4, k], Device::Cpu).unwrap().try_slice(1, 0, 3).unwrap();
+            let yg_b = xg_b.try_gguf_matmul(&wg).unwrap();
+            if let Some((p, ins)) = yg_b.pending() {
+                assert!(gguf_prefill_dequant_bytes(p, &yg_b, &ins).is_some());
+            }
+            let yc_b = xc_b.try_gguf_matmul(&wc).unwrap();
+            assert_eq!(yg_b.to_bits().unwrap(), yc_b.to_bits().unwrap(), "0-ULP strided-batch dequant_scratch mismatch fmt={fmt:?}");
         }
     }
 

@@ -66,7 +66,7 @@ template <typename T, typename F>
 
 // Grid (ceil(N / BN), max_items); WX x WY threads. Item = (expert, up to BM rows), from
 // `moe_bucket`: the tiled core with the gathered-row A loader and the dequantising GGUF B tile.
-template <typename T, typename F, typename C>
+template <typename T, typename F, typename C, bool PF = false>
 [[kernel]] void gather_gguf_qmatmul(device const typename T::bits* A  [[buffer(0)]],
                                     device const uint*             QS [[buffer(1)]],
                                     device const uint*             MT [[buffer(2)]],
@@ -82,7 +82,7 @@ template <typename T, typename F, typename C>
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
     RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k, e * P.n};
     RxGatherEpi<T> epi{Y, rows, P.n};
-    rx_mm_tiles<T, C, false, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
+    rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
 // Transposed gathered GGUF experts (`dx[r] = g[r] @ gguf_dequantize(W[idx[r]])`, SEG = 0):
@@ -107,12 +107,12 @@ template <typename T, typename F, typename C>
     rx_mm_tiles<T, C, false, 0>(la, lb, len, k_cols, n_rows, 0, tg.x * C::BN, lt, sm, epi);
 }
 
-#define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                    \
-    RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                             \
-    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)               \
-    RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmBig)                    \
-    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall)            \
-    RX_INSTANTIATE("gather_gguf_qmatmul_t_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmBig)                \
+#define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                          \
+    RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                                   \
+    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)                     \
+    RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSeg64, false)                 \
+    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall, false)           \
+    RX_INSTANTIATE("gather_gguf_qmatmul_t_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmBig)                      \
     RX_INSTANTIATE("gather_gguf_qmatmul_t_small_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmSmall)
 #define RX_INST_GATHER_GGUF(FN, F)            \
     RX_INST_GATHER_GGUF1(FN, F, f32, RxF32)   \

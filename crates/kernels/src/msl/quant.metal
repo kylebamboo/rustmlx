@@ -527,7 +527,7 @@ template <typename T, uint BITS, uint GROUP, uint MR, uint XSTAGE>
 }
 
 #define RX_INST_QMM(TN, T, BITS, GROUP)                                                               \
-    RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmBig, false)       \
+    RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSeg64, false)     \
     RX_INSTANTIATE("qmatmul_small" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSmall, true) \
     RX_INSTANTIATE("qmatmul_t" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmBig, false)   \
     RX_INSTANTIATE("qmatmul_t_small" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmSmall, true) \

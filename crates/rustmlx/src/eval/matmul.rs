@@ -220,9 +220,17 @@ pub(crate) fn seg_mv_threads(k: usize) -> usize {
 }
 
 /// Dispatch grid of `Prim::SegMatmul` (plain or fused `HeadKind::Seg*`). `seg_matvec*` uses
-/// `seg_mv_threads(k) <= 64 <= THREADGROUP`, and tiled `seg_matmul*` uses `16 x 8 = 128` threads.
+/// `seg_mv_threads(k) <= 256 == THREADGROUP`, `seg_matmul_small` uses `16 x 8 = 128` threads,
+/// and `seg_matmul` (`RxMmSeg64`) uses `16 x 16 = 256` threads.
 pub(crate) fn dispatch_seg(enc: &NodeEncoder, p: &MatmulParams, plain: bool, max_threads: usize) -> Result<()> {
-    let need = if is_seg_matvec(p) { seg_mv_threads(p.k as usize) } else { MatmulParams::THREADS_X * MatmulParams::THREADS_Y };
+    let small = plain && !is_seg_matvec(p) && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M;
+    let need = if is_seg_matvec(p) {
+        seg_mv_threads(p.k as usize)
+    } else if small {
+        MatmulParams::SMALL_THREADS_X * MatmulParams::SMALL_THREADS_Y
+    } else {
+        MatmulParams::THREADS_X * MatmulParams::SEG_THREADS_Y
+    };
     if need > max_threads {
         let name = seg_kernel(p, plain);
         return Err(Error::Unsupported(format!("{name}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}")));
@@ -230,12 +238,12 @@ pub(crate) fn dispatch_seg(enc: &NodeEncoder, p: &MatmulParams, plain: bool, max
     if is_seg_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(SEG_MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(need));
-    } else if plain && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M {
+    } else if small {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N), (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M), p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
     } else {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
-        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::SEG_THREADS_Y, 1));
     }
     Ok(())
 }

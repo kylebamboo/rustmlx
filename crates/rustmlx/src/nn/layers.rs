@@ -179,6 +179,43 @@ impl Linear {
             Linear::Gguf { w, .. } => w.rows(),
         }
     }
+
+    /// Zero-copy output-row slice `start..end` (`[end - start, in_features]`), preserving 0-ULP
+    /// bit-identity with slicing `self.forward_with(x, mm)` along the last axis.
+    pub fn try_slice_rows(&self, start: usize, end: usize) -> Result<Linear> {
+        if start >= end || end > self.out_features() {
+            return Err(Error::InvalidArgument(format!(
+                "Linear::try_slice_rows {start}..{end} out of range for out_features {}",
+                self.out_features()
+            )));
+        }
+        let bias = self.bias_ref().map(|b| b.try_slice(0, start, end)).transpose()?;
+        let align4 = |a: Array| -> Result<Array> {
+            if (a.offset() * a.dtype().size()).is_multiple_of(4) {
+                Ok(a)
+            } else {
+                Array::op(crate::array::Prim::Copy, a.dtype(), a.shape().to_vec(), a.device(), vec![a])
+            }
+        };
+        match self {
+            Linear::Dense { w, .. } => Ok(Linear::Dense { w: w.try_slice(0, start, end)?, bias }),
+            Linear::Quantized { wq, scales, biases, group, bits, .. } => Ok(Linear::Quantized {
+                wq: wq.try_slice(0, start, end)?,
+                scales: align4(scales.try_slice(0, start, end)?)?,
+                biases: align4(biases.try_slice(0, start, end)?)?,
+                group: *group,
+                bits: *bits,
+                bias,
+            }),
+            Linear::Gguf { w, .. } => Ok(Linear::Gguf { w: w.try_slice_rows(start, end)?, bias }),
+        }
+    }
+
+    fn bias_ref(&self) -> Option<&Array> {
+        match self {
+            Linear::Dense { bias, .. } | Linear::Quantized { bias, .. } | Linear::Gguf { bias, .. } => bias.as_ref(),
+        }
+    }
 }
 
 /// Token embedding table (dense or quantised); can serve as a tied output projection.
@@ -279,15 +316,32 @@ impl Projections {
     }
 
     pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Vec<Array>> {
+        self.forward_from(0, x, mm)
+    }
+
+    /// Evaluate only projections `first_idx..` without computing earlier stacked rows (`0-ULP`
+    /// identical to `self.forward_with(x, mm)?[first_idx..]`).
+    pub fn forward_from(&self, first_idx: usize, x: &Array, mm: crate::MatmulImpl) -> Result<Vec<Array>> {
         match self {
-            Projections::Separate(ls) => ls.iter().map(|l| l.forward_with(x, mm)).collect(),
+            Projections::Separate(ls) => {
+                if first_idx >= ls.len() {
+                    return Ok(Vec::new());
+                }
+                ls[first_idx..].iter().map(|l| l.forward_with(x, mm)).collect()
+            }
             Projections::Fused { layer, sizes } => {
-                // last-axis slices: for one token ([.., 1, N]) they are row-major views, so
-                // the reshape/swiglu that follow copy nothing; with T > 1 (prefill) they do
-                let y = layer.forward_with(x, mm)?;
-                let mut out = vec![];
+                if first_idx >= sizes.len() {
+                    return Ok(Vec::new());
+                }
+                let y = if first_idx == 0 {
+                    layer.forward_with(x, mm)?
+                } else {
+                    let row_start: usize = sizes[..first_idx].iter().sum();
+                    layer.try_slice_rows(row_start, layer.out_features())?.forward_with(x, mm)?
+                };
+                let mut out = Vec::with_capacity(sizes.len() - first_idx);
                 let mut start = 0;
-                for &n in sizes {
+                for &n in &sizes[first_idx..] {
                     out.push(y.try_slice(-1, start, start + n)?);
                     start += n;
                 }

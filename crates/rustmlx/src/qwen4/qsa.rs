@@ -233,6 +233,57 @@ impl QsaIndexer {
         Ok(s_vis)
     }
 
+    /// Append `cur`'s indexer keys to `qwen4_idx_k` and incrementally update finalized
+    /// `qwen4_idx_pool` blocks without running `q_proj` or top-k block selection (`0-ULP`
+    /// identical cache state to [`QsaIndexer::select_keys_with`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_keys_only(
+        &self,
+        cur: &Array,
+        prev_k_buf: Option<&Array>,
+        prev_pool_buf: Option<&Array>,
+        cache_cfg: &KvCacheConfig,
+        offset: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        rope_scaling: &crate::rope::Scaling,
+        rope_end: u64,
+        mm: crate::MatmulImpl,
+    ) -> Result<(Option<Array>, Option<Array>)> {
+        let &[b, t_q, _] = cur.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "QsaIndexer::record_keys_only expects [B, T, D], got {:?}",
+                cur.shape()
+            )));
+        };
+        if b == 0 || t_q == 0 {
+            return Err(Error::InvalidArgument(
+                "QsaIndexer::record_keys_only requires B, T > 0".into(),
+            ));
+        }
+        self.check_params()?;
+        let t_k = offset
+            .checked_add(t_q)
+            .ok_or_else(|| Error::Unsupported("QSA key length overflow".into()))?;
+        if t_k / self.kpool > MAX_EXACT_F32_POOLS {
+            return Err(Error::Unsupported("QSA pool count exceeds 2^24 exact f32 index limit".into()));
+        }
+        u32::try_from(t_k).map_err(|_| Error::Unsupported("QSA key length beyond 2^32-1".into()))?;
+        let (_, next_k_buf, next_pool_buf) = self.update_caches_and_pool(
+            cur,
+            prev_k_buf,
+            prev_pool_buf,
+            Some(cache_cfg),
+            offset,
+            rotary_dim,
+            rope_theta,
+            rope_scaling,
+            rope_end,
+            mm,
+        )?;
+        Ok((next_k_buf, next_pool_buf))
+    }
+
     /// Select compacted ascending key indices [`QsaSelection`] while incrementally updating both
     /// `qwen4_idx_k` and finalized `qwen4_idx_pool` caches (docs/FP_CONTRACT_QWEN4.md §3.2–3.4).
     #[allow(clippy::too_many_arguments)]

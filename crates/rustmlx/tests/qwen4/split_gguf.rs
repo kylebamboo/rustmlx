@@ -439,6 +439,30 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
     assert_eq!(bits(&rg), bits(&rc), "Qwen4MtpHead res_mtp GPU != CPU 0-ULP");
     assert_eq!(bits(&lg.unwrap()), bits(&lc.unwrap()), "Qwen4MtpHead draft logits GPU != CPU 0-ULP");
 
+    // 1b. `Qwen4MtpHead::populate_state_only` 0-ULP cache parity with `forward_step(..., false)` (GPU == CPU)
+    let mut st_full = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let mut st_fast_g = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let mut st_fast_c = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let hc_p2_vals = rng_mtp.vec(3 * hc * d, 0.35);
+    let hc_p2_g = Array::from_slice(&hc_p2_vals, &[1, 3, hc, d], Device::Gpu).unwrap();
+    let hc_p2_c = Array::from_slice(&hc_p2_vals, &[1, 3, hc, d], Device::Cpu).unwrap();
+    let _ = mtp_g.forward_step(&mg, &hc_g, &[5, 9], Some(&mut st_full), false).unwrap();
+    let _ = mtp_g.forward_step(&mg, &hc_p2_g, &[11, 4, 7], Some(&mut st_full), false).unwrap();
+    mtp_g.populate_state_only(&mg, &hc_g, &[5, 9], &mut st_fast_g).unwrap();
+    mtp_g.populate_state_only(&mg, &hc_p2_g, &[11, 4, 7], &mut st_fast_g).unwrap();
+    mtp_c.populate_state_only(&mc, &hc_c, &[5, 9], &mut st_fast_c).unwrap();
+    mtp_c.populate_state_only(&mc, &hc_p2_c, &[11, 4, 7], &mut st_fast_c).unwrap();
+    assert_eq!(st_fast_g.len(), st_full.len());
+    assert_eq!(st_fast_c.len(), st_full.len());
+    let full_arrs = st_full.arrays();
+    let fast_g_arrs = st_fast_g.arrays();
+    let fast_c_arrs = st_fast_c.arrays();
+    assert_eq!(fast_g_arrs.len(), full_arrs.len());
+    for ((af, ag), ac) in full_arrs.iter().zip(&fast_g_arrs).zip(&fast_c_arrs) {
+        assert_eq!(bits(ag), bits(af), "populate_state_only GPU != forward_step 0-ULP");
+        assert_eq!(bits(ac), bits(af), "populate_state_only CPU != forward_step 0-ULP");
+    }
+
     // 2. Lossless `generate_with_sampler_in` (MTP K=2) == non-speculative `LlamaModel::generate_with_sampler_in`
     let prompt = [2u32, 7, 11, 19, 5, 13];
     let sp = rustmlx::random::SamplerChainParams {

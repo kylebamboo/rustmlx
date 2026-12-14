@@ -310,30 +310,59 @@ static inline void rx_bucket_step(uint b, uint lane, thread uint& before, thread
 }
 
 // A tile loader over listed rows of x: local row x is x's row rows[x] = t * kk + j.
+// When `x` is 4-element aligned along unit-stride K (`x_cs == 1` and `4 | x_off, x_ts, x_js, K`),
+// each thread stages 4 consecutive K elements per load via one vector `V4` read and one `rows[g]`
+// lookup + integer division instead of four.
 template <typename T, typename C, uint X>
 struct RxGatherRowsTile {
-    enum : uint { LD = X * C::BK / C::NT };
+    enum : uint { LD = X * C::BK / C::NT, LDV = LD / 4 };
+    static_assert(LD % 4 == 0 && C::BK % 4 == 0, "vector row gather needs 4 | LD, BK");
+    typedef vec<typename T::bits, 4> V4;
     device const typename T::bits* p;
     device const uint* rows;
     constant RxGatherParams& P;
     uint lim_mn;
     float r[LD];
+    inline bool is_vec() const thread {
+        return P.x_cs == 1 && (((ulong(P.x_off) | ulong(P.x_ts) | ulong(P.x_js)) & 3ul) == 0ul) && ((P.k & 3u) == 0u);
+    }
     void fetch(uint mn0, uint k0, uint tid) thread {
-        _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
-            const uint e = tid + q * C::NT, x = e / C::BK, kq = e % C::BK;
-            const uint g = mn0 + x, gk = k0 + kq;
-            float v = 0.0f;
-            if (g < lim_mn && gk < P.k) {
-                const uint rr = rows[g], t = rr / P.kk, j = rr % P.kk;
-                v = T::load(p[P.x_off + long(t) * P.x_ts + long(j) * P.x_js + long(gk) * P.x_cs]);
+        if (is_vec()) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, x = c / (C::BK / 4), kq = (c % (C::BK / 4)) * 4;
+                const uint g = mn0 + x, gk = k0 + kq;
+                if (g < lim_mn && gk < P.k) {
+                    const uint rr = rows[g], t = rr / P.kk, j = rr % P.kk;
+                    const V4 v = *(device const V4*)(p + P.x_off + long(t) * P.x_ts + long(j) * P.x_js + long(gk));
+                    _Pragma("unroll") for (uint i = 0; i < 4; ++i) r[4 * q + i] = T::load(v[i]);
+                } else {
+                    _Pragma("unroll") for (uint i = 0; i < 4; ++i) r[4 * q + i] = 0.0f;
+                }
             }
-            r[q] = v;
+        } else {
+            _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
+                const uint e = tid + q * C::NT, x = e / C::BK, kq = e % C::BK;
+                const uint g = mn0 + x, gk = k0 + kq;
+                float v = 0.0f;
+                if (g < lim_mn && gk < P.k) {
+                    const uint rr = rows[g], t = rr / P.kk, j = rr % P.kk;
+                    v = T::load(p[P.x_off + long(t) * P.x_ts + long(j) * P.x_js + long(gk) * P.x_cs]);
+                }
+                r[q] = v;
+            }
         }
     }
     void commit(threadgroup float (*S)[X], uint tid) const thread {
-        _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
-            const uint e = tid + q * C::NT;
-            S[e % C::BK][e / C::BK] = r[q];
+        if (is_vec()) {
+            _Pragma("unroll") for (uint q = 0; q < LDV; ++q) {
+                const uint c = tid + q * C::NT, x = c / (C::BK / 4), kq = (c % (C::BK / 4)) * 4;
+                _Pragma("unroll") for (uint i = 0; i < 4; ++i) S[kq + i][x] = r[4 * q + i];
+            }
+        } else {
+            _Pragma("unroll") for (uint q = 0; q < LD; ++q) {
+                const uint e = tid + q * C::NT;
+                S[e % C::BK][e / C::BK] = r[q];
+            }
         }
     }
 };
@@ -368,7 +397,7 @@ static inline bool rx_gather_item(device const uint* sc, constant RxGatherParams
 }
 
 // Grid (ceil(N / BN), max_items); WX x WY threads. Item = (expert, up to BM rows).
-template <typename T, uint BITS, uint GROUP, typename C>
+template <typename T, uint BITS, uint GROUP, typename C, bool PF = false>
 [[kernel]] void gather_qmatmul(device const typename T::bits* A  [[buffer(0)]],
                                device const uint*             WQ [[buffer(1)]],
                                device const typename T::bits* S  [[buffer(2)]],
@@ -386,7 +415,7 @@ template <typename T, uint BITS, uint GROUP, typename C>
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
     RxQuantTile<T, C, BITS, GROUP> lb{WQ + nr * wpr, S + nr * gpr, Bz + nr * gpr, P.n, P.k};
     RxGatherEpi<T> epi{Y, rows, P.n};
-    rx_mm_tiles<T, C, false, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
+    rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
 // Transposed gathered MLX-quantised experts (`dx[r] = g[r] @ dequantize(W[idx[r]])`, SEG = 0):
@@ -524,23 +553,23 @@ RX_INSTANTIATE("gather_seg_matvec_f16", gather_seg_matvec, RxF16)
 RX_INSTANTIATE("gather_seg_matvec_bf16", gather_seg_matvec, RxBF16)
 RX_INSTANTIATE("gather_seg_matvec_f16_f32", gather_seg_matvec, RxF16, RxF32)
 RX_INSTANTIATE("gather_seg_matvec_bf16_f32", gather_seg_matvec, RxBF16, RxF32)
-RX_INSTANTIATE("gather_seg_matmul_f32", gather_seg_matmul, RxF32, RxMmBig, false)
-RX_INSTANTIATE("gather_seg_matmul_f16", gather_seg_matmul, RxF16, RxMmBig, false)
-RX_INSTANTIATE("gather_seg_matmul_bf16", gather_seg_matmul, RxBF16, RxMmBig, false)
-RX_INSTANTIATE("gather_seg_matmul_f16_f32", gather_seg_matmul, RxF16, RxMmBig, false, RxF32)
-RX_INSTANTIATE("gather_seg_matmul_bf16_f32", gather_seg_matmul, RxBF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_f32", gather_seg_matmul, RxF32, RxMmSeg64, false)
+RX_INSTANTIATE("gather_seg_matmul_f16", gather_seg_matmul, RxF16, RxMmSeg64, false)
+RX_INSTANTIATE("gather_seg_matmul_bf16", gather_seg_matmul, RxBF16, RxMmSeg64, false)
+RX_INSTANTIATE("gather_seg_matmul_f16_f32", gather_seg_matmul, RxF16, RxMmSeg64, false, RxF32)
+RX_INSTANTIATE("gather_seg_matmul_bf16_f32", gather_seg_matmul, RxBF16, RxMmSeg64, false, RxF32)
 RX_INSTANTIATE("gather_seg_matmul_small_f32", gather_seg_matmul, RxF32, RxMmSmall, true)
 RX_INSTANTIATE("gather_seg_matmul_small_f16", gather_seg_matmul, RxF16, RxMmSmall, true)
 RX_INSTANTIATE("gather_seg_matmul_small_bf16", gather_seg_matmul, RxBF16, RxMmSmall, true)
 RX_INSTANTIATE("gather_seg_matmul_small_f16_f32", gather_seg_matmul, RxF16, RxMmSmall, true, RxF32)
 RX_INSTANTIATE("gather_seg_matmul_small_bf16_f32", gather_seg_matmul, RxBF16, RxMmSmall, true, RxF32)
 
-#define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                  \
-    RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                 \
-    RX_INSTANTIATE("gather_qmatvec_swiglu" #BITS "_" #GROUP "_" #TN, gather_qmatvec_swiglu, T, BITS, GROUP)   \
-    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmBig)        \
-    RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall) \
-    RX_INSTANTIATE("gather_qmatmul_t" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmBig)    \
+#define RX_INST_GATHER_Q(TN, T, BITS, GROUP)                                                                        \
+    RX_INSTANTIATE("gather_qmatvec" #BITS "_" #GROUP "_" #TN, gather_qmatvec, T, BITS, GROUP)                       \
+    RX_INSTANTIATE("gather_qmatvec_swiglu" #BITS "_" #GROUP "_" #TN, gather_qmatvec_swiglu, T, BITS, GROUP)         \
+    RX_INSTANTIATE("gather_qmatmul" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSeg64, false)     \
+    RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall, false) \
+    RX_INSTANTIATE("gather_qmatmul_t" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmBig)          \
     RX_INSTANTIATE("gather_qmatmul_t_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmSmall)
 #define RX_INST_GATHER(TN, T)                                                 \
     RX_INSTANTIATE("gather_matmul_" #TN, gather_matmul, T, RxMmBig, false)    \
@@ -555,31 +584,6 @@ RX_INSTANTIATE("gather_seg_matmul_small_bf16_f32", gather_seg_matmul, RxBF16, Rx
 RX_INST_GATHER(f32, RxF32)
 RX_INST_GATHER(f16, RxF16)
 RX_INST_GATHER(bf16, RxBF16)
-
-// Coalesced multi-token MoE combine: Out[t, d] = R_T(sum_{j=0..k-1} fma(W[t, j], Y[t, j, d], acc))
-// from +0.0f (`Prim::MoeCombine` for `T > 4`, 0-ULP identical to `matmul(W [T, 1, k], Y [T, k, D])`).
-template <typename T>
-[[kernel]] void moe_combine(device const typename T::bits* W       [[buffer(0)]],
-                            device const typename T::bits* Y       [[buffer(1)]],
-                            device typename T::bits*       Out     [[buffer(2)]],
-                            constant uint&                 n_tok   [[buffer(3)]],
-                            constant uint&                 k_slots [[buffer(4)]],
-                            constant uint&                 d_dim   [[buffer(5)]],
-                            uint gid [[thread_position_in_grid]]) {
-    if (gid >= n_tok * d_dim) return;
-    const uint t = gid / d_dim, d = gid % d_dim;
-    device const typename T::bits* w_row = W + ulong(t) * k_slots;
-    device const typename T::bits* y_base = Y + ulong(t) * k_slots * d_dim + d;
-    float acc = 0.0f;
-    for (uint j = 0; j < k_slots; ++j) {
-        acc = fma(T::load(w_row[j]), T::load(y_base[ulong(j) * d_dim]), acc);
-    }
-    Out[gid] = T::store(acc);
-}
-
-RX_INSTANTIATE("moe_combine_f32", moe_combine, RxF32)
-RX_INSTANTIATE("moe_combine_f16", moe_combine, RxF16)
-RX_INSTANTIATE("moe_combine_bf16", moe_combine, RxBF16)
 
 kernel void gather_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) y[0] = uint(sizeof(RxGatherParams));

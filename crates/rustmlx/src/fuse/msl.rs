@@ -285,7 +285,7 @@ pub(super) fn source(r: &Region) -> Result<String> {
                 (HeadKind::SegMatvec1, true) => (format!("RxSegMatvecSmem<{t}, 1>"), format!("{src}\n    rx_seg_matvec_src_body<{t}, 1, {src_t}, {epi_t}, {ot}>(src")),
                 (HeadKind::SegMatvec4, true) => (format!("RxSegMatvecSmem<{t}, 4>"), format!("{src}\n    rx_seg_matvec_src_body<{t}, 4, {src_t}, {epi_t}, {ot}>(src")),
                 (HeadKind::MatmulSmall, false) => ("RxMatmulSmallSmem".into(), format!("rx_matmul_small_body<{t}, {epi_t}, {ot}>(A")),
-                (HeadKind::SegMatmul, false) => ("RxMatmulSmem".into(), format!("rx_seg_matmul_body<{t}, {epi_t}, {ot}>(A")),
+                (HeadKind::SegMatmul, false) => ("RxSegMatmulSmem".into(), format!("rx_seg_matmul_body<{t}, {epi_t}, {ot}>(A")),
                 (_, true) => return Err(crate::Error::Internal("a tiled matmul takes no prologue".into())),
                 _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}, {epi_t}, {ot}>(A")),
             };

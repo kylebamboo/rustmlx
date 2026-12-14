@@ -13,8 +13,11 @@
 // per group and register pressure limit occupancy).
 //
 // Configurations:
-// - RxMmBig   64x64 tiles, 16x8 threads, 8x4 per thread: the default (matmul, fused
-//             epilogues, quantised prefill, attention stages);
+// - RxMmBig   64x64 tiles, 16x8 threads, 8x4 per thread: dense `SEG = 0` matmul, fused
+//             epilogues, transposed `*_qmatmul_t`, and attention stages (32 acc regs);
+// - RxMmSeg64 64x64 tiles, 16x16 threads, 4x4 per thread: segmented `SEG = RX_QSEG` matmul
+//             (`seg_matmul`, `qmatmul`, `gguf_qmatmul`, `gather_*qmatmul`), keeping dual
+//             `acc + tot` at 32 floats/thread to avoid the 64-register spill of 8x4;
 // - RxMmSmall 32x64 tiles (M x N), 16x8 threads, 4x4 per thread: few rows (short prompts), where
 //             the big tile leaves too few threadgroups for narrow outputs.
 
@@ -23,6 +26,7 @@ struct RxMmCfg {
     enum : uint { RM = RM_, RN = RN_, WX = WX_, WY = WY_, BK = BK_, BM = WY_ * RM_, BN = WX_ * RN_, NT = WX_ * WY_ };
 };
 typedef RxMmCfg<8, 4, 16, 8, 16> RxMmBig;
+typedef RxMmCfg<4, 4, 16, 16, 16> RxMmSeg64;
 typedef RxMmCfg<4, 4, 16, 8, 16> RxMmSmall;
 
 // Must match `kernels::MatmulParams::to_bytes`.
@@ -39,6 +43,7 @@ struct RxMmSmem {
     float Bs[C::BK][C::BN];
 };
 typedef RxMmSmem<RxMmBig> RxMatmulSmem;        // the default (used by generated fused kernels)
+typedef RxMmSmem<RxMmSeg64> RxSegMatmulSmem;   // 64x64 segmented split-K configuration (16x16 threads)
 typedef RxMmSmem<RxMmSmall> RxMatmulSmallSmem; // 32x64 small-M tiled configuration
 
 // Epilogue visitor: receives each output's linear row-major index and its stored bits
@@ -304,9 +309,9 @@ inline void rx_seg_matmul_body(device const typename T::bits* A,
                                device const typename T::bits* B,
                                constant RxMatmulParams&       P,
                                uint3 tg, uint3 lt,
-                               threadgroup RxMatmulSmem&      sm,
+                               threadgroup RxSegMatmulSmem&   sm,
                                thread const Epi& epi) {
-    rx_matmul_body_cfg<T, RxMmBig, Epi, Out, false, RX_QSEG>(A, B, P, tg, lt, sm, epi);
+    rx_matmul_body_cfg<T, RxMmSeg64, Epi, Out, false, RX_QSEG>(A, B, P, tg, lt, sm, epi);
 }
 
 template <typename T, typename C = RxMmBig, bool PF = false, typename Out = T>
@@ -344,11 +349,11 @@ RX_INSTANTIATE("matmul_small_bf16", matmul, RxBF16, RxMmSmall, true)
 RX_INSTANTIATE("matmul_small_f16_f32", matmul, RxF16, RxMmSmall, true, RxF32)
 RX_INSTANTIATE("matmul_small_bf16_f32", matmul, RxBF16, RxMmSmall, true, RxF32)
 
-RX_INSTANTIATE("seg_matmul_f32", seg_matmul, RxF32, RxMmBig, false)
-RX_INSTANTIATE("seg_matmul_f16", seg_matmul, RxF16, RxMmBig, false)
-RX_INSTANTIATE("seg_matmul_bf16", seg_matmul, RxBF16, RxMmBig, false)
-RX_INSTANTIATE("seg_matmul_f16_f32", seg_matmul, RxF16, RxMmBig, false, RxF32)
-RX_INSTANTIATE("seg_matmul_bf16_f32", seg_matmul, RxBF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("seg_matmul_f32", seg_matmul, RxF32, RxMmSeg64, false)
+RX_INSTANTIATE("seg_matmul_f16", seg_matmul, RxF16, RxMmSeg64, false)
+RX_INSTANTIATE("seg_matmul_bf16", seg_matmul, RxBF16, RxMmSeg64, false)
+RX_INSTANTIATE("seg_matmul_f16_f32", seg_matmul, RxF16, RxMmSeg64, false, RxF32)
+RX_INSTANTIATE("seg_matmul_bf16_f32", seg_matmul, RxBF16, RxMmSeg64, false, RxF32)
 RX_INSTANTIATE("seg_matmul_small_f32", seg_matmul, RxF32, RxMmSmall, true)
 RX_INSTANTIATE("seg_matmul_small_f16", seg_matmul, RxF16, RxMmSmall, true)
 RX_INSTANTIATE("seg_matmul_small_bf16", seg_matmul, RxBF16, RxMmSmall, true)

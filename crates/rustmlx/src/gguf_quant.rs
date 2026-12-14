@@ -149,6 +149,22 @@ impl GgufWeight {
     pub fn dequantize(&self, dtype: Dtype) -> Array {
         or_panic(self.try_dequantize(dtype))
     }
+    /// Zero-copy row range `[start..end, K]` of a 2-D GGUF weight (realigning `meta` only if a
+    /// 2-byte `F16` scale slice starts at an odd element offset not divisible by 4 bytes).
+    pub fn try_slice_rows(&self, start: usize, end: usize) -> Result<GgufWeight> {
+        if self.shape.len() != 2 || start >= end || end > self.rows() {
+            return Err(invalid(format!("GGUF slice_rows {start}..{end} out of range for {:?}", self.shape)));
+        }
+        let qs = self.qs.try_slice(0, start, end)?;
+        let meta_s = self.meta.try_slice(0, start, end)?;
+        let meta = if (meta_s.offset() * meta_s.dtype().size()).is_multiple_of(4) {
+            meta_s
+        } else {
+            Array::op(Prim::Copy, meta_s.dtype(), meta_s.shape().to_vec(), meta_s.device(), vec![meta_s])?
+        };
+        Ok(GgufWeight { format: self.format, shape: vec![end - start, self.cols()], qs, meta })
+    }
+
     /// Rows `indices` (U32, 1-D) of a 2-D weight, still quantised: the planes are row-wise,
     /// so this gathers whole rows of blocks (a bit copy). Shape [indices.len(), K].
     pub fn try_take_rows(&self, indices: &Array) -> Result<GgufWeight> {
