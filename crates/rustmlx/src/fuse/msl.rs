@@ -205,7 +205,18 @@ pub(super) fn source(r: &Region) -> Result<String> {
     let x_buf = |hb: &str| if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* X [[buffer(0)]], ") };
     match (head, hdt) {
         (
-            Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4)),
+            Some((
+                _,
+                HeadKind::Matmul
+                | HeadKind::MatmulSmall
+                | HeadKind::Matvec1
+                | HeadKind::Matvec4
+                | HeadKind::Matvec8
+                | HeadKind::Matvec16
+                | HeadKind::SegMatmul
+                | HeadKind::SegMatvec1
+                | HeadKind::SegMatvec4,
+            )),
             Some((_, hb, _)),
         ) => {
             let a = if r.pro_x.is_some() { String::new() } else { format!("device const {hb}* A [[buffer(0)]], ") };
@@ -246,7 +257,18 @@ pub(super) fn source(r: &Region) -> Result<String> {
             let _ = writeln!(s, "    {name}_epi epi{{{init}}};\n    epi(i, 0u);\n}}");
         }
         (
-            Some((_, h @ (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4))),
+            Some((
+                _,
+                h @ (HeadKind::Matmul
+                | HeadKind::MatmulSmall
+                | HeadKind::Matvec1
+                | HeadKind::Matvec4
+                | HeadKind::Matvec8
+                | HeadKind::Matvec16
+                | HeadKind::SegMatmul
+                | HeadKind::SegMatvec1
+                | HeadKind::SegMatvec4),
+            )),
             Some((t, _, ot)),
         ) => {
             let epi_t = format!("{name}_epi");
@@ -254,12 +276,15 @@ pub(super) fn source(r: &Region) -> Result<String> {
             let (smem, body) = match (h, r.pro_x.is_some()) {
                 (HeadKind::Matvec1, false) => (format!("RxMatvecSmem<{t}, 1>"), format!("rx_matvec_body<{t}, 1, {epi_t}, {ot}>(A")),
                 (HeadKind::Matvec4, false) => (format!("RxMatvecSmem<{t}, 4>"), format!("rx_matvec_body<{t}, 4, {epi_t}, {ot}>(A")),
+                (HeadKind::Matvec8, false) => (format!("RxMatvecSmem<{t}, 8>"), format!("rx_matvec_body<{t}, 8, {epi_t}, {ot}>(A")),
+                (HeadKind::Matvec16, false) => (format!("RxMatvecSmem<{t}, 16>"), format!("rx_matvec_body<{t}, 16, {epi_t}, {ot}>(A")),
                 (HeadKind::Matvec1, true) => (format!("RxMatvecSmem<{t}, 1>"), format!("{src}\n    rx_matvec_src_body<{t}, 1, {src_t}, {epi_t}, {ot}>(src")),
                 (HeadKind::Matvec4, true) => (format!("RxMatvecSmem<{t}, 4>"), format!("{src}\n    rx_matvec_src_body<{t}, 4, {src_t}, {epi_t}, {ot}>(src")),
                 (HeadKind::SegMatvec1, false) => (format!("RxSegMatvecSmem<{t}, 1>"), format!("rx_seg_matvec_body<{t}, 1, {epi_t}, {ot}>(A")),
                 (HeadKind::SegMatvec4, false) => (format!("RxSegMatvecSmem<{t}, 4>"), format!("rx_seg_matvec_body<{t}, 4, {epi_t}, {ot}>(A")),
                 (HeadKind::SegMatvec1, true) => (format!("RxSegMatvecSmem<{t}, 1>"), format!("{src}\n    rx_seg_matvec_src_body<{t}, 1, {src_t}, {epi_t}, {ot}>(src")),
                 (HeadKind::SegMatvec4, true) => (format!("RxSegMatvecSmem<{t}, 4>"), format!("{src}\n    rx_seg_matvec_src_body<{t}, 4, {src_t}, {epi_t}, {ot}>(src")),
+                (HeadKind::MatmulSmall, false) => ("RxMatmulSmallSmem".into(), format!("rx_matmul_small_body<{t}, {epi_t}, {ot}>(A")),
                 (HeadKind::SegMatmul, false) => ("RxMatmulSmem".into(), format!("rx_seg_matmul_body<{t}, {epi_t}, {ot}>(A")),
                 (_, true) => return Err(crate::Error::Internal("a tiled matmul takes no prologue".into())),
                 _ => ("RxMatmulSmem".into(), format!("rx_matmul_body<{t}, {epi_t}, {ot}>(A")),
@@ -280,7 +305,18 @@ pub(super) fn source(r: &Region) -> Result<String> {
                 (HeadKind::RmsNorm, false) => {
                     format!("RxRowSrc<{t}> src{{X + XOFF}};\n    rx_rms_norm_rows_body<{t}>(src, RN, W, WOFF, NF, EPS, row, t, lane, sg, partial, epi)")
                 }
-                (HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4, _) => String::new(),
+                (
+                    HeadKind::Matmul
+                    | HeadKind::MatmulSmall
+                    | HeadKind::Matvec1
+                    | HeadKind::Matvec4
+                    | HeadKind::Matvec8
+                    | HeadKind::Matvec16
+                    | HeadKind::SegMatmul
+                    | HeadKind::SegMatvec1
+                    | HeadKind::SegMatvec4,
+                    _,
+                ) => String::new(),
             };
             let _ = writeln!(s, "    {call};\n}}");
         }

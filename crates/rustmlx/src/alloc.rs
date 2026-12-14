@@ -125,8 +125,8 @@ impl Pool {
         if self.bytes + size > cap {
             // evict only if the classes requested less recently than this one free enough
             // room; otherwise keep everything idle and let this buffer go
-            // the same rule as the loop below: classes requested before this one, or as
-            // recently but of another size
+            // the same lexicographic `(last_request(k), k)` order as `min_by_key` below:
+            // classes requested before this one, or as recently and of a smaller size
             let older: usize = self
                 .lists
                 .as_ref()
@@ -134,7 +134,7 @@ impl Pool {
                     m.iter()
                         .filter(|(k, _)| {
                             let t = self.last_request(**k);
-                            t < mine || (t == mine && **k != size)
+                            t < mine || (t == mine && **k < size)
                         })
                         .map(|(k, v)| *k * v.len())
                         .sum()
@@ -149,9 +149,9 @@ impl Pool {
             // the least recently requested size class that holds idle buffers
             let victim = self.lists.as_ref().and_then(|m| m.keys().copied().min_by_key(|&k| (self.last_request(k), k)));
             let Some(victim) = victim else { break };
-            if self.last_request(victim) > mine || (self.last_request(victim) == mine && victim == size) {
+            if self.last_request(victim) > mine || (self.last_request(victim) == mine && victim >= size) {
                 // everything idle was asked for more recently than this buffer's size (or
-                // it is the oldest itself): it is the one to let go
+                // ties in recency at `>= size`): it is the one to let go
                 released.push(buf);
                 return released;
             }
@@ -705,6 +705,19 @@ mod tests {
         assert!(p.put(c, cap).is_empty()); // 5 pages idle
         assert_eq!(pages(&p.put(mid, cap)), [3], "evicting A alone cannot make room: keep A, drop the incoming");
         assert_eq!(held(&p), [1, 4]);
+        // 5b. timestamp ties (e.g. after clear_cache or REQUESTED_KEEP pruning, last_request == 0)
+        // never evict a smaller idle buffer only to also drop the incoming one
+        let mut p = Pool::new();
+        let b1 = dev.new_buffer(PAGE_SIZE, ResourceOptions::SHARED).unwrap();
+        let b2a = dev.new_buffer(2 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
+        let b2b = dev.new_buffer(2 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
+        let b3 = dev.new_buffer(3 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
+        assert!(p.put(b1, cap).is_empty());
+        assert!(p.put(b2a, cap).is_empty());
+        assert!(p.put(b3, cap).is_empty());
+        assert_eq!(p.bytes, cap);
+        assert_eq!(pages(&p.put(b2b, cap)), [2], "tie at last_request==0 must not evict 1-page buffer and also drop incoming 2-page buffer");
+        assert_eq!(held(&p), [1, 2, 3]);
         // 4. a recurring large buffer stays across steps
         let mut p = Pool::new();
         for _ in 0..3 {

@@ -39,7 +39,7 @@ struct RxMvCfg {
         LD = C_ * KT / NP_,        // elements per producer per tile (scalar path)
         LX = (R_ * KT + NP_ - 1) / NP_,
     };
-    static_assert(R_ >= 1u && R_ <= 4u && (C_ % 32u == 0u || C_ < 32u) && C_ % V == 0u && KT % V == 0u && LDV * V * NP_ == C_ * KT, "matvec geometry");
+    static_assert(R_ >= 1u && R_ <= 16u && (C_ % 32u == 0u || C_ < 32u) && C_ % V == 0u && KT % V == 0u && LDV * V * NP_ == C_ * KT, "matvec geometry");
 };
 
 template <typename Cf>
@@ -128,17 +128,27 @@ static inline void rx_mv_tile(threadgroup const typename T::bits (*W)[Cf::KP], t
     typedef vec<typename T::bits, Cf::V> VV;
     threadgroup const typename T::bits* w = W[c];
     if (kmax == Cf::KT) {
-        _Pragma("unroll") for (uint kk = 0; kk < Cf::KT; kk += Cf::V) {
-            const VV wv = *(threadgroup const VV*)(w + kk);
-            float xs[Cf::R][Cf::V];
-            _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i)
-                _Pragma("unroll") for (uint j = 0; j < Cf::V; j += 4) {
-                    const float4 x4 = *(threadgroup const float4*)&X[i][kk + j];
-                    xs[i][j] = x4[0]; xs[i][j + 1] = x4[1]; xs[i][j + 2] = x4[2]; xs[i][j + 3] = x4[3];
+        if (Cf::R <= 4u) {
+            _Pragma("unroll") for (uint kk = 0; kk < Cf::KT; kk += Cf::V) {
+                const VV wv = *(threadgroup const VV*)(w + kk);
+                float xs[Cf::R][Cf::V];
+                _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i)
+                    _Pragma("unroll") for (uint j = 0; j < Cf::V; j += 4) {
+                        const float4 x4 = *(threadgroup const float4*)&X[i][kk + j];
+                        xs[i][j] = x4[0]; xs[i][j + 1] = x4[1]; xs[i][j + 2] = x4[2]; xs[i][j + 3] = x4[3];
+                    }
+                _Pragma("unroll") for (uint j = 0; j < Cf::V; ++j) {
+                    const float wj = T::load(wv[j]);
+                    _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i) acc[i] = fma(xs[i][j], wj, acc[i]);
                 }
-            _Pragma("unroll") for (uint j = 0; j < Cf::V; ++j) {
-                const float wj = T::load(wv[j]);
-                _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i) acc[i] = fma(xs[i][j], wj, acc[i]);
+            }
+        } else {
+            for (uint kk = 0; kk < Cf::KT; kk += Cf::V) {
+                const VV wv = *(threadgroup const VV*)(w + kk);
+                _Pragma("unroll") for (uint j = 0; j < Cf::V; ++j) {
+                    const float wj = T::load(wv[j]);
+                    _Pragma("unroll") for (uint i = 0; i < Cf::R; ++i) acc[i] = fma(X[i][kk + j], wj, acc[i]);
+                }
             }
         }
     } else {
@@ -152,7 +162,7 @@ static inline void rx_mv_tile(threadgroup const typename T::bits (*W)[Cf::KP], t
 template <typename T, typename Cf, typename ASrc, typename Epi, typename Out = T>
 inline void rx_matvec_body_cfg(thread const ASrc& asrc,
                                device const typename T::bits* B,
-                               constant RxMatmulParams&       P,
+                               const RxMatmulParams           P,
                                uint3 tg, uint3 lt,
                                threadgroup RxMvSmem<Cf>&      sm,
                                thread const Epi& epi) {
@@ -184,9 +194,10 @@ inline void rx_matvec_body_cfg(thread const ASrc& asrc,
 }
 
 // The configuration for R rows (matvec kernels and fused epilogues): 32 columns, 256 bytes of
-// each column per tile (KT = 128 for f16/bf16, 64 for f32), 256 producers: 288 threads.
+// each column per tile for R <= 8 (128 bytes for R = 16 so W+X fit comfortably in 17 KiB of
+// threadgroup memory, allowing 2 threadgroups per GPU core), 256 producers: 288 threads.
 template <typename T, uint R>
-using RxMv = RxMvCfg<T, 32, 256, 256, R>;
+using RxMv = RxMvCfg<T, 32, (R <= 8u ? 256u : 128u), 256, R>;
 
 // The interface of generated fused kernels:
 // `threadgroup RxMatvecSmem<T, R> sm; rx_matvec_body<T, R>(A, B, P, tg, lt, sm, epi);`
@@ -239,6 +250,16 @@ RX_INSTANTIATE("matvec4_f16", matvec, RxF16, RxMv<RxF16, 4>)
 RX_INSTANTIATE("matvec4_bf16", matvec, RxBF16, RxMv<RxBF16, 4>)
 RX_INSTANTIATE("matvec4_f16_f32", matvec, RxF16, RxMv<RxF16, 4>, RxF32)
 RX_INSTANTIATE("matvec4_bf16_f32", matvec, RxBF16, RxMv<RxBF16, 4>, RxF32)
+RX_INSTANTIATE("matvec8_f32", matvec, RxF32, RxMv<RxF32, 8>)
+RX_INSTANTIATE("matvec8_f16", matvec, RxF16, RxMv<RxF16, 8>)
+RX_INSTANTIATE("matvec8_bf16", matvec, RxBF16, RxMv<RxBF16, 8>)
+RX_INSTANTIATE("matvec8_f16_f32", matvec, RxF16, RxMv<RxF16, 8>, RxF32)
+RX_INSTANTIATE("matvec8_bf16_f32", matvec, RxBF16, RxMv<RxBF16, 8>, RxF32)
+RX_INSTANTIATE("matvec16_f32", matvec, RxF32, RxMv<RxF32, 16>)
+RX_INSTANTIATE("matvec16_f16", matvec, RxF16, RxMv<RxF16, 16>)
+RX_INSTANTIATE("matvec16_bf16", matvec, RxBF16, RxMv<RxBF16, 16>)
+RX_INSTANTIATE("matvec16_f16_f32", matvec, RxF16, RxMv<RxF16, 16>, RxF32)
+RX_INSTANTIATE("matvec16_bf16_f32", matvec, RxBF16, RxMv<RxBF16, 16>, RxF32)
 
 // matvec1n: M = 1 with few columns (the plain kernel only; host rule `matmul::narrow`): 8
 // columns per threadgroup and 1 KiB of each column per tile (KT = 256 for f32, 512 for

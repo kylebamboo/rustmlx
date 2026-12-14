@@ -23,10 +23,15 @@ impl Array {
         or_panic(self.try_transpose(perm))
     }
 
+    /// Reverse all axes (no data movement).
+    pub fn try_t(&self) -> Result<Array> {
+        let perm: Vec<usize> = (0..self.ndim()).rev().collect();
+        self.try_transpose(&perm)
+    }
+
     /// Reverse all axes.
     pub fn t(&self) -> Array {
-        let perm: Vec<usize> = (0..self.ndim()).rev().collect();
-        self.transpose(&perm)
+        or_panic(self.try_t())
     }
 
     pub fn try_broadcast_to(&self, shape: &[usize]) -> Result<Array> {

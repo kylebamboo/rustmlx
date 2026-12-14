@@ -219,3 +219,113 @@ fn dpo_simpo_orpo_gpu_eq_cpu_margins_and_detached_ref_guard() {
     // At step 0, DPO subtracts pi_ref so u = 0 => loss = ln(2); SimPO compares mean(-NLL_w/3) vs mean(-NLL_l/5) != 0 => loss != ln(2)!
     assert_ne!(simpo_0.to_vec().unwrap()[0].to_bits(), dpo_0.to_vec().unwrap()[0].to_bits());
 }
+
+#[test]
+fn dpo_config_validation_trainer_guards_and_exact_scalar_loss_oracles() {
+    use reference::math::{exp_f32, log_f32};
+    use reference::ops::{add, div, mul, sub};
+    use rustmlx::Error;
+
+    // 1. Every DpoConfig::validate() boundary guard
+    for bad in [
+        DpoConfig::dpo(0.0),
+        DpoConfig::dpo(-0.1),
+        DpoConfig::dpo(f32::NAN),
+        DpoConfig { label_smoothing: -0.01, ..DpoConfig::dpo(0.1) },
+        DpoConfig { label_smoothing: 0.5, ..DpoConfig::dpo(0.1) },
+        DpoConfig { label_smoothing: f32::NAN, ..DpoConfig::dpo(0.1) },
+        DpoConfig::simpo(1.0, -0.1),
+        DpoConfig::simpo(1.0, f32::NAN),
+        DpoConfig::orpo(-0.1),
+        DpoConfig::orpo(f32::NAN),
+        DpoConfig { label_smoothing: 0.1, ..DpoConfig::orpo(0.25) },
+    ] {
+        assert!(matches!(bad.validate(), Err(Error::InvalidArgument(_))), "bad config accepted: {bad:?}");
+    }
+
+    // 2. Build model, take 1 training step so pi != pi_ref (u != 0), then check DPO+label_smoothing,
+    //    SimPO+gamma, and ORPO+lambda 0-ULP against scalar reference arithmetic, plus DpoTrainer guards.
+    let mut m = build_pref_model(false, Device::Gpu);
+    LoraAdapter::new(&m, LoraConfig { r: 4, alpha: 8.0, seed: 23, ..LoraConfig::all_linear() })
+        .unwrap()
+        .install_into(&mut m)
+        .unwrap();
+    let pair1 = PreferencePair::new(2, vec![1, 5, 9, 13, 17], vec![1, 5, 21, 25, 29, 3, 7]).unwrap(); // n_w=3, n_l=5
+    let pair2 = PreferencePair::new(2, vec![2, 6, 10, 14], vec![2, 6, 18, 22, 26]).unwrap(); // n_w=2, n_l=3
+    let single = PreferenceBatch::single(pair1.clone()).unwrap();
+    let batch2 = PreferenceBatch::new(vec![pair1.clone(), pair2.clone()], 0).unwrap();
+
+    let mut tr = DpoTrainer::new(&m, DpoConfig::dpo(0.25), 5e-3, 0.0).unwrap();
+    assert!(matches!(tr.step_accum(&mut m, &[]), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.apply(&mut m), Err(Error::InvalidArgument(_))));
+
+    // Accumulate 1 micro-batch, then tamper with adapter -> accumulate & apply must reject!
+    let mb1 = PreferenceBatch::single(pair1).unwrap();
+    let mb2 = PreferenceBatch::single(pair2).unwrap();
+    tr.accumulate(&mut m, &mb1).unwrap();
+    assert!(matches!(tr.step_batch(&mut m, &batch2), Err(Error::InvalidArgument(_))), "pending accum must block step_batch");
+    let saved_ad = m.adapter.clone().unwrap();
+    LoraAdapter::new(&m, LoraConfig { r: 4, alpha: 8.0, seed: 99, ..LoraConfig::all_linear() })
+        .unwrap()
+        .install_into(&mut m)
+        .unwrap();
+    assert!(matches!(tr.accumulate(&mut m, &mb2), Err(Error::InvalidArgument(_))), "changed weights must fail accumulate");
+    assert!(matches!(tr.apply(&mut m), Err(Error::InvalidArgument(_))), "changed weights must fail apply");
+    saved_ad.install_into(&mut m).unwrap();
+
+    // Fresh trainer: step once so u != 0, and verify DpoStepStats fields
+    let mut tr_ok = DpoTrainer::new(&m, DpoConfig::dpo(0.25), 5e-3, 0.0).unwrap();
+    let st0 = tr_ok.step_batch(&mut m, &single).unwrap();
+    assert_eq!(st0.pairs, 1);
+    assert!(st0.chosen_reward.is_finite() && st0.rejected_reward.is_finite());
+
+    // Measure exact NLL sums (nll_w, nll_l) on current policy and reference policy
+    let (rw_arr, rl_arr) = ref_pair_nll_sums(&mut m, &single).unwrap();
+    let (rw, rl) = (rw_arr.to_vec().unwrap()[0], rl_arr.to_vec().unwrap()[0]);
+    // Current policy NLLs: with DPO beta=1, eps=0 and ref=(0, 0), dw = -nll_w, dl = -nll_l
+    let zero_s = Array::from_slice(&[0.0f32], &[1], Device::Gpu).unwrap();
+    // Compute exact current nll_w and nll_l via lora::loss + completion_mask(prompt_len=2, len)
+    let nll_w = mul(rustmlx::lora::loss(&m, &[1, 5, 9, 13, 17], &rustmlx::lora::completion_mask(2, 5)).unwrap().to_vec().unwrap()[0], 3.0);
+    let nll_l = mul(rustmlx::lora::loss(&m, &[1, 5, 21, 25, 29, 3, 7], &rustmlx::lora::completion_mask(2, 7)).unwrap().to_vec().unwrap()[0], 5.0);
+    let _ = zero_s;
+
+    let log_sig = |z: f32| -> f32 {
+        let a = -z.abs();
+        let m = if z < 0.0 { z } else { 0.0 };
+        sub(m, log_f32(add(1.0, exp_f32(a))))
+    };
+
+    // Oracle A: DPO with non-zero label_smoothing = 0.15 (0-ULP bit-exact; kills deleting label_smoothing!)
+    let cfg_dpo_ls = DpoConfig { label_smoothing: 0.15, ..DpoConfig::dpo(0.3) };
+    let got_dpo_ls = preference_batch_loss(&m, &single, &cfg_dpo_ls, Some((&rw_arr, &rl_arr))).unwrap().to_vec().unwrap()[0];
+    let got_dpo_no_ls = preference_batch_loss(&m, &single, &DpoConfig::dpo(0.3), Some((&rw_arr, &rl_arr))).unwrap().to_vec().unwrap()[0];
+    assert_ne!(got_dpo_ls.to_bits(), got_dpo_no_ls.to_bits(), "label_smoothing had no effect");
+    let u_dpo = mul(0.3, sub(sub(rw, nll_w), sub(rl, nll_l)));
+    let want_dpo_ls = -add(mul(log_sig(u_dpo), 1.0 - 0.15), mul(log_sig(-u_dpo), 0.15));
+    assert_eq!(got_dpo_ls.to_bits(), want_dpo_ls.to_bits(), "DPO smoothed loss {got_dpo_ls} != {want_dpo_ls}");
+
+    // Oracle B: SimPO with gamma = 0.7 vs gamma = 0.0 (0-ULP bit-exact; kills dropping or mis-scaling gamma!)
+    let got_simpo_g = preference_batch_loss(&m, &single, &DpoConfig::simpo(2.0, 0.7), None).unwrap().to_vec().unwrap()[0];
+    let got_simpo_0 = preference_batch_loss(&m, &single, &DpoConfig::simpo(2.0, 0.0), None).unwrap().to_vec().unwrap()[0];
+    assert_ne!(got_simpo_g.to_bits(), got_simpo_0.to_bits(), "SimPO gamma had no effect");
+    let u_simpo = sub(mul(2.0, sub(-div(nll_w, 3.0), -div(nll_l, 5.0))), 0.7);
+    let want_simpo = -log_sig(u_simpo);
+    assert_eq!(got_simpo_g.to_bits(), want_simpo.to_bits(), "SimPO loss {got_simpo_g} != {want_simpo}");
+
+    // Oracle C: ORPO with lambda = 0.35 vs lambda = 1.0 (0-ULP bit-exact; kills dropping lambda!)
+    let got_orpo_35 = preference_batch_loss(&m, &single, &DpoConfig::orpo(0.35), None).unwrap().to_vec().unwrap()[0];
+    let got_orpo_10 = preference_batch_loss(&m, &single, &DpoConfig::orpo(1.0), None).unwrap().to_vec().unwrap()[0];
+    assert_ne!(got_orpo_35.to_bits(), got_orpo_10.to_bits(), "ORPO lambda had no effect");
+    let (aw, al) = (div(nll_w, 3.0), div(nll_l, 5.0));
+    let l1mexp = |a: f32| -> f32 {
+        let ac = a.max(1e-30);
+        if ac < 1e-2 {
+            add(sub(log_f32(ac), mul(ac, 0.5)), mul(mul(ac, ac), 1.0 / 24.0))
+        } else {
+            log_f32(sub(1.0, exp_f32(-ac)))
+        }
+    };
+    let log_odds = add(sub(al, aw), sub(l1mexp(al), l1mexp(aw)));
+    let want_orpo = sub(aw, mul(log_sig(log_odds), 0.35));
+    assert_eq!(got_orpo_35.to_bits(), want_orpo.to_bits(), "ORPO loss {got_orpo_35} != {want_orpo}");
+}

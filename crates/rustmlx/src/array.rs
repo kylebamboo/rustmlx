@@ -110,6 +110,9 @@ pub(crate) enum Prim {
     /// Mixture of experts: x [T, s, K] (strided view) @ W[idx]^T; inputs [x, idx U32 [T, s],
     /// w [E, N, K] (strided view)] -> [T, s, N].
     GatherMatmul,
+    /// Bucketed MoE weight gradient: `dW[e, n, k] = sum_{idx[m] == e} R_T(g[m, n] * x[m, k])`
+    /// in ascending routed-row `m` order; inputs [x [T, s, K], idx U32 [T, s], g [T, s, N]] -> [E, N, K].
+    GatherMatmulDw { e: u32 },
     /// Opt-in segmented split-K gathered matmul over dense experts (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
     GatherSegMatmul,
     /// As `GatherMatmul` over MLX-quantised experts; inputs [x, idx, wq [E, N, K*bits/32],

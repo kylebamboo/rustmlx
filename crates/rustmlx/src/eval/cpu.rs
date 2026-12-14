@@ -310,6 +310,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::GatherMatmulDw { .. }
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }

@@ -23,6 +23,7 @@ pub struct Llama4Config {
 }
 
 /// Extra Llama 4 configuration and optional `rope_freqs.weight` attached to [`LlamaModel`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct Llama4Extra {
     pub config: Llama4Config,
     /// Precomputed per-frequency RoPE denominators (`rope_freqs.weight`, `[head_dim / 2]` f32).
@@ -48,6 +49,9 @@ pub fn scaled_tables_with_freqs(
     if dims == 0 || !dims.is_multiple_of(2) || ff.len() != dims / 2 {
         return Err(Error::InvalidArgument(format!("rope_freqs length {} != rotary_dim / 2 ({})", ff.len(), dims / 2)));
     }
+    if !(base.is_finite() && base > 1.0) {
+        return Err(Error::InvalidArgument(format!("rope base {base} must be finite and > 1")));
+    }
     crate::rope::check_dims(scaling, dims)?;
     let mut inv = reference::rope::inv_freq(dims, base, scaling, seq_len);
     for (iv, &f) in inv.iter_mut().zip(ff) {
@@ -63,9 +67,16 @@ pub fn scaled_tables_with_freqs(
     }
     if inv.contains(&0.0) {
         let amp = scaling.attention_factor();
+        if !(amp.is_finite() && amp > 0.0) {
+            return Err(Error::InvalidArgument(format!("rope attention factor {amp} must be finite and > 0")));
+        }
+        if let Some((j, &x)) = inv.iter().enumerate().find(|&(_, &x)| !(x.is_finite() && x >= 0.0)) {
+            return Err(Error::InvalidArgument(format!("rope inverse frequency {j} is {x}: must be finite and >= 0")));
+        }
         let max_inv = inv.iter().fold(0.0f64, |m, &x| if x > m { x } else { m });
         let last = if t == 0 { 0.0 } else { offset as f64 + (t - 1) as f64 };
-        if last * max_inv > reference::rope::SIN_COS_MAX_ARG {
+        let angle = last * max_inv;
+        if !(angle.is_finite() && angle <= reference::rope::SIN_COS_MAX_ARG) {
             return Err(Error::InvalidArgument("rope angle out of range".into()));
         }
         let (c, s) = reference::rope::tables_from_inv_freq(offset, t, &inv, 1.0, amp);

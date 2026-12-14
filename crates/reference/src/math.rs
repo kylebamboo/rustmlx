@@ -4,7 +4,7 @@
 use crate::fp::{CANONICAL_NAN_F32, flush};
 use crate::ops::{add, div, fma, mul, rint, sub};
 
-const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b); // 1.44269502
+pub const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b); // 1.44269502
 const LN2_HI: f32 = f32::from_bits(0x3f31_7200); // 0.693145752 (low 12 bits zero)
 const LN2_LO: f32 = f32::from_bits(0x35bf_be8e); // 1.42860677e-6
 const EXP_OVERFLOW: f32 = 89.0;

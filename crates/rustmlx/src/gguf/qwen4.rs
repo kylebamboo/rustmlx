@@ -210,8 +210,8 @@ impl Gguf {
             let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                 Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
             })?;
-            let raw = self.raw_bytes(name)?;
-            Ok(Linear::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &[out_f, in_f], self.device)?, bias: None })
+            let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+            Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[out_f, in_f], self.device)?, bias: None })
         };
 
         let norm_f32 = |name: &str, shape: &[usize]| -> Result<Array> {

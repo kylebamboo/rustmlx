@@ -182,6 +182,8 @@ handle!(/// `id<MTLFunction>`
     Function);
 handle!(/// `id<MTLComputePipelineState>`
     ComputePipeline);
+handle!(/// `id<MTLBinaryArchive>`
+    BinaryArchive);
 handle!(/// `id<MTLCommandBuffer>`. Not `Send`/`Sync` (Metal: not thread-safe).
     CommandBuffer);
 /// `id<MTLComputeCommandEncoder>`. Not `Send`/`Sync` (Metal: not thread-safe).
@@ -230,6 +232,9 @@ unsafe impl Sync for Function {}
 unsafe impl Send for ComputePipeline {}
 // SAFETY: see crate-level audit (pipeline states are immutable after creation).
 unsafe impl Sync for ComputePipeline {}
+// SAFETY: (Send audit) moving exclusive ownership of an MTLBinaryArchive across threads is safe;
+// concurrent access is NOT `Sync` and is serialized by `PipelineArchive`'s `Mutex`.
+unsafe impl Send for BinaryArchive {}
 // SAFETY: see crate-level audit. The MTLBuffer object is thread-safe; its contents are only
 // written through `&mut Buffer` (no Rust-vs-Rust races) and only ever copied through raw
 // pointers as Pod bytes, so concurrent GPU access yields unspecified values, not UB.
@@ -239,15 +244,20 @@ unsafe impl Sync for Buffer {}
 // SAFETY: (Send audit) HostMem uniquely owns its allocation (no aliases exist), so moving
 // it to another thread transfers exclusive ownership.
 unsafe impl Send for HostMem {}
+// SAFETY: (Send/Sync audit) ReadOnlyMap owns a hardware `PROT_READ` `MAP_PRIVATE` mapping that is
+// never writable by CPU or bound to GPU, so moving or sharing read-only views across threads is race-free.
+unsafe impl Send for ReadOnlyMap {}
+// SAFETY: as above (`PROT_READ` immutable mapping).
+unsafe impl Sync for ReadOnlyMap {}
 
 mod buffer;
 mod command;
 mod compile;
 mod device;
 
-pub use buffer::{HOSTMEM_LIVE, HostMem};
+pub use buffer::{HOSTMEM_LIVE, HostMem, ReadOnlyMap};
 pub use compile::{LanguageVersion, MathMode};
-pub use device::{MTLSize, ResourceOptions};
+pub use device::{MTLSize, PipelineArchive, ResourceOptions};
 
 #[cfg(test)]
 mod tests {

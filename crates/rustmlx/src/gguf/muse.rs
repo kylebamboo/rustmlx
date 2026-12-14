@@ -97,8 +97,8 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
-                let gw = GgufWeight::from_blocks(&raw, fmt, &[out_dim, in_dim], self.device)?;
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                let gw = GgufWeight::from_blocks(raw, fmt, &[out_dim, in_dim], self.device)?;
                 Ok((Linear::Gguf { w: gw, bias: None }, None))
             } else {
                 let mut a = self.array(name)?;

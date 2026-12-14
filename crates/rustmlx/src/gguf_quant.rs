@@ -6,11 +6,13 @@
 //! [`GgufWeight::try_dequantize`] and [`Array::try_gguf_matmul`] are lazy graph ops on both
 //! streams, bit-identical by contract.
 
+use crate::alloc::Storage;
 use crate::array::{Array, Device, Prim, invalid, or_panic};
-use crate::layout::collapse_batch;
-use kernels::metal::Result;
+use crate::layout::{collapse_batch, validate_shape};
+use kernels::metal::{Error, HostMem, Result};
 pub use reference::gguf::GgufFormat;
 use reference::dtype::Dtype;
+use std::sync::Arc;
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
 /// `reference::gguf::repack`). Immutable; cheap to clone (the planes are `Array` handles).
@@ -61,13 +63,32 @@ impl GgufWeight {
     pub fn from_blocks(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
         let (&k, lead) = shape.split_last().ok_or_else(|| invalid("GGUF weight: empty shape".into()))?;
         let n = lead.iter().try_fold(1usize, |a, &x| a.checked_mul(x)).ok_or_else(|| invalid(format!("GGUF weight: shape {shape:?} overflows")))?;
-        let p = repack_rows(format, raw, n, k)?;
-        let qs = Array::from_indices(&p.qs, &[n, k / format.per_word()], device)?;
-        let mrow = format.meta_per_row(k);
-        let meta = match format.meta_dtype() {
-            Dtype::U32 => Array::from_indices(&p.meta, &[n, mrow], device)?,
-            dt => Array::from_bits16(&p.meta.iter().map(|&b| b as u16).collect::<Vec<_>>(), &[n, mrow], dt, device)?,
-        };
+        let len = format.raw_len(n, k).map_err(invalid)?;
+        if raw.len() != len {
+            return Err(invalid(format!("{}: {} bytes for [{n}, {k}], expected {len}", format.name(), raw.len())));
+        }
+        let q_row = k / format.per_word();
+        let m_row = format.meta_per_row(k);
+        let q_shape = [n, q_row];
+        let m_shape = [n, m_row];
+        let q_elems = validate_shape(&q_shape)?;
+        let m_elems = validate_shape(&m_shape)?;
+        let m_dt = format.meta_dtype();
+        crate::alloc::check_buffer_bytes(crate::alloc::bucket(q_elems.saturating_mul(4)))?;
+        crate::alloc::check_buffer_bytes(crate::alloc::bucket(m_elems.saturating_mul(m_dt.size())))?;
+        let mut qs_mem = HostMem::zeroed(q_elems * 4)?;
+        let mut meta_mem = HostMem::zeroed(m_elems * m_dt.size())?;
+        repack_rows_into(
+            format,
+            raw,
+            n,
+            k,
+            &mut qs_mem.as_mut_slice::<u32>()[..q_elems],
+            &mut meta_mem,
+            m_elems,
+        )?;
+        let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;
+        let meta = Array::from_storage(Arc::new(Storage::from_host_mem(meta_mem)?), m_dt, &m_shape, 0, device)?;
         Ok(GgufWeight { format, shape: shape.to_vec(), qs, meta })
     }
 
@@ -139,27 +160,86 @@ impl GgufWeight {
     }
 }
 
-/// `reference::gguf::repack` of `n` rows, in chunks of rows on a few threads for large tensors
-/// (packed experts are hundreds of MB): the planes are row-wise, so the chunks' planes
-/// concatenated are exactly the whole tensor's.
-fn repack_rows(format: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<reference::gguf::Planes> {
-    const CHUNK_BYTES: usize = 8 << 20;
-    let len = format.raw_len(n, k).map_err(invalid)?;
-    if raw.len() != len || n == 0 || len <= CHUNK_BYTES {
-        return reference::gguf::repack(format, raw, n, k).map_err(invalid);
+/// Parallel zero-copy repack of `n` GGUF rows directly into pre-allocated `HostMem` plane slices
+/// (`qs_out` and `meta_mem`), avoiding per-block and per-chunk heap allocations and copies.
+fn repack_rows_into(
+    format: GgufFormat,
+    raw: &[u8],
+    n: usize,
+    k: usize,
+    qs_out: &mut [u32],
+    meta_mem: &mut HostMem,
+    m_elems: usize,
+) -> Result<()> {
+    const CHUNK_BYTES: usize = 4 << 20;
+    let is_u32 = format.meta_dtype() == Dtype::U32;
+    if n == 0 {
+        return Ok(());
     }
-    let (row, rows) = (len / n, (CHUNK_BYTES / (len / n)).max(1));
-    let parts = crate::moe::par_map(n.div_ceil(rows), |c| {
-        let (lo, hi) = (c * rows, ((c + 1) * rows).min(n));
-        reference::gguf::repack(format, &raw[lo * row..hi * row], hi - lo, k)
-    })?;
-    let mut all = reference::gguf::Planes { qs: Vec::with_capacity(n * k / format.per_word()), meta: Vec::with_capacity(n * format.meta_per_row(k)) };
-    for p in parts {
-        let p = p.map_err(invalid)?;
-        all.qs.extend(p.qs);
-        all.meta.extend(p.meta);
+    if raw.len() <= CHUNK_BYTES {
+        let res = if is_u32 {
+            reference::gguf::repack_into_slices(format, raw, n, k, qs_out, Some(&mut meta_mem.as_mut_slice::<u32>()[..m_elems]), None)
+        } else {
+            reference::gguf::repack_into_slices(format, raw, n, k, qs_out, None, Some(&mut meta_mem.as_mut_slice::<u16>()[..m_elems]))
+        };
+        return res.map_err(invalid);
     }
-    Ok(all)
+    let row_bytes = raw.len() / n;
+    let q_row = k / format.per_word();
+    let m_row = format.meta_per_row(k);
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16);
+    let rows_per_chunk = (CHUNK_BYTES / row_bytes.max(1)).max(1).min(n.div_ceil(threads).max(1));
+    if is_u32 {
+        let meta_s = &mut meta_mem.as_mut_slice::<u32>()[..m_elems];
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            let mut rem_raw = raw;
+            let mut rem_q = qs_out;
+            let mut rem_m = meta_s;
+            let mut left = n;
+            while left > 0 {
+                let c = rows_per_chunk.min(left);
+                let (c_raw, rest_raw) = rem_raw.split_at(c * row_bytes);
+                let (c_q, rest_q) = rem_q.split_at_mut(c * q_row);
+                let (c_m, rest_m) = rem_m.split_at_mut(c * m_row);
+                rem_raw = rest_raw;
+                rem_q = rest_q;
+                rem_m = rest_m;
+                left -= c;
+                handles.push(s.spawn(move || reference::gguf::repack_into_slices(format, c_raw, c, k, c_q, Some(c_m), None)));
+            }
+            let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+            for j in joined {
+                j.map_err(|_| Error::Internal("GGUF repack worker thread panicked".into()))?.map_err(invalid)?;
+            }
+            Ok(())
+        })
+    } else {
+        let meta_s = &mut meta_mem.as_mut_slice::<u16>()[..m_elems];
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            let mut rem_raw = raw;
+            let mut rem_q = qs_out;
+            let mut rem_m = meta_s;
+            let mut left = n;
+            while left > 0 {
+                let c = rows_per_chunk.min(left);
+                let (c_raw, rest_raw) = rem_raw.split_at(c * row_bytes);
+                let (c_q, rest_q) = rem_q.split_at_mut(c * q_row);
+                let (c_m, rest_m) = rem_m.split_at_mut(c * m_row);
+                rem_raw = rest_raw;
+                rem_q = rest_q;
+                rem_m = rest_m;
+                left -= c;
+                handles.push(s.spawn(move || reference::gguf::repack_into_slices(format, c_raw, c, k, c_q, None, Some(c_m))));
+            }
+            let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+            for j in joined {
+                j.map_err(|_| Error::Internal("GGUF repack worker thread panicked".into()))?.map_err(invalid)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl Array {

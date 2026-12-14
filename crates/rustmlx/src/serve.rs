@@ -10,12 +10,13 @@
 pub mod chat;
 pub mod engine;
 pub mod http;
+pub mod params;
+mod radix;
 pub mod stream;
 
 use crate::json::{self, Json};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
-use crate::random::SamplingParams;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use chat::{
@@ -27,6 +28,7 @@ use http::{
     HttpRequest, begin_sse, read_request, write_cors_preflight, write_error, write_json,
     write_sse_data,
 };
+use params::parse_gen_opts;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -273,126 +275,6 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
     }
 }
 
-struct ParsedGenOpts {
-    params: SamplingParams,
-    seed: u64,
-    max_tokens: usize,
-    stream: bool,
-    include_usage: bool,
-    stop_strings: Vec<String>,
-    split_reasoning: bool,
-    cache_prompt: bool,
-    cache_prefix_tokens: Option<usize>,
-}
-
-fn parse_gen_opts(root: &Json, sched: &SharedScheduler) -> std::result::Result<ParsedGenOpts, (u16, &'static str, String)> {
-    let bad = |m: String| (400u16, "invalid_request_error", m);
-    let mut params = SamplingParams::default();
-    if let Some(v) = root.get("temperature").filter(|v| !v.is_null()) {
-        params.temperature = v.as_f64().ok_or_else(|| bad("\"temperature\" must be a number".into()))? as f32;
-    }
-    if let Some(v) = root.get("top_p").filter(|v| !v.is_null()) {
-        params.top_p = v.as_f64().ok_or_else(|| bad("\"top_p\" must be a number".into()))? as f32;
-    }
-    if let Some(v) = root.get("top_k").filter(|v| !v.is_null()) {
-        let k = v.as_u64().ok_or_else(|| bad("\"top_k\" must be a non-negative integer".into()))?;
-        params.top_k = usize::try_from(k).map_err(|_| bad("\"top_k\" overflow".into()))?;
-    }
-    params.validate().map_err(|e| bad(e.to_string()))?;
-
-    let seed = match root.get("seed").filter(|v| !v.is_null()) {
-        None => 0,
-        Some(v) => v
-            .as_u64()
-            .or_else(|| {
-                v.as_f64()
-                    .filter(|&f| {
-                        f.is_finite()
-                            && f.fract() == 0.0
-                            && f >= (i64::MIN as f64)
-                            && f < 9_223_372_036_854_775_808.0
-                    })
-                    .map(|f| (f as i64) as u64)
-            })
-            .ok_or_else(|| bad("\"seed\" must be a 64-bit integer".into()))?,
-    };
-    let (max_key, max_val) = if let Some(v) = root.get("max_tokens").filter(|v| !v.is_null()) {
-        ("max_tokens", Some(v))
-    } else if let Some(v) = root.get("max_completion_tokens").filter(|v| !v.is_null()) {
-        ("max_completion_tokens", Some(v))
-    } else if let Some(v) = root.get("n_predict").filter(|v| !v.is_null()) {
-        ("n_predict", Some(v))
-    } else {
-        ("max_tokens", None)
-    };
-    let max_tokens = match max_val {
-        None => sched.default_max_tokens,
-        Some(v) => {
-            if let Some(u) = v.as_u64() {
-                usize::try_from(u).unwrap_or(sched.ctx_size)
-            } else if max_key == "n_predict" && v.as_f64() == Some(-1.0) {
-                sched.ctx_size
-            } else {
-                return Err(bad(format!("\"{max_key}\" must be a non-negative integer")));
-            }
-        }
-    };
-    let stream = match root.get("stream").filter(|v| !v.is_null()) {
-        None => false,
-        Some(v) => v.as_bool().ok_or_else(|| bad("\"stream\" must be a boolean".into()))?,
-    };
-    let include_usage = match root.get("stream_options").and_then(|o| o.get("include_usage")).filter(|v| !v.is_null()) {
-        None => false,
-        Some(v) => v.as_bool().ok_or_else(|| bad("\"stream_options.include_usage\" must be a boolean".into()))?,
-    };
-
-    let mut stop_strings = Vec::new();
-    if let Some(st) = root.get("stop").filter(|v| !v.is_null()) {
-        match st {
-            Json::String(s) => stop_strings.push(s.clone()),
-            Json::Array(arr) => {
-                for item in arr {
-                    let s = item.as_str().ok_or_else(|| bad("\"stop\" array entries must be strings".into()))?;
-                    stop_strings.push(s.to_string());
-                }
-            }
-            _ => return Err(bad("\"stop\" must be a string or array of strings".into())),
-        }
-    }
-
-    let split_reasoning = match root.get("reasoning_format").and_then(Json::as_str) {
-        Some("none") => false,
-        Some("deepseek" | "auto") => true,
-        Some(other) => return Err(bad(format!("unsupported reasoning_format {other:?} (expected \"deepseek\" or \"none\")"))),
-        None => sched.reasoning_split,
-    };
-
-    let cache_prompt = match root.get("cache_prompt").filter(|v| !v.is_null()) {
-        None => true,
-        Some(v) => v.as_bool().ok_or_else(|| bad("\"cache_prompt\" must be a boolean".into()))?,
-    };
-    let cache_prefix_tokens = match root.get("cache_prefix_tokens").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| bad("\"cache_prefix_tokens\" must be a non-negative integer".into()))?;
-            let n = usize::try_from(n).map_err(|_| bad("\"cache_prefix_tokens\" overflow".into()))?;
-            (n > 0).then_some(n)
-        }
-    };
-
-    Ok(ParsedGenOpts {
-        params,
-        seed,
-        max_tokens,
-        stream,
-        include_usage,
-        stop_strings,
-        split_reasoning,
-        cache_prompt,
-        cache_prefix_tokens,
-    })
-}
-
 fn parse_json_body(req: &HttpRequest) -> std::result::Result<Json, (u16, &'static str, String)> {
     let text = std::str::from_utf8(&req.body)
         .map_err(|_| (400, "invalid_request_error", "request body is not valid UTF-8".into()))?;
@@ -450,6 +332,7 @@ fn handle_chat_completions(
             split_reasoning: opts.split_reasoning,
             max_new,
             params: opts.params,
+            custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
             stop_strings: opts.stop_strings,
             cancelled: Arc::clone(&cancelled),
@@ -605,6 +488,7 @@ fn handle_raw_completions(
             split_reasoning: false,
             max_new,
             params: opts.params,
+            custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
             stop_strings: opts.stop_strings,
             cancelled: Arc::clone(&cancelled),

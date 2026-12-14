@@ -452,13 +452,7 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     let (c_raw, b_raw) = raw_http(addr, "POST", "/v1/completions", Some("secret-key"), raw_sse_req);
     assert_eq!(c_raw, 200);
     assert!(b_raw.contains("\"usage\":"), "raw SSE missing usage: {b_raw}");
-    let (c_neg_max, _) = raw_http(
-        addr,
-        "POST",
-        "/v1/completions",
-        Some("secret-key"),
-        r#"{"prompt":"Hello","max_tokens":-5}"#,
-    );
+    let (c_neg_max, _) = raw_http(addr, "POST", "/v1/completions", Some("secret-key"), r#"{"prompt":"Hello","max_tokens":-5}"#);
     assert_eq!(c_neg_max, 400);
 
     // 6. Fail-closed HTTP parser & errors: >128 headers -> 400, duplicate Content-Length -> 400,
@@ -552,13 +546,7 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     assert_eq!(text_b_cached, text_b_fresh, "shared system-prompt reuse changed greedy completion");
 
     // 8. Invalid `cache_prefix_tokens` (>= prompt tokens) fails closed with 400.
-    let (c_bad_pfx, _) = raw_http(
-        addr,
-        "POST",
-        "/v1/completions",
-        Some("secret-key"),
-        r#"{"prompt":"Hi","cache_prefix_tokens":50,"max_tokens":2}"#,
-    );
+    let (c_bad_pfx, _) = raw_http(addr, "POST", "/v1/completions", Some("secret-key"), r#"{"prompt":"Hi","cache_prefix_tokens":50,"max_tokens":2}"#);
     assert_eq!(c_bad_pfx, 400);
 
     handle.shutdown();
@@ -716,6 +704,91 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
     assert!(l2 > 10 && l3 > l2 + 20, "expected learned shared_anchor l3 ({l3}) > system_anchor l2 ({l2})");
     let (_, out_l3_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask C"}]}"#);
     assert_eq!(out_l3, out_l3_cold, "hybrid learned shared_anchor diverged from cold cache");
+
+    handle.shutdown();
+    jh.join().unwrap();
+}
+
+#[test]
+fn cross_slot_cow_radix_prefix_cache_and_lossless_speculative_verification_are_bit_exact() {
+    let cfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        slots: 2,
+        ctx_size: 256,
+        prefill_chunk: 8,
+        default_max_tokens: 16,
+        alias: "radix-spec-test".into(),
+        api_key: None,
+        reasoning_split: false,
+        kv_config: KvCacheConfig::default(),
+    };
+    let (handle, jh) = spawn_test_server(cfg);
+    let addr = handle.local_addr();
+
+    // 1. Prime a shared system prompt on Slot 0, then fire 2 SIMULTANEOUS requests sharing that
+    //    system prompt across BOTH Slot 0 and Slot 1! Both slots must hit `cached_tokens > 10`
+    //    via the cross-slot Copy-on-Write `RadixPrefixCache` (without interfering on diverging writes)
+    //    AND match cold `cache_prompt: false` runs bit-for-bit!
+    let sys = "Shared multi-slot Copy-on-Write RAG system preamble for 2026 GAAP filings.";
+    let prime = format!(
+        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":4,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Warmup\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys)
+    );
+    let (cp, _) = raw_http(addr, "POST", "/v1/chat/completions", None, &prime);
+    assert_eq!(cp, 200);
+
+    // Fire 2 concurrent requests with long `max_tokens` so they occupy Slot 0 and Slot 1 simultaneously!
+    // Include repeated N-grams in the prompt (`abcde abcde abcde`) so Prompt-Lookup speculative
+    // verification (`M = K + 1 <= 4`) triggers both draft proposals and lossless rollback/acceptance!
+    let sys1 = sys.to_string();
+    let t0 = std::thread::spawn(move || {
+        let req = format!(
+            "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc A: abcde abcde abcde xyz\"}}]}}",
+            rustmlx::serve::chat::json_quote(&sys1)
+        );
+        raw_http(addr, "POST", "/v1/chat/completions", None, &req)
+    });
+    let sys2 = sys.to_string();
+    let t1 = std::thread::spawn(move || {
+        let req = format!(
+            "{{\"stream\":false,\"temperature\":0.6,\"seed\":12345,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc B: pqrst pqrst pqrst uvw\"}}]}}",
+            rustmlx::serve::chat::json_quote(&sys2)
+        );
+        raw_http(addr, "POST", "/v1/chat/completions", None, &req)
+    });
+    let (c0, b0) = t0.join().unwrap();
+    let (c1, b1) = t1.join().unwrap();
+    assert_eq!(c0, 200);
+    assert_eq!(c1, 200);
+
+    let j0 = json::parse(&b0).unwrap();
+    let j1 = json::parse(&b1).unwrap();
+    let cached0 = j0.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
+    let cached1 = j1.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
+    assert!(cached0 > 15 && cached1 > 15, "both concurrent slots must hit cross-slot CoW RadixPrefixCache: got ({cached0}, {cached1})");
+
+    let out0 = j0.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
+    let out1 = j1.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
+
+    // Verify 0-ULP bit-exactness against cold `cache_prompt: false` runs (both greedy AND seeded Philox sampling)!
+    let cold0_req = format!(
+        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.0,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc A: abcde abcde abcde xyz\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys)
+    );
+    let (_, bc0) = raw_http(addr, "POST", "/v1/chat/completions", None, &cold0_req);
+    let jc0 = json::parse(&bc0).unwrap();
+    let cold_out0 = jc0.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
+    assert_eq!(out0, cold_out0, "CoW radix + speculative lookup altered greedy output");
+
+    let cold1_req = format!(
+        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.6,\"seed\":12345,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc B: pqrst pqrst pqrst uvw\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys)
+    );
+    let (_, bc1) = raw_http(addr, "POST", "/v1/chat/completions", None, &cold1_req);
+    let jc1 = json::parse(&bc1).unwrap();
+    let cold_out1 = jc1.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
+    assert_eq!(out1, cold_out1, "CoW radix + speculative lookup altered seeded Philox sampled output");
 
     handle.shutdown();
     jh.join().unwrap();

@@ -598,11 +598,17 @@ fn moe_expert_lora_mixed_layers_vl_prefix_taps_and_edge_cases() {
         let gb = Array::from_slice(&[0.5f32; 2 * 3 * 5], &[2, 3, 5], dev).unwrap();
         let (_, g_w_only) = vjp(|p| Ok(vec![xb.try_gather_matmul(&idxb, &p[0].try_transpose(&[0, 2, 1])?)?]), std::slice::from_ref(&wt), std::slice::from_ref(&gb)).unwrap();
         let (_, g_x_only) = vjp(|p| Ok(vec![p[0].try_gather_matmul(&idxb, &wt.try_transpose(&[0, 2, 1])?)?]), std::slice::from_ref(&xb), std::slice::from_ref(&gb)).unwrap();
-        // Active-primal pruning: x-only (frozen experts) builds ZERO ScatterAddRows nodes, while w-only builds >= 1
+        // Active-primal pruning: x-only (frozen experts) builds ZERO dW nodes, while w-only builds >= 1
         let stats_x = rustmlx::graph_stats(&[&g_x_only[0]]);
         let stats_w = rustmlx::graph_stats(&[&g_w_only[0]]);
-        assert!(!stats_x.iter().any(|(name, _)| name == "ScatterAddRows"), "{dev:?}: frozen-expert VJP built ScatterAddRows: {stats_x:?}");
-        assert!(stats_w.iter().any(|(name, count)| name == "ScatterAddRows" && *count >= 1), "{dev:?}: active-w VJP missing ScatterAddRows: {stats_w:?}");
+        assert!(
+            !stats_x.iter().any(|(name, _)| name == "GatherMatmulDw" || name == "ScatterAddRows"),
+            "{dev:?}: frozen-expert VJP built weight-grad node: {stats_x:?}"
+        );
+        assert!(
+            stats_w.iter().any(|(name, count)| (name == "GatherMatmulDw" || name == "ScatterAddRows") && *count >= 1),
+            "{dev:?}: active-w VJP missing GatherMatmulDw: {stats_w:?}"
+        );
         assert_eq!(g_w_only[0].shape(), &[3, 4, 5]);
         assert_eq!(g_x_only[0].shape(), &[2, 3, 4]);
     }

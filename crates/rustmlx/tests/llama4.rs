@@ -171,6 +171,8 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
         ("llama4.attention.value_length".into(), u(hd)),
         ("llama4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
         ("llama4.attention.sliding_window".into(), u(swa)),
+        ("llama4.attention.temperature_floor_scale".into(), u(4)),
+        ("llama4.attention.temperature_scale".into(), Value::F32(0.1)),
         ("llama4.rope.dimension_count".into(), u(hd)),
         ("llama4.rope.freq_base".into(), Value::F32(500_000.0)),
         ("llama4.expert_count".into(), u(ne)),
@@ -204,10 +206,11 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
     let mut m_cpu = g_cpu.load_model().unwrap();
     drop((g_gpu, g_cpu));
 
-    // Verify temperature scale formula (< 8191 -> 1.0; >= 8191 -> > 1.0)
-    assert_eq!(nope_temp_scale(0, 8192, 0.1), 1.0);
-    assert_eq!(nope_temp_scale(8190, 8192, 0.1), 1.0);
-    assert!(nope_temp_scale(8191, 8192, 0.1) > 1.06);
+    // Verify temperature scale formula 0-ULP (< floor - 1 -> 1.0; >= floor - 1 -> 1 + s * log_f32(bucket))
+    assert_eq!(nope_temp_scale(0, 8192, 0.1).to_bits(), 1.0f32.to_bits());
+    assert_eq!(nope_temp_scale(8190, 8192, 0.1).to_bits(), 1.0f32.to_bits());
+    let want_t8191 = reference::ops::add(1.0, reference::ops::mul(0.1, reference::math::log_f32(2.0)));
+    assert_eq!(nope_temp_scale(8191, 8192, 0.1).to_bits(), want_t8191.to_bits());
 
     // 11 tokens spans 3 disjoint iRoPE chunks ([0..4), [4..8), [8..11)) while NoPE layer 3 sees all!
     let seq = [1u32, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
@@ -232,6 +235,38 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
         stepped.extend(bits(&m_gpu.forward(&[tok], &mut c_f32, true).unwrap()));
     }
     assert_eq!(stepped, uncached, "Llama 4 chunked iRoPE cached decode != uncached prefill");
+
+    // 2b. Architectural mutation checks: disabling NoPE temperature scaling, QK-norm, chunking, or
+    //     rope_freqs on `m_gpu` must change the output logits (proves every iRoPE branch is active!).
+    {
+        let mut l4_mut = (**m_gpu.llama4.as_ref().unwrap()).clone();
+        l4_mut.config.attn_temp_scale = 0.0;
+        let orig = m_gpu.llama4.replace(Box::new(l4_mut));
+        let mut_temp = bits(&m_gpu.logits_from_hidden(&m_gpu.hidden_states(&seq).unwrap()).unwrap());
+        m_gpu.llama4 = orig;
+        assert_ne!(mut_temp, uncached, "NoPE temperature scaling (`temp_arr`) had no effect on logits!");
+
+        let mut l4_mut = (**m_gpu.llama4.as_ref().unwrap()).clone();
+        l4_mut.config.use_qk_norm = false;
+        let orig = m_gpu.llama4.replace(Box::new(l4_mut));
+        let mut_qkn = bits(&m_gpu.logits_from_hidden(&m_gpu.hidden_states(&seq).unwrap()).unwrap());
+        m_gpu.llama4 = orig;
+        assert_ne!(mut_qkn, uncached, "iRoPE QK-norm had no effect on logits!");
+
+        let mut l4_mut = (**m_gpu.llama4.as_ref().unwrap()).clone();
+        l4_mut.config.attn_chunk_size = 16;
+        let orig = m_gpu.llama4.replace(Box::new(l4_mut));
+        let mut_chk = bits(&m_gpu.logits_from_hidden(&m_gpu.hidden_states(&seq).unwrap()).unwrap());
+        m_gpu.llama4 = orig;
+        assert_ne!(mut_chk, uncached, "disjoint iRoPE chunk boundary had no effect on logits!");
+
+        let mut l4_mut = (**m_gpu.llama4.as_ref().unwrap()).clone();
+        l4_mut.rope_freqs = None;
+        let orig = m_gpu.llama4.replace(Box::new(l4_mut));
+        let mut_rf = bits(&m_gpu.logits_from_hidden(&m_gpu.hidden_states(&seq).unwrap()).unwrap());
+        m_gpu.llama4 = orig;
+        assert_ne!(mut_rf, uncached, "rope_freqs scaling had no effect on logits!");
+    }
 
     // 3. IQ4_XS `attn+experts` QLoRA: B = 0 identity, loss drops, GPU == CPU == save/load bit-exact!
     let cfg = LoraConfig {

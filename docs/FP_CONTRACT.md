@@ -163,7 +163,7 @@ Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, ri
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 
-Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, and `top_k`/`top_p` nucleus filtering: [fp-contract/sampling.md](fp-contract/sampling.md).
+Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, and the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC): [fp-contract/sampling.md](fp-contract/sampling.md) and [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md).
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustmlx::moe`)
 

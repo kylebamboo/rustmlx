@@ -1,5 +1,5 @@
 use super::*;
-use crate::blocks::{blocks, check_def, formats};
+use crate::blocks::{blocks, check_def, check_def_decoded, decode_f32, formats};
 use crate::decoder::{KV, decode};
 
 // ---- tests ---------------------------------------------------------------------------------
@@ -182,13 +182,14 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
             for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (4, 40), (5, 40), (33, 65)].iter().chain(big) {
                 for adv in [false, true] {
                     let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
+                    let wv = decode_f32(fmt, &raw, k);
                     let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
                     let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-2.0, 2.0)).collect();
                     for dt in DTYPES {
                         let tag = format!("{fmt:?} m={m} k={k} n={n} adv={adv} {dt:?}");
                         let xa = |d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt);
                         let fused = on_both(|d| xa(d).gguf_matmul(&w.on(d)));
-                        check_def(&fused, &xa(Device::Gpu), fmt, &raw, n, dt, &tag);
+                        check_def_decoded(&fused, &xa(Device::Gpu), &wv, n, dt, &tag);
                         // the last row alone (matvec) == that row of the call
                         let row = on_both(|d| xa(d).slice(0, m - 1, m).gguf_matmul(&w.on(d)));
                         assert_eq!(row[..], fused[(m - 1) * n..], "last row alone {tag}");

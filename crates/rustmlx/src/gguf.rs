@@ -547,9 +547,9 @@ impl Gguf {
         self.lookup(name).map(|(t, _)| t)
     }
 
-    pub(super) fn tensor_bytes(&self, name: &str, begin: usize, end: usize) -> Result<Vec<u8>> {
+    pub(super) fn tensor_slice(&self, name: &str, begin: usize, end: usize) -> Result<&[u8]> {
         let (_, img) = self.lookup(name)?;
-        img.bytes(begin, end)
+        img.slice(begin, end)
     }
 
     pub(super) fn tensor_file_offset(&self, name: &str) -> Result<(&TensorInfo, &Path, usize)> {

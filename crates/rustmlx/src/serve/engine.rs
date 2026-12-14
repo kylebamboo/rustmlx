@@ -7,11 +7,18 @@
 //! automatic multi-turn prefix KV cache reuse and LRU slot eviction.
 
 use super::chat::{ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
-use crate::kvcache::{KvCacheConfig, KvPrefixSnapshot};
-use crate::nn::{KvCache, LlamaModel};
-use crate::random::{Key, SamplingParams};
+use super::radix::{
+    ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache, apply_reuse_plan,
+    common_prefix_len, plan_slot_reuse, select_idle_slot, step_slot,
+};
+use crate::kvcache::KvCacheConfig;
+use crate::nn::LlamaModel;
+use crate::random::{
+    DryBreakers, SamplerChainParams, SamplerState, default_dry_breakers,
+    dry_breakers_from_tokenizer,
+};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Error, Result};
+use crate::{Error, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -46,7 +53,8 @@ pub struct GenerationJob {
     pub protocol: ThoughtProtocol,
     pub split_reasoning: bool,
     pub max_new: usize,
-    pub params: SamplingParams,
+    pub params: SamplerChainParams,
+    pub custom_dry_breakers: bool,
     pub seed: u64,
     pub stop_strings: Vec<String>,
     pub cancelled: Arc<AtomicBool>,
@@ -159,114 +167,6 @@ impl SharedScheduler {
     }
 }
 
-/// Minimum shared-prefix extension (beyond an already-matched anchor) for automatic LCP anchor
-/// learning on hybrid/recurrent models without explicit `cache_control` / `cache_prefix_tokens`.
-const MIN_LEARNED_PREFIX_TOKENS: usize = 16;
-
-#[derive(Clone)]
-struct PrefixAnchor {
-    tokens: Vec<u32>,
-    snap: KvPrefixSnapshot,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AnchorKind {
-    System,
-    Shared,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ReusePlan {
-    Fresh,
-    Continue(usize),
-    TruncateStateless(usize),
-    RestoreAnchor(AnchorKind, usize),
-}
-
-impl ReusePlan {
-    fn tokens(self) -> usize {
-        match self {
-            ReusePlan::Fresh => 0,
-            ReusePlan::Continue(n) | ReusePlan::TruncateStateless(n) | ReusePlan::RestoreAnchor(_, n) => n,
-        }
-    }
-}
-
-struct ActiveJob {
-    job: GenerationJob,
-    reused_tokens: usize,
-    prefill_pos: usize,
-    sys_anchor_at: Option<usize>,
-    shared_anchor_at: Option<usize>,
-    next_logits: Option<Array>,
-    completion_tokens: usize,
-    decoder: TokenStreamDecoder,
-    started_at: Instant,
-    prefill_done_at: Option<Instant>,
-}
-
-struct EngineSlot {
-    id: usize,
-    cache: KvCache,
-    cached_tokens: Vec<u32>,
-    system_anchor: Option<PrefixAnchor>,
-    shared_anchor: Option<PrefixAnchor>,
-    last_used: u64,
-    active: Option<ActiveJob>,
-}
-
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
-
-fn plan_slot_reuse(slot: &EngineSlot, job: &GenerationJob, allow_prefix_reuse: bool) -> ReusePlan {
-    if !allow_prefix_reuse || !job.cache_prompt || job.prompt_tokens.len() <= 1 || slot.cached_tokens.is_empty() {
-        return ReusePlan::Fresh;
-    }
-    let max_reuse = job.prompt_tokens.len() - 1;
-    if slot.cached_tokens.len() <= max_reuse && job.prompt_tokens.starts_with(&slot.cached_tokens) {
-        return ReusePlan::Continue(slot.cached_tokens.len());
-    }
-    if !slot.cache.has_recurrent_state() {
-        let lcp = common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse);
-        return if lcp > 0 { ReusePlan::TruncateStateless(lcp) } else { ReusePlan::Fresh };
-    }
-    let valid_anchor = |a: &PrefixAnchor| -> Option<usize> {
-        let n = a.tokens.len();
-        (n > 0
-            && n <= max_reuse
-            && n <= slot.cache.len()
-            && slot.cached_tokens.starts_with(&a.tokens)
-            && job.prompt_tokens.starts_with(&a.tokens))
-        .then_some(n)
-    };
-    let shared_hit = slot.shared_anchor.as_ref().and_then(valid_anchor);
-    let sys_hit = slot.system_anchor.as_ref().and_then(valid_anchor);
-    match (shared_hit, sys_hit) {
-        (Some(sh), Some(sy)) if sh >= sy => ReusePlan::RestoreAnchor(AnchorKind::Shared, sh),
-        (_, Some(sy)) => ReusePlan::RestoreAnchor(AnchorKind::System, sy),
-        (Some(sh), None) => ReusePlan::RestoreAnchor(AnchorKind::Shared, sh),
-        (None, None) => ReusePlan::Fresh,
-    }
-}
-
-fn sample_one(logits: &Array, params: &SamplingParams, seed: u64, step: usize) -> Result<u32> {
-    let bits = if params.temperature == 0.0 {
-        logits.try_argmax(-1)?.to_bits()?
-    } else {
-        let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-        crate::random::sample(logits, params, Key::new(seed).fold_in(s32))?.to_bits()?
-    };
-    bits.first().copied().ok_or_else(|| Error::Internal("empty sampled token output".into()))
-}
-
-fn send_delta(tx: &mpsc::Sender<JobEvent>, reasoning: String, content: String) -> bool {
-    if reasoning.is_empty() && content.is_empty() {
-        return true;
-    }
-    tx.send(JobEvent::Delta { reasoning, content }).is_ok()
-}
-
 /// Run the cooperative multi-slot GPU scheduler loop on the calling thread until shutdown.
 pub fn run_engine_loop(
     model: &LlamaModel,
@@ -279,7 +179,11 @@ pub fn run_engine_loop(
     let mut kv_cfg = kv_cfg;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
     let stop_ids = default_stop_token_ids(tok);
-    let allow_prefix_reuse = kv_cfg.window.is_none();
+    let default_breakers = dry_breakers_from_tokenizer(tok, &default_dry_breakers())?;
+    let allow_prefix_reuse = kv_cfg.window.is_none()
+        && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
+    let allow_spec_lookup = allow_prefix_reuse;
+    let mut radix = RadixPrefixCache::new(sched.num_slots);
     let mut clock: u64 = 0;
     let mut slots: Vec<EngineSlot> = (0..sched.num_slots)
         .map(|id| {
@@ -321,18 +225,47 @@ pub fn run_engine_loop(
                 let slot = &mut slots[slot_idx];
                 slot.last_used = clock;
                 let max_reuse = job.prompt_tokens.len().saturating_sub(1);
-                let prev_lcp = if allow_prefix_reuse && job.cache_prompt {
+                let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
                     common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse)
                 } else {
                     0
                 };
+                let radix_lcp = if allow_prefix_reuse && job.cache_prompt {
+                    radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+                } else {
+                    0
+                };
+                let prev_lcp = slot_lcp.max(radix_lcp);
                 let plan = plan_slot_reuse(slot, &job, allow_prefix_reuse);
-                let reused = match apply_reuse_plan(model, kv_cfg, slot, plan) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                        continue;
-                    }
+                let radix_hit = if allow_prefix_reuse && job.cache_prompt {
+                    radix.lookup(&job.prompt_tokens, max_reuse, clock)
+                } else {
+                    None
+                };
+                let reused = match radix_hit.filter(|(rn, _)| *rn > plan.tokens()) {
+                    Some((rn, shared_pfx)) => match slot.cache.import_shared_prefix(&shared_pfx) {
+                        Ok(()) => {
+                            slot.cached_tokens.clear();
+                            slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
+                            slot.system_anchor = None;
+                            slot.shared_anchor = None;
+                            rn
+                        }
+                        Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                                continue;
+                            }
+                        },
+                    },
+                    None => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                            continue;
+                        }
+                    },
                 };
                 let sys_anchor_at = (allow_prefix_reuse
                     && job.cache_prompt
@@ -361,6 +294,22 @@ pub fn run_engine_loop(
                     st.n_past = reused;
                     st.n_decoded = 0;
                 }
+                let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
+                    if job.custom_dry_breakers {
+                        match dry_breakers_from_tokenizer(tok, &job.params.dry_sequence_breakers) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+                                continue;
+                            }
+                        }
+                    } else {
+                        default_breakers.clone()
+                    }
+                } else {
+                    DryBreakers::default()
+                };
+                let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
                 let decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
                 slot.active = Some(ActiveJob {
                     job,
@@ -369,6 +318,7 @@ pub fn run_engine_loop(
                     sys_anchor_at,
                     shared_anchor_at,
                     next_logits: None,
+                    sampler,
                     completion_tokens: 0,
                     decoder,
                     started_at: Instant::now(),
@@ -387,7 +337,19 @@ pub fn run_engine_loop(
                 sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
                 continue;
             }
-            let step_res = step_slot(model, tok, &stop_ids, prefill_chunk, slot, &mut act);
+            clock += 1;
+            let step_res = step_slot(
+                model,
+                tok,
+                &stop_ids,
+                prefill_chunk,
+                allow_prefix_reuse,
+                allow_spec_lookup,
+                &mut radix,
+                clock,
+                slot,
+                &mut act,
+            );
             match step_res {
                 Ok(true) => {
                     let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
@@ -431,221 +393,4 @@ pub fn run_engine_loop(
             }
         }
     }
-}
-
-fn apply_reuse_plan(
-    model: &LlamaModel,
-    kv_cfg: KvCacheConfig,
-    slot: &mut EngineSlot,
-    plan: ReusePlan,
-) -> Result<usize> {
-    let reused = match plan {
-        ReusePlan::Continue(n) => n,
-        ReusePlan::TruncateStateless(n) => {
-            if slot.cache.truncate_stateless(n).is_ok() {
-                slot.cached_tokens.truncate(n);
-                n
-            } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-                0
-            }
-        }
-        ReusePlan::RestoreAnchor(kind, n) => {
-            let snap = match kind {
-                AnchorKind::System => slot.system_anchor.as_ref().map(|a| a.snap.clone()),
-                AnchorKind::Shared => slot.shared_anchor.as_ref().map(|a| a.snap.clone()),
-            };
-            if let Some(sn) = snap
-                && slot.cache.restore_prefix(&sn).is_ok()
-            {
-                slot.cached_tokens.truncate(n);
-                n
-            } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-                0
-            }
-        }
-        ReusePlan::Fresh => {
-            if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-            }
-            0
-        }
-    };
-    if slot
-        .system_anchor
-        .as_ref()
-        .is_some_and(|a| a.tokens.len() > reused || !slot.cached_tokens.starts_with(&a.tokens))
-    {
-        slot.system_anchor = None;
-    }
-    if slot
-        .shared_anchor
-        .as_ref()
-        .is_some_and(|a| a.tokens.len() > reused || !slot.cached_tokens.starts_with(&a.tokens))
-    {
-        slot.shared_anchor = None;
-    }
-    Ok(reused)
-}
-
-fn select_idle_slot(slots: &[EngineSlot], job: &GenerationJob, allow_prefix_reuse: bool) -> Option<usize> {
-    if allow_prefix_reuse && job.cache_prompt && job.prompt_tokens.len() > 1 {
-        let max_reuse = job.prompt_tokens.len() - 1;
-        let best_prefix = slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.active.is_none())
-            .filter_map(|(i, s)| {
-                let n = plan_slot_reuse(s, job, true).tokens();
-                let lcp = common_prefix_len(&s.cached_tokens, &job.prompt_tokens).min(max_reuse);
-                let tier = if n > 0 {
-                    (2u8, n)
-                } else if lcp >= MIN_LEARNED_PREFIX_TOKENS {
-                    (1u8, lcp)
-                } else {
-                    return None;
-                };
-                Some((i, tier, s.last_used))
-            })
-            .max_by_key(|&(_, tier, lu)| (tier, lu))
-            .map(|(i, _, _)| i);
-        if best_prefix.is_some() {
-            return best_prefix;
-        }
-    }
-    slots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.active.is_none())
-        .min_by_key(|(_, s)| (!s.cached_tokens.is_empty(), s.last_used))
-        .map(|(i, _)| i)
-}
-
-fn next_prefill_end(pos: usize, chunk: usize, prompt_len: usize, a1: Option<usize>, a2: Option<usize>) -> usize {
-    let mut end = (pos + chunk).min(prompt_len);
-    for b in [a1, a2].into_iter().flatten() {
-        if b > pos && b < end {
-            end = b;
-        }
-    }
-    end
-}
-
-/// Execute one cooperative prefill chunk or one token decode step on `slot`.
-/// Materializes `slot.cache.arrays()` via [`crate::eval`] on every tick so lazy graphs never
-/// accumulate across chunks or linger after cancellation / `max_new == 0`.
-fn step_slot(
-    model: &LlamaModel,
-    tok: &Tokenizer,
-    stop_ids: &[u32],
-    prefill_chunk: usize,
-    slot: &mut EngineSlot,
-    act: &mut ActiveJob,
-) -> Result<bool> {
-    let prompt_len = act.job.prompt_tokens.len();
-    if act.prefill_pos < prompt_len {
-        let end = next_prefill_end(
-            act.prefill_pos,
-            prefill_chunk,
-            prompt_len,
-            act.sys_anchor_at,
-            act.shared_anchor_at,
-        );
-        let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
-        let logits = model.forward(chunk, &mut slot.cache, true)?;
-        {
-            let mut roots = slot.cache.arrays();
-            if end == prompt_len && act.job.max_new > 0 {
-                roots.push(&logits);
-            }
-            crate::eval(&roots)?;
-        }
-        slot.cached_tokens.extend_from_slice(chunk);
-        act.prefill_pos = end;
-        if act.sys_anchor_at == Some(end) {
-            slot.system_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-            });
-        }
-        if act.shared_anchor_at == Some(end) {
-            slot.shared_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-            });
-        }
-        if prompt_len - act.reused_tokens >= 2048 {
-            eprintln!(
-                "[slot {}] req #{}: prefill {end}/{prompt_len} ({:.0}%)",
-                slot.id,
-                act.job.req_id,
-                100.0 * end as f64 / prompt_len as f64
-            );
-        }
-        if end < prompt_len {
-            return Ok(false);
-        }
-        act.prefill_done_at = Some(Instant::now());
-        if act.job.max_new == 0 {
-            let _ = act.job.tx.send(JobEvent::Done {
-                finish_reason: "length",
-                prompt_tokens: prompt_len,
-                reused_tokens: act.reused_tokens,
-                completion_tokens: 0,
-            });
-            return Ok(true);
-        }
-        act.next_logits = Some(logits);
-    }
-
-    // Decode 1 token from `act.next_logits`.
-    let logits = act
-        .next_logits
-        .take()
-        .ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-    let step_idx = act.completion_tokens;
-    let sampled = sample_one(&logits, &act.job.params, act.job.seed, step_idx)?;
-
-    let out = act.decoder.push_token(tok, stop_ids, sampled)?;
-    if !out.stopped_by_token {
-        act.completion_tokens += 1;
-    }
-    if !send_delta(&act.job.tx, out.reasoning_delta, out.content_delta) {
-        act.job.cancelled.store(true, Ordering::Relaxed);
-        return Ok(true);
-    }
-    if out.stopped {
-        let _ = act.job.tx.send(JobEvent::Done {
-            finish_reason: "stop",
-            prompt_tokens: prompt_len,
-            reused_tokens: act.reused_tokens,
-            completion_tokens: act.completion_tokens,
-        });
-        return Ok(true);
-    }
-    if act.completion_tokens >= act.job.max_new {
-        let (rf, cf) = act.decoder.finish_on_length(tok)?;
-        let _ = send_delta(&act.job.tx, rf, cf);
-        let _ = act.job.tx.send(JobEvent::Done {
-            finish_reason: "length",
-            prompt_tokens: prompt_len,
-            reused_tokens: act.reused_tokens,
-            completion_tokens: act.completion_tokens,
-        });
-        return Ok(true);
-    }
-
-    let next = model.forward(&[sampled], &mut slot.cache, true)?;
-    {
-        let mut roots = slot.cache.arrays();
-        roots.push(&next);
-        crate::eval(&roots)?;
-    }
-    slot.cached_tokens.push(sampled);
-    act.next_logits = Some(next);
-    Ok(false)
 }

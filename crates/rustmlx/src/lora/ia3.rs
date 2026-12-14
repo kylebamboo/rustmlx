@@ -407,14 +407,14 @@ impl LoraAdapter {
                 let is_ffn = config.is_feedforward_at(c, i, m);
                 let shape = want_ia3_shape(c, i, m, is_ffn);
                 let l = Array::scalar(init_val, dev)?.try_broadcast_to(&shape)?.try_contiguous()?;
-                slots[m.index()] = Some(LoraLayer {
-                    a: empty.clone(),
-                    b: empty.clone(),
-                    scale: 1.0,
-                    slot: None,
-                    dora: None,
-                    ia3: Some(Ia3State { l, is_feedforward: is_ffn }),
-                });
+                slots[m.index()] = Some(LoraLayer::build(
+                    empty.clone(),
+                    empty.clone(),
+                    1.0,
+                    None,
+                    None,
+                    Some(Ia3State { l, is_feedforward: is_ffn }),
+                ));
             }
             layers.push(slots);
         }
@@ -645,14 +645,14 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
                 return Err(fmt(format!("missing {PEFT_PREFIX}{}.ia3_l", m.path_in_at(c, &prefix, i))));
             };
             let is_ffn = ia3_cfg.is_feedforward_at(c, i, m);
-            out[m.index()] = Some(LoraLayer {
-                a: empty.clone(),
-                b: empty.clone(),
-                scale: 1.0,
-                slot: None,
-                dora: None,
-                ia3: Some(Ia3State { l, is_feedforward: is_ffn }),
-            });
+            out[m.index()] = Some(LoraLayer::build(
+                empty.clone(),
+                empty.clone(),
+                1.0,
+                None,
+                None,
+                Some(Ia3State { l, is_feedforward: is_ffn }),
+            ));
         }
         layers.push(out);
     }

@@ -135,13 +135,14 @@ fn chunked_forward_on_a_hybrid_is_atomic_under_allocation_failures() {
         let m = model(dev);
         for (name, cfg) in cfgs {
             for prefix in [tokens(0, 7), tokens(9, 7)] {
-                let cache_with_prefix = || {
+                let base_cache = {
                     let mut cache = m.new_cache_with(cfg).unwrap();
                     if !prefix.is_empty() {
                         m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
                     }
                     cache
                 };
+                let cache_with_prefix = || base_cache.deep_clone_for_tests().unwrap();
                 // the call, then decode steps: logits, KV rows and states after each
                 let run_on = |cache: &mut KvCache| -> Vec<Obs> {
                     let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
@@ -257,11 +258,12 @@ fn chunked_forward_on_a_hybrid_is_atomic_across_store_growth() {
     let (prefix, good) = (tokens(250, 5), tokens(15, 8));
     for dev in [Device::Gpu, Device::Cpu] {
         let m = model(dev);
-        let cache_with_prefix = || {
+        let base_cache = {
             let mut cache = m.new_cache_with(cfg).unwrap();
             m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
             cache
         };
+        let cache_with_prefix = || base_cache.deep_clone_for_tests().unwrap();
         let run_on = |cache: &mut KvCache| -> Vec<Obs> {
             let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
             for t in [3u32, 17] {
@@ -309,7 +311,7 @@ fn retry_after_a_failed_decode_eval_equals_a_clean_run() {
     let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let m = model(Device::Gpu);
     let prefix = tokens(9, 7);
-    let fresh = || {
+    let base_cache = {
         let mut cache = m.new_cache();
         m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
         for t in [5u32, 6] {
@@ -317,6 +319,7 @@ fn retry_after_a_failed_decode_eval_equals_a_clean_run() {
         }
         cache
     };
+    let fresh = || base_cache.deep_clone_for_tests().unwrap();
     let mut clean = fresh();
     let y = m.forward(&[3], &mut clean, true).unwrap();
     let n0 = fault::count();
@@ -366,13 +369,14 @@ fn unchunked_hybrid_prefill_is_atomic_under_allocation_failures() {
             // most `chunk` tokens never overwrites a visible row); after 250 the full and Q8 calls
             // grow their stores past 256 rows (the rollback needs the pre-call stores)
             for prefix in [tokens(0, 7), tokens(9, 7), tokens(40, 7), tokens(250, 7)] {
-                let cache_with_prefix = || {
+                let base_cache = {
                     let mut cache = m.new_cache_with(cfg).unwrap();
                     if !prefix.is_empty() {
                         m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
                     }
                     cache
                 };
+                let cache_with_prefix = || base_cache.deep_clone_for_tests().unwrap();
                 let run_on = |cache: &mut KvCache| -> Vec<Obs> {
                     let mut out = vec![(m.forward(&good, cache, false).unwrap().to_bits().unwrap(), visible_rows(cache), states(cache))];
                     for t in [3u32, 17] {

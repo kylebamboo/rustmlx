@@ -23,13 +23,25 @@ pub(crate) fn is_matvec(p: &MatmulParams) -> bool {
     p.m as usize <= MatmulParams::MV_MAX_M
 }
 
-/// The kernel family of a dense matmul's schedule: `matmul` (tiled), `matvec1` (M = 1) or
-/// `matvec4` (M = 2..4).
+pub(crate) fn is_seg_matvec(p: &MatmulParams) -> bool {
+    p.m as usize <= MatmulParams::SEG_MV_MAX_M
+}
+
+pub(crate) fn is_small_tiled(p: &MatmulParams) -> bool {
+    !is_matvec(p) && (p.m as usize) <= MatmulParams::DENSE_SMALL_MAX_M
+}
+
+/// The kernel family of a dense matmul's schedule: `matvec1` (`M <= 1`), `matvec4` (`M = 2..4`),
+/// `matvec8` (`M = 5..8`), `matvec16` (`M = 9..16`), `matmul_small` (`M = 17..64`, `32x64` tiles),
+/// or `matmul` (`M > 64`, `64x64` tiles). All produce 0-ULP identical bits.
 pub(crate) fn kernel(p: &MatmulParams) -> &'static str {
     match p.m {
-        _ if !is_matvec(p) => "matmul",
         0 | 1 => "matvec1",
-        _ => "matvec4",
+        2..=4 => "matvec4",
+        5..=8 => "matvec8",
+        9..=16 => "matvec16",
+        _ if is_small_tiled(p) => "matmul_small",
+        _ => "matmul",
     }
 }
 
@@ -142,7 +154,9 @@ thread_local! {
 /// bits. A pure function of the pipeline's reported limit, decided at planning (and cached).
 pub(crate) fn head_fits(head: Option<(usize, HeadKind)>, pso: &ComputePipeline) -> bool {
     let max = generated_max_threads(pso);
-    max >= kernels::THREADGROUP && (!matches!(head, Some((_, HeadKind::Matvec1 | HeadKind::Matvec4))) || max >= MatmulParams::MV_THREADS)
+    max >= kernels::THREADGROUP
+        && (!matches!(head, Some((_, HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::Matvec8 | HeadKind::Matvec16)))
+            || max >= MatmulParams::MV_THREADS)
 }
 
 /// Grid of a dense matmul (plain or fused head) for its schedule, on a bound pipeline allowing
@@ -156,6 +170,13 @@ pub(crate) fn dispatch(enc: &NodeEncoder, p: &MatmulParams, max_threads: usize) 
     if is_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(MatmulParams::MV_THREADS));
+    } else if is_small_tiled(p) {
+        let groups = MTLSize::new(
+            (p.n as usize).div_ceil(MatmulParams::SMALL_TILE_N),
+            (p.m as usize).div_ceil(MatmulParams::SMALL_TILE_M),
+            p.batch as usize,
+        );
+        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
     } else {
         let groups = MTLSize::new((p.n as usize).div_ceil(MatmulParams::TILE_N), (p.m as usize).div_ceil(MatmulParams::TILE_M), p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
@@ -178,7 +199,7 @@ pub(crate) fn label(ctx: &kernels::Context, inputs: &[crate::Array], out_dt: cra
 /// (`64 x 64` tiles).
 pub(crate) fn seg_kernel(p: &MatmulParams, plain: bool) -> &'static str {
     match p.m {
-        _ if !is_matvec(p) => {
+        _ if !is_seg_matvec(p) => {
             if plain && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M {
                 "seg_matmul_small"
             } else {
@@ -201,12 +222,12 @@ pub(crate) fn seg_mv_threads(k: usize) -> usize {
 /// Dispatch grid of `Prim::SegMatmul` (plain or fused `HeadKind::Seg*`). `seg_matvec*` uses
 /// `seg_mv_threads(k) <= 64 <= THREADGROUP`, and tiled `seg_matmul*` uses `16 x 8 = 128` threads.
 pub(crate) fn dispatch_seg(enc: &NodeEncoder, p: &MatmulParams, plain: bool, max_threads: usize) -> Result<()> {
-    let need = if is_matvec(p) { seg_mv_threads(p.k as usize) } else { MatmulParams::THREADS_X * MatmulParams::THREADS_Y };
+    let need = if is_seg_matvec(p) { seg_mv_threads(p.k as usize) } else { MatmulParams::THREADS_X * MatmulParams::THREADS_Y };
     if need > max_threads {
         let name = seg_kernel(p, plain);
         return Err(Error::Unsupported(format!("{name}: this pipeline allows {max_threads} threads per threadgroup, the schedule needs {need}")));
     }
-    if is_matvec(p) {
+    if is_seg_matvec(p) {
         let groups = MTLSize::new((p.n as usize).div_ceil(SEG_MV_COLS), 1, p.batch as usize);
         enc.dispatch_threadgroups(groups, MTLSize::x(need));
     } else if plain && (p.m as usize) <= super::quant::QMM_SMALL_MAX_M {
@@ -237,7 +258,7 @@ mod tests {
     /// (pipeline creation alone admits 256..MV_THREADS-1); at or above it, accepted.
     #[test]
     fn threadgroup_limit_below_the_schedule_is_refused() {
-        for m in [1, 4] {
+        for m in [1, 4, 8, 16] {
             let p = params(m);
             const { assert!(MatmulParams::MV_THREADS > kernels::THREADGROUP, "the case the guard exists for") };
             for max in [kernels::THREADGROUP, MatmulParams::MV_THREADS - 1] {
@@ -247,19 +268,29 @@ mod tests {
             assert!(check_threads(&p, kernel(&p), MatmulParams::MV_THREADS).is_ok());
             assert!(check_threads(&p, kernel(&p), 1024).is_ok());
         }
-        let tiled = params(5);
+        let tiled = params(17);
         assert_eq!(threads_per_group(&tiled), MatmulParams::THREADS_X * MatmulParams::THREADS_Y);
-        assert!(check_threads(&tiled, "matmul", kernels::THREADGROUP).is_ok());
+        assert!(check_threads(&tiled, "matmul_small", kernels::THREADGROUP).is_ok());
     }
 
     /// The narrow rule: `matvec1n` exactly for one row and N <= NARROW_MAX_N, plain nodes only
     /// (a fused head keeps `kernel`'s family). Bits: tests/matvec.rs runs both kernels.
     #[test]
     fn narrow_rule() {
-        for (m, n, want) in [(1, 128, true), (1, NARROW_MAX_N, true), (1, NARROW_MAX_N + 1, false), (0, 8, true), (2, 128, false), (5, 128, false)] {
+        for (m, n, want, want_k) in [
+            (1, 128, true, "matvec1"),
+            (1, NARROW_MAX_N, true, "matvec1"),
+            (1, NARROW_MAX_N + 1, false, "matvec1"),
+            (0, 8, true, "matvec1"),
+            (2, 128, false, "matvec4"),
+            (5, 128, false, "matvec8"),
+            (16, 128, false, "matvec16"),
+            (32, 128, false, "matmul_small"),
+            (65, 128, false, "matmul"),
+        ] {
             let p = MatmulParams { n, ..params(m) };
             assert_eq!(narrow(&p), want, "m {m} n {n}");
-            assert_eq!(kernel(&p), if m <= 1 { "matvec1" } else if m <= 4 { "matvec4" } else { "matmul" });
+            assert_eq!(kernel(&p), want_k, "m {m}");
         }
     }
 

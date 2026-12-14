@@ -46,10 +46,13 @@ const MAX_MEMBERS: usize = 24;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum HeadKind {
     Matmul,
-    /// a matmul with M = 1 / M = 2..4 rows: the matrix-vector schedule (same definition,
+    MatmulSmall,
+    /// a matmul with M <= 16 rows: the matrix-vector schedule (same definition,
     /// same bits; `eval::matmul::kernel`)
     Matvec1,
     Matvec4,
+    Matvec8,
+    Matvec16,
     /// opt-in segmented split-K dense matmul (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`)
     SegMatmul,
     SegMatvec1,
@@ -65,7 +68,15 @@ impl HeadKind {
     /// Buffer slots taken by the head's inputs and parameters.
     pub(crate) fn slots(self) -> usize {
         match self {
-            HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatmul | HeadKind::SegMatvec1 | HeadKind::SegMatvec4 => 3,
+            HeadKind::Matmul
+            | HeadKind::MatmulSmall
+            | HeadKind::Matvec1
+            | HeadKind::Matvec4
+            | HeadKind::Matvec8
+            | HeadKind::Matvec16
+            | HeadKind::SegMatmul
+            | HeadKind::SegMatvec1
+            | HeadKind::SegMatvec4 => 3,
             HeadKind::Mean => 4,
             HeadKind::Sum | HeadKind::Max => 3,
             HeadKind::RmsNorm => 7,
@@ -73,7 +84,7 @@ impl HeadKind {
     }
 
     /// Whether the head can read its row input `x` (a matvec: its `A`) from members of its
-    /// own region.
+    /// own region (kept to `M <= 4` so multi-row `M = 5..16` inputs are not recomputed across column groups).
     pub(crate) fn takes_prologue(self) -> bool {
         matches!(self, HeadKind::Sum | HeadKind::RmsNorm | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::SegMatvec1 | HeadKind::SegMatvec4)
     }
@@ -135,16 +146,24 @@ fn head_kind_of(a: &Array, prim: Prim, inputs: &[Array]) -> Option<HeadKind> {
                 return None;
             }
             let seg = prim == Prim::SegMatmul;
-            crate::eval::matmul_params(&inputs[0], &inputs[1])
-                .ok()
-                .map(|p| match (seg, crate::eval::matmul::kernel(&p)) {
-                    (false, "matvec1") => HeadKind::Matvec1,
-                    (false, "matvec4") => HeadKind::Matvec4,
-                    (false, _) => HeadKind::Matmul,
-                    (true, "matvec1") => HeadKind::SegMatvec1,
-                    (true, "matvec4") => HeadKind::SegMatvec4,
-                    (true, _) => HeadKind::SegMatmul,
-                })
+            crate::eval::matmul_params(&inputs[0], &inputs[1]).ok().map(|p| {
+                if seg {
+                    match crate::eval::matmul::seg_kernel(&p, false) {
+                        "seg_matvec1" => HeadKind::SegMatvec1,
+                        "seg_matvec4" => HeadKind::SegMatvec4,
+                        _ => HeadKind::SegMatmul,
+                    }
+                } else {
+                    match crate::eval::matmul::kernel(&p) {
+                        "matvec1" => HeadKind::Matvec1,
+                        "matvec4" => HeadKind::Matvec4,
+                        "matvec8" => HeadKind::Matvec8,
+                        "matvec16" => HeadKind::Matvec16,
+                        "matmul_small" => HeadKind::MatmulSmall,
+                        _ => HeadKind::Matmul,
+                    }
+                }
+            })
         }
         _ if inputs.iter().any(|i| i.dtype() != a.dtype()) => None,
         Prim::Reduce(op) => {
@@ -649,7 +668,11 @@ pub(crate) fn layout(n: usize, classes: &[Vec<usize>], externals: &[Array], ext_
     // SwiGLU's -1 multiplier arrives at run time (as the plain kernel's), so the compiler
     // cannot turn the multiply into a sign flip
     v.push(i64::from((-1.0f32).to_bits()));
-    Ok(v.iter().flat_map(|x| x.to_ne_bytes()).collect())
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_ne_bytes()).collect();
+    if bytes.len() > 4096 {
+        return Err(crate::Error::Internal(format!("fused layout {}B exceeds Metal 4096B setBytes limit", bytes.len())));
+    }
+    Ok(bytes)
 }
 
 fn binary_struct(op: BinaryOp) -> &'static str {

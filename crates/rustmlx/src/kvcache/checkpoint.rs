@@ -58,6 +58,55 @@ pub(crate) struct KvPrefixSnapshot {
     inkling2_conv: Vec<Option<Array>>,
 }
 
+/// Shareable Copy-on-Write prefix entry for cross-slot radix/LRU prefix KV caching in `rustmlx serve`.
+/// Holds evaluated handles to the prefix's KV stores (`layers`, `qwen4_idx_*`) and recurrent state
+/// (`snap`). Restoring into another `KvCache` clones the `Array` handles in O(layers) without copying
+/// any KV bytes; the first subsequent `write_slice` automatically forks a private buffer when shared
+/// (`donatable(2, 2)` is false while >1 holder exists), and mutates in place once unshared.
+#[derive(Clone)]
+pub(crate) struct KvSharedPrefix {
+    layers: super::NewKv,
+    qwen4_idx_k: Vec<Option<Array>>,
+    qwen4_idx_pool: Vec<Option<Array>>,
+    snap: KvPrefixSnapshot,
+}
+
+impl KvSharedPrefix {
+    /// Distinct evaluated Metal buffer bytes held by this shared prefix checkpoint.
+    pub(crate) fn storage_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        let mut add = |a: &Array| {
+            if let Some(s) = a.storage()
+                && seen.insert(Arc::as_ptr(&s) as usize)
+            {
+                total = total.saturating_add(s.buffer().len());
+            }
+        };
+        for (k, v) in self.layers.iter().flatten() {
+            add(k);
+            add(v);
+        }
+        for a in self.qwen4_idx_k.iter().flatten() {
+            add(a);
+        }
+        for a in self.qwen4_idx_pool.iter().flatten() {
+            add(a);
+        }
+        for st in self.snap.linear.iter().flatten() {
+            add(&st.conv);
+            add(&st.s);
+        }
+        for a in self.snap.qwen4_ple_conv.iter().flatten() {
+            add(a);
+        }
+        for a in self.snap.inkling2_conv.iter().flatten() {
+            add(a);
+        }
+        total
+    }
+}
+
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
 type Saved = (Vec<(usize, usize)>, Array);
 
@@ -325,6 +374,38 @@ impl KvCache {
         self.qwen4_prev_tokens = snap.qwen4_prev_tokens.clone();
         self.inkling2_conv = snap.inkling2_conv.clone();
         self.len = snap.len;
+        Ok(())
+    }
+
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
+    pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
+        let snap = self.snapshot_prefix()?;
+        Ok(KvSharedPrefix {
+            layers: self.layers.clone(),
+            qwen4_idx_k: self.qwen4_idx_k.clone(),
+            qwen4_idx_pool: self.qwen4_idx_pool.clone(),
+            snap,
+        })
+    }
+
+    /// Adopt a cross-slot Copy-on-Write [`KvSharedPrefix`] in O(layers) with zero buffer copies.
+    pub(crate) fn import_shared_prefix(&mut self, shared: &KvSharedPrefix) -> Result<()> {
+        if self.config.window.is_some() {
+            return Err(Error::Unsupported("shared prefix import is not supported on sliding-window KV caches".into()));
+        }
+        let n = self.layers.len();
+        if shared.layers.len() != n || shared.snap.linear.len() != n {
+            return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
+        }
+        self.poisoned = false;
+        self.layers = shared.layers.clone();
+        self.qwen4_idx_k = shared.qwen4_idx_k.clone();
+        self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
+        self.linear = shared.snap.linear.clone();
+        self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
+        self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
+        self.inkling2_conv = shared.snap.inkling2_conv.clone();
+        self.len = shared.snap.len;
         Ok(())
     }
 }

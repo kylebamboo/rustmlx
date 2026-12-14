@@ -170,6 +170,32 @@ pub(crate) fn nsstring(s: &str) -> Option<Id> {
     }
 }
 
+/// Owned `NSURL` (`fileURLWithPath:isDirectory: false`) from a UTF-8 filesystem path.
+pub(crate) fn file_url(path: &str) -> Option<Id> {
+    let cls = class(c"NSURL")?;
+    let s = nsstring(path)?;
+    // SAFETY: `cls` is NSURL, `s` is a valid NSString; `fileURLWithPath:isDirectory:` returns an
+    // autoreleased NSURL or nil, retained immediately via `Id::retain`.
+    unsafe {
+        let p: id = msg!(id; cls, "fileURLWithPath:isDirectory:", s.as_ptr() => id, false => bool);
+        Id::retain(p)
+    }
+}
+
+/// Single-element `NSArray` containing `obj`.
+pub(crate) fn nsarray_one(obj: id) -> Option<Id> {
+    if obj.is_null() {
+        return None;
+    }
+    let cls = class(c"NSArray")?;
+    // SAFETY: `cls` is NSArray, `obj` is a live non-null Objective-C object; `arrayWithObject:`
+    // returns an autoreleased NSArray or nil, retained immediately via `Id::retain`.
+    unsafe {
+        let p: id = msg!(id; cls, "arrayWithObject:", obj => id);
+        Id::retain(p)
+    }
+}
+
 /// Copy an NSString into a Rust String.
 ///
 /// # Safety

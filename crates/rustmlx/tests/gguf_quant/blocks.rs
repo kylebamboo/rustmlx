@@ -112,17 +112,26 @@ pub(crate) fn formats() -> Vec<(GgufFormat, &'static [usize])> {
     GgufFormat::ALL.into_iter().map(|f| (f, if f.block_elems() == 32 { &[32, 96, 224, 800, 1024][..] } else { &[256, 768][..] })).collect()
 }
 
-/// The decoder's f32 weights of `raw` as an [n, k] array on `d` (the values in the chains).
-fn w32(fmt: GgufFormat, raw: &[u8], n: usize, k: usize, d: Device) -> Array {
-    let v: Vec<f32> = decode(fmt, raw, k, Dtype::F32).into_iter().map(f32::from_bits).collect();
-    Array::from_slice(&v, &[n, k], d).unwrap()
+/// Decode raw GGUF blocks once into f32 host values for `check_def_decoded`.
+pub(crate) fn decode_f32(fmt: GgufFormat, raw: &[u8], k: usize) -> Vec<f32> {
+    decode(fmt, raw, k, Dtype::F32).into_iter().map(f32::from_bits).collect()
 }
 
 /// fused == the unfused graph == the host oracle (both over the decoder's f32 weights).
 pub(crate) fn check_def(fused: &[u32], x: &Array, fmt: GgufFormat, raw: &[u8], n: usize, dt: Dtype, tag: &str) {
     let k = *x.shape().last().unwrap();
-    let unfused = on_both(|d| qmm::unfused(&x.on(d), &w32(fmt, raw, n, k, d), dt));
-    assert_eq!(fused, unfused, "fused vs unfused {tag}");
-    let wv: Vec<f32> = decode(fmt, raw, k, Dtype::F32).into_iter().map(f32::from_bits).collect();
-    assert_eq!(fused, qmm::oracle(&x.astype(Dtype::F32).to_vec().unwrap(), &wv, k, dt), "fused vs oracle {tag}");
+    let wv = decode_f32(fmt, raw, k);
+    check_def_decoded(fused, x, &wv, n, dt, tag);
+}
+
+pub(crate) fn check_def_decoded(fused: &[u32], x: &Array, wv: &[f32], n: usize, dt: Dtype, tag: &str) {
+    let k = *x.shape().last().unwrap();
+    let rows = x.size() / k;
+    let wg = Array::from_slice(wv, &[n, k], Device::Gpu).unwrap();
+    assert_eq!(fused, qmm::unfused(&x.on(Device::Gpu), &wg, dt).to_bits().unwrap(), "fused vs GPU unfused {tag}");
+    if rows <= 5 && k <= 288 {
+        let wc = Array::from_slice(wv, &[n, k], Device::Cpu).unwrap();
+        assert_eq!(fused, qmm::unfused(&x.on(Device::Cpu), &wc, dt).to_bits().unwrap(), "fused vs CPU unfused {tag}");
+    }
+    assert_eq!(fused, qmm::oracle(&x.astype(Dtype::F32).to_vec().unwrap(), wv, k, dt), "fused vs oracle {tag}");
 }

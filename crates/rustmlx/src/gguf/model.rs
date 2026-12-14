@@ -274,8 +274,8 @@ impl Gguf {
                 no_rope_layer_step,
                 attn_chunk_size,
                 use_qk_norm: ne != 128,
-                attn_temp_floor_scale: 8192,
-                attn_temp_scale: 0.1,
+                attn_temp_floor_scale: self.usize_key(&k("attention.temperature_floor_scale"))?.unwrap_or(8192),
+                attn_temp_scale: self.f64_key(&k("attention.temperature_scale"))?.map_or(0.1, |x| x as f32),
             })
         } else {
             None
@@ -437,13 +437,14 @@ impl Gguf {
                         return Err(Error::Unsupported(format!("GGUF quantised tensor {:?} of shape {shape:?}", t.name)));
                     }
                     let rb = t.nbytes / rows.max(1); // bytes per leading-axis row
-                    let mut raw = self.tensor_bytes(&t.name, t.offset + lo * rb, t.offset + hi * rb)?;
+                    let raw_slice = self.tensor_slice(&t.name, t.offset + lo * rb, t.offset + hi * rb)?;
+                    let mut owned_raw: Option<Vec<u8>> = None;
                     shape[0] = hi - lo;
                     if mc.arch == Arch::Llama {
                         if t.name.ends_with("attn_q.weight") {
-                            raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_heads, c.head_dim)?;
+                            owned_raw = Some(unpermute_raw_rows(raw_slice, t.row_bytes(), c.num_heads, c.head_dim)?);
                         } else if t.name.ends_with("attn_k.weight") {
-                            raw = unpermute_raw_rows(&raw, t.row_bytes(), c.num_kv_heads, c.head_dim)?;
+                            owned_raw = Some(unpermute_raw_rows(raw_slice, t.row_bytes(), c.num_kv_heads, c.head_dim)?);
                         }
                     }
                     match tiled {
@@ -451,10 +452,14 @@ impl Gguf {
                         Some(_) if part == "ssm_out" => {
                             out_tiled.insert(layer.unwrap_or(usize::MAX));
                         }
-                        Some((l, (start, hd))) => raw = super::hybrid::untile_raw_rows(&raw, t.row_bytes(), start, hd, l)?,
+                        Some((l, (start, hd))) => {
+                            let src = owned_raw.as_deref().unwrap_or(raw_slice);
+                            owned_raw = Some(super::hybrid::untile_raw_rows(src, t.row_bytes(), start, hd, l)?);
+                        }
                         None => {}
                     }
-                    quantised.insert(hf, crate::GgufWeight::from_blocks(&raw, format, &shape, self.device)?);
+                    let raw = owned_raw.as_deref().unwrap_or(raw_slice);
+                    quantised.insert(hf, crate::GgufWeight::from_blocks(raw, format, &shape, self.device)?);
                     continue;
                 }
                 let a = self.array(&t.name)?;

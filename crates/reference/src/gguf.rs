@@ -211,35 +211,204 @@ fn le16(b: &[u8]) -> u32 {
 }
 
 /// `n` elements of `bits` bits each (`v(e)` < 2^bits), element e at bits `bits·(e mod
-/// 32/bits)` of word `e·bits/32` (the MLX packing order).
-fn pack(bits: usize, n: usize, v: impl Fn(usize) -> u8) -> Vec<u32> {
-    let mut w = vec![0u32; n * bits / 32];
+/// 32/bits)` of word `e·bits/32` (the MLX packing order), appended directly to `out`.
+#[inline]
+fn pack_into(out: &mut Vec<u32>, bits: usize, n: usize, v: impl Fn(usize) -> u8) {
+    let words = n * bits / 32;
+    let base = out.len();
+    out.resize(base + words, 0);
+    let w = &mut out[base..base + words];
     for e in 0..n {
         w[e * bits / 32] |= (v(e) as u32) << ((e * bits) % 32);
     }
-    w
 }
 
 /// Legacy 32-weight nibble order: element j < 16 is the low nibble of `qs[j]`, element
 /// j + 16 its high nibble.
-fn legacy_nibbles(qs: &[u8]) -> Vec<u32> {
-    pack(4, 32, |e| if e < 16 { qs[e] & 0xf } else { qs[e - 16] >> 4 })
+#[inline]
+fn legacy_nibbles_into(out: &mut Vec<u32>, qs: &[u8]) {
+    pack_into(out, 4, 32, |e| if e < 16 { qs[e] & 0xf } else { qs[e - 16] >> 4 });
 }
 
 /// Q4_K / Q5_K nibble order: byte `qs[32c + l]` holds element `64c + l` (low nibble) and
 /// `64c + 32 + l` (high nibble).
-fn k_nibbles(qs: &[u8]) -> Vec<u32> {
-    pack(4, 256, |e| (qs[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf)
+#[inline]
+fn k_nibbles_into(out: &mut Vec<u32>, qs: &[u8]) {
+    pack_into(out, 4, 256, |e| (qs[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf);
 }
 
 /// Q2_K / Q3_K 2-bit order: element `128h + 32t + l` is `(qs[32h + l] >> 2t) & 3`.
-fn k_crumbs(qs: &[u8]) -> Vec<u32> {
-    pack(2, 256, |e| (qs[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3)
+#[inline]
+fn k_crumbs_into(out: &mut Vec<u32>, qs: &[u8]) {
+    pack_into(out, 2, 256, |e| (qs[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
 }
 
 /// Q3_K `hmask` / Q5_K `qh`: the single high bit of element e is bit e/32 of byte e mod 32.
-fn k_high_bits(h: &[u8]) -> Vec<u32> {
-    pack(1, 256, |e| (h[e % 32] >> (e / 32)) & 1)
+#[inline]
+fn k_high_bits_into(out: &mut Vec<u32>, h: &[u8]) {
+    pack_into(out, 1, 256, |e| (h[e % 32] >> (e / 32)) & 1);
+}
+
+/// Repack raw GGUF blocks (`n` rows of `k` weights, rows back to back) directly into pre-allocated
+/// destination slices (`qs_out` of length `n * k / fmt.per_word()`, and either `meta_u32` or
+/// `meta_u16` of length `n * fmt.meta_per_row(k)`). Exact: moves bits only, zero heap allocations.
+pub fn repack_into_slices(
+    fmt: GgufFormat,
+    raw: &[u8],
+    n: usize,
+    k: usize,
+    qs_out: &mut [u32],
+    mut meta_u32: Option<&mut [u32]>,
+    mut meta_u16: Option<&mut [u16]>,
+) -> Result<(), String> {
+    let len = fmt.raw_len(n, k)?;
+    if raw.len() != len {
+        return Err(format!("{}: {} bytes for [{n}, {k}], expected {len}", fmt.name(), raw.len()));
+    }
+    let q_words = n * (k / fmt.per_word());
+    let m_elems = n * fmt.meta_per_row(k);
+    if qs_out.len() != q_words {
+        return Err(format!("{}: qs slice len {} != {q_words}", fmt.name(), qs_out.len()));
+    }
+    if let Some(m) = meta_u32.as_deref()
+        && m.len() != m_elems
+    {
+        return Err(format!("{}: meta u32 slice len {} != {m_elems}", fmt.name(), m.len()));
+    }
+    if let Some(m) = meta_u16.as_deref()
+        && m.len() != m_elems
+    {
+        return Err(format!("{}: meta u16 slice len {} != {m_elems}", fmt.name(), m.len()));
+    }
+    let mut qi = 0usize;
+    let mut mi = 0usize;
+    let mut push_meta = |v: u32| {
+        if let Some(m) = meta_u32.as_deref_mut() {
+            m[mi] = v;
+        }
+        if let Some(m) = meta_u16.as_deref_mut() {
+            m[mi] = v as u16;
+        }
+        mi += 1;
+    };
+    let pack_s = |dst: &mut [u32], bits: usize, count: usize, v: &dyn Fn(usize) -> u8| {
+        dst.fill(0);
+        for e in 0..count {
+            dst[e * bits / 32] |= (v(e) as u32) << ((e * bits) % 32);
+        }
+    };
+    for blk in raw.chunks_exact(fmt.block_bytes()) {
+        match fmt {
+            GgufFormat::Q8_0 => {
+                push_meta(le16(blk));
+                for w in 0..8 {
+                    qs_out[qi + w] = le32(&blk[2 + 4 * w..]);
+                }
+                qi += 8;
+            }
+            GgufFormat::Q4K => {
+                for w in 0..4 {
+                    push_meta(le32(&blk[4 * w..]));
+                }
+                let q = &blk[16..];
+                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf);
+                qi += 32;
+            }
+            GgufFormat::Q5K => {
+                for w in 0..4 {
+                    push_meta(le32(&blk[4 * w..]));
+                }
+                let mut hb = [0u32; 8];
+                let h = &blk[16..48];
+                pack_s(&mut hb, 1, 256, &|e| (h[e % 32] >> (e / 32)) & 1);
+                for w in hb {
+                    push_meta(w);
+                }
+                let q = &blk[48..];
+                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf);
+                qi += 32;
+            }
+            GgufFormat::Q6K => {
+                let (ql, qh, sc) = (&blk[..128], &blk[128..192], &blk[192..208]);
+                let at = |e: usize| (e / 128, (e % 128) / 32, e % 32);
+                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| {
+                    let (h, t, l) = at(e);
+                    (ql[64 * h + 32 * (t & 1) + l] >> (4 * (t / 2))) & 0xf
+                });
+                qi += 32;
+                let mut hi = [0u32; 16];
+                pack_s(&mut hi, 2, 256, &|e| {
+                    let (h, t, l) = at(e);
+                    (qh[32 * h + l] >> (2 * t)) & 3
+                });
+                push_meta(le16(&blk[208..]));
+                for w in 0..4 {
+                    push_meta(le32(&sc[4 * w..]));
+                }
+                for w in hi {
+                    push_meta(w);
+                }
+            }
+            GgufFormat::Q3K => {
+                push_meta(le16(&blk[108..]));
+                for w in 0..3 {
+                    push_meta(le32(&blk[96 + 4 * w..]));
+                }
+                let mut hb = [0u32; 8];
+                let h = &blk[..32];
+                pack_s(&mut hb, 1, 256, &|e| (h[e % 32] >> (e / 32)) & 1);
+                for w in hb {
+                    push_meta(w);
+                }
+                let q = &blk[32..96];
+                pack_s(&mut qs_out[qi..qi + 16], 2, 256, &|e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
+                qi += 16;
+            }
+            GgufFormat::Q2K => {
+                push_meta(le32(&blk[80..]));
+                for w in 0..4 {
+                    push_meta(le32(&blk[4 * w..]));
+                }
+                let q = &blk[16..80];
+                pack_s(&mut qs_out[qi..qi + 16], 2, 256, &|e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
+                qi += 16;
+            }
+            GgufFormat::Q4_0 | GgufFormat::IQ4NL => {
+                push_meta(le16(blk));
+                let q = &blk[2..];
+                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                qi += 4;
+            }
+            GgufFormat::Q4_1 => {
+                push_meta(le32(blk));
+                let q = &blk[4..];
+                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                qi += 4;
+            }
+            GgufFormat::Q5_0 => {
+                push_meta(le16(blk));
+                push_meta(le32(&blk[2..]));
+                let q = &blk[6..];
+                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                qi += 4;
+            }
+            GgufFormat::Q5_1 => {
+                push_meta(le32(blk));
+                push_meta(le32(&blk[4..]));
+                let q = &blk[8..];
+                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                qi += 4;
+            }
+            GgufFormat::IQ4XS => {
+                push_meta(le32(blk));
+                push_meta(le32(&blk[4..]));
+                let q = &blk[8..];
+                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[16 * (e / 32) + e % 16] >> (4 * ((e % 32) / 16))) & 0xf);
+                qi += 32;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Repack raw GGUF blocks (`n` rows of `k` weights, rows back to back) into [`Planes`].
@@ -253,76 +422,10 @@ pub fn repack(fmt: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<Planes,
     if raw.len() != len {
         return Err(format!("{}: {} bytes for [{n}, {k}], expected {len}", fmt.name(), raw.len()));
     }
-    let mut qs = Vec::with_capacity(n * k / fmt.per_word());
-    let mut meta = Vec::with_capacity(n * fmt.meta_per_row(k));
-    for blk in raw.chunks_exact(fmt.block_bytes()) {
-        match fmt {
-            GgufFormat::Q8_0 => {
-                meta.push(le16(blk));
-                qs.extend((0..8).map(|w| le32(&blk[2 + 4 * w..])));
-            }
-            GgufFormat::Q4K => {
-                meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
-                qs.extend(k_nibbles(&blk[16..]));
-            }
-            GgufFormat::Q5K => {
-                meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
-                meta.extend(k_high_bits(&blk[16..48]));
-                qs.extend(k_nibbles(&blk[48..]));
-            }
-            GgufFormat::Q6K => {
-                let (ql, qh, sc) = (&blk[..128], &blk[128..192], &blk[192..208]);
-                // element 128h + 32t + l: ql[64h + 32(t & 1) + l] (low nibble for t < 2, high
-                // for t >= 2), high bits (qh[32h + l] >> 2t) & 3
-                let at = |e: usize| (e / 128, (e % 128) / 32, e % 32);
-                let lo = pack(4, 256, |e| {
-                    let (h, t, l) = at(e);
-                    (ql[64 * h + 32 * (t & 1) + l] >> (4 * (t / 2))) & 0xf
-                });
-                let hi = pack(2, 256, |e| {
-                    let (h, t, l) = at(e);
-                    (qh[32 * h + l] >> (2 * t)) & 3
-                });
-                meta.push(le16(&blk[208..]));
-                meta.extend((0..4).map(|w| le32(&sc[4 * w..])));
-                meta.extend(hi);
-                qs.extend(lo);
-            }
-            GgufFormat::Q3K => {
-                meta.push(le16(&blk[108..]));
-                meta.extend((0..3).map(|w| le32(&blk[96 + 4 * w..])));
-                meta.extend(k_high_bits(&blk[..32]));
-                qs.extend(k_crumbs(&blk[32..96]));
-            }
-            GgufFormat::Q2K => {
-                meta.push(le32(&blk[80..]));
-                meta.extend((0..4).map(|w| le32(&blk[4 * w..])));
-                qs.extend(k_crumbs(&blk[16..80]));
-            }
-            GgufFormat::Q4_0 | GgufFormat::IQ4NL => {
-                meta.push(le16(blk));
-                qs.extend(legacy_nibbles(&blk[2..]));
-            }
-            GgufFormat::Q4_1 => {
-                meta.push(le32(blk));
-                qs.extend(legacy_nibbles(&blk[4..]));
-            }
-            GgufFormat::Q5_0 => {
-                meta.extend([le16(blk), le32(&blk[2..])]);
-                qs.extend(legacy_nibbles(&blk[6..]));
-            }
-            GgufFormat::Q5_1 => {
-                meta.extend([le32(blk), le32(&blk[4..])]);
-                qs.extend(legacy_nibbles(&blk[8..]));
-            }
-            GgufFormat::IQ4XS => {
-                meta.extend([le32(blk), le32(&blk[4..])]);
-                // element 32b + 16u + j: nibble u of qs[16b + j]
-                let q = &blk[8..];
-                qs.extend(pack(4, 256, |e| (q[16 * (e / 32) + e % 16] >> (4 * ((e % 32) / 16))) & 0xf));
-            }
-        }
-    }
+    let mut qs = vec![0u32; n * (k / fmt.per_word())];
+    let mut meta = vec![0u32; n * fmt.meta_per_row(k)];
+    let _ = (legacy_nibbles_into, k_nibbles_into, k_crumbs_into, k_high_bits_into);
+    repack_into_slices(fmt, raw, n, k, &mut qs, Some(&mut meta), None)?;
     Ok(Planes { qs, meta })
 }
 

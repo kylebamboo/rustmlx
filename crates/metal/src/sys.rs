@@ -73,6 +73,17 @@ pub(crate) fn map_private(file: &std::fs::File, len: usize) -> Result<*mut u8> {
     Ok(p.cast())
 }
 
+/// `mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0)`: hardware write-protected read-only file
+/// mapping (never passed to Metal as a writable buffer). Released with [`unmap`].
+pub(crate) fn map_readonly(file: &std::fs::File, len: usize) -> Result<*const u8> {
+    // SAFETY: fresh PROT_READ mapping at a kernel-chosen address; `fd` is open during the call.
+    let p = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+    if p == MAP_FAILED || p.is_null() {
+        return Err(Error::Io(format!("readonly mmap of {len} bytes: {}", std::io::Error::last_os_error())));
+    }
+    Ok(p.cast())
+}
+
 /// Release a mapping created by [`map_private`]. Never panics (also used from the
 /// deallocator block, across FFI); a failure leaks the mapping.
 pub(crate) fn unmap(ptr: *mut u8, len: usize) {

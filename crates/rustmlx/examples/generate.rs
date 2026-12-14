@@ -27,7 +27,9 @@
 
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::nn::LlamaModel;
-use rustmlx::random::{Key, SamplingParams};
+use rustmlx::random::{
+    DryBreakers, Key, SamplerChainParams, SamplerState, dry_breakers_from_tokenizer,
+};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Result};
 use std::io::Write;
@@ -48,6 +50,23 @@ sampling & prompt options:
   --temperature, --temp T          Sampling temperature >= 0 (default: 0.0 = greedy argmax)
   --top-k K                        Keep top K logits when temperature > 0 (default: 0 = disabled)
   --top-p P                        Nucleus cumulative probability in [0, 1] (default: 1.0 = disabled)
+  --min-p P                        Minimum probability relative to top choice in [0, 1] (default: 0.0 = disabled)
+  --top-n-sigma N                  Drop logits more than N std devs below max (default: -1.0 = disabled)
+  --typical, --typical-p P         Locally typical sampling mass in (0, 1] (default: 1.0 = disabled)
+  --xtc-probability P              XTC coin-flip probability in [0, 1] (default: 0.0 = disabled)
+  --xtc-threshold T                XTC probability threshold in [0, 0.5] (default: 0.1)
+  --repeat-penalty P               Multiplicative repetition penalty > 0 (default: 1.0 = disabled)
+  --repeat-last-n N                History window for penalties (-1 = full, 0 = off; default: 64)
+  --frequency-penalty, --freq-penalty P  Additive per-occurrence penalty (default: 0.0)
+  --presence-penalty, --pres-penalty P   Additive flat presence penalty (default: 0.0)
+  --dry-multiplier M               DRY n-gram repetition penalty multiplier >= 0 (default: 0.0 = disabled)
+  --dry-base B                     DRY exponential base >= 1.0 (default: 1.75)
+  --dry-allowed-length N           Unpenalized n-gram repeat length (default: 2)
+  --dry-penalty-last-n N           History window for DRY (-1 = full, 0 = off; default: -1)
+  --dry-sequence-breaker STR       Add DRY sequence breaker (repeatable; --no-dry-breakers clears defaults)
+  --mirostat 0|2                   Mirostat mode: 0 = off, 2 = Mirostat v2 (default: 0; v1 is unsupported)
+  --mirostat-ent, --mirostat-tau T Mirostat v2 target surprise tau > 0 (default: 5.0)
+  --mirostat-lr, --mirostat-eta E  Mirostat v2 learning rate eta >= 0 (default: 0.1)
   --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
   --raw                            Skip automatic chat template wrapping
   --add-special                    Prepend configured BOS/special tokens (requires --raw)
@@ -78,7 +97,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2)
     };
     let (mut flags, mut pos) = (vec![], vec![]);
-    let mut params = SamplingParams::default();
+    let mut params = SamplerChainParams::default();
+    let mut custom_breakers: Option<Vec<String>> = None;
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
@@ -96,6 +116,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             only_pos = true;
         } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" {
             flags.push(a);
+        } else if a == "--no-dry-breakers" {
+            custom_breakers = Some(Vec::new());
         } else {
             // valued flags: `--name value` or `--name=value`
             let (name, inline) = match a.split_once('=') {
@@ -114,6 +136,23 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--temperature" | "--temp" => params.temperature = value.parse().unwrap_or_else(|_| bad("a number")),
                 "--top-k" => params.top_k = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--min-p" => params.min_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--top-n-sigma" => params.top_n_sigma = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--typical" | "--typical-p" => params.typical_p = value.parse().unwrap_or_else(|_| bad("a number in (0, 1]")),
+                "--xtc-probability" => params.xtc_probability = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--xtc-threshold" => params.xtc_threshold = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--repeat-penalty" => params.repeat_penalty = value.parse().unwrap_or_else(|_| bad("a positive number")),
+                "--repeat-last-n" => params.repeat_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
+                "--frequency-penalty" | "--freq-penalty" => params.frequency_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--presence-penalty" | "--pres-penalty" => params.presence_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--dry-multiplier" => params.dry_multiplier = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
+                "--dry-base" => params.dry_base = value.parse().unwrap_or_else(|_| bad("a number >= 1.0")),
+                "--dry-allowed-length" => params.dry_allowed_length = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--dry-penalty-last-n" => params.dry_penalty_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
+                "--dry-sequence-breaker" => custom_breakers.get_or_insert_with(Vec::new).push(value),
+                "--mirostat" => params.mirostat = value.parse().unwrap_or_else(|_| bad("0 or 2")),
+                "--mirostat-ent" | "--mirostat-tau" => params.mirostat_tau = value.parse().unwrap_or_else(|_| bad("a positive number")),
+                "--mirostat-lr" | "--mirostat-eta" => params.mirostat_eta = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
                 "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--adapter" => adapter = Some(value),
                 "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
@@ -139,6 +178,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
             }
         }
+    }
+    if let Some(cb) = custom_breakers {
+        params.dry_sequence_breakers = cb;
     }
     if let Err(e) = params.validate() {
         eprintln!("{e}");
@@ -271,10 +313,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut first: Option<std::time::Duration> = None;
     let mut printed = 0usize;
     let mut all = vec![];
-    if params.temperature > 0.0 {
+    if params.temperature > 0.0 || !params.is_basic() {
         eprintln!("sampling: {params:?}, seed {seed}");
     }
-    let out = model.generate_sampled_in(&mut cache, &ids, max_new, &stop, &params, Key::new(seed), |t| {
+    let breakers = if params.dry_multiplier > 0.0 && params.dry_penalty_last_n != 0 {
+        dry_breakers_from_tokenizer(&tok, &params.dry_sequence_breakers)?
+    } else {
+        DryBreakers::default()
+    };
+    let mut sampler_state = SamplerState::new(&params, breakers, &ids);
+    let out = model.generate_with_sampler_in(&mut cache, &ids, max_new, &stop, &params, &mut sampler_state, Key::new(seed), |t| {
         first.get_or_insert(t1.elapsed());
         all.push(t);
         // print the newly completed text (the decoded prefix only grows once characters complete)

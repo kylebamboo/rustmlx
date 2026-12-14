@@ -232,17 +232,32 @@ fn rejects_invalid_inputs_and_non_finite() {
     assert!(fit(&[1.0, 2.0], &[1.0], 1, 2, 2, &c).is_err());
     assert!(fit(&[f64::NAN, 1.0], &[1.0, 2.0], 1, 2, 2, &c).is_err());
     assert!(fit(&[1.0, 2.0], &[f64::INFINITY, 2.0], 1, 2, 2, &c).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { tol: 0.0, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { tol: -1.0, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank_tol: 0.0, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank_tol: 1.0, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank_tol: 1.5, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank_tol: f64::NAN, ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { max_sweeps: Some(0), ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank: Some(0), ..c.clone() }).is_err());
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &ProcrustesConfig { rank: Some(3), ..c.clone() }).is_err());
+
+    // Use a full-rank n=4 dataset where `c` succeeds so every config guard must fire on its own
+    // (1-row centered input degenerates to [0, 0] and would fail downstream even if guards were deleted).
+    let x4 = [1.0, 2.0, -1.5, 0.5, 2.5, -1.0, -0.5, -2.0];
+    let y4 = [0.5, -1.0, 2.0, 1.5, -1.0, 2.5, 1.5, -0.5];
+    assert!(fit(&x4, &y4, 4, 2, 2, &c).is_ok());
+
+    for bad_tol in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let err = fit(&x4, &y4, 4, 2, 2, &ProcrustesConfig { tol: bad_tol, ..c.clone() }).unwrap_err();
+        assert!(err.contains("tol"), "unexpected error for tol={bad_tol}: {err}");
+    }
+    for bad_rtol in [0.0, 1.0, 1.5, -0.1, f64::NAN] {
+        let err = fit(&x4, &y4, 4, 2, 2, &ProcrustesConfig { rank_tol: bad_rtol, ..c.clone() }).unwrap_err();
+        assert!(err.contains("rank_tol"), "unexpected error for rank_tol={bad_rtol}: {err}");
+    }
+    let err = fit(&x4, &y4, 4, 2, 2, &ProcrustesConfig { max_sweeps: Some(0), ..c.clone() }).unwrap_err();
+    assert!(err.contains("max_sweeps"), "unexpected error: {err}");
+    for bad_rank in [Some(0), Some(3)] {
+        let err = fit(&x4, &y4, 4, 2, 2, &ProcrustesConfig { rank: bad_rank, ..c.clone() }).unwrap_err();
+        assert!(err.contains("rank"), "unexpected error for rank={bad_rank:?}: {err}");
+    }
+
     let sc = ProcrustesConfig { scale: ScaleMode::NormRatio, ..c.clone() };
-    assert!(fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &sc).is_err());
+    assert!(fit(&x4, &y4, 4, 2, 2, &sc).is_ok());
+    let err_1row = fit(&[1.0, 2.0], &[1.0, 2.0], 1, 2, 2, &sc).unwrap_err();
+    assert!(err_1row.contains("n >= 2") || err_1row.contains("NormRatio") || err_1row.contains("centered"), "unexpected error: {err_1row}");
     assert!(fit(&[0.0; 4], &[1.0; 4], 2, 2, 2, &sc).is_err());
     assert_eq!(det_sign(&[f64::NAN, 0.0, 0.0, 1.0], 2), 0.0);
     assert_eq!(det_sign(&[f64::INFINITY, 0.0, 0.0, 1.0], 2), 0.0);

@@ -429,6 +429,7 @@ pub(super) fn encode_gpu(
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::GatherMatmulDw { .. }
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }

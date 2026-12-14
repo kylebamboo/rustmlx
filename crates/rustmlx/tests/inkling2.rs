@@ -191,7 +191,36 @@ fn primitives_gpu_eq_cpu_eq_reference() {
         };
         loop_control(&ca, &ma, &ctrl, &ud, MatmulImpl::Exact).unwrap().to_vec().unwrap()
     };
-    assert_eq!(bits(&run_ctrl(Device::Gpu)), bits(&run_ctrl(Device::Cpu)), "loop_control GPU != CPU");
+    let lc_gpu = run_ctrl(Device::Gpu);
+    assert_eq!(bits(&lc_gpu), bits(&run_ctrl(Device::Cpu)), "loop_control GPU != CPU");
+
+    // Compare loop_control 0-ULP against reference::inkling2::loop_control_combine, and pin tau_pos:
+    let unit_ones = vec![1.0f32; d];
+    let dot_row = |a: &[f32], b: &[f32]| -> f32 {
+        let mut acc = 0.0f32;
+        for (&x, &y) in a.iter().zip(b) {
+            acc = reference::ops::fma(x, y, acc);
+        }
+        acc
+    };
+    let mut lc_ref = Vec::with_capacity(2 * d);
+    for row in 0..2 {
+        let c_r = &lc_cur[row * d..(row + 1) * d];
+        let m_r = &lc_msg[row * d..(row + 1) * d];
+        let mut gate_in = reference::norm::rms_norm_row(c_r, &unit_ones, 1e-6);
+        gate_in.extend(reference::norm::rms_norm_row(m_r, &unit_ones, 1e-6));
+        let h_r: Vec<f32> = (0..rank).map(|o| dot_row(&gate_in, &w_dn[o * 2 * d..(o + 1) * 2 * d])).collect();
+        let gp: Vec<f32> = (0..d).map(|o| dot_row(&h_r, &w_gn[o * rank..(o + 1) * rank])).collect();
+        let fp: Vec<f32> = (0..d).map(|o| dot_row(&h_r, &w_fg[o * rank..(o + 1) * rank])).collect();
+        lc_ref.extend(reference::inkling2::loop_control_combine(c_r, m_r, &gp, &fp, reference::dtype::Dtype::F32));
+    }
+    assert_eq!(bits(&lc_gpu), bits(&lc_ref), "loop_control != reference::inkling2::loop_control_combine");
+
+    // Pinned tau_pos(pos, floor, alpha) = 1 + alpha * ln(max(1, (pos + 1) / floor))
+    assert_eq!(reference::inkling2::tau_pos(0, 8, 0.25).to_bits(), 1.0f32.to_bits());
+    assert_eq!(reference::inkling2::tau_pos(7, 8, 0.25).to_bits(), 1.0f32.to_bits());
+    let want_tau15 = reference::ops::add(reference::ops::mul(reference::math::log_f32(2.0), 0.25), 1.0);
+    assert_eq!(reference::inkling2::tau_pos(15, 8, 0.25).to_bits(), want_tau15.to_bits());
 }
 
 #[derive(Clone)]
@@ -731,6 +760,11 @@ fn inkling2_loop_qlora_qdora_and_ia3_gpu_eq_cpu() {
     let bad_pbatch = rustmlx::dpo::PreferenceBatch::new(vec![bad_pair], 0).unwrap();
     let mut dpo_tr = rustmlx::dpo::DpoTrainer::new(&mg, rustmlx::dpo::DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap();
     assert!(matches!(dpo_tr.step_batch(&mut mg, &bad_pbatch), Err(Error::InvalidArgument(_))));
+
+    // 4. Residual tapping fails closed with Error::Unsupported on Inkling 2 (never InvalidArgument or Ok([]))
+    assert!(matches!(mg.forward_tapped(&[1, 2], &mut mg.new_cache(), false, 0), Err(Error::Unsupported(_))));
+    assert!(matches!(mg.hidden_states_at(&[1, 2], &[]), Err(Error::Unsupported(_))));
+    assert!(matches!(mg.hidden_states_at(&[1, 2], &[0]), Err(Error::Unsupported(_))));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

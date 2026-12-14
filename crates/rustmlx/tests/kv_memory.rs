@@ -404,8 +404,27 @@ fn attention_scratch_is_measured() {
         "4 layers must allocate 1x scratch ({est4}), got peak {peak4}"
     );
     assert!(alloc::cached_bytes() >= page(tq * h * tk * 4), "resident scratch parked across chunks");
-    let y_cpu = build(Device::Cpu);
-    assert_eq!(y_gpu.to_bits().unwrap(), y_cpu.to_bits().unwrap(), "resident scratch barrier parity");
+    // Verify cross-layer resident scratch reuse introduces zero hazard/aliasing vs per-layer flushed GPU evaluation:
+    let mut y_flushed = q.on(Device::Gpu);
+    for l in 0..4 {
+        y_flushed = Array::attention(&y_flushed, &ks[l], &vs[l], scale, mask);
+        y_flushed.eval().unwrap();
+    }
+    assert_eq!(y_gpu.to_bits().unwrap(), y_flushed.to_bits().unwrap(), "resident scratch cross-layer barrier parity");
+    // And verify 4-layer resident scratch GPU == CPU bit-for-bit on a tractable context window:
+    let (tq_s, tk_s) = (16usize, 128usize);
+    let mask_s = rustmlx::AttnMask::Causal { offset: (tk_s - tq_s) as u32, window: 0 };
+    let q_s = q.slice(2, 0, tq_s).contiguous();
+    let run_small = |dev: Device| {
+        let mut cur = q_s.on(dev);
+        for l in 0..4 {
+            let kl = ks[l].slice(2, 0, tk_s).contiguous().on(dev);
+            let vl = vs[l].slice(2, 0, tk_s).contiguous().on(dev);
+            cur = Array::attention(&cur, &kl, &vl, scale, mask_s);
+        }
+        cur.to_bits().unwrap()
+    };
+    assert_eq!(run_small(Device::Gpu), run_small(Device::Cpu), "4-layer resident scratch GPU != CPU");
 
     // Transition to 1-token decode immediately releases the 314 MB resident prefill scratch.
     let q1 = q.slice(2, tq - 1, tq).contiguous();

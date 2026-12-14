@@ -236,12 +236,13 @@ pub(crate) fn forward_hidden_tapped(
     tap: Option<(usize, &[bool])>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     let has_swa = g4.config.sliding_window > 0 && g4.config.is_swa.iter().any(|&s| s);
-    if has_swa
+    let any_large_hd = g4.layers.iter().any(|l| l.head_dim > 256);
+    if (has_swa || any_large_hd)
         && let Some(ca) = cache.as_deref()
         && (ca.config().window.is_some() || ca.config().quant.is_some())
     {
         return Err(Error::Unsupported(
-            "Gemma 4 per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),
+            "Gemma 4 heterogeneous SWA / global-512 attention does not support --kv-window or --kv-quant cache overrides".into(),
         ));
     }
     let c = &model.config;

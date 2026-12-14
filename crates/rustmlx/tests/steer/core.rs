@@ -58,8 +58,20 @@ fn validator_rejections_and_ortho_tol_boundary() {
     assert!(ProcrustesMap::from_factored(Array::from_slice(&[0.5f32; 18], &[6, 3], dev).unwrap(), v_ok.clone(), None, None, 1.0).is_err());
     assert!(ProcrustesMap::from_factored(u_ok.clone(), Array::from_slice(&[0.5f32; 15], &[5, 3], dev).unwrap(), None, None, 1.0).is_err());
     assert!(ProcrustesMap::from_factored(u_ok.clone(), f64_to_arr(&random_orthogonal(5, 2, 3).unwrap(), &[5, 2], dev), None, None, 1.0).is_err());
-    // rank > min(d_in, d_out): u [3, 4], v [5, 4]
-    assert!(ProcrustesMap::from_factored(Array::from_slice(&[0.0f32; 12], &[3, 4], dev).unwrap(), Array::from_slice(&[0.0f32; 20], &[5, 4], dev).unwrap(), None, None, 1.0).is_err());
+    // rank > min(d_in, d_out): u [3, 4], v [5, 4] — verify the rank guard itself fires (not a downstream zero-matrix ortho error)
+    let Err(rank_err) = ProcrustesMap::from_factored(
+        Array::from_slice(&[0.0f32; 12], &[3, 4], dev).unwrap(),
+        Array::from_slice(&[0.0f32; 20], &[5, 4], dev).unwrap(),
+        None,
+        None,
+        1.0,
+    ) else {
+        panic!("expected rank > min(d_in, d_out) to fail");
+    };
+    assert!(
+        rank_err.to_string().contains("invalid factored shapes") && !rank_err.to_string().contains("orthogonality"),
+        "expected upfront factored-shape/rank guard error, got: {rank_err}"
+    );
     assert!(ProcrustesMap::from_factored(u_ok, f64_to_arr(&random_orthogonal(5, 3, 2).unwrap(), &[5, 3], Device::Gpu), None, None, 1.0).is_err());
     assert!(ProcrustesMap::identity(0, dev).is_err());
 

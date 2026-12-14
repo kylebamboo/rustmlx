@@ -270,10 +270,21 @@ impl LlamaModel {
             return out;
         }
         let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some()) && matches!(call, Call::Own);
-        crate::linear::atomic_call(cache, atomic.then_some(t), |cache| {
+        if atomic {
+            return crate::linear::atomic_call(cache, Some(t), |cache| {
+                let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
+                self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
+            });
+        }
+        let undo = cache.graph_undo();
+        let res = (|| {
             let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
-        })
+        })();
+        if res.is_err() {
+            cache.restore_graph_undo(undo);
+        }
+        res
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,
@@ -514,6 +525,58 @@ impl LlamaModel {
         for s in 0..max_new {
             let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
             let tok = crate::random::sample(&next, params, key.fold_in(step))?.to_bits()?[0];
+            out.push(tok);
+            on_token(tok);
+            if stop.contains(&tok) {
+                break;
+            }
+            next = self.forward(&[tok], cache, true)?;
+        }
+        Ok(out)
+    }
+
+    /// Sampled decoding with the extended `llama.cpp`-order Philox sampler chain
+    /// (`docs/FP_CONTRACT_SAMPLING_EXT.md`), starting from a fresh default [`KvCache`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplerChainParams,
+        state: &mut crate::random::SamplerState,
+        key: crate::random::Key,
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        self.generate_with_sampler_in(&mut self.new_cache(), prompt, max_new, stop, params, state, key, on_token)
+    }
+
+    /// As [`LlamaModel::generate_with_sampler`], continuing `cache` and reading `[1, V]` logits
+    /// directly from unified memory after evaluating `[cache..., &next]` in one command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler_in(
+        &self,
+        cache: &mut KvCache,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplerChainParams,
+        state: &mut crate::random::SamplerState,
+        key: crate::random::Key,
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        params.validate().map_err(Error::InvalidArgument)?;
+        let mut out = Vec::new();
+        let mut next = self.forward(prompt, cache, true)?;
+        for s in 0..max_new {
+            let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+            {
+                let mut roots = cache.arrays();
+                roots.push(&next);
+                crate::eval(&roots)?;
+            }
+            let tok = crate::random::sample_chain(&next, params, state, key.fold_in(step))?;
+            state.accept(tok);
             out.push(tok);
             on_token(tok);
             if stop.contains(&tok) {

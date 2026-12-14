@@ -33,4 +33,5 @@ pub mod random;
 pub mod reduce;
 pub mod rng;
 pub mod rope;
+pub mod sampler;
 pub mod sort;

@@ -46,9 +46,9 @@ impl Linear {
         let (y, bias) = match self {
             Linear::Dense { w, bias } => {
                 let y = if x.dtype() == crate::Dtype::F32 && matches!(w.dtype(), crate::Dtype::F16 | crate::Dtype::BF16) {
-                    mm.matmul_f32(&x.try_astype(w.dtype())?, &w.t())?
+                    mm.matmul_f32(&x.try_astype(w.dtype())?, &w.try_t()?)?
                 } else {
-                    mm.matmul(x, &w.t())?
+                    mm.matmul(x, &w.try_t()?)?
                 };
                 (y, bias)
             }

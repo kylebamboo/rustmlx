@@ -118,8 +118,9 @@ impl ComputeEncoder {
         };
     }
 
-    /// Inline constant bytes (< 4 KiB), copied by Metal at call time.
+    /// Inline constant bytes (<= 4 KiB), copied by Metal at call time.
     pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
+        assert!(bytes.len() <= 4096, "set_bytes length {} exceeds Metal 4096-byte inline limit", bytes.len());
         // SAFETY: live encoder; `bytes` is valid for its length and copied immediately.
         unsafe {
             msg!((); self.as_ptr(), "setBytes:length:atIndex:",

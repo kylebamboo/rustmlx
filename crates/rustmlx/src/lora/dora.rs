@@ -460,14 +460,14 @@ fn concat_chunks(mut parts: Vec<Array>) -> Result<Array> {
 pub(crate) fn apply_dora_2d(
     x_in: &Array,
     a: &Array,
-    b: &Array,
+    neg_b: &Array,
     scale: f32,
     dora: &DoraState,
     base: &Array,
 ) -> Result<Array> {
     let dev = x_in.device();
-    let h = x_in.try_matmul(&a.t())?;
-    let u = h.try_matmul(&b.try_neg()?.t())?;
+    let h = x_in.try_matmul(&a.try_t()?)?;
+    let u = h.try_matmul(&neg_b.try_t()?)?;
     let d = u.try_binary(&Array::scalar(scale, dev)?, BinaryOp::Mul)?;
     let factor = dora.m.try_binary(&dora.norm, BinaryOp::Div)?;
     match &dora.bias {
@@ -492,14 +492,14 @@ pub(crate) fn apply_dora_gathered(
     x_in: &Array,
     idx: &Array,
     a: &Array,
-    b: &Array,
+    neg_b: &Array,
     scale: f32,
     dora: &DoraState,
     base: &Array,
 ) -> Result<Array> {
     let dev = x_in.device();
     let h = x_in.try_gather_matmul(idx, a)?;
-    let u = h.try_gather_matmul(idx, &b.try_neg()?)?;
+    let u = h.try_gather_matmul(idx, neg_b)?;
     let d = u.try_binary(&Array::scalar(scale, dev)?, BinaryOp::Mul)?;
     let factor_all = dora.m.try_binary(&dora.norm, BinaryOp::Div)?;
     let idx_flat = idx.try_reshape(&[idx.size()])?;

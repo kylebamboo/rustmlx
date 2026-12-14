@@ -226,8 +226,8 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
-                Ok(Linear::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &[out_dim, in_dim], self.device)?, bias: None })
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[out_dim, in_dim], self.device)?, bias: None })
             } else {
                 let mut a = self.array(name)?;
                 if keep_f32 {
@@ -278,8 +278,8 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
-                Ok(Experts::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &[e, out_dim, in_dim], self.device)? })
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                Ok(Experts::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[e, out_dim, in_dim], self.device)? })
             } else {
                 let mut a = self.array(name)?;
                 if !opts.f32_residual {
@@ -308,7 +308,7 @@ impl Gguf {
                 let row_bytes = t.nbytes / total_rows;
                 let half_bytes = im * row_bytes;
                 let exp_bytes = 2 * half_bytes;
-                let raw = self.tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
                 let mut g_raw = Vec::with_capacity(e * half_bytes);
                 let mut u_raw = Vec::with_capacity(e * half_bytes);
                 for ex in 0..e {

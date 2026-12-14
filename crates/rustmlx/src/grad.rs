@@ -68,6 +68,13 @@ impl Drop for TraceGuard {
     }
 }
 
+/// Whether reverse-mode autodiff (`vjp` / `value_and_grad`) is actively tracing a forward graph
+/// on the current thread. Inference-only caches (such as `LoraLayer::neg_b`) bypass pre-evaluated
+/// `Ready` nodes while `is_tracing()` is `true` so gradients flow back to primal leaves.
+pub(crate) fn is_tracing() -> bool {
+    CUSTOM_STACK.with(|s| !s.borrow().is_empty())
+}
+
 /// Register a checkpointed custom reverse-mode VJP rule for `out` over `inputs` during the active
 /// `vjp` / `value_and_grad` trace (no-op during ordinary forward evaluation outside autodiff).
 pub(crate) fn register_custom_vjp(
@@ -319,6 +326,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::GatherMatmulDw { .. }
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherQSwiGlu { .. }
@@ -387,7 +395,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::QMatmulT { group, bits } => {
             let w = Array::try_dequantize(&inputs[1], &inputs[2], &inputs[3], group as usize, bits)?;
-            vec![Some(sum_to(g.try_matmul(&w.t())?, &inputs[0])?), None, None, None]
+            vec![Some(sum_to(g.try_matmul(&w.try_t()?)?, &inputs[0])?), None, None, None]
         }
         Prim::GgufMatmul(fmt) => {
             // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W read directly from packed planes
@@ -398,7 +406,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             let (qs, meta) = (&inputs[1], &inputs[2]);
             let shape = vec![qs.shape()[0], qs.shape()[1] * fmt.per_word()];
             let w = Array::op(Prim::GgufDequantize(fmt), inputs[0].dtype(), shape, qs.device(), vec![qs.clone(), meta.clone()])?;
-            vec![Some(sum_to(g.try_matmul(&w.t())?, &inputs[0])?), None, None]
+            vec![Some(sum_to(g.try_matmul(&w.try_t()?)?, &inputs[0])?), None, None]
         }
         Prim::Concat { axis } => {
             let mut start = 0;

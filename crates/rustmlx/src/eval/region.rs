@@ -43,7 +43,7 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
         let u32_of = |v: usize, what: &str| u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")));
         match head {
             None => enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP)),
-            Some((_, HeadKind::Matmul | HeadKind::Matvec1 | HeadKind::Matvec4)) => {
+            Some((_, HeadKind::Matmul | HeadKind::MatmulSmall | HeadKind::Matvec1 | HeadKind::Matvec4 | HeadKind::Matvec8 | HeadKind::Matvec16)) => {
                 // identical to the plain matmul dispatch (the head kind is its schedule)
                 let p = matmul_params(&head_inputs[0], &head_inputs[1])?;
                 if !prologue {

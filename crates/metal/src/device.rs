@@ -2,7 +2,7 @@
 //! `ResourceOptions`.
 
 use core::ffi::c_void;
-use crate::{Buffer, CommandQueue, CompileOptions, ComputePipeline, Device, Error, Function, HostMem, Library, MTLCreateSystemDefaultDevice, Pod, Result, autorelease_pool, block, objc, owned};
+use crate::{BinaryArchive, Buffer, CommandQueue, CompileOptions, ComputePipeline, Device, Error, Function, HostMem, Library, MTLCreateSystemDefaultDevice, Pod, Result, autorelease_pool, block, objc, owned};
 use crate::buffer::MemKind;
 use crate::objc::{Id, NSUInteger, NIL, id, msg, nserror_description};
 
@@ -43,6 +43,10 @@ impl Device {
 
     /// Device buffer of at least one byte. Contents are unspecified: treat as uninitialised.
     pub fn new_buffer(&self, len: usize, options: ResourceOptions) -> Result<Buffer> {
+        let max = self.max_buffer_length();
+        if len > max {
+            return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
+        }
         // SAFETY: live MTLDevice; (NSUInteger, MTLResourceOptions) -> +1 or nil.
         unsafe {
             owned(msg!(id; self.as_ptr(), "newBufferWithLength:options:",
@@ -56,6 +60,10 @@ impl Device {
         let bytes = core::mem::size_of_val(data);
         if bytes == 0 {
             return self.new_buffer(1, options);
+        }
+        let max = self.max_buffer_length();
+        if bytes > max {
+            return Err(Error::InvalidArgument(format!("buffer length {bytes} exceeds device max_buffer_length ({max})")));
         }
         // SAFETY: live MTLDevice; `data` is valid for `bytes` bytes and Metal copies them
         // before returning; signature (const void*, NSUInteger, MTLResourceOptions) -> +1 or nil.
@@ -72,6 +80,10 @@ impl Device {
     /// in-flight command buffers) is released.
     pub fn new_buffer_no_copy(&self, mem: HostMem) -> Result<Buffer> {
         let (ptr, len) = (mem.ptr, mem.len);
+        let max = self.max_buffer_length();
+        if len > max {
+            return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
+        }
         let dealloc = match mem.kind {
             MemKind::Heap => &block::HOSTMEM_DEALLOC,
             MemKind::Mapped => &block::HOSTMEM_UNMAP,
@@ -131,6 +143,148 @@ impl Device {
                 }),
             }
         })
+    }
+
+    /// Create (or load from `existing_path` if present) a `MTLBinaryArchive`.
+    pub fn new_binary_archive(&self, existing_path: Option<&str>) -> Option<BinaryArchive> {
+        autorelease_pool(|| {
+            let cls = objc::class(c"MTLBinaryArchiveDescriptor")?;
+            // SAFETY: `cls` is MTLBinaryArchiveDescriptor; `alloc`/`init` returns +1 or nil.
+            let desc = unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }?;
+            if let Some(p) = existing_path {
+                let url = objc::file_url(p)?;
+                // SAFETY: `desc` is a live MTLBinaryArchiveDescriptor and `url` is a live NSURL.
+                unsafe { msg!((); desc.as_ptr(), "setUrl:", url.as_ptr() => id) };
+            }
+            let mut err: id = NIL;
+            // SAFETY: `self` is a live MTLDevice, `desc` is a valid descriptor, `err` is an out-pointer.
+            let p = unsafe {
+                msg!(id; self.as_ptr(), "newBinaryArchiveWithDescriptor:error:",
+                    desc.as_ptr() => id, &mut err as *mut id => *mut id)
+            };
+            // SAFETY: +1 or nil per `new*` convention.
+            unsafe { Id::from_owned(p) }.map(BinaryArchive)
+        })
+    }
+
+    /// Create a compute pipeline for `f`, consulting `archive` first when provided and inserting
+    /// newly compiled pipeline binaries into `archive` on cache miss. All accesses to the
+    /// underlying `MTLBinaryArchive` are serialized by `PipelineArchive`'s mutex while cache-miss
+    /// compilation runs unlocked across threads.
+    pub fn new_compute_pipeline_with_archive(&self, f: &Function, archive: Option<&PipelineArchive>) -> Result<ComputePipeline> {
+        let Some(pa) = archive else {
+            return self.new_compute_pipeline(f);
+        };
+        if let Ok(guard) = pa.inner.lock() {
+            let hit = autorelease_pool(|| {
+                let cls = objc::class(c"MTLComputePipelineDescriptor")?;
+                let arr = objc::nsarray_one(guard.0.as_ptr())?;
+                // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
+                let desc = unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }?;
+                // SAFETY: live descriptor, function, and NSArray of MTLBinaryArchive.
+                unsafe {
+                    msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id);
+                    msg!((); desc.as_ptr(), "setBinaryArchives:", arr.as_ptr() => id);
+                }
+                let mut err_hit: id = NIL;
+                // SAFETY: serialized on `pa.inner`; option 4 (`MTLPipelineOptionFailOnBinaryArchiveMiss`)
+                // performs an archive lookup without JIT compilation; reflection is nullable (`null_mut()`).
+                let hit = unsafe {
+                    msg!(id; self.as_ptr(), "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                        desc.as_ptr() => id, 4usize => NSUInteger, core::ptr::null_mut::<id>() => *mut id, &mut err_hit as *mut id => *mut id)
+                };
+                // SAFETY: +1 or nil.
+                unsafe { Id::from_owned(hit) }.map(ComputePipeline)
+            });
+            drop(guard);
+            if let Some(ps) = hit {
+                return Ok(ps);
+            }
+        }
+        // Cache miss: compile unlocked so parallel worker threads compile simultaneously.
+        let ps = self.new_compute_pipeline(f)?;
+        let should_flush = if let Ok(mut guard) = pa.inner.lock() {
+            let added = autorelease_pool(|| {
+                let Some(cls) = objc::class(c"MTLComputePipelineDescriptor") else { return false };
+                // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
+                let Some(desc) = (unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }) else { return false };
+                // SAFETY: live descriptor and function.
+                unsafe { msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id) };
+                let mut add_err: id = NIL;
+                // SAFETY: serialized on `pa.inner`; live MTLBinaryArchive and descriptor.
+                unsafe {
+                    msg!(bool; guard.0.as_ptr(), "addComputePipelineFunctionsWithDescriptor:error:",
+                        desc.as_ptr() => id, &mut add_err as *mut id => *mut id)
+                }
+            });
+            if added {
+                guard.1 += 1;
+            }
+            guard.1 >= 24
+        } else {
+            false
+        };
+        if should_flush {
+            pa.flush();
+        }
+        Ok(ps)
+    }
+}
+
+/// Synchronized persistent `MTLBinaryArchive` backed by an on-disk `.metallib` path.
+pub struct PipelineArchive {
+    inner: std::sync::Mutex<(BinaryArchive, usize)>,
+    path: std::path::PathBuf,
+}
+
+impl PipelineArchive {
+    pub fn open(device: &Device, path: std::path::PathBuf) -> Option<Self> {
+        let existing = path.is_file().then(|| path.to_str()).flatten();
+        let arch = device.new_binary_archive(existing).or_else(|| device.new_binary_archive(None))?;
+        Some(Self { inner: std::sync::Mutex::new((arch, 0)), path })
+    }
+
+    /// Persist the archive to disk atomically if new pipeline functions were added since the last flush.
+    pub fn flush(&self) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        if guard.1 == 0 {
+            return;
+        }
+        if guard.0.serialize_to_path(&self.path) {
+            guard.1 = 0;
+        }
+    }
+}
+
+impl BinaryArchive {
+    /// Atomically serialize this binary archive to `path` via a unique temporary sibling + rename.
+    pub fn serialize_to_path(&self, path: &std::path::Path) -> bool {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(parent) = path.parent() else { return false };
+        let _ = std::fs::create_dir_all(parent);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("archive.metallib"),
+            std::process::id(),
+            seq
+        ));
+        let Some(tmp_str) = tmp.to_str() else { return false };
+        let ok = autorelease_pool(|| {
+            let Some(url) = objc::file_url(tmp_str) else { return false };
+            let mut err: id = NIL;
+            // SAFETY: `self` is a live MTLBinaryArchive, `url` is a live file NSURL, `err` is an out-pointer.
+            unsafe {
+                msg!(bool; self.as_ptr(), "serializeToURL:error:",
+                    url.as_ptr() => id, &mut err as *mut id => *mut id)
+            }
+        });
+        if ok && std::fs::rename(&tmp, path).is_ok() {
+            true
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            false
+        }
     }
 }
 

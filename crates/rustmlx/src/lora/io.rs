@@ -361,7 +361,7 @@ impl LoraAdapter {
                             };
                             pending_mag[i][m.index()] = Some(mv);
                         }
-                        out[m.index()] = Some(LoraLayer { a, b, scale, slot, dora: None, ia3: None });
+                        out[m.index()] = Some(LoraLayer::build(a, b, scale, slot, None, None));
                     }
                     (a, _) => return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_{}.weight", m.path_in_at(c, &prefix, i), if a.is_none() { "A" } else { "B" }))),
                 }

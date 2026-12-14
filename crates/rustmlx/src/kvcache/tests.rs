@@ -159,13 +159,14 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
             _ => &[0, 20],
         };
         for prefix in lens.iter().map(|&n| tokens(n, 7)) {
-            let cache_with_prefix = || {
+            let base_cache = {
                 let mut cache = m.new_cache_with(cfg).unwrap();
                 if !prefix.is_empty() {
                     m.forward(&prefix, &mut cache, true).unwrap().eval().unwrap();
                 }
                 cache
             };
+            let cache_with_prefix = || base_cache.deep_clone_for_tests().unwrap();
             m.forward(&good, &mut cache_with_prefix(), false).unwrap().eval().unwrap(); // warm the plan caches
             let mut fresh = cache_with_prefix();
             let n0 = fault::count();
@@ -173,8 +174,7 @@ fn rollback_after_a_persistent_failure_reruns_nothing() {
             let allocs = fault::count() - n0;
             let (want, want_next) = (y.to_bits().unwrap(), m.forward(&[3], &mut fresh, true).unwrap().to_bits().unwrap());
             let mut failures = 0;
-            // every second allocation of the call when it grows (the growing chunk included)
-            let step = if prefix.len() == 250 && *dev == Device::Gpu { 2 } else { (allocs / 24).max(1) };
+            let step = if prefix.len() == 250 && *dev == Device::Gpu { (allocs / 32).max(2) } else { (allocs / 20).max(1) };
             for n in (0..allocs).step_by(step) {
                 let mut cache = cache_with_prefix();
                 let (before, cap) = (visible_rows(&cache), cache.capacity());

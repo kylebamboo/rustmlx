@@ -182,7 +182,7 @@ fn failures_are_results_not_panics_or_aborts() {
     // allocations the system must refuse: Err, not abort
     let ctx = rustmlx::context().unwrap();
     let too_big = ctx.device.max_buffer_length().saturating_add(1 << 20);
-    assert!(matches!(ctx.device.new_buffer(too_big, kernels::metal::ResourceOptions::SHARED), Err(Error::ObjectCreation(_))));
+    assert!(matches!(ctx.device.new_buffer(too_big, kernels::metal::ResourceOptions::SHARED), Err(Error::InvalidArgument(_))));
     assert!(matches!(kernels::metal::HostMem::zeroed(usize::MAX / 2), Err(Error::Allocation { .. })));
     assert!(matches!(kernels::metal::HostMem::zeroed(usize::MAX), Err(Error::Allocation { .. })));
     // the library keeps working afterwards
@@ -208,14 +208,10 @@ fn fp_contract_verifies_on_this_machine() {
     assert!(ram > 1 << 30);
     assert_eq!(r.max_cached_bytes, info.max_cached_bytes);
     assert!(info.max_cached_bytes <= rustmlx::alloc::DEFAULT_MAX_CACHED_BYTES);
-    // a zero-copy wrap larger than any buffer is refused before Metal is asked
-    match kernels::metal::HostMem::zeroed(info.max_buffer_length + (1 << 20)) {
-        Ok(mem) => {
-            let e = rustmlx::Array::from_host_mem(mem, &[4], rustmlx::Device::Gpu);
-            assert!(matches!(e, Err(rustmlx::Error::InvalidArgument(_))), "{e:?}");
-        }
-        Err(e) => eprintln!("SKIPPED oversized zero-copy check: host allocation refused ({e})"),
-    }
+    // Deterministic device max_buffer_length refusal (does not rely on allocating 32+ GiB of physical HostMem)
+    let ctx = kernels::Context::new().unwrap();
+    assert!(matches!(ctx.empty::<u8>(info.max_buffer_length + 1), Err(kernels::metal::Error::InvalidArgument(_))));
+    assert!(matches!(ctx.empty::<f32>(1usize << 62), Err(kernels::metal::Error::InvalidArgument(_))));
 }
 
 /// Edge cases from review: 0-d arrays, empty dimensions (reduced or not), attention with

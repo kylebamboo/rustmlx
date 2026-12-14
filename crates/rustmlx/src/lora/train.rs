@@ -77,7 +77,7 @@ pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Res
                     let hc = h_cap.try_slice(0, lo, hi)?;
                     let gc = g_nll.try_slice(0, lo, hi)?;
                     let idx = Array::from_indices(&ids_owned[lo..hi], &[hi - lo], hc.device())?;
-                    let raw_c = hc.try_matmul(&w_cap.t())?;
+                    let raw_c = hc.try_matmul(&w_cap.try_t()?)?;
                     let b_ref = b_cap.clone();
                     let (_, g_tail) = vjp(
                         move |p| {
@@ -95,7 +95,7 @@ pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Res
                         gh_parts.push(g_raw.try_matmul(&w_cap)?);
                     }
                     if need_w {
-                        let dw_c = g_raw.try_astype(Dtype::F32)?.t().try_matmul(&hc.try_astype(Dtype::F32)?)?;
+                        let dw_c = g_raw.try_astype(Dtype::F32)?.try_t()?.try_matmul(&hc.try_astype(Dtype::F32)?)?;
                         acc_w = Some(match acc_w {
                             None => dw_c,
                             Some(prev) => prev.try_binary(&dw_c, BinaryOp::Add)?,

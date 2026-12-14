@@ -70,34 +70,45 @@ fn assert_all(checks: &[probe::Check]) {
     }
 }
 
+fn shared_ctx() -> &'static Context {
+    static CTX: std::sync::OnceLock<Context> = std::sync::OnceLock::new();
+    CTX.get_or_init(|| Context::new().unwrap())
+}
+
+fn fast_checks() -> &'static [probe::Check] {
+    static CHECKS: std::sync::OnceLock<Vec<probe::Check>> = std::sync::OnceLock::new();
+    CHECKS.get_or_init(|| probe::fast(shared_ctx()).unwrap())
+}
+
 #[test]
 fn arithmetic_matches_reference_ops() {
-    assert_all(&probe::arithmetic(&Context::new().unwrap()).unwrap());
+    let _ = fast_checks();
+    assert_all(&probe::arithmetic(shared_ctx()).unwrap());
 }
 
 #[test]
 fn ftz_tininess_is_detected_before_rounding() {
-    assert_all(&probe::underflow_boundary(&Context::new().unwrap()).unwrap());
+    assert_all(fast_checks());
 }
 
 #[test]
 fn contraction_is_off() {
-    let ctx = Context::new().unwrap();
-    assert_all(&[probe::contraction(&ctx).unwrap()]);
+    let ctx = shared_ctx();
+    assert_all(&[probe::contraction(ctx).unwrap()]);
     // The probe discriminates only if the compiler contracts x*z+x without the pragma.
-    let contracted = probe::contraction_without_pragma(&ctx).unwrap();
+    let contracted = probe::contraction_without_pragma(ctx).unwrap();
     println!("without pragma: {contracted} contracted (informational)");
     assert!(contracted > 0, "informational: without the pragma nothing was contracted, so `x*z+x not contracted` no longer discriminates");
 }
 
 #[test]
 fn hardware_conversions_match_measured_models() {
-    assert_all(&probe::conversions(&Context::new().unwrap()).unwrap());
+    assert_all(fast_checks());
 }
 
 #[test]
 fn compares_match_measured_model() {
-    assert_all(&[probe::compare_daz(&Context::new().unwrap()).unwrap()]);
+    assert_all(&[probe::compare_daz(shared_ctx()).unwrap()]);
 }
 
 /// Every probe is classified: a contract check or a listed informational one (never both), and
@@ -107,8 +118,8 @@ fn compares_match_measured_model() {
 fn every_check_is_classified() {
     let names: Vec<&str> = INFORMATIONAL_EXPECTED.iter().map(|(n, ..)| *n).collect();
     assert_eq!(names, probe::INFORMATIONAL, "INFORMATIONAL_EXPECTED must list exactly probe::INFORMATIONAL");
-    let checks = probe::fast(&Context::new().unwrap()).unwrap();
-    for c in &checks {
+    let checks = fast_checks();
+    for c in checks {
         let (contract, info) = (CONTRACT.contains(&c.name.as_str()), c.informational());
         assert!(contract != info, "check {:?} must be exactly one of CONTRACT or probe::INFORMATIONAL", c.name);
     }
@@ -116,5 +127,5 @@ fn every_check_is_classified() {
     for n in CONTRACT.iter().chain(probe::INFORMATIONAL) {
         assert!(ran.contains(n), "{n:?} is classified but probe::fast no longer runs it");
     }
-    assert_all(&checks);
+    assert_all(checks);
 }

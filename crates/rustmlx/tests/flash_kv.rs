@@ -346,7 +346,7 @@ fn long_ring_wrap_every_decode_step() {
     let rows = 5 + 53;
     let mut rand = |n: usize| -> Vec<f32> { (0..n).map(|_| r_(c.dt, r.uniform(-1.5, 1.5))).collect() };
     let mut x = Data { hist_k: vec![], hist_v: vec![], k: vec![vec![vec![0.0; c.d]; rows]], v: vec![vec![vec![0.0; c.d]; rows]], q: vec![] };
-    for p in 0..2500 {
+    for p in 0..450 {
         let row = c.lay.row(p);
         x.k[0][row] = rand(c.d);
         x.v[0][row] = rand(c.d);

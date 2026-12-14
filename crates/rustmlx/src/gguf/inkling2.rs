@@ -250,8 +250,8 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.raw_bytes(name)?;
-                return Ok(Linear::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &shape, self.device)?, bias: None });
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                return Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &shape, self.device)?, bias: None });
             }
             let mut a = self.array(name)?;
             if keep_f32 {
@@ -272,8 +272,8 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.raw_bytes(name)?;
-                return Ok(Experts::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &shape, self.device)? });
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                return Ok(Experts::Gguf { w: GgufWeight::from_blocks(raw, fmt, &shape, self.device)? });
             }
             let mut a = self.array(name)?;
             if !opts.f32_residual {

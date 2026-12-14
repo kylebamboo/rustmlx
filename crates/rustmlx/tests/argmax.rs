@@ -83,12 +83,15 @@ fn ties_across_block_and_threadgroup_boundaries() {
                 (2 * b + 31, 2 * b + 32), // a simdgroup boundary inside a block
                 (5, 6),
             ];
+            let mut batch_x = Vec::with_capacity(30 * n);
+            let mut batch_want = Vec::with_capacity(30);
             for (i, j) in pairs {
                 for v in [3.0f32, 0.0, f32::INFINITY, -1.0e-3] {
                     let mut x = low_row(&mut r, n, dt);
                     x[i] = dt.store(v);
                     x[j] = dt.store(v);
-                    assert_eq!(check(&x, n, dt, "tie pair"), [i as u32], "{dt:?} b={b} tie ({i}, {j}) of {v}");
+                    batch_x.extend_from_slice(&x);
+                    batch_want.push(i as u32);
                 }
             }
             // a tie in every block, at a different offset in each: block 0's must win
@@ -96,13 +99,15 @@ fn ties_across_block_and_threadgroup_boundaries() {
             for k in 0..4 {
                 x[k * b + (b - 1 - 37 * k).min(n - 1 - k * b)] = dt.store(5.0);
             }
-            let first = (b - 1) as u32;
-            assert_eq!(check(&x, n, dt, "tie per block"), [first]);
+            batch_x.extend_from_slice(&x);
+            batch_want.push((b - 1) as u32);
             // a smaller value earlier does not win
             let mut x = low_row(&mut r, n, dt);
             x[3] = dt.store(4.0);
             x[2 * b + 3] = dt.store(4.5);
-            assert_eq!(check(&x, n, dt, "larger later"), [(2 * b + 3) as u32]);
+            batch_x.extend_from_slice(&x);
+            batch_want.push((2 * b + 3) as u32);
+            assert_eq!(check(&batch_x, n, dt, "tie batch"), batch_want, "{dt:?} b={b}");
         }
     }
 }
@@ -127,6 +132,8 @@ fn nan_anywhere_selects_the_first_nan() {
             let n = 3 * b + 5;
             let cases: [&[usize]; 7] =
                 [&[0], &[n - 1], &[b], &[b - 1, b], &[2 * b + 7, b + 9, n - 1], &[n - 1, 3 * b], &[b + 256, b + 255]];
+            let mut batch_x = Vec::with_capacity(8 * n);
+            let mut batch_want = Vec::with_capacity(8);
             for nans in cases {
                 let mut x = low_row(&mut r, n, dt);
                 // +inf and a large value elsewhere must not beat a NaN
@@ -135,13 +142,15 @@ fn nan_anywhere_selects_the_first_nan() {
                 for &i in nans {
                     x[i] = dt.store(f32::NAN);
                 }
-                let first = *nans.iter().min().unwrap() as u32;
-                assert_eq!(check(&x, n, dt, "nan"), [first], "{dt:?} b={b} nans {nans:?}");
+                batch_x.extend_from_slice(&x);
+                batch_want.push(*nans.iter().min().unwrap() as u32);
             }
             // a negative-sign NaN payload is still NaN
             let mut x = low_row(&mut r, n, dt);
             x[2 * b + 1] = dt.store(f32::from_bits(0xffc0_0001));
-            assert_eq!(check(&x, n, dt, "negative nan"), [(2 * b + 1) as u32]);
+            batch_x.extend_from_slice(&x);
+            batch_want.push((2 * b + 1) as u32);
+            assert_eq!(check(&batch_x, n, dt, "nan batch"), batch_want, "{dt:?} b={b}");
         }
         // every row a NaN in a different block (rows are independent)
         let n = VOCAB;

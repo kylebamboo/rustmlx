@@ -4,9 +4,9 @@
 CLIPPY_DENY := -D warnings -D clippy::undocumented_unsafe_blocks -D clippy::unwrap_used -D clippy::expect_used
 ASAN_DIR    := target/asan
 
-.PHONY: check lint test mutants test-debug fpcheck fpcheck-full exhaustive asan leaks hooks all
+.PHONY: check lint test mutants test-debug test-debug-full fpcheck fpcheck-full exhaustive test-real asan leaks hooks all
 
-## check: lint + full test suite in release and debug (what the pre-commit hook runs)
+## check: lint + full release test suite + targeted debug/overflow check (~3 min; what pre-commit runs)
 check: lint test test-debug
 
 ## lint: clippy with every rule denied + source policy checks (no GPU needed)
@@ -22,9 +22,13 @@ test:
 mutants:
 	cargo test --release -q -p rustmlx --test qmm_mutants -- --nocapture
 
-## test-debug: the same suite in the default test profile (debug assertions, overflow checks,
-## incremental codegen units; ~3 min): bits must not depend on the build profile
+## test-debug: debug assertions + integer overflow checks + profile-independence check on core crates & contracts
 test-debug:
+	cargo test -q -p metal -p kernels -p reference
+	cargo test -q -p rustmlx --test invariants_regressions --test array --test matmul --test rope --test quant
+
+## test-debug-full: entire workspace in default test profile (both profiles already run opt-level = 3)
+test-debug-full:
 	cargo test --workspace -q
 
 ## fpcheck: fast FP-contract check; fpcheck-full also writes docs/fp-baselines/
@@ -33,8 +37,12 @@ fpcheck:
 fpcheck-full:
 	cargo run --release -q -p kernels --bin fpcheck -- --full
 
-## exhaustive: 2^32 sweeps (~10 s on M3 Ultra)
+## exhaustive: 2^32 FP sweeps (~10 s on M3 Ultra)
 exhaustive:
+	cargo test --release -q -p kernels --test fp_exhaustive -- --ignored
+
+## test-real: opt-in local real-checkpoint integration tests (`RUSTMLX_*` env vars)
+test-real:
 	cargo test --workspace --release -q -- --ignored
 
 ## asan: AddressSanitizer over the host-side code (needs a nightly toolchain)
@@ -54,4 +62,4 @@ hooks:
 	git config core.hooksPath scripts/hooks
 
 ## all: everything, e.g. after a macOS/Xcode update
-all: check test-debug fpcheck-full exhaustive asan leaks
+all: check test-debug-full fpcheck-full exhaustive asan leaks

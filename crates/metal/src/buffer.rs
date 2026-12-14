@@ -185,3 +185,43 @@ impl Drop for HostMem {
         }
     }
 }
+
+/// Hardware write-protected (`PROT_READ, MAP_PRIVATE`) file mapping for zero-copy CPU parsing and
+/// weight repacking. Unlike [`Buffer`], a `ReadOnlyMap` is never handed to Metal or writable by
+/// any CPU or GPU path, so borrowing `&[u8]` slices from `&self` is unconditionally data-race free.
+pub struct ReadOnlyMap {
+    ptr: *const u8,
+    map_len: usize,
+    file_len: usize,
+}
+
+impl ReadOnlyMap {
+    /// Map `file` read-only (`PROT_READ, MAP_PRIVATE`). Shares clean unified OS page-cache pages
+    /// with [`HostMem::map_file`] at zero physical RAM overhead.
+    pub fn map_file(file: &std::fs::File) -> Result<Self> {
+        let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        if file_len == 0 {
+            return Err(Error::InvalidArgument("cannot map an empty file".into()));
+        }
+        if sys::vm_page_size() != Some(PAGE_SIZE) {
+            return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
+        }
+        let map_len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
+        let ptr = sys::map_readonly(file, map_len)?;
+        Ok(Self { ptr, map_len, file_len })
+    }
+
+    /// Exact `[0..file_len]` byte view of the mapped file.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `ptr` is a live `PROT_READ` mapping of at least `file_len` initialised bytes for
+        // the lifetime of `self`, never mutated by CPU or GPU.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.file_len) }
+    }
+}
+
+impl Drop for ReadOnlyMap {
+    fn drop(&mut self) {
+        sys::unmap(self.ptr as *mut u8, self.map_len);
+    }
+}

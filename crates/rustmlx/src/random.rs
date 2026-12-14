@@ -15,6 +15,13 @@
 
 use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, Result};
 
+mod chain;
+pub use chain::{
+    DRY_MAX_BREAKER_CHARS, DRY_MAX_TAIL_TOKENS, DryBreakers, MIROSTAT_V2_FOLD_TAG,
+    SamplerChainParams, SamplerState, XTC_FOLD_TAG, default_dry_breakers,
+    dry_breakers_from_tokenizer, sample_chain,
+};
+
 /// A Philox key. `Key::new(seed)`; derive subkeys with [`Key::split`] / [`Key::fold_in`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub [u32; 2]);

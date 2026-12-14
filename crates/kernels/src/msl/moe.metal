@@ -399,7 +399,35 @@ template <typename T, uint BITS, uint GROUP, typename C>
 
 // Dense experts: W any strided view (output-column stride w_ns, contraction stride w_ks, so
 // the transposed product x @ W_e used by the backward pass is the same kernel).
-template <typename T, typename C, typename Out = T>
+// Decode / small-row (`rows <= GATHER_QMV_MAX_ROWS`) uses `gather_matvec1` / `gather_matvec1n`
+// (exact SEG=0 single FMA chain from +0.0f, zero `moe_bucket` launch, 100% live tile utilization).
+template <typename T, typename Cf, typename Out = T>
+[[kernel]] void gather_matvec(device const typename T::bits* A   [[buffer(0)]],
+                              device const typename T::bits* W   [[buffer(1)]],
+                              device typename Out::bits*     Y   [[buffer(4)]],
+                              constant RxGatherParams&       P   [[buffer(5)]],
+                              device const uint*             idx [[buffer(6)]],
+                              uint3 tg [[threadgroup_position_in_grid]],
+                              uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup RxMvSmem<Cf> sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * Cf::C;
+    const uint e = idx[P.idx_off + r];
+    if (e >= P.e) {
+        if (lt.x < Cf::C && n0 + lt.x < P.n) Y[ulong(r) * P.n + n0 + lt.x] = Out::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    RxMatmulParams mp;
+    mp.a_rs = 0; mp.a_cs = P.x_cs; mp.a_bs = 0;
+    mp.a_off = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    mp.b_rs = P.w_ks; mp.b_cs = P.w_ns; mp.b_bs = 0;
+    mp.b_off = P.w_off + long(e) * P.w_es;
+    mp.m = 1u; mp.n = P.n; mp.k = P.k; mp.batch = 1u;
+    const RxMvBufSrc<T> asrc{A};
+    const RxStoreEpi<Out> epi{Y + ulong(r) * P.n};
+    rx_matvec_body_cfg<T, Cf, RxMvBufSrc<T>, RxStoreEpi<Out>, Out>(asrc, W, mp, uint3(tg.x, 0u, 0u), lt, sm, epi);
+}
+
+template <typename T, typename C, bool PF = false, typename Out = T>
 [[kernel]] void gather_matmul(device const typename T::bits* A  [[buffer(0)]],
                               device const typename T::bits* W  [[buffer(1)]],
                               device typename Out::bits*     Y  [[buffer(4)]],
@@ -414,11 +442,23 @@ template <typename T, typename C, typename Out = T>
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
     RxStridedTile<T, C, C::BN> lb = rx_strided_tile<T, C, C::BN>(W, P.w_off + long(e) * P.w_es, P.w_ns, P.w_ks, P.n, P.k, true);
     RxGatherEpi<Out> epi{Y, rows, P.n};
-    rx_mm_tiles<T, C, false>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
+    rx_mm_tiles<T, C, PF>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
 
-RX_INSTANTIATE("gather_matmul_f16_f32", gather_matmul, RxF16, RxMmBig, RxF32)
-RX_INSTANTIATE("gather_matmul_bf16_f32", gather_matmul, RxBF16, RxMmBig, RxF32)
+RX_INSTANTIATE("gather_matvec1_f32", gather_matvec, RxF32, RxMv<RxF32, 1>)
+RX_INSTANTIATE("gather_matvec1_f16", gather_matvec, RxF16, RxMv<RxF16, 1>)
+RX_INSTANTIATE("gather_matvec1_bf16", gather_matvec, RxBF16, RxMv<RxBF16, 1>)
+RX_INSTANTIATE("gather_matvec1_f16_f32", gather_matvec, RxF16, RxMv<RxF16, 1>, RxF32)
+RX_INSTANTIATE("gather_matvec1_bf16_f32", gather_matvec, RxBF16, RxMv<RxBF16, 1>, RxF32)
+RX_INSTANTIATE("gather_matvec1n_f32", gather_matvec, RxF32, RxMvCfg<RxF32, 8, 1024, 256, 1>)
+RX_INSTANTIATE("gather_matvec1n_f16", gather_matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>)
+RX_INSTANTIATE("gather_matvec1n_bf16", gather_matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>)
+RX_INSTANTIATE("gather_matvec1n_f16_f32", gather_matvec, RxF16, RxMvCfg<RxF16, 8, 1024, 256, 1>, RxF32)
+RX_INSTANTIATE("gather_matvec1n_bf16_f32", gather_matvec, RxBF16, RxMvCfg<RxBF16, 8, 1024, 256, 1>, RxF32)
+RX_INSTANTIATE("gather_matmul_f16_f32", gather_matmul, RxF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("gather_matmul_bf16_f32", gather_matmul, RxBF16, RxMmBig, false, RxF32)
+RX_INSTANTIATE("gather_matmul_small_f16_f32", gather_matmul, RxF16, RxMmSmall, true, RxF32)
+RX_INSTANTIATE("gather_matmul_small_bf16_f32", gather_matmul, RxBF16, RxMmSmall, true, RxF32)
 
 // Opt-in segmented split-K dense experts (docs/FP_CONTRACT_DENSE_SPLIT_K.md): decode
 // (`gather_seg_matvec`, T * kk <= GATHER_QMV_MAX_ROWS) and bucketed prefill (`gather_seg_matmul`).
@@ -486,9 +526,10 @@ RX_INSTANTIATE("gather_seg_matmul_small_bf16_f32", gather_seg_matmul, RxBF16, Rx
     RX_INSTANTIATE("gather_qmatmul_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul, T, BITS, GROUP, RxMmSmall) \
     RX_INSTANTIATE("gather_qmatmul_t" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmBig)    \
     RX_INSTANTIATE("gather_qmatmul_t_small" #BITS "_" #GROUP "_" #TN, gather_qmatmul_t, T, BITS, GROUP, RxMmSmall)
-#define RX_INST_GATHER(TN, T)                                    \
-    RX_INSTANTIATE("gather_matmul_" #TN, gather_matmul, T, RxMmBig) \
-    RX_INST_GATHER_Q(TN, T, 4, 32)                               \
+#define RX_INST_GATHER(TN, T)                                                 \
+    RX_INSTANTIATE("gather_matmul_" #TN, gather_matmul, T, RxMmBig, false)    \
+    RX_INSTANTIATE("gather_matmul_small_" #TN, gather_matmul, T, RxMmSmall, true) \
+    RX_INST_GATHER_Q(TN, T, 4, 32)                                            \
     RX_INST_GATHER_Q(TN, T, 4, 64)                               \
     RX_INST_GATHER_Q(TN, T, 4, 128)                              \
     RX_INST_GATHER_Q(TN, T, 8, 32)                               \

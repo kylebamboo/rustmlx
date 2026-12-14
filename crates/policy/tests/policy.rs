@@ -27,30 +27,190 @@ fn rel(p: &Path) -> String {
     p.strip_prefix(root()).unwrap().to_string_lossy().replace('\\', "/")
 }
 
-/// Code with `//` line comments removed (naive: good enough for this codebase, which
-/// never puts `//` inside string literals on lines these checks care about).
-fn code_lines(p: &Path) -> Vec<(usize, String)> {
-    fs::read_to_string(p)
-        .unwrap()
-        .lines()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.split("//").next().unwrap_or("").to_string()))
-        .collect()
+/// Strip Rust / C / MSL line (`//`) and block (`/* ... */`) comments while preserving string
+/// literals (`"..."` and raw `r#"..."#`) and line numbering (1-based). Block comments become spaces
+/// so `#/* */define RX_MUTANT` cannot glue or split tokens silently.
+fn strip_comments(text: &str) -> Vec<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                out.push_str(&text[i..=j]);
+                i = j + 1;
+                while i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    if bytes[i] == b'"' && i + hashes < bytes.len() && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#') {
+                        for _ in 0..hashes {
+                            i += 1;
+                            out.push('#');
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out.lines().enumerate().map(|(idx, l)| (idx + 1, l.to_string())).collect()
 }
 
-/// Code before the first `#[cfg(test)]` (unit tests are exempt from some rules). A unit-test
-/// module moved to its own file (`foo/tests.rs`, declared `#[cfg(test)] mod tests;` in
-/// `foo.rs`) is test code throughout (docs/FILE_SIZES.md).
+/// Code with `//` and `/* ... */` comments removed while preserving string literals.
+fn code_lines(p: &Path) -> Vec<(usize, String)> {
+    strip_comments(&fs::read_to_string(p).unwrap())
+}
+
+/// Non-test production lines: skips dedicated unit-test files (`tests.rs`, `region_tests.rs`) and
+/// skips ONLY the specific item/block annotated with `#[cfg(test)]` (resuming on subsequent
+/// production items in the same file, e.g. `NodeEncoder` in `eval/schedule.rs` or `gguf_quant.rs`
+/// after `#[cfg(test)] mod tests;`).
 fn non_test_lines(p: &Path) -> Vec<(usize, String)> {
-    if p.file_name().is_some_and(|n| n == "tests.rs") {
+    if p.file_name().is_some_and(|n| n == "tests.rs" || n == "region_tests.rs") {
         return vec![];
     }
+    let lines = code_lines(p);
     let mut v = vec![];
-    for (n, l) in code_lines(p) {
-        if l.contains("#[cfg(test)]") {
-            break;
+    #[derive(Copy, Clone, PartialEq)]
+    enum Skip {
+        None,
+        WaitItem { attr_brackets: i32 },
+        InBraces { depth: i32 },
+    }
+    let mut state = Skip::None;
+    for (n, l) in lines {
+        if state == Skip::None && !l.contains("#[cfg(test)]") {
+            v.push((n, l));
+            continue;
         }
-        v.push((n, l));
+        let bytes = l.as_bytes();
+        let mut keep = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match state {
+                Skip::None => {
+                    if l[i..].starts_with("#[cfg(test)]") {
+                        i += "#[cfg(test)]".len();
+                        state = Skip::WaitItem { attr_brackets: 0 };
+                    } else {
+                        keep.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                Skip::WaitItem { mut attr_brackets } => {
+                    let c = bytes[i];
+                    if c == b'"' {
+                        i += 1;
+                        while i < bytes.len() {
+                            let sc = bytes[i];
+                            i += 1;
+                            if sc == b'\\' && i < bytes.len() {
+                                i += 1;
+                            } else if sc == b'"' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if attr_brackets > 0 {
+                        if c == b'[' {
+                            attr_brackets += 1;
+                        } else if c == b']' {
+                            attr_brackets -= 1;
+                        }
+                        i += 1;
+                    } else if c == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                        attr_brackets = 1;
+                        i += 2;
+                    } else if c == b';' {
+                        state = Skip::None;
+                        i += 1;
+                    } else if c == b'{' {
+                        state = Skip::InBraces { depth: 1 };
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                    if let Skip::WaitItem { attr_brackets: ab } = &mut state {
+                        *ab = attr_brackets;
+                    }
+                }
+                Skip::InBraces { mut depth } => {
+                    let c = bytes[i];
+                    if c == b'"' {
+                        i += 1;
+                        while i < bytes.len() {
+                            let sc = bytes[i];
+                            i += 1;
+                            if sc == b'\\' && i < bytes.len() {
+                                i += 1;
+                            } else if sc == b'"' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if c == b'{' {
+                        depth += 1;
+                    } else if c == b'}' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                    state = if depth <= 0 { Skip::None } else { Skip::InBraces { depth } };
+                }
+            }
+        }
+        if !keep.trim().is_empty() {
+            v.push((n, keep));
+        }
     }
     v
 }
@@ -182,27 +342,50 @@ fn reference_math_goes_through_ops() {
 fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     let mut msl = vec![];
     files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
-    let banned = ["exp", "exp2", "log", "log2", "tanh", "pow", "powr", "sin", "cos", "erf", "sigmoid"];
+    // Also scan runtime-generated fused MSL emitter sources.
+    for gen_rs in ["crates/rustmlx/src/fuse/msl.rs", "crates/rustmlx/src/fuse/rope.rs"] {
+        let p = root().join(gen_rs);
+        if p.exists() {
+            msl.push(p);
+        }
+    }
+    let banned = [
+        "exp", "exp2", "exp10", "log", "log2", "log10", "tanh", "tan", "pow", "powr",
+        "sin", "cos", "sincos", "asin", "acos", "atan", "atan2", "sinh", "cosh", "erf", "sigmoid",
+    ];
     let mut v = vec![];
     for f in &msl {
-        for (n, l) in code_lines(f) {
-            for ns in ["fast::", "precise::", "metal::exp", "metal::log"] {
+        let is_rs = f.extension().is_some_and(|e| e == "rs");
+        let lines = if is_rs {
+            fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .enumerate()
+                .map(|(i, l)| (i + 1, l.split("//").next().unwrap_or("").to_string()))
+                .collect()
+        } else {
+            code_lines(f)
+        };
+        for (n, l) in lines {
+            for ns in ["fast::", "precise::", "metal::exp", "metal::log", "metal::sin", "metal::cos", "metal::tanh"] {
                 if l.contains(ns) {
                     v.push(format!("{}:{n}: `{ns}` (Metal math library)", rel(f)));
                 }
             }
-            // bare calls like `exp(` not preceded by an identifier char (so rx_exp( is fine)
+            // bare calls like `exp(` or `exp (` not preceded by an identifier char (so rx_exp( is fine)
             let b = l.as_bytes();
             for name in banned {
-                let pat = format!("{name}(");
                 let mut start = 0;
-                while let Some(i) = l[start..].find(&pat) {
+                while let Some(i) = l[start..].find(name) {
                     let at = start + i;
+                    let after = at + name.len();
                     let prev_ok = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
-                    if prev_ok {
+                    let next_non_ws = b[after..].iter().copied().find(|c| !c.is_ascii_whitespace());
+                    let word_end = after == b.len() || !(b[after].is_ascii_alphanumeric() || b[after] == b'_');
+                    if prev_ok && word_end && next_non_ws == Some(b'(') {
                         v.push(format!("{}:{n}: Metal library `{name}(`; use the owned rx_ version", rel(f)));
                     }
-                    start = at + pat.len();
+                    start = after;
                 }
             }
         }
@@ -216,9 +399,9 @@ fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     report(v, "MSL must follow the FP contract");
 }
 
-/// `text` with `//` line comments removed, numbered from 1 (as [`code_lines`]).
+/// `text` with `//` and `/* ... */` comments removed, numbered from 1 (as [`code_lines`]).
 fn code_of(text: &str) -> Vec<(usize, String)> {
-    text.lines().enumerate().map(|(i, l)| (i + 1, l.split("//").next().unwrap_or("").to_string())).collect()
+    strip_comments(text)
 }
 
 /// Violations of the fold-mutant isolation rules in Rust and MSL sources, each given as
@@ -254,9 +437,11 @@ fn fold_mutant_violations(rust: &[(String, String)], msl: &[(String, String)]) -
                     in_hook = false;
                 }
             }
-            for hook in ["new_fold_mutant(", "eval_with_fold_mutant("] {
-                if l.contains(hook) && !test && !l.contains(&format!("fn {hook}")) {
-                    v.push(format!("{r}:{n}: `{hook}` called outside an integration test"));
+            for hook in ["new_fold_mutant", "eval_with_fold_mutant"] {
+                let is_def = l.contains(&format!("fn {hook}"))
+                    || (r == "crates/rustmlx/src/lib.rs" && l.contains("\"eval_with_fold_mutant: not a fold-mutant context\""));
+                if l.contains(hook) && !test && !is_def {
+                    v.push(format!("{r}:{n}: `{hook}` referenced outside an integration test"));
                 }
             }
         }
@@ -321,13 +506,13 @@ fn fold_mutant_policy_catches_each_forbidden_form() {
         (lib, "    pub fn fold_mutant(&self) -> u32 {", "        let _ = \"RX_MUTANT\";"),
         ("crates/rustmlx/src/eval.rs", "use std::sync::Arc;", "const _: &str = \"RX_MUTANT\";"),
         ("crates/rustmlx/src/lib.rs", "use std::sync::OnceLock;", "fn _m() { let _ = kernels::Context::new_fold_mutant(1); }"),
-        ("crates/rustmlx/src/moe.rs", "use std::sync::Arc;", "fn _e(c: &kernels::Context) { let _ = crate::eval_with_fold_mutant(c, &[]); }"),
+        ("crates/rustmlx/src/moe/dispatch.rs", "use std::sync::Arc;", "fn _e(c: &kernels::Context) { let _ = crate::eval_with_fold_mutant(c, &[]); }"),
     ];
     for (path, anchor, insert) in rust_cases {
         assert!(!fold_mutant_violations(&patch(&rust, path, anchor, insert), &msl).is_empty(), "not caught: {insert} in {path}");
     }
     let mm = "crates/kernels/src/msl/matmul.metal";
-    let msl_cases = ["#define RX_MUTANT 3", "#  define   RX_MUTANT 3", "\t#define\tRX_MUTANT\t2", "#undef RX_MUTANT", "# undef  RX_MUTANT", "#define RX_MUTANT 0"];
+    let msl_cases = ["#define RX_MUTANT 3", "#  define   RX_MUTANT 3", "\t#define\tRX_MUTANT\t2", "#/* */define RX_MUTANT 2", "#undef RX_MUTANT", "# undef  RX_MUTANT", "#/* */undef RX_MUTANT", "#define RX_MUTANT 0"];
     for insert in msl_cases {
         assert!(!fold_mutant_violations(&rust, &patch(&msl, mm, "#define RX_QSEG 256u", insert)).is_empty(), "not caught: {insert:?}");
     }
@@ -347,6 +532,11 @@ fn scanner_sees_the_workspace() {
     assert!(rs.iter().any(|f| rel(f) == "crates/metal/src/objc.rs"));
     assert!(rs.len() > 15, "expected the workspace sources, found {}", rs.len());
     assert!(code_lines(&root().join("crates/metal/src/objc.rs")).iter().any(|(_, l)| l.contains("objc_msgSend")));
+    // Verify non_test_lines resumes after inline #[cfg(test)] items instead of blinding the rest of the file.
+    let sched = non_test_lines(&root().join("crates/rustmlx/src/eval/schedule.rs"));
+    assert!(sched.iter().any(|(_, l)| l.contains("struct NodeEncoder")), "non_test_lines missed NodeEncoder in schedule.rs");
+    let gq = non_test_lines(&root().join("crates/reference/src/gguf_quant.rs"));
+    assert!(gq.len() > 300, "non_test_lines truncated gguf_quant.rs after #[cfg(test)] mod tests; (got {})", gq.len());
 }
 
 /// The raw Metal compute encoder is confined to eval.rs's batch/node encoders. Every GPU
@@ -374,7 +564,8 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
             }
             // eval.rs, or its submodules once it is split (docs/FILE_SIZES.md)
             let in_eval = r == "crates/rustmlx/src/eval.rs" || r.starts_with("crates/rustmlx/src/eval/");
-            let ok = in_eval && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
+            let no_alias = !l.contains("ComputeEncoder as");
+            let ok = in_eval && no_alias && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
             if !ok {
                 v.push(format!("{r}:{n}: {}", l.trim()));
             }
@@ -395,11 +586,10 @@ fn node_encoder_has_no_trait_impls() {
     assert!(src.iter().any(|f| fs::read_to_string(f).unwrap().contains("struct NodeEncoder")));
     let mut v = vec![];
     for f in src {
-        for (n, l) in non_test_lines(&f) {
-            let t = l.trim_start();
-            if t.starts_with("impl") && t.contains(" for NodeEncoder") {
-                v.push(format!("{}:{n}: {}", rel(&f), l.trim()));
-            }
+        let joined: String = non_test_lines(&f).into_iter().map(|(_, l)| l).collect::<Vec<_>>().join(" ");
+        let collapsed: String = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.contains(" for NodeEncoder") {
+            v.push(format!("{}: trait impl `for NodeEncoder` found", rel(&f)));
         }
     }
     report(v, "NodeEncoder must have no trait impls (in particular no Deref/AsRef/Borrow to ComputeEncoder)");
@@ -415,26 +605,21 @@ struct Cap {
     bytes: usize,
 }
 
-/// Runtime, kernel, example and script sources (`.rs`, `.metal`, `.py`, `.sh`, `.c`): about
-/// 13k tokens at 3.5 bytes per token.
-const SOURCE_CAP: Cap = Cap { class: "source", lines: 1000, bytes: 45_000 };
-/// Integration tests and their support files (`crates/*/tests/`).
-const TEST_CAP: Cap = Cap { class: "test", lines: 1200, bytes: 55_000 };
-/// Markdown: about 12.5k tokens at 4 bytes per token. Prose has no line cap.
-const DOC_CAP: Cap = Cap { class: "doc", lines: usize::MAX, bytes: 50_000 };
+/// Runtime, kernel, example and script sources (`.rs`, `.py`, `.sh`, `.c`): kept below the
+/// 800-line / 46 KB single-read tool boundary (~10.3k tokens at 3.5 bytes per token).
+const SOURCE_CAP: Cap = Cap { class: "source", lines: 750, bytes: 36_000 };
+/// Metal shader files (`crates/kernels/src/msl/*.metal`): ~9.7k tokens max.
+const METAL_CAP: Cap = Cap { class: "metal", lines: 650, bytes: 34_000 };
+/// Integration and unit test modules (`crates/*/tests/`, `**/tests.rs`, `**/region_tests.rs`).
+const TEST_CAP: Cap = Cap { class: "test", lines: 800, bytes: 44_000 };
+/// Markdown documentation (`README.md`, `docs/**/*.md`): single-read cap (~10.5k tokens).
+const DOC_CAP: Cap = Cap { class: "doc", lines: 750, bytes: 42_000 };
 /// A file-reading tool truncates longer lines (fixtures and generated files are exempt).
 const MAX_LINE_BYTES: usize = 2000;
 
-/// The ratchet: files over their hard cap when the cap was introduced, each with its size
-/// (lines, bytes) at that time as a ceiling. A listed file may not grow past its ceiling;
-/// when it shrinks, lower the ceiling (the test asks once it is 50 lines or 2 KB smaller);
-/// when it is under the cap, delete its entry. New entries are not allowed: split the file
-/// instead (docs/FILE_SIZES.md has the plan for each one below).
-const OVERSIZED: &[(&str, usize, usize)] = &[
-    // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
-    // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
-    ("docs/ROADMAP.md", 1092, 83_810),
-];
+/// The ratchet: emptied now that every historical monolith (`eval.rs`, `array.rs`, `FP_CONTRACT.md`,
+/// `ROADMAP.md`, etc.) has been split below the single-read caps. Keep empty (`&[]`).
+const OVERSIZED: &[(&str, usize, usize)] = &[];
 
 /// Slack before a shrunken ceiling must be lowered (so routine edits need not touch this file).
 const RATCHET_SLACK: (usize, usize) = (50, 2048);
@@ -455,11 +640,14 @@ fn sized_files() -> Vec<(PathBuf, Option<&'static Cap>)> {
             let r = rel(&p);
             let text = fs::read_to_string(&p).unwrap_or_default();
             let generated = text.lines().take(3).any(|l| l.contains("@generated"));
+            let is_unit_test_file = p.file_name().is_some_and(|n| n == "tests.rs" || n == "region_tests.rs");
             let cap = if r.contains("/tests/fixtures/") || generated {
                 None
             } else if r.ends_with(".md") {
                 Some(&DOC_CAP)
-            } else if r.starts_with("crates/") && r.contains("/tests/") {
+            } else if r.ends_with(".metal") {
+                Some(&METAL_CAP)
+            } else if (r.starts_with("crates/") && r.contains("/tests/")) || is_unit_test_file {
                 Some(&TEST_CAP)
             } else {
                 Some(&SOURCE_CAP)
@@ -529,8 +717,9 @@ fn size_scanner_sees_the_workspace() {
     let all = sized_files();
     let class = |f: &str| all.iter().find(|(p, _)| rel(p) == f).map(|(_, c)| c.map(|c| c.class));
     assert_eq!(class("crates/rustmlx/src/eval.rs"), Some(Some("source")));
-    assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("source")));
+    assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("metal")));
     assert_eq!(class("crates/rustmlx/tests/lora/main.rs"), Some(Some("test")));
+    assert_eq!(class("crates/rustmlx/src/linear/tests.rs"), Some(Some("test")));
     assert_eq!(class("docs/FP_CONTRACT.md"), Some(Some("doc")));
     assert_eq!(class("README.md"), Some(Some("doc")));
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
@@ -571,16 +760,29 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
     let known = quoted(table);
     assert!(known.contains(&"qwen3".to_string()) && known.contains(&"qwen3_5_text".to_string()), "table parse: {known:?}");
-    // named by a loader only to be refused (docs/LINEAR_ATTENTION.md)
-    let refused = ["qwen3_next", "qwen4"];
+    // named by a loader only to be refused (docs/LINEAR_ATTENTION.md, hf_to_gguf/tensors.rs)
+    let refused = ["qwen3_next", "qwen4", "qwen3-reranker", "qwen3-vl-reranker"];
     let mut v = vec![];
-    for f in ["nn.rs", "moe.rs", "moe/layer.rs", "linear.rs", "gguf/model.rs", "hf_to_gguf.rs", "hf_to_gguf/hybrid_moe.rs"] {
-        let p = root().join("crates/rustmlx/src").join(f);
-        for (n, l) in code_lines(&p) {
+    let mut src = vec![];
+    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    for p in src {
+        let r = rel(&p);
+        if r == "crates/rustmlx/src/rope.rs"
+            || r.starts_with("crates/rustmlx/src/bin/")
+            || r.starts_with("crates/rustmlx/src/tokenizer/")
+            || r == "crates/rustmlx/src/hf_to_gguf/tokenizer.rs"
+        {
+            continue;
+        }
+        for (n, l) in non_test_lines(&p) {
             for q in quoted(&l) {
-                let model_type = ["qwen", "llama", "mistral", "inkling", "muse", "gemma"].iter().any(|p| q.starts_with(p)) && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+                if q.ends_with('_') {
+                    continue;
+                }
+                let model_type = ["qwen", "llama", "mistral", "inkling", "muse", "gemma"].iter().any(|px| q.starts_with(px))
+                    && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
                 if model_type && !known.contains(&q) && !refused.contains(&q.as_str()) {
-                    v.push(format!("crates/rustmlx/src/{f}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));
+                    v.push(format!("{r}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));
                 }
             }
         }

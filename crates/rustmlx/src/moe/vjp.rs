@@ -67,6 +67,22 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
             let dw = if need_w { Some(gather_matmul_dw(&inputs[0], &inputs[1], &inputs[2], g)?) } else { None };
             Ok(vec![dx, None, dw])
         }
+        Prim::GatherMatmulDw { e } => {
+            // Second-order derivative of `dW[e, n, k] = sum_{idx[m] == e} R_T(g[m, n] * x[m, k])`
+            // flows identically to differentiating the defining chunked outer-product + scatter_add_rows graph.
+            let (x, idx, fwd_g) = (&inputs[0], &inputs[1], &inputs[2]);
+            let dummy_w = Array::scalar(0.0, g.device())?
+                .try_astype(g.dtype())?
+                .try_broadcast_to(&[e as usize, g.shape()[1], g.shape()[2]])?;
+            let nk = g.shape()[1].saturating_mul(g.shape()[2]);
+            let rows = dw_chunk_rows(e as usize, nk);
+            let f = |p: &[Array]| Ok(vec![gather_matmul_dw_chunked(&p[0], idx, &dummy_w, &p[1], rows)?]);
+            let (_, gs) = crate::grad::vjp(f, &[x.clone(), fwd_g.clone()], std::slice::from_ref(g))?;
+            let mut it = gs.into_iter();
+            let gx = if need_x { it.next() } else { let _ = it.next(); None };
+            let gg = if need_w { it.next() } else { None };
+            Ok(vec![gx, None, gg])
+        }
         Prim::GatherQMatmul { group, bits } => {
             if !need_x {
                 return Ok(vec![None; 5]);
@@ -114,7 +130,27 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
 
 fn gather_matmul_dw(x: &Array, idx: &Array, w: &Array, g: &Array) -> Result<Array> {
     let (e, n, k) = (w.shape()[0], w.shape()[1], w.shape()[2]);
+    let rows = x.shape()[0].checked_mul(x.shape()[1]).ok_or_else(|| invalid("gather_matmul VJP: row count overflow".into()))?;
     let nk = n.checked_mul(k).ok_or_else(|| invalid("gather_matmul VJP: weight size overflow".into()))?;
+    let dev = g.device();
+    let dt = w.dtype();
+    if rows == 0 || nk == 0 || e == 0 {
+        return Array::scalar(0.0, dev)?.try_astype(dt)?.try_broadcast_to(&[e, n, k]);
+    }
+    let small = rows <= e * super::GATHER_SMALL_ROWS_PER_EXPERT;
+    let bm = if small { kernels::MatmulParams::SMALL_TILE_M } else { kernels::MatmulParams::TILE_M };
+    let max_items = rows.div_ceil(bm).saturating_add(e).saturating_add(1);
+    if max_items <= 65535 && u32::try_from(e).is_ok() && u32::try_from(n).is_ok() && u32::try_from(k).is_ok() {
+        let xg = if x.dtype() == dt { x.clone() } else { x.try_astype(dt)? };
+        let gg = if g.dtype() == dt { g.clone() } else { g.try_astype(dt)? };
+        return Array::op(
+            Prim::GatherMatmulDw { e: e as u32 },
+            dt,
+            vec![e, n, k],
+            dev,
+            vec![xg, idx.try_contiguous()?, gg],
+        );
+    }
     gather_matmul_dw_chunked(x, idx, w, g, dw_chunk_rows(e, nk))
 }
 
@@ -200,6 +236,8 @@ mod tests {
                 let g = Array::from_slice(&gv, &[t, s, n], dev).unwrap().astype(dt);
                 let idx = Array::from_indices(&idxv, &[t, s], dev).unwrap();
                 let full = gather_matmul_dw_chunked(&x, &idx, &w, &g, t * s).unwrap().to_bits().unwrap();
+                let fast = gather_matmul_dw(&x, &idx, &w, &g).unwrap().to_bits().unwrap();
+                assert_eq!(fast, full, "{dt:?} {dev:?} bucketed gather_matmul_dw diverged from unchunked dW");
                 for chunk in [1usize, 2, 3, 5, 13] {
                     let got = gather_matmul_dw_chunked(&x, &idx, &w, &g, chunk).unwrap().to_bits().unwrap();
                     assert_eq!(got, full, "{dt:?} {dev:?} chunk={chunk} diverged from unchunked dW");

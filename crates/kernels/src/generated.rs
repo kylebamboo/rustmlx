@@ -307,10 +307,10 @@ impl Context {
         false
     }
 
-    /// Compile generated kernels `(name, key, source)` whose names are free, in one library (the
-    /// base source plus each kernel's; bit-exact options), following the module rules. An error
-    /// means the environment is unhealthy (rule 3): nothing is marked and those regions run per
-    /// node.
+    /// Compile generated kernels `(name, key, source)` whose names are free (the base source plus
+    /// each kernel's, across up to 4 parallel chunk libraries for batches of `>= 8` kernels;
+    /// bit-exact options), following the module rules. An error means the environment is unhealthy
+    /// (rule 3): nothing is marked and those regions run per node.
     pub fn compile_generated(&self, kernels: &[Source]) -> Result<()> {
         let (todo, base, of, clears) = {
             let g = self.generated_state();
@@ -339,9 +339,66 @@ impl Context {
         self.build(&todo, &at, &opts)
     }
 
-    /// Build `kernels` in one library; bisect a failed batch (rule 4); check a failed singleton
-    /// against the base library in the same attempt (rule 1, or rule 3).
+    /// Build `kernels` in parallel libraries across worker threads when `todo.len() >= 8` and no
+    /// test hook/fault is active, or in one library otherwise; bisect a failed batch (rule 4);
+    /// check a failed singleton against the base library in the same attempt (rule 1, or rule 3).
     fn build(&self, kernels: &[&Source], at: &Attempt, opts: &CompileOptions) -> Result<()> {
+        let can_parallel = kernels.len() >= 8 && {
+            let g = self.generated_state();
+            !g.fault && g.hook.is_none() && g.base.is_none()
+        };
+        if can_parallel {
+            let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 4).min(kernels.len() / 4);
+            if workers > 1 {
+                let chunk_sz = kernels.len().div_ceil(workers);
+                type ChunkBuild<'a> = (&'a [&'a Source], Result<Vec<Result<ComputePipeline>>>);
+                let built: Vec<ChunkBuild<'_>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = kernels
+                        .chunks(chunk_sz)
+                        .map(|chunk| {
+                            let base_src = at.base;
+                            s.spawn(move || {
+                                let thread_opts = CompileOptions::bit_exact()?;
+                                let lib = self.library(chunk, base_src, &thread_opts)?;
+                                let psos = chunk
+                                    .iter()
+                                    .map(|(name, _, _)| lib.function(name).and_then(|f| self.device.new_compute_pipeline(&f)))
+                                    .collect::<Vec<_>>();
+                                Ok(psos)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .zip(kernels.chunks(chunk_sz))
+                        .map(|(h, chunk)| {
+                            let res = h.join().unwrap_or_else(|_| Err(Error::Internal("shader compile worker panicked".into())));
+                            (chunk, res)
+                        })
+                        .collect()
+                });
+                for (chunk, res) in built {
+                    match res {
+                        Ok(psos) => {
+                            for (k, pso) in chunk.iter().zip(psos) {
+                                self.store_built(pso, k, at, opts)?;
+                            }
+                        }
+                        Err(e) if chunk.len() == 1 => self.isolate(chunk[0], format!("{e}"), at, opts)?,
+                        Err(_) => {
+                            let (a, b) = chunk.split_at(chunk.len() / 2);
+                            self.build_serial(a, at, opts)?;
+                            self.build_serial(b, at, opts)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.build_serial(kernels, at, opts)
+    }
+
+    fn build_serial(&self, kernels: &[&Source], at: &Attempt, opts: &CompileOptions) -> Result<()> {
         match self.library(kernels, at.base, opts) {
             Ok(lib) => {
                 for k in kernels {
@@ -352,8 +409,8 @@ impl Context {
             Err(e) if kernels.len() == 1 => self.isolate(kernels[0], format!("{e}"), at, opts),
             Err(_) => {
                 let (a, b) = kernels.split_at(kernels.len() / 2);
-                self.build(a, at, opts)?;
-                self.build(b, at, opts)
+                self.build_serial(a, at, opts)?;
+                self.build_serial(b, at, opts)
             }
         }
     }
@@ -409,8 +466,13 @@ impl Context {
     /// function or pipeline cannot be made and the base library still builds (rule 1), or its
     /// pipeline breaks the dispatch contract. Only a free name is written (rule 5).
     fn store(&self, lib: &Library, k: &Source, at: &Attempt, opts: &CompileOptions) -> Result<()> {
+        let pso = lib.function(&k.0).and_then(|f| self.device.new_compute_pipeline(&f));
+        self.store_built(pso, k, at, opts)
+    }
+
+    fn store_built(&self, pso: Result<ComputePipeline>, k: &Source, at: &Attempt, opts: &CompileOptions) -> Result<()> {
         let (name, key, _) = k;
-        let entry = match lib.function(name).and_then(|f| self.device.new_compute_pipeline(&f)) {
+        let entry = match pso {
             Ok(p) if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= THREADGROUP => CacheEntry::Ready(Arc::new(p)),
             Ok(_) => CacheEntry::Failed { cause: format!("{name}: generated pipeline violates the dispatch contract") },
             Err(e) => return self.isolate(k, format!("{e}"), at, opts),
