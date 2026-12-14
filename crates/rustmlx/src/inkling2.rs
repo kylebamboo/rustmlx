@@ -14,7 +14,12 @@ use crate::nn::{Config, Linear, Projections, RmsNorm};
 use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result};
 
 mod forward;
+mod rel_attn;
 pub use forward::forward_hidden;
+pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_rel_sink_attention};
+pub(crate) use rel_attn::{
+    encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, unfused_rel_sink_attention,
+};
 
 const TANH_SPLIT: f32 = 0.625;
 const TANH_P0: f32 = -3.333_328e-1;
@@ -409,6 +414,7 @@ pub(crate) fn adjust_kv_estimate(
     ink: &Inkling2Extra,
     c: &Config,
     _dt: Dtype,
+    device: Device,
     prompt: usize,
     context: usize,
     config: &KvCacheConfig,
@@ -428,12 +434,24 @@ pub(crate) fn adjust_kv_estimate(
         est.peak_bytes = est.peak_bytes.saturating_add(conv_total);
     }
 
-    let call = if usage == KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
-    let t_call = config.chunk().map_or(call, |ch| ch.min(call)).max(1);
-    let tile_q = t_call.min(forward::ATTN_Q_TILE);
-    let score_scratch = 3usize.saturating_mul(bucket(
-        c.num_heads.saturating_mul(tile_q).saturating_mul(context.max(1) + 1).saturating_mul(4),
-    ));
-    est.transient_bytes = est.transient_bytes.saturating_add(score_scratch);
-    est.peak_bytes = est.peak_bytes.saturating_add(score_scratch);
+    if device == Device::Gpu {
+        let call = if usage == KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
+        let t_call = config.chunk().map_or(call, |ch| ch.min(call)).max(1);
+        let max_vis = if ink.config.is_swa.iter().all(|&s| s) && ink.config.sliding_window > 0 {
+            context.max(1).min(ink.config.sliding_window)
+        } else {
+            context.max(1)
+        };
+        let row_bytes = c.num_heads.saturating_mul(max_vis).saturating_mul(4).max(1);
+        let max_buf = crate::context().map_or(usize::MAX, |ctx| ctx.max_buffer_length);
+        let dec_cap = crate::eval::attention_decode_cap(max_buf);
+        let qc = (dec_cap / row_bytes).clamp(1, t_call);
+        let s = if slots == 0 { 0 } else { bucket(row_bytes.saturating_mul(qc)) };
+        let total_scratch = s.saturating_add((256usize << 20).min(slots.saturating_sub(1).saturating_mul(s)));
+        est.peak_bytes = est
+            .peak_bytes
+            .saturating_sub(est.attention_scratch_bytes)
+            .saturating_add(total_scratch);
+        est.attention_scratch_bytes = total_scratch;
+    }
 }

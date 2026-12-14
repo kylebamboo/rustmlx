@@ -163,6 +163,10 @@ pub(crate) enum Prim {
     /// Qwen4 indirect-indexed sparse GQA attention (`docs/FP_CONTRACT_QWEN4.md` §3.5);
     /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], key_idx U32 [B, Tq, max_keys], counts U32 [B, Tq]]`.
     QsaAttention { scale_bits: u32 },
+    /// Inkling 2 fused relative-position + dynamic zero-sink + causal/SWA GQA attention
+    /// (`docs/FP_CONTRACT_INKLING2.md` §2.3);
+    /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], rel_table F32 [B, H, Tq, E + 1]]`.
+    RelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

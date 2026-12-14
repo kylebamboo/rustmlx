@@ -4,127 +4,20 @@
 
 use super::{
     Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2LoopLayer, depth_mix,
-    l2_clip_f32, loop_control, shortconv, tau_table,
+    l2_clip_f32, loop_control, shortconv, tau_table, try_rel_sink_attention,
 };
 use crate::kvcache::KvCache;
 use crate::linear::sigmoid_f32;
 use crate::nn::LlamaModel;
 use crate::qwen4::append_kv_4d;
-use crate::{Array, BinaryOp, Device, Dtype, Error, MatmulImpl, Result};
-
-/// Query-row tile size for [`rel_sink_gqa_attention`]: rows are independent, so tiling changes
-/// zero bits while bounding `[B, H, tile, T_kv + 1]` `f32` score/softmax temporaries.
-pub(crate) const ATTN_Q_TILE: usize = 128;
-
-/// Precomputed per-tile relative-distance bucket indices (`[1, 1, sub_q, T_kv]` `u32`) and
-/// causal/SWA additive visibility mask (`[1, 1, 1, sub_q, T_kv]` `f32`: `0.0` visible, `-inf` masked).
-struct RelPosTile {
-    q_start: usize,
-    sub_q: usize,
-    buckets: Array,
-    vis_mask: Array,
-}
-
-/// Shared SWA and global relative-position / mask tiles for all 48 layer visits of one forward call.
-struct CallTables {
-    tau: Array,
-    swa_tiles: Vec<RelPosTile>,
-    global_tiles: Vec<RelPosTile>,
-}
-
-fn build_rel_tiles(
-    offset: usize,
-    tq: usize,
-    tk: usize,
-    extent: usize,
-    window: Option<usize>,
-    dev: Device,
-) -> Result<Vec<RelPosTile>> {
-    let mut tiles = Vec::with_capacity(tq.div_ceil(ATTN_Q_TILE));
-    let mut q0 = 0;
-    while q0 < tq {
-        let sub_q = (tq - q0).min(ATTN_Q_TILE);
-        let mut buckets = vec![0u32; sub_q * tk];
-        let mut mask = vec![f32::NEG_INFINITY; sub_q * tk];
-        let ext_u32 = u32::try_from(extent).map_err(|_| Error::Unsupported("relative_extent exceeds u32".into()))?;
-        for qi in 0..sub_q {
-            let pq = offset + q0 + qi;
-            for pk in 0..tk {
-                if pk <= pq {
-                    let dist = pq - pk;
-                    let visible = window.is_none_or(|w| dist < w);
-                    if visible {
-                        mask[qi * tk + pk] = 0.0;
-                    }
-                    buckets[qi * tk + pk] = if dist < extent { dist as u32 } else { ext_u32 };
-                } else {
-                    buckets[qi * tk + pk] = ext_u32;
-                }
-            }
-        }
-        tiles.push(RelPosTile {
-            q_start: q0,
-            sub_q,
-            buckets: Array::from_indices(&buckets, &[1, 1, sub_q, tk], dev)?,
-            vis_mask: Array::from_slice(&mask, &[1, 1, 1, sub_q, tk], dev)?,
-        });
-        q0 += sub_q;
-    }
-    Ok(tiles)
-}
-
-/// Relative-position + per-query dynamic-sink GQA attention (`docs/FP_CONTRACT_INKLING2.md` §2.3).
-fn rel_sink_gqa_attention(
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    rel_table: &Array,
-    tiles: &[RelPosTile],
-    mm: MatmulImpl,
-) -> Result<Array> {
-    let (&[b, h, _tq, d], &[bk, hkv, tk, dk]) = (q.shape(), k.shape()) else {
-        return Err(Error::InvalidArgument("rel_sink_gqa_attention expects 4-D Q/K/V".into()));
-    };
-    if bk != b || dk != d || v.shape() != [b, hkv, tk, d] || h == 0 || hkv == 0 || !h.is_multiple_of(hkv) {
-        return Err(Error::InvalidArgument("rel_sink_gqa_attention Q/K/V shape mismatch".into()));
-    }
-    let gq = h / hkv;
-    let (dt, dev) = (q.dtype(), q.device());
-    let k5t = k.try_reshape(&[b, hkv, 1, tk, d])?.try_transpose(&[0, 1, 2, 4, 3])?;
-    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
-    let scale = Array::scalar(reference::ops::rsqrt(d as f32), dev)?;
-    let zero_sink = Array::scalar(0.0, dev)?;
-
-    let mut outs = Vec::with_capacity(tiles.len());
-    for tile in tiles {
-        let sq = tile.sub_q;
-        let q_sub = q.try_slice(2, tile.q_start, tile.q_start + sq)?.try_reshape(&[b, hkv, gq, sq, d])?;
-        let qk = mm.matmul(&q_sub, &k5t)?.try_astype(Dtype::F32)?.try_binary(&scale, BinaryOp::Mul)?;
-
-        let rt_sub = rel_table.try_slice(2, tile.q_start, tile.q_start + sq)?;
-        let b_idx = tile.buckets.try_broadcast_to(&[b, h, sq, tk])?;
-        let rel_b = rt_sub.try_gather_last(&b_idx)?.try_reshape(&[b, hkv, gq, sq, tk])?;
-
-        let scores = qk.try_binary(&rel_b, BinaryOp::Add)?.try_binary(&tile.vis_mask, BinaryOp::Add)?;
-        let sink_col = zero_sink.try_broadcast_to(&[b, hkv, gq, sq, 1])?;
-        let scores_with_sink = Array::try_concatenate(&[&sink_col, &scores], -1)?;
-        let probs = scores_with_sink.try_softmax(-1)?.try_slice(-1, 1, tk + 1)?.try_astype(dt)?;
-        let ctx = mm.matmul(&probs, &v5)?.try_reshape(&[b, h, sq, d])?;
-        outs.push(ctx);
-    }
-    if outs.len() == 1 {
-        Ok(outs.swap_remove(0))
-    } else {
-        let refs: Vec<&Array> = outs.iter().collect();
-        Array::try_concatenate(&refs, 2)
-    }
-}
+use crate::{Array, BinaryOp, Dtype, Error, Result};
 
 struct SlotState<'a> {
     cache: Option<&'a KvCache>,
     new_kv: Vec<Option<(Array, Array)>>,
     new_conv: Vec<Option<Array>>,
     offset: usize,
+    off32: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,7 +32,7 @@ fn run_layer(
     blocks: &mut Vec<Array>,
     messages: Option<&Array>,
     loop_layer: Option<&Inkling2LoopLayer>,
-    tables: &CallTables,
+    tau: &Array,
     state: &mut SlotState<'_>,
 ) -> Result<Array> {
     let c = &model.config;
@@ -257,8 +150,8 @@ fn run_layer(
     )?;
 
     if !is_swa {
-        q32 = q32.try_binary(&tables.tau, BinaryOp::Mul)?;
-        r32 = r32.try_binary(&tables.tau, BinaryOp::Mul)?;
+        q32 = q32.try_binary(tau, BinaryOp::Mul)?;
+        r32 = r32.try_binary(tau, BinaryOp::Mul)?;
     }
 
     let q_heads = q32.try_astype(dt)?.try_transpose(&[0, 2, 1, 3])?;
@@ -271,19 +164,23 @@ fn run_layer(
         .matmul(&r_heads, &layer.rel_bias_padded.try_transpose(&[1, 0])?)?
         .try_binary(&sinks, BinaryOp::Sub)?; // [B, H, T, E_layer + 1]
 
-    let tiles = if is_swa { &tables.swa_tiles } else { &tables.global_tiles };
+    let (window, extent) = if is_swa {
+        let w32 = u32::try_from(cfg.sliding_window).map_err(|_| Error::Unsupported("sliding_window exceeds u32".into()))?;
+        (w32, cfg.sliding_window)
+    } else {
+        (0, cfg.relative_extent)
+    };
     let attn_ctx = match state.cache {
-        None => rel_sink_gqa_attention(&q_heads, &k_heads, &v_heads, &rel_table, tiles, mm)?,
+        None => try_rel_sink_attention(&q_heads, &k_heads, &v_heads, &rel_table, t, state.off32, window, extent)?,
         Some(ca) => {
             let need = state.offset + t;
             let target = ca.config().rows_at(need);
             let (kn, vn) = (ca.store_rows(&k_heads)?, ca.store_rows(&v_heads)?);
             let (pk, pv) = ca.stores(il).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
             let (kb, vb) = (append_kv_4d(pk, &kn, state.offset, target)?, append_kv_4d(pv, &vn, state.offset, target)?);
-            let ku = crate::kvcache::store::widened(&kb.try_slice(2, 0, need)?, dt)?;
-            let vu = crate::kvcache::store::widened(&vb.try_slice(2, 0, need)?, dt)?;
+            let o = try_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, state.off32, window, extent)?;
             state.new_kv[il] = Some((kb, vb));
-            rel_sink_gqa_attention(&q_heads, &ku, &vu, &rel_table, tiles, mm)?
+            o
         }
     };
 
@@ -334,6 +231,9 @@ pub fn forward_hidden(
     if cache.as_deref().is_some_and(|ca| ca.poisoned) {
         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
     }
+    if cache.as_deref().is_some_and(|ca| ca.config().window.is_some() || ca.config().quant.is_some()) {
+        return Err(Error::Unsupported("Inkling 2 relative-sink attention does not support --kv-window or --kv-quant cache overrides".into()));
+    }
     if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= cfg.vocab_size_unpadded) {
         return Err(Error::InvalidArgument(format!(
             "token id {bad} >= unpadded vocabulary size {}",
@@ -344,14 +244,8 @@ pub fn forward_hidden(
     let n_slots = cfg.cache_slots();
     let offset = cache.as_deref().map_or(0, KvCache::len);
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-    let tk = offset + t;
     let dev = model.device;
-
-    let tables = CallTables {
-        tau: tau_table(off32, t, cfg.log_scale_floor, cfg.log_scale_alpha, dev)?,
-        swa_tiles: build_rel_tiles(offset, t, tk, cfg.sliding_window, Some(cfg.sliding_window), dev)?,
-        global_tiles: build_rel_tiles(offset, t, tk, cfg.relative_extent, None, dev)?,
-    };
+    let tau = tau_table(off32, t, cfg.log_scale_floor, cfg.log_scale_alpha, dev)?;
 
     let mut cur = ink.tok_norm.forward(&model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?)?;
     let mut blocks: Vec<Array> = Vec::new();
@@ -360,18 +254,19 @@ pub fn forward_hidden(
         new_kv: (0..n_slots).map(|_| None).collect(),
         new_conv: (0..n_slots).map(|_| None).collect(),
         offset,
+        off32,
     };
 
     let n_phys = ink.layers.len();
     match &cfg.loop_cfg {
         None => {
             for (ip, layer) in ink.layers.iter().enumerate() {
-                cur = run_layer(model, ink, cfg, layer, ip, ip, &cur, &mut blocks, None, None, &tables, &mut state)?;
+                cur = run_layer(model, ink, cfg, layer, ip, ip, &cur, &mut blocks, None, None, &tau, &mut state)?;
             }
         }
         Some(lp) => {
             for ip in 0..lp.core_start {
-                cur = run_layer(model, ink, cfg, &ink.layers[ip], ip, ip, &cur, &mut blocks, None, None, &tables, &mut state)?;
+                cur = run_layer(model, ink, cfg, &ink.layers[ip], ip, ip, &cur, &mut blocks, None, None, &tau, &mut state)?;
             }
             let prelude = cur.clone();
             let prelude_blocks = blocks.clone();
@@ -404,17 +299,17 @@ pub fn forward_hidden(
                             &mut blocks,
                             Some(&msgs),
                             Some(ll),
-                            &tables,
+                            &tau,
                             &mut state,
                         )?;
                     } else {
-                        cur = run_layer(model, ink, cfg, &ink.layers[ip], il, ip, &cur, &mut blocks, None, None, &tables, &mut state)?;
+                        cur = run_layer(model, ink, cfg, &ink.layers[ip], il, ip, &cur, &mut blocks, None, None, &tau, &mut state)?;
                     }
                 }
             }
 
             for ip in lp.core_end..n_phys {
-                cur = run_layer(model, ink, cfg, &ink.layers[ip], ip, ip, &cur, &mut blocks, None, None, &tables, &mut state)?;
+                cur = run_layer(model, ink, cfg, &ink.layers[ip], ip, ip, &cur, &mut blocks, None, None, &tau, &mut state)?;
             }
         }
     }

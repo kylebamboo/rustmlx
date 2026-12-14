@@ -457,6 +457,9 @@ pub(super) fn encode_gpu(
         Prim::QsaAttention { scale_bits } => {
             dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;
         }
+        Prim::RelSinkAttention { tk, offset, window, extent } => {
+            dispatches = crate::inkling2::encode_rel_sink_gpu((ctx, enc), (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)

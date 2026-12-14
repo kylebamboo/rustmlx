@@ -7,8 +7,10 @@
 use rustmlx::alloc;
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
+use rustmlx::inkling2::try_rel_sink_attention;
+use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::lora::{LoraAdapter, LoraConfig};
-use rustmlx::{Device, Result};
+use rustmlx::{Array, BinaryOp, Device, Dtype, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -268,5 +270,197 @@ fn q8_inkling2_detaches_file_image_and_deduplicates_weight_bytes() -> Result<()>
     assert_eq!(logits.shape(), &[1, 50]);
     let vals = logits.to_vec()?;
     assert!(vals.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+/// Independent dense unfused oracle of `docs/FP_CONTRACT_INKLING2.md` §2.3 over full `[0..tk)`
+/// widened K/V with prepended column-`0` `0.0_f32` zero-sink.
+#[allow(clippy::too_many_arguments)]
+fn unfused_rel_sink_oracle(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    rel_table: &Array,
+    tk: usize,
+    offset: u32,
+    window: u32,
+    extent: usize,
+) -> Result<Array> {
+    let &[b, h, tq, d] = q.shape() else { unreachable!() };
+    let hkv = k.shape()[1];
+    let gq = h / hkv;
+    let (dt, dev) = (q.dtype(), q.device());
+    let ku = k.try_slice(2, 0, tk)?.try_astype(dt)?;
+    let vu = v.try_slice(2, 0, tk)?.try_astype(dt)?;
+    let k5t = ku.try_reshape(&[b, hkv, 1, tk, d])?.try_transpose(&[0, 1, 2, 4, 3])?;
+    let v5 = vu.try_reshape(&[b, hkv, 1, tk, d])?;
+    let scale = Array::scalar(reference::ops::rsqrt(d as f32), dev)?;
+    let zero_sink = Array::scalar(0.0, dev)?;
+
+    let mut buckets = vec![0u32; tq * tk];
+    let mut mask = vec![f32::NEG_INFINITY; tq * tk];
+    for qi in 0..tq {
+        let pq = offset as usize + qi;
+        for pk in 0..tk {
+            if pk <= pq {
+                let dist = pq - pk;
+                if window == 0 || dist < window as usize {
+                    mask[qi * tk + pk] = 0.0;
+                }
+                buckets[qi * tk + pk] = dist.min(extent) as u32;
+            } else {
+                buckets[qi * tk + pk] = extent as u32;
+            }
+        }
+    }
+    let b_idx = Array::from_indices(&buckets, &[1, 1, tq, tk], dev)?.try_broadcast_to(&[b, h, tq, tk])?;
+    let vis_mask = Array::from_slice(&mask, &[1, 1, 1, tq, tk], dev)?;
+    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
+    let qk = q5.try_matmul(&k5t)?.try_astype(Dtype::F32)?.try_binary(&scale, BinaryOp::Mul)?;
+    let rel_b = rel_table.try_gather_last(&b_idx)?.try_reshape(&[b, hkv, gq, tq, tk])?;
+    let scores = qk.try_binary(&rel_b, BinaryOp::Add)?.try_binary(&vis_mask, BinaryOp::Add)?;
+    let sink_col = zero_sink.try_broadcast_to(&[b, hkv, gq, tq, 1])?;
+    let scores_with_sink = Array::try_concatenate(&[&sink_col, &scores], -1)?;
+    let probs = scores_with_sink.try_softmax(-1)?.try_slice(-1, 1, tk + 1)?.try_astype(dt)?;
+    probs.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+}
+
+#[test]
+fn rel_sink_attention_gpu_eq_cpu_eq_oracle_vjp_and_mutations() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Exercise:
+    // 1. Both `gc == 1` (`Tq = 1`, decode) and `gc > 1` (`Tq = 5`, prefill; `G = 10` non-power-of-two),
+    //    crossing multiple 256-lane reduction blocks (`offset = 540`, `tk = 545`, `cap = 600 > tk`)
+    //    with SWA (`window = 37`, `w0 > 512`) and global (`window = 0`, `extent = 64`), plus odd
+    //    `d = 40` (crossing 16-col `rel_sink_scores` and 32-lane `rel_sink_pv` tails) across
+    //    `F32`, `BF16`, `F16`, `f32_kvbf16`, and `f32_kvf16`.
+    let (b, h, hkv, d, cap, tk) = (2usize, 20usize, 2usize, 40usize, 600usize, 545usize);
+    let q_raw = synth_vals(b * h * 20 * d, 9101, 1.4);
+    let k_raw = synth_vals(b * hkv * cap * d, 9102, 1.4);
+    let v_raw = synth_vals(b * hkv * cap * d, 9103, 1.4);
+
+    for &(tq, cur_tk, offset, window, extent) in &[
+        (1usize, tk, 544u32, 37u32, 37usize), // SWA decode past 2 x 256 blocks (`w0 = 508`)
+        (5, tk, 540, 37, 37),                 // SWA multi-row prefill (`gc > 1`)
+        (1, tk, 544, 0, 64),                  // Global decode (`window = 0`, clamped `dist >= extent`)
+        (5, tk, 540, 0, 64),                  // Global multi-row (`gc > 1`)
+        (2, tk, 610, 8, 8),                   // Fully masked (`w0 > tk` -> `n_vis == 0` -> `+0.0`)
+        (20, 10, 0, 5, 5),                    // Interior SWA peak (`offset < tk < offset + tq`: `i=0->1, i=9->5, i=19->0`)
+    ] {
+        let rt_raw = synth_vals(b * h * tq * (extent + 1), 9200 + tq as u64 + window as u64, 1.1);
+        for (q_dt, kv_dt) in [
+            (Dtype::F32, Dtype::F32),
+            (Dtype::BF16, Dtype::BF16),
+            (Dtype::F16, Dtype::F16),
+            (Dtype::F32, Dtype::BF16),
+            (Dtype::F32, Dtype::F16),
+        ] {
+            let run_dev = |dev: Device| -> Result<(Vec<u32>, Vec<u32>)> {
+                let q = Array::from_slice(&q_raw[..b * h * tq * d], &[b, h, tq, d], dev)?.try_astype(q_dt)?;
+                // Slice `[0..cap)` out of `[0..cap)` head-strided storage with `cap > cur_tk`
+                let k = Array::from_slice(&k_raw, &[b, hkv, cap, d], dev)?.try_astype(kv_dt)?;
+                let v = Array::from_slice(&v_raw, &[b, hkv, cap, d], dev)?.try_astype(kv_dt)?;
+                let rt = Array::from_slice(&rt_raw, &[b, h, tq, extent + 1], dev)?;
+                let fused = try_rel_sink_attention(&q, &k, &v, &rt, cur_tk, offset, window, extent)?.to_bits()?;
+                let oracle = unfused_rel_sink_oracle(&q, &k, &v, &rt, cur_tk, offset, window, extent)?.to_bits()?;
+                Ok((fused, oracle))
+            };
+            let (g_fused, g_oracle) = run_dev(Device::Gpu)?;
+            let (c_fused, c_oracle) = run_dev(Device::Cpu)?;
+            assert_eq!(g_fused, c_fused, "GPU != CPU: tq={tq} off={offset} win={window} q={q_dt:?} kv={kv_dt:?}");
+            assert_eq!(g_fused, g_oracle, "GPU fused != oracle: tq={tq} off={offset} win={window} q={q_dt:?} kv={kv_dt:?}");
+            assert_eq!(c_fused, c_oracle, "CPU fused != oracle: tq={tq} off={offset} win={window} q={q_dt:?} kv={kv_dt:?}");
+        }
+    }
+
+    // 2. Reverse-mode VJP: `grad(Prim::RelSinkAttention)` == `grad(unfused_rel_sink_oracle)` == CPU
+    //    across a 256-lane boundary (`tq = 6, tk = 300, offset = 294, window = 29`).
+    let (vb, vh, vhkv, vtq, vtk, vd, vwin, vext) = (1usize, 4usize, 2usize, 6usize, 300usize, 16usize, 29u32, 29usize);
+    let voff = 294u32;
+    let vq = synth_vals(vb * vh * vtq * vd, 9401, 0.9);
+    let vk = synth_vals(vb * vhkv * vtk * vd, 9402, 0.9);
+    let vv = synth_vals(vb * vhkv * vtk * vd, 9403, 0.9);
+    let vrt = synth_vals(vb * vh * vtq * (vext + 1), 9404, 0.7);
+    let vcot = synth_vals(vb * vh * vtq * vd, 9405, 0.5);
+
+    for dt in [Dtype::F32, Dtype::BF16] {
+        let grads = |dev: Device, use_fused: bool| -> Result<Vec<Vec<u32>>> {
+            let q = Array::from_slice(&vq, &[vb, vh, vtq, vd], dev)?.try_astype(dt)?;
+            let k = Array::from_slice(&vk, &[vb, vhkv, vtk, vd], dev)?.try_astype(dt)?;
+            let v = Array::from_slice(&vv, &[vb, vhkv, vtk, vd], dev)?.try_astype(dt)?;
+            let rt = Array::from_slice(&vrt, &[vb, vh, vtq, vext + 1], dev)?;
+            let cot = Array::from_slice(&vcot, &[vb, vh, vtq, vd], dev)?.try_astype(dt)?;
+            let (_, gs) = rustmlx::grad::vjp(
+                |p| {
+                    let y = if use_fused {
+                        try_rel_sink_attention(&p[0], &p[1], &p[2], &p[3], vtk, voff, vwin, vext)?
+                    } else {
+                        unfused_rel_sink_oracle(&p[0], &p[1], &p[2], &p[3], vtk, voff, vwin, vext)?
+                    };
+                    Ok(vec![y])
+                },
+                &[q, k, v, rt],
+                &[cot],
+            )?;
+            gs.into_iter().map(|g| g.to_bits()).collect()
+        };
+        let g_f = grads(Device::Gpu, true)?;
+        let g_u = grads(Device::Gpu, false)?;
+        let c_f = grads(Device::Cpu, true)?;
+        assert_eq!(g_f, g_u, "RelSinkAttention VJP != unfused oracle VJP ({dt:?})");
+        assert_eq!(g_f, c_f, "RelSinkAttention VJP GPU != CPU ({dt:?})");
+    }
+
+    // 3. Non-equivalent mutations (wrong window, wrong extent clamp, shifted offset) must change bits.
+    let qm = Array::from_slice(&vq, &[vb, vh, vtq, vd], Device::Gpu)?;
+    let km = Array::from_slice(&vk, &[vb, vhkv, vtk, vd], Device::Gpu)?;
+    let vm = Array::from_slice(&vv, &[vb, vhkv, vtk, vd], Device::Gpu)?;
+    let rtm = Array::from_slice(&vrt, &[vb, vh, vtq, vext + 1], Device::Gpu)?;
+    let base_bits = try_rel_sink_attention(&qm, &km, &vm, &rtm, vtk, voff, vwin, vext)?.to_bits()?;
+    let wrong_win = try_rel_sink_attention(&qm, &km, &vm, &rtm, vtk, voff, vwin - 1, vext)?.to_bits()?;
+    let no_win = try_rel_sink_attention(&qm, &km, &vm, &rtm, vtk, voff, 0, vext)?.to_bits()?;
+    let wrong_off = try_rel_sink_attention(&qm, &km, &vm, &rtm, vtk, voff - 1, vwin, vext)?.to_bits()?;
+    assert_ne!(base_bits, wrong_win, "shrinking SWA window must change output bits");
+    assert_ne!(base_bits, no_win, "disabling SWA window must change output bits");
+    assert_ne!(base_bits, wrong_off, "shifting query offset must change output bits");
+
+    // 4. End-to-end looped Inkling 2 model past 256 tokens (`270 > 256` and `>> swa_w = 8`):
+    //    cacheless == one-shot == chunked (`chunk = 64`) == 1-by-1 decode (F32 KV), plus default
+    //    16-bit BF16 KV GPU == CPU.
+    let tmp = TempFile(std::env::temp_dir().join(format!(
+        "rustmlx_inkling2_long_e2e_{}_{}.gguf",
+        std::process::id(),
+        alloc::host_time()
+    )));
+    let _ = write_large_q8_inkling_gguf(&tmp.0);
+    let mg = Gguf::open(&tmp.0, Device::Gpu)?.load_model()?;
+    let mc = Gguf::open(&tmp.0, Device::Cpu)?.load_model()?;
+    let seq: Vec<u32> = (0..270u32).map(|i| (i * 7 + 3) % 45).collect();
+
+    let uncached = mg.logits_from_hidden(&mg.hidden_states(&seq)?)?.try_slice(0, 269, 270)?.to_bits()?;
+    let f32_kv = KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() };
+    let one_shot = mg.forward(&seq, &mut mg.new_cache_with(f32_kv)?, true)?.to_bits()?;
+    assert_eq!(one_shot, uncached, "270-tok one-shot != cacheless");
+
+    let chunked = mg
+        .forward(
+            &seq,
+            &mut mg.new_cache_with(KvCacheConfig { store_dtype: Some(Dtype::F32), prefill_chunk: Some(64), ..Default::default() })?,
+            true,
+        )?
+        .to_bits()?;
+    assert_eq!(chunked, uncached, "270-tok chunked(64) != cacheless");
+
+    let mut dec_ca = mg.new_cache_with(f32_kv)?;
+    let _ = mg.forward(&seq[..265], &mut dec_ca, true)?;
+    let mut last_dec = Vec::new();
+    for &tk_id in &seq[265..] {
+        last_dec = mg.forward(&[tk_id], &mut dec_ca, true)?.to_bits()?;
+    }
+    assert_eq!(last_dec, uncached, "270-tok 1-by-1 decode != cacheless");
+
+    let bf_g = mg.forward(&seq[..40], &mut mg.new_cache(), true)?.to_bits()?;
+    let bf_c = mc.forward(&seq[..40], &mut mc.new_cache(), true)?.to_bits()?;
+    assert_eq!(bf_g, bf_c, "40-tok default BF16 KV GPU != CPU");
     Ok(())
 }

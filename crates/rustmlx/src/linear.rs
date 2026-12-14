@@ -622,7 +622,7 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
         crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
     }
     if let Some(ink) = &m.inkling2 {
-        crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, prompt, context, config, usage);
+        crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, m.device, prompt, context, config, usage);
     }
     if let Some(g4) = &m.gemma4 {
         crate::gemma4::adjust_kv_estimate(&mut est, g4, c, dt, m.device, m.attn_impl, prompt, context, config, usage);

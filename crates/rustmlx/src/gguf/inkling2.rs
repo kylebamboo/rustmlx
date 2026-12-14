@@ -94,6 +94,8 @@ impl Gguf {
             .to_vec();
 
         if is_swa.len() != layers
+            || head_dim == 0
+            || head_dim > crate::inkling2::REL_SINK_ATTN_MAX_D
             || relative_length == 0
             || relative_extent == 0
             || sliding_window == 0

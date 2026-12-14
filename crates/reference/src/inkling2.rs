@@ -251,6 +251,67 @@ pub fn loop_control_combine(
         .collect()
 }
 
+/// Fused Inkling 2 relative-position + dynamic zero-sink + causal/SWA attention row specification
+/// (`rel_sink_attention.metal`, `docs/FP_CONTRACT_INKLING2.md` §2.3):
+/// - `q`: `[d]` (`f32` widened from `dt`)
+/// - `k_at(pk)`, `v_at(pk)`: key/value rows `[d]` (`f32` widened from `kv_dt`) for visible
+///   positions `pk in w0 ..= min(pq, tk - 1)`
+/// - `rel_row`: `[extent + 1]` (`f32` `rel_table[b, h, i, :]`)
+///
+/// Returns `d` `f32` values to be stored once with `dt.store`.
+#[allow(clippy::too_many_arguments)]
+pub fn rel_sink_attention_row<'a>(
+    q: &[f32],
+    tk: usize,
+    pq: usize,
+    window: usize,
+    extent: usize,
+    rel_row: &[f32],
+    dt: Dtype,
+    k_at: impl Fn(usize) -> &'a [f32],
+    v_at: impl Fn(usize) -> &'a [f32],
+) -> Vec<f32> {
+    let d = q.len();
+    assert_eq!(rel_row.len(), extent + 1);
+    let w0 = if window != 0 && pq + 1 > window { pq + 1 - window } else { 0 };
+    if tk == 0 || w0 >= tk {
+        return vec![0.0f32; d];
+    }
+    let pq_end = pq.min(tk - 1);
+    if pq_end < w0 {
+        return vec![0.0f32; d];
+    }
+    let n_vis = pq_end - w0 + 1;
+    let scale = canon(rsqrt(d as f32));
+    let mut scores = Vec::with_capacity(n_vis);
+    let mut m = 0.0f32; // lane 0 holds the `0.0_f32` zero-sink column
+    for l in 0..n_vis {
+        let pk = w0 + l;
+        let kj = k_at(pk);
+        let dot_t = round_dt(dt, crate::linalg::dot_chain(d, |dd| q[dd], |dd| kj[dd]));
+        let qk = canon(mul(dot_t, scale));
+        let dist = pq - pk;
+        let bucket = dist.min(extent);
+        let s = canon(add(canon(add(qk, canon(rel_row[bucket]))), 0.0));
+        m = max_combine(m, flush(s));
+        scores.push(s);
+    }
+
+    let mut pos = Vec::with_capacity(1 + n_vis);
+    let mut exps = Vec::with_capacity(1 + n_vis);
+    pos.push(0);
+    exps.push(exp_f32(sub(0.0, m)));
+    for (l, &s) in scores.iter().enumerate() {
+        pos.push((w0 + l) + 1);
+        exps.push(exp_f32(sub(s, m)));
+    }
+    let sum = tree(&crate::kvcache::slotted(&pos, &exps), 0.0, add);
+    let probs: Vec<f32> = exps[1..].iter().map(|&e| round_dt(dt, div(e, sum))).collect();
+    (0..d)
+        .map(|dd| crate::linalg::dot_chain(n_vis, |l| probs[l], |l| v_at(w0 + l)[dd]))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

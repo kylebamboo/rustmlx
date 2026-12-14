@@ -76,24 +76,29 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
      - `R = l2_clip(R_raw, Some(attn_rel_clip), relative_clip)` (`attn_rel_clip` `[H, D_rel]`)
      - On global (`!is_swa`) layers: `Q = Q * tau`, `R = R * tau`.
      - Round `Q, K, V` to `dt`; in cached mode, `K, V` write into logical slot `il` (`0..N_slot`) in
-       `KvCacheConfig::store_dt(dt)` ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) and widen on read
-       to `K_all, V_all` (`[B, H_kv, T_kv, D_h]`).
+       `KvCacheConfig::store_dt(dt)` ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) and are read
+       in place by `Prim::RelSinkAttention` (`rel_sink_attention.metal` ↔
+       `reference::inkling2::rel_sink_attention_row`, `D_h <= 256`) over only the visible key window
+       `p_k in [w_0, min(p_q, T_kv - 1)]` (`w_0 = max(0, p_q + 1 - W_swa)` on SWA layers, `0` on global
+       layers) without widening `[0..T_kv)` `BF16`/`F16` KV stores to `F32` or uploading host bias masks.
    - Relative-position bias and per-query dynamic sink (`f32`):
      - Let `E_layer = W_swa` on SWA layers and `E_rel` on global layers.
        `attn_rel_bias` (`[E_layer, D_rel]` in `f32`) is zero-padded with one trailing zero row at index
        `E_layer` -> `B_pad` (`[E_layer + 1, D_rel]`).
      - `sinks = f32(linear(attn_sink_proj, inp_q))` (`[B, T, H]`), transposed to `[B, H, T, 1]`.
      - `rel_table = matmul(R.transpose([0, 2, 1, 3]), B_pad^T) - sinks` (`[B, H, T, E_layer + 1]`, `f32`).
-     - For query `i` at position `p_q = offset + i` and cached key `j` at position `p_k = j` (`0..T_kv`):
-       - Distance `d = p_q - p_k`; bucket `b(p_q, p_k) = d` if `0 <= d < E_layer` else `E_layer`.
-       - Visibility: `p_k <= p_q` on global layers; `p_k <= p_q && (p_q - p_k) < W_swa` on SWA layers.
-       - Pre-softmax logit (`f32`):
-         `score[b_s, h, i, j] = f32(QK^T[b_s, h, i, j]) * rsqrt(D_h as f32) + rel_table[b_s, h, i, b(p_q, j)]`
-         when visible, else `-inf`.
-     - Zero-sink softmax: prepend one `0.0_f32` column at key index `0` (`[B, H, T, 1 + T_kv]`, keeping
-       the sink and every visible key `j` at fixed reduction-tree lanes `0` and `j + 1` regardless of
-       trailing masked keys), run `softmax(-1)`, slice `[.., 1..1 + T_kv]`, cast to `dt`, and multiply
-       `probs @ V_all` -> `attn_ctx` (`[B, T, H * D_h]`).
+     - For query `i` at position `p_q = offset + i` and visible key `p_k in [w_0, min(p_q, T_kv - 1)]`:
+       - Distance `d = p_q - p_k`; bucket `b(p_q, p_k) = min(d, E_layer)`.
+       - Pre-softmax logit (`f32`, with explicit `+ 0.0_f32` canonicalizing `-0.0 -> +0.0` as in additive
+         `+0.0` mask visibility):
+         `score[b_s, h, i, p_k] = (f32(R_dt(dot_chain(Q[b_s, h, i], K[b_s, h_kv, p_k]))) * rsqrt(D_h as f32) + rel_table[b_s, h, i, b(p_q, p_k)]) + 0.0_f32`.
+     - Zero-sink softmax: place the `0.0_f32` sink at reduction-tree column `0` and each visible key `p_k`
+       at tree column `p_k + 1` (`first_l = (t + 256 - (w_0 + 1) % 256) % 256`, matching
+       `reference::kvcache::slotted` and 0-ULP bit-identical to prepending `[0.0_f32]` to `[0..T_kv)` for
+       finite non-overflowing evicted K/V), round each visible probability `p_l = R_dt(exp(s_l - m) / sum)`
+       to `dt`, and accumulate `dot_chain(l = 0..n_vis-1, p_l, V[b_s, h_kv, w_0 + l, dd])` stored once in
+       `dt` (`0.0` when `n_vis == 0`). Reverse-mode autodiff (`grad.rs`) differentiates through the
+       256-aligned SWA-windowed defining graph `unfused_rel_sink_attention`.
    - Output gate and post-attention shortconv:
      - `gated = attn_ctx * R_dt(sigmoid_f32(f32(linear(attn_gate, inp_q))))`.
      - `attn_out = convolve(linear(attn_output, gated), attn_post_conv, None)`.

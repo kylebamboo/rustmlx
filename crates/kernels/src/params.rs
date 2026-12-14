@@ -383,3 +383,53 @@ impl QsaSelectParams {
             .0
     }
 }
+
+/// Inkling 2 fused relative-position + dynamic zero-sink + SWA GQA attention constants.
+/// Mirrors `RxRelSinkAttnParams` in `rel_sink_attention.metal` (`docs/FP_CONTRACT_INKLING2.md` §2.3).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelSinkAttnParams {
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub tk: u32,
+    pub d: u32,
+    pub offset: u32,
+    pub window: u32,
+    pub extent: u32,
+    pub max_vis: u32,
+    pub kv_bs: u32,
+    pub kv_hs: u32,
+    pub q_i0: u32,
+    pub q_c: u32,
+    pub g0: u32,
+    pub gc: u32,
+    pub scale_bits: u32,
+}
+
+impl RelSinkAttnParams {
+    pub const MSL_SIZE: usize = 68;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[
+                self.b,
+                self.h,
+                self.hkv,
+                self.tq,
+                self.tk,
+                self.d,
+                self.offset,
+                self.window,
+                self.extent,
+                self.max_vis,
+                self.kv_bs,
+                self.kv_hs,
+                self.q_i0,
+                self.q_c,
+                self.g0,
+                self.gc,
+                self.scale_bits,
+            ])
+            .0
+    }
+}

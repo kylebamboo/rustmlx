@@ -324,6 +324,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::QsaSelect(params) => crate::qwen4::run_qsa_select_cpu(&params, inputs, ins)?,
         Prim::QsaAttention { scale_bits } => crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?,
+        Prim::RelSinkAttention { tk, offset, window, extent } => {
+            crate::inkling2::run_rel_sink_cpu((tk, offset, window, extent), node, inputs, ins)?
+        }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
