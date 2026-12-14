@@ -31,6 +31,7 @@ mod checkpoint;
 mod encode;
 pub(crate) use encode::encode_gpu;
 pub use checkpoint::checkpoints_taken;
+pub(crate) use checkpoint::KvPrefixSnapshot;
 mod estimate;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok};
@@ -230,6 +231,8 @@ pub struct KvCache {
     linear: NewLinear,
     /// Qwen4 QSA raw indexer keys per layer (`[1, cap, idx_dim]` f32 on QSA layers).
     pub(crate) qwen4_idx_k: Vec<Option<Array>>,
+    /// Qwen4 QSA finalized normed + RoPE-rotated block pool keys (`[1, 1, pool_cap, idx_dim]` f32).
+    pub(crate) qwen4_idx_pool: Vec<Option<Array>>,
     /// Qwen4 PLE dilated conv history per layer (`[1, hist, hc_dim]` on the PLE layer).
     pub(crate) qwen4_ple_conv: Vec<Option<Array>>,
     /// Up to `ngram_size - 1` most recent cached token IDs for Qwen4 PLE hashing.
@@ -255,6 +258,7 @@ impl KvCache {
             layers: (0..layers).map(|_| None).collect(),
             linear: (0..layers).map(|_| None).collect(),
             qwen4_idx_k: (0..layers).map(|_| None).collect(),
+            qwen4_idx_pool: (0..layers).map(|_| None).collect(),
             qwen4_ple_conv: (0..layers).map(|_| None).collect(),
             qwen4_prev_tokens: Vec::new(),
             inkling2_conv: (0..layers).map(|_| None).collect(),
@@ -311,7 +315,12 @@ impl KvCache {
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
-        let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_ple_conv.iter().flatten());
+        let q4 = self
+            .qwen4_idx_k
+            .iter()
+            .flatten()
+            .chain(self.qwen4_idx_pool.iter().flatten())
+            .chain(self.qwen4_ple_conv.iter().flatten());
         let ink = self.inkling2_conv.iter().flatten();
         self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).collect()
     }
@@ -329,11 +338,13 @@ impl KvCache {
         self.len += t;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_qwen4(
         &mut self,
         new: NewKv,
         linear: NewLinear,
         idx_k: Vec<Option<Array>>,
+        idx_pool: Vec<Option<Array>>,
         ple_conv: Vec<Option<Array>>,
         tokens: &[u32],
         ngram_hist: usize,
@@ -341,6 +352,7 @@ impl KvCache {
         self.layers = new;
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
+        self.qwen4_idx_pool = idx_pool;
         self.qwen4_ple_conv = ple_conv;
         if ngram_hist > 0 {
             self.qwen4_prev_tokens.extend_from_slice(tokens);

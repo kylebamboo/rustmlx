@@ -11,7 +11,7 @@ use crate::dtype::Dtype;
 use crate::elementwise::{BinaryOp, CompareOp, UnaryOp, binary, compare, unary};
 use crate::linalg::dot_chain;
 use crate::moe::top_k_row;
-use crate::norm::rms_norm_row;
+use crate::norm::{rms_norm_row, softmax_row};
 use crate::ops::{add, div, mul, rsqrt};
 use crate::reduce::tree;
 
@@ -251,4 +251,89 @@ pub fn qsa_scores_and_mask(
         }
     }
     (scores, mask)
+}
+
+/// Compacted strictly ascending selected key list `J(p)` (`p = offset + i`) for each query row
+/// `i in 0..t_q` (docs/FP_CONTRACT_QWEN4.md §3.4).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_selected_keys(
+    q_idx: &[f32],
+    k_pool: &[f32],
+    n_idx_h: usize,
+    t_q: usize,
+    t_k: usize,
+    idx_dim: usize,
+    offset: usize,
+    kpool: usize,
+    top_k_budget: usize,
+) -> Vec<Vec<usize>> {
+    let n_pool = t_k / kpool;
+    let b_top = top_k_budget / kpool;
+    if n_pool <= b_top {
+        return (0..t_q)
+            .map(|i| (0..=(offset + i).min(t_k.saturating_sub(1))).collect())
+            .collect();
+    }
+    let scale = rsqrt(idx_dim as f32);
+    let mut out = Vec::with_capacity(t_q);
+    for i in 0..t_q {
+        let p = offset + i;
+        let nv = ((p + 1) / kpool).min(n_pool);
+        let kb = nv.min(b_top);
+        let mut vis_scores = Vec::with_capacity(nv);
+        for b in 0..nv {
+            let mut acc = 0.0f32;
+            for h in 0..n_idx_h {
+                let q_off = (h * t_q + i) * idx_dim;
+                let k_off = b * idx_dim;
+                let qk = dot_chain(idx_dim, |c| q_idx[q_off + c], |c| k_pool[k_off + c]);
+                let hs = mul(unary(UnaryOp::Relu, qk), scale);
+                acc = add(acc, hs);
+            }
+            vis_scores.push(acc);
+        }
+        let picked = top_k_row(&vis_scores, kb);
+        let tail_end = p.min(t_k.saturating_sub(1));
+        let mut keys = Vec::with_capacity(kb * kpool + (tail_end + 1).saturating_sub(nv * kpool));
+        for &b in &picked {
+            let base = (b as usize) * kpool;
+            for m in 0..kpool {
+                keys.push(base + m);
+            }
+        }
+        for j in (nv * kpool)..=tail_end {
+            keys.push(j);
+        }
+        out.push(keys);
+    }
+    out
+}
+
+/// Gathered sparse GQA attention for one `(query, head)` row `q_row` (`[d]`) over ascending
+/// selected key indices `selected` into `k_kv`, `v_kv` (`[t_k, d]`, already widened to `f32`;
+/// docs/FP_CONTRACT_QWEN4.md §3.5). Returns `f32` values rounded once to `dt`.
+pub fn qsa_sparse_attention_row(
+    q_row: &[f32],
+    k_kv: &[f32],
+    v_kv: &[f32],
+    selected: &[usize],
+    d: usize,
+    scale_t: f32,
+    dt: Dtype,
+) -> Vec<f32> {
+    let m = selected.len();
+    let scores: Vec<f32> = selected
+        .iter()
+        .map(|&j| {
+            let dot = round_dt(dt, dot_chain(d, |dd| q_row[dd], |dd| k_kv[j * d + dd]));
+            round_dt(dt, mul(dot, scale_t))
+        })
+        .collect();
+    let probs: Vec<f32> = softmax_row(&scores).into_iter().map(|p| round_dt(dt, p)).collect();
+    (0..d)
+        .map(|dd| {
+            let v = dot_chain(m, |idx| probs[idx], |idx| v_kv[selected[idx] * d + dd]);
+            round_dt(dt, v)
+        })
+        .collect()
 }

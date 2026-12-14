@@ -6,6 +6,10 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::fmt::Write as _;
 
+pub use super::stream::{
+    StopMatcher, ThinkSplitter, TokenStepOut, TokenStreamDecoder, default_stop_token_ids,
+};
+
 /// RFC 8259 quoted JSON string literal.
 pub fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -35,14 +39,23 @@ pub struct ChatMessage {
     pub role: String,
     pub content: String,
     pub reasoning: String,
+    /// Optional prefix of `content` marked with `"cache_control"` (for multi-part content arrays
+    /// where early text blocks carry `cache_control` and trailing blocks do not), or `Some(content.len())`
+    /// when the message object itself carries `"cache_control"`.
+    pub cache_prefix_bytes: Option<usize>,
 }
 
-fn extract_content_val(v: Option<&Json>) -> Result<String> {
+fn has_cache_control(obj: &Json) -> bool {
+    matches!(obj.get("cache_control"), Some(v) if !v.is_null() && v.as_bool() != Some(false))
+}
+
+fn extract_content_val(v: Option<&Json>) -> Result<(String, Option<usize>)> {
     match v {
-        None | Some(Json::Null) => Ok(String::new()),
-        Some(Json::String(s)) => Ok(s.clone()),
+        None | Some(Json::Null) => Ok((String::new(), None)),
+        Some(Json::String(s)) => Ok((s.clone(), None)),
         Some(Json::Array(parts)) => {
             let mut out = String::new();
+            let mut cache_at = None;
             for p in parts {
                 match p {
                     Json::String(s) => out.push_str(s),
@@ -51,6 +64,9 @@ fn extract_content_val(v: Option<&Json>) -> Result<String> {
                         if ty == "text" || ty == "input_text" || ty == "output_text" {
                             if let Some(t) = p.get("text").and_then(Json::as_str) {
                                 out.push_str(t);
+                            }
+                            if has_cache_control(p) {
+                                cache_at = Some(out.len());
                             }
                         } else {
                             return Err(Error::Unsupported(format!(
@@ -61,7 +77,7 @@ fn extract_content_val(v: Option<&Json>) -> Result<String> {
                     _ => return Err(Error::Format("message content array entry must be an object or string".into())),
                 }
             }
-            Ok(out)
+            Ok((out, cache_at))
         }
         _ => Err(Error::Format("message content must be a string, array of text parts, or null".into())),
     }
@@ -85,9 +101,14 @@ pub fn parse_messages(root: &Json) -> Result<Vec<ChatMessage>> {
             "system" | "user" | "assistant" | "tool" => raw_role.to_string(),
             other => return Err(Error::InvalidArgument(format!("messages[{idx}] unsupported role {other:?}"))),
         };
-        let content = extract_content_val(item.get("content"))?;
-        let reasoning = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")))?;
-        out.push(ChatMessage { role, content, reasoning });
+        let (content, part_cache) = extract_content_val(item.get("content"))?;
+        let (reasoning, _) = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")))?;
+        let cache_prefix_bytes = if has_cache_control(item) {
+            Some(content.len())
+        } else {
+            part_cache
+        };
+        out.push(ChatMessage { role, content, reasoning, cache_prefix_bytes });
     }
     Ok(out)
 }
@@ -166,10 +187,14 @@ pub enum ThoughtProtocol {
     },
 }
 
-/// Encoded chat prompt + active [`ThoughtProtocol`].
+/// Encoded chat prompt + active [`ThoughtProtocol`] + reusable prefix boundaries.
 pub struct EncodedChat {
     pub tokens: Vec<u32>,
     pub protocol: ThoughtProtocol,
+    /// Token count after encoding all contiguous leading `system`/`developer` message(s) (0 if none).
+    pub system_prefix_len: usize,
+    /// Token count at the latest `"cache_control"` breakpoint inside `messages`, if any.
+    pub cache_control_prefix_len: Option<usize>,
 }
 
 fn push_tag(tok: &Tokenizer, ids: &mut Vec<u32>, tag: &str) -> Result<()> {
@@ -179,15 +204,49 @@ fn push_tag(tok: &Tokenizer, ids: &mut Vec<u32>, tag: &str) -> Result<()> {
     Ok(())
 }
 
+fn encode_body(tok: &Tokenizer, body: &str) -> Result<Vec<u32>> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    match tok.encode_with(body, false, false) {
+        Ok(b) => Ok(b),
+        Err(Error::Unsupported(_)) => tok.encode(body, false),
+        Err(e) => Err(e),
+    }
+}
+
 fn push_body(tok: &Tokenizer, ids: &mut Vec<u32>, body: &str) -> Result<()> {
-    if !body.is_empty() {
-        match tok.encode_with(body, false, false) {
-            Ok(b) => ids.extend(b),
-            Err(Error::Unsupported(_)) => ids.extend(tok.encode(body, false)?),
-            Err(e) => return Err(e),
+    ids.extend(encode_body(tok, body)?);
+    Ok(())
+}
+
+fn push_msg_content(
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    m: &ChatMessage,
+    cache_tok_len: &mut Option<usize>,
+) -> Result<bool> {
+    let base = ids.len();
+    let full = encode_body(tok, &m.content)?;
+    match m.cache_prefix_bytes {
+        Some(bp) if bp > 0 && bp < m.content.len() && m.content.is_char_boundary(bp) => {
+            let pref = encode_body(tok, &m.content[..bp])?;
+            let lcp = full.iter().zip(&pref).take_while(|(a, b)| a == b).count();
+            ids.extend(full);
+            if lcp > 0 {
+                *cache_tok_len = Some(base + lcp);
+            }
+            Ok(false)
+        }
+        Some(bp) if bp > 0 => {
+            ids.extend(full);
+            Ok(true)
+        }
+        _ => {
+            ids.extend(full);
+            Ok(false)
         }
     }
-    Ok(())
 }
 
 /// Encode multi-turn `messages` using `tok`'s chat template. Structural tags are encoded with
@@ -203,6 +262,9 @@ pub fn encode_chat_messages(
     let kind = detect_template(tok);
     let mut protocol = ThoughtProtocol::XmlThink { prefilled_open: false };
     let has_think_tok = tok.token_to_id("<think>").is_some() && tok.token_to_id("</think>").is_some();
+    let mut system_prefix_len = 0usize;
+    let mut still_leading_sys = true;
+    let mut cache_tok_len: Option<usize> = None;
 
     match kind {
         TemplateKind::ChatMl => {
@@ -211,18 +273,29 @@ pub fn encode_chat_messages(
                 push_tag(tok, &mut ids, "<|im_start|>system\n")?;
                 push_body(tok, &mut ids, &format!("Reasoning effort is set to {eff}."))?;
                 push_tag(tok, &mut ids, "<|im_end|>\n")?;
+                system_prefix_len = ids.len();
             }
             for m in messages {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 push_tag(tok, &mut ids, &format!("<|im_start|>{}\n", m.role))?;
-                if m.role == "assistant" && (is_qwen4 || !m.reasoning.is_empty()) && has_think_tok {
+                let mark_after = if m.role == "assistant" && (is_qwen4 || !m.reasoning.is_empty()) && has_think_tok {
                     push_tag(tok, &mut ids, "<think>")?;
                     push_body(tok, &mut ids, m.reasoning.trim())?;
                     push_tag(tok, &mut ids, "</think>")?;
                     push_body(tok, &mut ids, m.content.trim())?;
+                    m.cache_prefix_bytes.is_some()
                 } else {
-                    push_body(tok, &mut ids, &m.content)?;
-                }
+                    push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?
+                };
                 push_tag(tok, &mut ids, "<|im_end|>\n")?;
+                if mark_after {
+                    cache_tok_len = Some(ids.len());
+                }
+                if still_leading_sys {
+                    system_prefix_len = ids.len();
+                }
             }
             push_tag(tok, &mut ids, "<|im_start|>assistant\n")?;
             if is_qwen4 && has_think_tok {
@@ -241,19 +314,33 @@ pub fn encode_chat_messages(
                 push_tag(tok, &mut ids, "<｜begin▁of▁sentence｜>")?;
             }
             for m in messages {
+                if m.role != "system" && m.role != "developer" {
+                    still_leading_sys = false;
+                }
                 match m.role.as_str() {
                     "system" | "developer" => {
-                        push_body(tok, &mut ids, &m.content)?;
+                        let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                         push_body(tok, &mut ids, "\n")?;
+                        if mark {
+                            cache_tok_len = Some(ids.len());
+                        }
+                        if still_leading_sys {
+                            system_prefix_len = ids.len();
+                        }
                     }
                     "user" | "tool" => {
                         push_tag(tok, &mut ids, "<｜User｜>")?;
-                        push_body(tok, &mut ids, &m.content)?;
+                        if push_msg_content(tok, &mut ids, m, &mut cache_tok_len)? {
+                            cache_tok_len = Some(ids.len());
+                        }
                     }
                     "assistant" => {
                         push_tag(tok, &mut ids, "<｜Assistant｜>")?;
-                        push_body(tok, &mut ids, &m.content)?;
+                        let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                         push_tag(tok, &mut ids, "<｜end▁of▁sentence｜>")?;
+                        if mark {
+                            cache_tok_len = Some(ids.len());
+                        }
                     }
                     _ => {}
                 }
@@ -273,18 +360,36 @@ pub fn encode_chat_messages(
                 push_tag(tok, &mut ids, "<|begin_of_text|>")?;
             }
             for m in messages {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 push_tag(tok, &mut ids, &format!("<|header_start|>{}<|header_end|>\n\n", m.role))?;
-                push_body(tok, &mut ids, &m.content)?;
+                let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                 push_tag(tok, &mut ids, "<|eot|>")?;
+                if mark {
+                    cache_tok_len = Some(ids.len());
+                }
+                if still_leading_sys {
+                    system_prefix_len = ids.len();
+                }
             }
             push_tag(tok, &mut ids, "<|header_start|>assistant<|header_end|>\n\n")?;
         }
         TemplateKind::Llama3 => {
             push_tag(tok, &mut ids, "<|begin_of_text|>")?;
             for m in messages {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 push_tag(tok, &mut ids, &format!("<|start_header_id|>{}<|end_header_id|>\n\n", m.role))?;
-                push_body(tok, &mut ids, &m.content)?;
+                let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                 push_tag(tok, &mut ids, "<|eot_id|>")?;
+                if mark {
+                    cache_tok_len = Some(ids.len());
+                }
+                if still_leading_sys {
+                    system_prefix_len = ids.len();
+                }
             }
             push_tag(tok, &mut ids, "<|start_header_id|>assistant<|end_header_id|>\n\n")?;
         }
@@ -301,8 +406,12 @@ pub fn encode_chat_messages(
                 };
                 push_body(tok, &mut ids, sys)?;
                 push_tag(tok, &mut ids, "<|eot|>")?;
+                system_prefix_len = ids.len();
             }
             for m in messages {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 if m.role == "assistant" {
                     if !m.reasoning.is_empty() {
                         push_tag(tok, &mut ids, "<|start|>assistant to=self<|message|>")?;
@@ -310,12 +419,21 @@ pub fn encode_chat_messages(
                         push_tag(tok, &mut ids, "<|eot|>")?;
                     }
                     push_tag(tok, &mut ids, "<|start|>assistant to=user<|message|>")?;
-                    push_body(tok, &mut ids, &m.content)?;
+                    let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                     push_tag(tok, &mut ids, "<|eot|>")?;
+                    if mark {
+                        cache_tok_len = Some(ids.len());
+                    }
                 } else {
                     push_tag(tok, &mut ids, &format!("<|start|>{}<|message|>", m.role))?;
-                    push_body(tok, &mut ids, &m.content)?;
+                    let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                     push_tag(tok, &mut ids, "<|eot|>")?;
+                    if mark {
+                        cache_tok_len = Some(ids.len());
+                    }
+                    if still_leading_sys {
+                        system_prefix_len = ids.len();
+                    }
                 }
             }
             if disable_thinking {
@@ -334,8 +452,12 @@ pub fn encode_chat_messages(
             let has_gemma_think = !disable_thinking && tok.token_to_id("<|think|>").is_some();
             if has_gemma_think && !messages.iter().any(|m| m.role == "system") {
                 push_tag(tok, &mut ids, "<|turn>system\n<|think|><turn|>\n")?;
+                system_prefix_len = ids.len();
             }
             for (idx, m) in messages.iter().enumerate() {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 let r = if m.role == "assistant" { "model" } else { m.role.as_str() };
                 if r == "system" && idx == 0 && has_gemma_think {
                     push_tag(tok, &mut ids, "<|turn>system\n<|think|>\n")?;
@@ -351,8 +473,14 @@ pub fn encode_chat_messages(
                     push_body(tok, &mut ids, &m.reasoning)?;
                     push_tag(tok, &mut ids, "<channel|>")?;
                 }
-                push_body(tok, &mut ids, &m.content)?;
+                let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                 push_tag(tok, &mut ids, "<turn|>\n")?;
+                if mark {
+                    cache_tok_len = Some(ids.len());
+                }
+                if still_leading_sys {
+                    system_prefix_len = ids.len();
+                }
             }
             push_tag(tok, &mut ids, "<|turn>model\n")?;
             let ch_pair = tok.token_to_id("<|channel>").zip(tok.token_to_id("<channel|>"));
@@ -380,17 +508,31 @@ pub fn encode_chat_messages(
                 push_tag(tok, &mut ids, "<|message_system|><|content_text|>")?;
                 push_body(tok, &mut ids, eff_line)?;
                 push_tag(tok, &mut ids, "<|end_message|>")?;
+                system_prefix_len = ids.len();
             }
             for (idx, m) in messages.iter().enumerate() {
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
                 match m.role.as_str() {
                     "system" => {
                         push_tag(tok, &mut ids, "<|message_system|><|content_text|>")?;
-                        if idx == 0 && !m.content.contains("Thinking effort level:") {
-                            push_body(tok, &mut ids, &format!("{eff_line}\n{}", m.content))?;
+                        let mark = if idx == 0 && !m.content.contains("Thinking effort level:") {
+                            let mut patched = m.clone();
+                            let pfx = format!("{eff_line}\n");
+                            patched.content = format!("{pfx}{}", m.content);
+                            patched.cache_prefix_bytes = m.cache_prefix_bytes.map(|b| pfx.len() + b);
+                            push_msg_content(tok, &mut ids, &patched, &mut cache_tok_len)?
                         } else {
-                            push_body(tok, &mut ids, &m.content)?;
-                        }
+                            push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?
+                        };
                         push_tag(tok, &mut ids, "<|end_message|>")?;
+                        if mark {
+                            cache_tok_len = Some(ids.len());
+                        }
+                        if still_leading_sys {
+                            system_prefix_len = ids.len();
+                        }
                     }
                     "assistant" => {
                         if !m.reasoning.is_empty() && tok.token_to_id("<|message_thought|>").is_some() {
@@ -399,13 +541,19 @@ pub fn encode_chat_messages(
                             push_tag(tok, &mut ids, "<|end_message|>")?;
                         }
                         push_tag(tok, &mut ids, "<|message_model|><|content_text|>")?;
-                        push_body(tok, &mut ids, &m.content)?;
+                        let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                         push_tag(tok, &mut ids, assistant_close)?;
+                        if mark {
+                            cache_tok_len = Some(ids.len());
+                        }
                     }
                     _ => {
                         push_tag(tok, &mut ids, "<|message_user|><|content_text|>")?;
-                        push_body(tok, &mut ids, &m.content)?;
+                        let mark = push_msg_content(tok, &mut ids, m, &mut cache_tok_len)?;
                         push_tag(tok, &mut ids, "<|end_message|>")?;
+                        if mark {
+                            cache_tok_len = Some(ids.len());
+                        }
                     }
                 }
             }
@@ -429,7 +577,25 @@ pub fn encode_chat_messages(
         }
         TemplateKind::RawFallback => {
             for m in messages {
-                push_body(tok, &mut ids, &format!("{}: {}\n", m.role, m.content))?;
+                if m.role != "system" {
+                    still_leading_sys = false;
+                }
+                let pfx = format!("{}: ", m.role);
+                let mut patched = m.clone();
+                patched.content = format!("{pfx}{}\n", m.content);
+                patched.cache_prefix_bytes = m.cache_prefix_bytes.map(|b| {
+                    if b >= m.content.len() {
+                        patched.content.len()
+                    } else {
+                        pfx.len() + b
+                    }
+                });
+                if push_msg_content(tok, &mut ids, &patched, &mut cache_tok_len)? {
+                    cache_tok_len = Some(ids.len());
+                }
+                if still_leading_sys {
+                    system_prefix_len = ids.len();
+                }
             }
             push_body(tok, &mut ids, "assistant: ")?;
         }
@@ -437,478 +603,14 @@ pub fn encode_chat_messages(
     if ids.is_empty() {
         return Err(Error::InvalidArgument("encoded chat prompt has 0 tokens".into()));
     }
-    Ok(EncodedChat { tokens: ids, protocol })
-}
-
-/// All standard end-of-turn / EOS stop token IDs present in `tok`.
-pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
-    [
-        "<|im_end|>",
-        "<|endoftext|>",
-        "<|eot_id|>",
-        "<|eot|>",
-        "<|end_of_text|>",
-        "<｜end▁of▁sentence｜>",
-        "<|content_model_end_sampling|>",
-        "<|end_message|>",
-        "<turn|>",
-        "<eos>",
-        "<|tool_response>",
-    ]
-    .iter()
-    .filter_map(|s| tok.token_to_id(s))
-    .collect()
-}
-
-fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
-    let max_k = haystack.len().min(needle.len().saturating_sub(1));
-    for k in (1..=max_k).rev() {
-        if haystack.is_char_boundary(haystack.len() - k)
-            && needle.is_char_boundary(k)
-            && haystack[haystack.len() - k..] == needle[..k]
-        {
-            return k;
-        }
+    if system_prefix_len >= ids.len() {
+        system_prefix_len = 0;
     }
-    0
-}
-
-/// Holds back partial user stop-string suffixes and triggers exact stop truncation when matched.
-pub struct StopMatcher {
-    stops: Vec<String>,
-    emitted: usize,
-}
-
-impl StopMatcher {
-    pub fn new(stops: Vec<String>) -> Self {
-        let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
-        StopMatcher { stops, emitted: 0 }
-    }
-
-    /// Inspect monotonically growing `decoded` UTF-8 text and return `(safe_delta, hit_stop)`.
-    pub fn step(&mut self, decoded: &str) -> (String, bool) {
-        if decoded.len() <= self.emitted {
-            return (String::new(), false);
-        }
-        let Some(unemitted) = decoded.get(self.emitted..) else {
-            self.emitted = decoded.len();
-            return (String::new(), false);
-        };
-        if self.stops.is_empty() {
-            self.emitted = decoded.len();
-            return (unemitted.to_string(), false);
-        }
-        let mut earliest: Option<usize> = None;
-        for st in &self.stops {
-            if let Some(pos) = unemitted.find(st.as_str()) {
-                earliest = Some(earliest.map_or(pos, |cur| cur.min(pos)));
-            }
-        }
-        if let Some(pos) = earliest {
-            let delta = unemitted.get(..pos).unwrap_or("").to_string();
-            self.emitted = decoded.len();
-            return (delta, true);
-        }
-        let hold = self
-            .stops
-            .iter()
-            .map(|st| longest_suffix_prefix(unemitted, st))
-            .max()
-            .unwrap_or(0);
-        let safe_end = unemitted.len() - hold;
-        let delta = unemitted.get(..safe_end).unwrap_or("").to_string();
-        self.emitted += safe_end;
-        (delta, false)
-    }
-
-    /// Flush any held-back partial suffix at natural EOS / length termination.
-    pub fn finish(&mut self, decoded: &str) -> String {
-        if decoded.len() <= self.emitted {
-            return String::new();
-        }
-        let rest = decoded.get(self.emitted..).unwrap_or("").to_string();
-        self.emitted = decoded.len();
-        rest
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ThinkPhase {
-    DetectOpen,
-    StripPostOpenNewline,
-    InThink,
-    StripPostCloseNewline,
-    InContent,
-}
-
-/// Incremental `<think>...</think>` splitter emitting `(reasoning_delta, content_delta)`.
-pub struct ThinkSplitter {
-    enabled: bool,
-    phase: ThinkPhase,
-    buf: String,
-}
-
-impl ThinkSplitter {
-    pub fn new(enabled: bool, prefilled_think_open: bool) -> Self {
-        let phase = if !enabled {
-            ThinkPhase::InContent
-        } else if prefilled_think_open {
-            ThinkPhase::InThink
-        } else {
-            ThinkPhase::DetectOpen
-        };
-        ThinkSplitter { enabled, phase, buf: String::new() }
-    }
-
-    pub fn push(&mut self, text: &str) -> (String, String) {
-        if !self.enabled || text.is_empty() {
-            return (String::new(), text.to_string());
-        }
-        self.buf.push_str(text);
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        loop {
-            match self.phase {
-                ThinkPhase::DetectOpen => {
-                    let trimmed = self.buf.trim_start_matches([' ', '\n', '\r', '\t']);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    const OPEN: &str = "<think>";
-                    if let Some(after) = trimmed.strip_prefix(OPEN) {
-                        self.buf = after.to_string();
-                        self.phase = ThinkPhase::StripPostOpenNewline;
-                    } else if OPEN.starts_with(trimmed) {
-                        break;
-                    } else {
-                        content.push_str(&self.buf);
-                        self.buf.clear();
-                        self.phase = ThinkPhase::InContent;
-                        break;
-                    }
-                }
-                ThinkPhase::StripPostOpenNewline => {
-                    if self.buf.is_empty() {
-                        break;
-                    }
-                    if let Some(rest) = self.buf.strip_prefix('\n') {
-                        self.buf = rest.to_string();
-                    }
-                    self.phase = ThinkPhase::InThink;
-                }
-                ThinkPhase::InThink => {
-                    const CLOSE: &str = "</think>";
-                    if let Some(pos) = self.buf.find(CLOSE) {
-                        reasoning.push_str(self.buf.get(..pos).unwrap_or(""));
-                        self.buf = self.buf.get(pos + CLOSE.len()..).unwrap_or("").to_string();
-                        self.phase = ThinkPhase::StripPostCloseNewline;
-                    } else {
-                        let hold = longest_suffix_prefix(&self.buf, CLOSE);
-                        let safe = self.buf.len() - hold;
-                        if safe > 0 {
-                            reasoning.push_str(self.buf.get(..safe).unwrap_or(""));
-                            self.buf.drain(..safe);
-                        }
-                        break;
-                    }
-                }
-                ThinkPhase::StripPostCloseNewline => {
-                    if self.buf.is_empty() {
-                        break;
-                    }
-                    let rest = self.buf.trim_start_matches('\n');
-                    if rest.is_empty() && self.buf.len() <= 2 {
-                        break;
-                    }
-                    self.buf = rest.to_string();
-                    self.phase = ThinkPhase::InContent;
-                }
-                ThinkPhase::InContent => {
-                    content.push_str(&self.buf);
-                    self.buf.clear();
-                    break;
-                }
-            }
-        }
-        (reasoning, content)
-    }
-
-    pub fn finish(&mut self) -> (String, String) {
-        if self.buf.is_empty() {
-            return (String::new(), String::new());
-        }
-        let rest = std::mem::take(&mut self.buf);
-        match self.phase {
-            ThinkPhase::InThink => (rest, String::new()),
-            ThinkPhase::StripPostOpenNewline | ThinkPhase::StripPostCloseNewline => (String::new(), String::new()),
-            ThinkPhase::DetectOpen | ThinkPhase::InContent => (String::new(), rest),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ChannelState {
-    XmlOnly,
-    MuseHeader,
-    MuseSelf,
-    MuseAwaitUserMsg,
-    MuseUser,
-    GemmaStart,
-    GemmaThought,
-    GemmaAnswer,
-    InklingAwaitBlock,
-    InklingThought,
-    InklingAnswer,
-}
-
-/// Outcome of feeding one sampled token into [`TokenStreamDecoder`].
-pub struct TokenStepOut {
-    pub reasoning_delta: String,
-    pub content_delta: String,
-    /// `true` when an end-of-turn stop token or user stop string terminated generation.
-    pub stopped: bool,
-    /// `true` when `stopped` came from an EOS/turn token (so `sampled` should NOT be counted in
-    /// completion tokens or fed back into `model.forward`).
-    pub stopped_by_token: bool,
-}
-
-/// Token-by-token incremental stream decoder handling all 4 [`ThoughtProtocol`]s, UTF-8 boundary
-/// buffering, [`ThinkSplitter`], and [`StopMatcher`].
-pub struct TokenStreamDecoder {
-    protocol: ThoughtProtocol,
-    state: ChannelState,
-    split_reasoning: bool,
-    header_toks: Vec<u32>,
-    reason_toks: Vec<u32>,
-    reason_emitted: usize,
-    gemma_stripped_header: bool,
-    answer_toks: Vec<u32>,
-    stop_matcher: StopMatcher,
-    xml_splitter: ThinkSplitter,
-}
-
-impl TokenStreamDecoder {
-    pub fn new(protocol: ThoughtProtocol, split_reasoning: bool, stop_strings: Vec<String>) -> Self {
-        let (state, prefilled_open) = match protocol {
-            ThoughtProtocol::XmlThink { prefilled_open } => (ChannelState::XmlOnly, prefilled_open),
-            ThoughtProtocol::MuseAtem { .. } => (ChannelState::MuseHeader, false),
-            ThoughtProtocol::GemmaChannel { .. } => (ChannelState::GemmaStart, false),
-            ThoughtProtocol::Inkling2 { .. } => (ChannelState::InklingAwaitBlock, false),
-        };
-        TokenStreamDecoder {
-            protocol,
-            state,
-            split_reasoning,
-            header_toks: Vec::new(),
-            reason_toks: Vec::new(),
-            reason_emitted: 0,
-            gemma_stripped_header: false,
-            answer_toks: Vec::new(),
-            stop_matcher: StopMatcher::new(stop_strings),
-            xml_splitter: ThinkSplitter::new(split_reasoning && matches!(protocol, ThoughtProtocol::XmlThink { .. }), prefilled_open),
-        }
-    }
-
-    fn route(&self, r: String, c: String) -> (String, String) {
-        if self.split_reasoning {
-            (r, c)
-        } else if !r.is_empty() && !c.is_empty() {
-            (String::new(), format!("{r}{c}"))
-        } else if !r.is_empty() {
-            (String::new(), r)
-        } else {
-            (String::new(), c)
-        }
-    }
-
-    fn decode_new_reason(&mut self, tok: &Tokenizer, strip_gemma_prefix: bool) -> Result<String> {
-        let full = tok.decode(&self.reason_toks, true)?;
-        let clean = full.trim_end_matches('\u{fffd}');
-        let body = if strip_gemma_prefix {
-            if !self.gemma_stripped_header {
-                if let Some(after) = clean.strip_prefix("thought\n").or_else(|| clean.strip_prefix("thought")) {
-                    if clean.starts_with("thought\n") || !after.is_empty() {
-                        self.gemma_stripped_header = true;
-                        self.reason_emitted = clean.len() - after.len();
-                    } else {
-                        return Ok(String::new());
-                    }
-                } else if "thought\n".starts_with(clean) {
-                    return Ok(String::new());
-                } else {
-                    self.gemma_stripped_header = true;
-                }
-            }
-            clean
-        } else {
-            clean
-        };
-        if body.len() <= self.reason_emitted {
-            return Ok(String::new());
-        }
-        let delta = body.get(self.reason_emitted..).unwrap_or("").to_string();
-        self.reason_emitted = body.len();
-        Ok(delta)
-    }
-
-    /// Process one newly sampled token ID.
-    pub fn push_token(&mut self, tok: &Tokenizer, stop_ids: &[u32], sampled: u32) -> Result<TokenStepOut> {
-        match (self.protocol, self.state) {
-            (ThoughtProtocol::MuseAtem { msg_id, .. }, ChannelState::MuseHeader) => {
-                if sampled == msg_id {
-                    let hdr = tok.decode(&self.header_toks, true).unwrap_or_default();
-                    self.header_toks.clear();
-                    self.state = if hdr.contains("self") { ChannelState::MuseSelf } else { ChannelState::MuseUser };
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                self.header_toks.push(sampled);
-                return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-            }
-            (ThoughtProtocol::MuseAtem { eot_id, .. }, ChannelState::MuseSelf) => {
-                if sampled == eot_id {
-                    // End of private `to=self` scratchpad; continue to `<|start|>assistant to=user<|message|>`.
-                    self.state = ChannelState::MuseAwaitUserMsg;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, false)?;
-                let (rd, cd) = self.route(r, String::new());
-                return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
-            }
-            (ThoughtProtocol::MuseAtem { msg_id, eot_id }, ChannelState::MuseAwaitUserMsg) => {
-                if sampled == msg_id {
-                    self.state = ChannelState::MuseUser;
-                } else if sampled != eot_id && stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-            }
-            (ThoughtProtocol::GemmaChannel { open_id, .. }, ChannelState::GemmaStart) => {
-                if sampled == open_id {
-                    self.state = ChannelState::GemmaThought;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                self.state = ChannelState::GemmaAnswer;
-            }
-            (ThoughtProtocol::GemmaChannel { close_id, .. }, ChannelState::GemmaThought) => {
-                if sampled == close_id {
-                    self.state = ChannelState::GemmaAnswer;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, true)?;
-                let (rd, cd) = self.route(r, String::new());
-                return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
-            }
-            (
-                ThoughtProtocol::Inkling2 { thought_id, model_id, content_id, end_msg_id, end_sample_id },
-                ChannelState::InklingAwaitBlock,
-            ) => {
-                if sampled == thought_id {
-                    self.state = ChannelState::InklingThought;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if sampled == model_id || content_id == Some(sampled) {
-                    self.state = ChannelState::InklingAnswer;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if end_sample_id == Some(sampled) || sampled == end_msg_id || stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                self.state = ChannelState::InklingAnswer;
-            }
-            (
-                ThoughtProtocol::Inkling2 { content_id, end_msg_id, end_sample_id, .. },
-                ChannelState::InklingThought,
-            ) => {
-                if content_id == Some(sampled) && self.reason_toks.is_empty() {
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if sampled == end_msg_id {
-                    // Thought block ended; wait for `<|message_model|><|content_text|>`.
-                    self.state = ChannelState::InklingAwaitBlock;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                if end_sample_id == Some(sampled) || stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
-                }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, false)?;
-                let (rd, cd) = self.route(r, String::new());
-                return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
-            }
-            (
-                ThoughtProtocol::Inkling2 { content_id, .. },
-                ChannelState::InklingAnswer,
-            ) if content_id == Some(sampled) && self.answer_toks.is_empty() => {
-                return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-            }
-            _ => {}
-        }
-
-        // Answer / XML stream path.
-        if stop_ids.contains(&sampled) {
-            return self.finish_on_eos(tok);
-        }
-        self.answer_toks.push(sampled);
-        let decoded = tok.decode(&self.answer_toks, true)?;
-        let clean = decoded.trim_end_matches('\u{fffd}');
-        let (delta, hit_stop_str) = self.stop_matcher.step(clean);
-        let (mut r, mut c) = self.xml_splitter.push(&delta);
-        if hit_stop_str {
-            let (rf, cf) = self.xml_splitter.finish();
-            r.push_str(&rf);
-            c.push_str(&cf);
-        }
-        let (rd, cd) = self.route(r, c);
-        Ok(TokenStepOut {
-            reasoning_delta: rd,
-            content_delta: cd,
-            stopped: hit_stop_str,
-            stopped_by_token: false,
-        })
-    }
-
-    fn finish_on_eos(&mut self, tok: &Tokenizer) -> Result<TokenStepOut> {
-        let (rd, cd) = self.flush_remaining(tok, true)?;
-        Ok(TokenStepOut {
-            reasoning_delta: rd,
-            content_delta: cd,
-            stopped: true,
-            stopped_by_token: true,
-        })
-    }
-
-    /// Flush any buffered stop-string holdback and `<think>` tail when `max_new` is reached.
-    pub fn finish_on_length(&mut self, tok: &Tokenizer) -> Result<(String, String)> {
-        self.flush_remaining(tok, true)
-    }
-
-    fn flush_remaining(&mut self, tok: &Tokenizer, flush_held_stop: bool) -> Result<(String, String)> {
-        let mut r = String::new();
-        let mut c = String::new();
-        if flush_held_stop && !self.answer_toks.is_empty() {
-            let decoded = tok.decode(&self.answer_toks, true).unwrap_or_default();
-            let clean = decoded.trim_end_matches('\u{fffd}');
-            let tail = self.stop_matcher.finish(clean);
-            if !tail.is_empty() {
-                let (rt, ct) = self.xml_splitter.push(&tail);
-                r.push_str(&rt);
-                c.push_str(&ct);
-            }
-        }
-        let (rf, cf) = self.xml_splitter.finish();
-        r.push_str(&rf);
-        c.push_str(&cf);
-        Ok(self.route(r, c))
-    }
+    let cache_control_prefix_len = cache_tok_len.filter(|&n| n > 0 && n < ids.len());
+    Ok(EncodedChat {
+        tokens: ids,
+        protocol,
+        system_prefix_len,
+        cache_control_prefix_len,
+    })
 }

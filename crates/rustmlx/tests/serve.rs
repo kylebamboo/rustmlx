@@ -492,6 +492,231 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     let (c_404, _) = raw_http(addr, "GET", "/v1/nonexistent", Some("secret-key"), "");
     assert_eq!(c_404, 404);
 
+    // 7. Shared system-prompt & shared document-prefix KV reuse across independent requests:
+    //    - Request A primes a shared system prompt + "Filing 10-K Corp A".
+    //    - Request B sends the SAME system prompt + "Filing 10-K Corp B" (not a continuation of A!)
+    //      and must reuse the system-prompt KV prefix (`cached_tokens > 0`) while matching a fresh
+    //      `cache_prompt: false` run bit-for-bit.
+    let sys_prompt = "You are an SEC 10-K equity analyst. Extract GAAP figures.";
+    let req_a = format!(
+        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing A: revenue 120M\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys_prompt)
+    );
+    let (ca, _) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_a);
+    assert_eq!(ca, 200);
+
+    let req_b_cached = format!(
+        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing B: revenue 95M\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys_prompt)
+    );
+    let (cb, bb) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_b_cached);
+    assert_eq!(cb, 200);
+    let jb = json::parse(&bb).unwrap();
+    let sys_cached = jb
+        .get("usage")
+        .unwrap()
+        .get("prompt_tokens_details")
+        .unwrap()
+        .get("cached_tokens")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    assert!(sys_cached > 10, "expected shared system-prompt KV reuse > 10 tokens, got {bb}");
+    let text_b_cached = jb.get("choices").unwrap().as_array().unwrap()[0]
+        .get("message")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let req_b_fresh = format!(
+        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing B: revenue 95M\"}}]}}",
+        rustmlx::serve::chat::json_quote(sys_prompt)
+    );
+    let (cbf, bbf) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_b_fresh);
+    assert_eq!(cbf, 200);
+    let jbf = json::parse(&bbf).unwrap();
+    assert_eq!(
+        jbf.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64(),
+        Some(0)
+    );
+    let text_b_fresh = jbf.get("choices").unwrap().as_array().unwrap()[0]
+        .get("message")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(text_b_cached, text_b_fresh, "shared system-prompt reuse changed greedy completion");
+
+    // 8. Invalid `cache_prefix_tokens` (>= prompt tokens) fails closed with 400.
+    let (c_bad_pfx, _) = raw_http(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some("secret-key"),
+        r#"{"prompt":"Hi","cache_prefix_tokens":50,"max_tokens":2}"#,
+    );
+    assert_eq!(c_bad_pfx, 400);
+
+    handle.shutdown();
+    jh.join().unwrap();
+}
+
+#[test]
+fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefixes_bit_exact() {
+    // Build a 2-layer Qwen3.5 hybrid (`GatedDeltaNet` recurrent state + full GQA attention) so
+    // `slot.cache.has_recurrent_state() == true`, exercising `KvPrefixSnapshot` (`system_anchor`,
+    // `cache_control` `shared_anchor`, automatic LCP `learned_at`, and stale-anchor invalidation).
+    let cfg_json = format!(
+        r#"{{
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "model_type": "qwen3_5_text",
+            "hidden_size": {D},
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "partial_rotary_factor": 0.5,
+            "intermediate_size": {F},
+            "vocab_size": {V},
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": false,
+            "rope_theta": 10000.0,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4
+        }}"#
+    );
+    let m_cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
+    let mut state = 0x4859_4252_4944_0001u64;
+    let mut next_f32 = |scale: f32, center: f32| -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let u = ((state >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+        center + (2.0 * u - 1.0) * scale
+    };
+    let mut arrays = HashMap::new();
+    let mut put = |name: String, shape: &[usize], dt: Dtype, scale: f32, center: f32| {
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|_| next_f32(scale, center)).collect();
+        let a = Array::from_slice(&vals, shape, Device::Gpu).unwrap().try_astype(dt).unwrap();
+        arrays.insert(name, a);
+    };
+    put("model.embed_tokens.weight".into(), &[V, D], Dtype::BF16, 0.4, 0.0);
+    // Layer 0: GatedDeltaNet (`linear_attention`, conv_dim = 2*32 + 32 = 96)
+    put("model.layers.0.input_layernorm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
+    put("model.layers.0.linear_attn.in_proj_qkv.weight".into(), &[96, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.linear_attn.in_proj_z.weight".into(), &[32, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.linear_attn.in_proj_b.weight".into(), &[2, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.linear_attn.in_proj_a.weight".into(), &[2, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.linear_attn.conv1d.weight".into(), &[96, 1, 4], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.linear_attn.dt_bias".into(), &[2], Dtype::F32, 0.1, 0.1);
+    put("model.layers.0.linear_attn.A_log".into(), &[2], Dtype::F32, 0.1, 0.5);
+    put("model.layers.0.linear_attn.norm.weight".into(), &[16], Dtype::F32, 0.1, 1.0);
+    put("model.layers.0.linear_attn.out_proj.weight".into(), &[D, 32], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.post_attention_layernorm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
+    put("model.layers.0.mlp.gate_proj.weight".into(), &[F, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.mlp.up_proj.weight".into(), &[F, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.0.mlp.down_proj.weight".into(), &[D, F], Dtype::BF16, 0.2, 0.0);
+    // Layer 1: gated full attention (`attn_output_gate = true`, so q_proj has 2 * H * hd = 64 rows)
+    put("model.layers.1.input_layernorm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
+    put("model.layers.1.self_attn.q_proj.weight".into(), &[64, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.self_attn.k_proj.weight".into(), &[32, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.self_attn.v_proj.weight".into(), &[32, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.self_attn.o_proj.weight".into(), &[D, 32], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.self_attn.q_norm.weight".into(), &[16], Dtype::F32, 0.1, 0.0);
+    put("model.layers.1.self_attn.k_norm.weight".into(), &[16], Dtype::F32, 0.1, 0.0);
+    put("model.layers.1.post_attention_layernorm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
+    put("model.layers.1.mlp.gate_proj.weight".into(), &[F, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.mlp.up_proj.weight".into(), &[F, D], Dtype::BF16, 0.2, 0.0);
+    put("model.layers.1.mlp.down_proj.weight".into(), &[D, F], Dtype::BF16, 0.2, 0.0);
+    put("model.norm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
+    let mut head_vals = vec![0.0f32; V * D];
+    for r in 0..V {
+        let boost = if (97..=122).contains(&r) { 0.8 } else { 0.05 };
+        for c in 0..D {
+            head_vals[r * D + c] = next_f32(boost, if (97..=122).contains(&r) { 0.15 } else { -0.4 });
+        }
+    }
+    arrays.insert(
+        "lm_head.weight".into(),
+        Array::from_slice(&head_vals, &[V, D], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let jh = std::thread::spawn(move || {
+        let tok = build_chatml_tokenizer();
+        let model = LlamaModel::from_weights(m_cfg, &Weights::from_parts(arrays, HashMap::new()), Device::Gpu).unwrap();
+        let scfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            slots: 1,
+            ctx_size: 256,
+            prefill_chunk: 5,
+            default_max_tokens: 6,
+            alias: "hybrid-test".into(),
+            api_key: None,
+            reasoning_split: false,
+            kv_config: KvCacheConfig::default(),
+        };
+        let _ = serve_with_listener(listener, &model, &tok, scfg, Some(tx)).unwrap();
+    });
+    let handle = rx.recv().unwrap();
+    let addr = handle.local_addr();
+
+    let run_chat = |body: &str| -> (u64, String) {
+        let (code, resp) = raw_http(addr, "POST", "/v1/chat/completions", None, body);
+        assert_eq!(code, 200, "unexpected HTTP {code}: {resp}");
+        let j = json::parse(&resp).unwrap();
+        let cached = j.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
+        let content = j.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap().to_string();
+        (cached, content)
+    };
+
+    // 1. Prime `system_anchor` on Request 1, then hit it on independent Request 2 (different user body).
+    let (c1, _) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one"}]}"#);
+    assert_eq!(c1, 0);
+    let (c2, out2_reused) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
+    assert!(c2 > 10, "expected hybrid system_anchor reuse > 10 tokens, got {c2}");
+    let (c2_cold, out2_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
+    assert_eq!(c2_cold, 0);
+    assert_eq!(out2_reused, out2_cold, "hybrid system_anchor rewind diverged from cold cache");
+
+    // 2. Explicit `cache_control` on a shared 10-K preamble block inside `user` content:
+    //    Request A captures `shared_anchor` at the end of the filing preamble; Request B immediately
+    //    reuses BOTH the system prompt AND the filing preamble on the very next request!
+    let _ = run_chat(
+        r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":[{"type":"text","text":"Item 7 MD&A Consolidated Revenue 2026: ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Q1?"}]}]}"#,
+    );
+    let (c_cc, out_cc_reused) = run_chat(
+        r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Item 7 MD&A Consolidated Revenue 2026: Q2?"}]}"#,
+    );
+    assert!(c_cc > c2 + 20, "expected cache_control shared_anchor ({c_cc}) > system_anchor ({c2})");
+    let (_, out_cc_cold) = run_chat(
+        r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Item 7 MD&A Consolidated Revenue 2026: Q2?"}]}"#,
+    );
+    assert_eq!(out_cc_reused, out_cc_cold, "hybrid cache_control shared_anchor diverged from cold cache");
+
+    // 3. Automatic LCP learning without `cache_control`:
+    //    Switch to a NEW system prompt ("System rubric v2", invalidating v1 anchors), then send 3
+    //    independent requests sharing a 30-char filing prefix inside `user`. Request 2 hits `system_anchor`
+    //    and learns `shared_anchor`; Request 3 hits `shared_anchor` automatically!
+    let (l1, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask A"}]}"#);
+    assert_eq!(l1, 0, "new system prompt must not reuse stale v1 anchor");
+    let (l2, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask B"}]}"#);
+    let (l3, out_l3) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask C"}]}"#);
+    assert!(l2 > 10 && l3 > l2 + 20, "expected learned shared_anchor l3 ({l3}) > system_anchor l2 ({l2})");
+    let (_, out_l3_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask C"}]}"#);
+    assert_eq!(out_l3, out_l3_cold, "hybrid learned shared_anchor diverged from cold cache");
+
     handle.shutdown();
     jh.join().unwrap();
 }

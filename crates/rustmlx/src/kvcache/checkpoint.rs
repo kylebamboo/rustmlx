@@ -39,6 +39,20 @@ pub(crate) struct Checkpoint {
     linear: super::NewLinear,
     qwen4_idx_empty: Vec<bool>,
     qwen4_idx_pre: Vec<Option<Pre>>,
+    qwen4_pool_empty: Vec<bool>,
+    qwen4_pool_pre: Vec<Option<Pre>>,
+    qwen4_ple_conv: Vec<Option<Array>>,
+    qwen4_prev_tokens: Vec<u32>,
+    inkling2_conv: Vec<Option<Array>>,
+}
+
+/// Lightweight prefix anchor for rewinding a full-mode [`KvCache`] back to a previously
+/// evaluated prefix boundary `len` (e.g. a shared system prompt in `rustmlx serve`) without
+/// copying or holding strong references to the in-place `layers` / `qwen4_idx_*` KV buffers.
+#[derive(Clone)]
+pub(crate) struct KvPrefixSnapshot {
+    len: usize,
+    linear: super::NewLinear,
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
     inkling2_conv: Vec<Option<Array>>,
@@ -99,6 +113,8 @@ impl KvCache {
             linear: self.linear.clone(),
             qwen4_idx_empty: self.qwen4_idx_k.iter().map(Option::is_none).collect(),
             qwen4_idx_pre: vec![None; n],
+            qwen4_pool_empty: self.qwen4_idx_pool.iter().map(Option::is_none).collect(),
+            qwen4_pool_pre: vec![None; n],
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv: self.inkling2_conv.clone(),
@@ -123,6 +139,7 @@ impl KvCache {
     pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
         ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
         ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
+        ck.qwen4_pool_pre = self.qwen4_idx_pool.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         let layout = self.config.layout();
         let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
         let a = s.max((ck.len + 1).saturating_sub(w)).max(self.len.saturating_sub(r));
@@ -171,6 +188,14 @@ impl KvCache {
             .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
             .collect();
         self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
+        let pool_bases: Vec<Option<Option<Array>>> = self
+            .qwen4_idx_pool
+            .iter()
+            .zip(ck.qwen4_pool_empty)
+            .zip(ck.qwen4_pool_pre)
+            .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
+            .collect();
+        self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
         let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
@@ -205,11 +230,102 @@ impl KvCache {
                     *slot = Some(base.ok_or_else(|| Error::Internal("no evaluated Qwen4 indexer store to roll back to".into()))?);
                 }
             }
+            for (slot, base) in self.qwen4_idx_pool.iter_mut().zip(pool_bases) {
+                if let Some(base) = base {
+                    *slot = Some(base.ok_or_else(|| Error::Internal("no evaluated Qwen4 indexer pool store to roll back to".into()))?);
+                }
+            }
             Ok(())
         })();
         if restored.is_err() {
             self.poisoned = true;
         }
+    }
+
+    /// True when any layer holds non-positional recurrent/convolutional state (`GatedDeltaNet`,
+    /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
+    /// arbitrarily without a [`KvPrefixSnapshot`].
+    pub(crate) fn has_recurrent_state(&self) -> bool {
+        self.linear.iter().any(Option::is_some)
+            || self.qwen4_ple_conv.iter().any(Option::is_some)
+            || !self.qwen4_prev_tokens.is_empty()
+            || self.inkling2_conv.iter().any(Option::is_some)
+    }
+
+    fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Unsupported("cannot rewind a poisoned KV cache".into()));
+        }
+        if self.config.window.is_some() {
+            return Err(Error::Unsupported("prefix rewind is not supported on sliding-window KV caches".into()));
+        }
+        if prefix_len > self.len {
+            return Err(Error::InvalidArgument(format!("prefix rewind target {prefix_len} exceeds cache len {}", self.len)));
+        }
+        for (k, v) in self.layers.iter().flatten() {
+            if k.shape()[2] < prefix_len || v.shape()[2] < prefix_len {
+                return Err(Error::Internal("KV store shorter than rewind prefix".into()));
+            }
+        }
+        for ik in self.qwen4_idx_k.iter().flatten() {
+            if ik.shape()[1] < prefix_len {
+                return Err(Error::Internal("Qwen4 indexer store shorter than rewind prefix".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewind a pure-attention full-mode [`KvCache`] to an arbitrary `prefix_len <= self.len` in O(1).
+    pub(crate) fn truncate_stateless(&mut self, prefix_len: usize) -> Result<()> {
+        if self.has_recurrent_state() {
+            return Err(Error::Unsupported("truncate_stateless requires a pure-attention cache without recurrent state".into()));
+        }
+        self.verify_prefix_stores(prefix_len)?;
+        crate::eval(&self.arrays())?;
+        if prefix_len == 0 {
+            self.layers.iter_mut().for_each(|l| *l = None);
+            self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
+            self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+        }
+        self.len = prefix_len;
+        Ok(())
+    }
+
+    /// Capture a zero-KV-copy [`KvPrefixSnapshot`] at the current `self.len` boundary.
+    /// Holds only evaluated recurrent state handles (`linear`, `qwen4_ple_conv`, `qwen4_prev_tokens`,
+    /// `inkling2_conv`), leaving `layers` and `qwen4_idx_*` unshared for in-place `write_slice`.
+    pub(crate) fn snapshot_prefix(&self) -> Result<KvPrefixSnapshot> {
+        self.verify_prefix_stores(self.len)?;
+        crate::eval(&self.arrays())?;
+        Ok(KvPrefixSnapshot {
+            len: self.len,
+            linear: self.linear.clone(),
+            qwen4_ple_conv: self.qwen4_ple_conv.clone(),
+            qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
+            inkling2_conv: self.inkling2_conv.clone(),
+        })
+    }
+
+    /// Rewind `self` back to `snap.len <= self.len`, reusing rows `0..snap.len` already present
+    /// in `self.layers`, `self.qwen4_idx_k`, and `self.qwen4_idx_pool`.
+    pub(crate) fn restore_prefix(&mut self, snap: &KvPrefixSnapshot) -> Result<()> {
+        let n = self.layers.len();
+        if snap.linear.len() != n || snap.qwen4_ple_conv.len() != n || snap.inkling2_conv.len() != n {
+            return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
+        }
+        self.verify_prefix_stores(snap.len)?;
+        crate::eval(&self.arrays())?;
+        if snap.len == 0 {
+            self.layers.iter_mut().for_each(|l| *l = None);
+            self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
+            self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+        }
+        self.linear = snap.linear.clone();
+        self.qwen4_ple_conv = snap.qwen4_ple_conv.clone();
+        self.qwen4_prev_tokens = snap.qwen4_prev_tokens.clone();
+        self.inkling2_conv = snap.inkling2_conv.clone();
+        self.len = snap.len;
+        Ok(())
     }
 }
 

@@ -579,6 +579,211 @@ fn qwen4exp_split_gguf_inference_chunked_prefill_and_expert_qlora_gpu_eq_cpu() {
 }
 
 #[test]
+fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
+    // T = 21 (> SPARSE_GATHER_Q_TILE = 16) with kpool = 2, top_k = 4 (B_top = 2, n_pool = 10 > 2):
+    // verifies multi-tile gathered sparse attention against reference::qwen4::qsa_selected_keys +
+    // qsa_sparse_attention_row, GPU == CPU, and incremental `prev_pool_buf` caching across
+    // prefill (5 tokens) + step-by-step decode (16 tokens, alternating n_pool == prev_pool_n and +1).
+    let (d, nh, kd, rotary, kpool, top_k, eps) = (32usize, 4usize, 16usize, 8usize, 2usize, 4usize, 1e-6f32);
+    let (h, hkv, hd, t) = (4usize, 2usize, 16usize, 21usize);
+    let gq = h / hkv;
+    let scale = 0.25f32;
+    let theta = 10_000.0;
+    let scaling = rustmlx::rope::Scaling::None;
+
+    let mut rng = Rng(0x5153_415F_2026);
+    let x_v = rng.vec(t * d, 1.0);
+    let wq_v = rng.vec(nh * kd * d, 0.4);
+    let wk_v = rng.vec(kd * d, 0.4);
+    let nq_v: Vec<f32> = rng.vec(kd, 0.2).into_iter().map(|v| 1.0 + v).collect();
+    let nk_v: Vec<f32> = rng.vec(kd, 0.2).into_iter().map(|v| 1.0 + v).collect();
+    let q_v = rng.vec(h * t * hd, 0.6);
+    let k_v = rng.vec(hkv * t * hd, 0.6);
+    let v_v = rng.vec(hkv * t * hd, 0.6);
+
+    let make_idx = |dev: Device| QsaIndexer {
+        q_proj: Linear::Dense { w: Array::from_slice(&wq_v, &[nh * kd, d], dev).unwrap(), bias: None },
+        k_proj: Linear::Dense { w: Array::from_slice(&wk_v, &[kd, d], dev).unwrap(), bias: None },
+        q_norm: Array::from_slice(&nq_v, &[kd], dev).unwrap(),
+        k_norm: Array::from_slice(&nk_v, &[kd], dev).unwrap(),
+        num_heads: nh,
+        head_dim: kd,
+        top_k,
+        kpool,
+        eps,
+    };
+
+    for kv_dt in [Dtype::F32, Dtype::BF16] {
+        let rkv = if kv_dt == Dtype::BF16 {
+            reference::dtype::Dtype::BF16
+        } else {
+            reference::dtype::Dtype::F32
+        };
+        let k_round: Vec<f32> = k_v.iter().map(|&v| rkv.load(rkv.store(v))).collect();
+        let v_round: Vec<f32> = v_v.iter().map(|&v| rkv.load(rkv.store(v))).collect();
+
+        let run_uncached = |dev: Device| -> Vec<u32> {
+            let idx = make_idx(dev);
+            let x = Array::from_slice(&x_v, &[1, t, d], dev).unwrap();
+            let (cos, sin) = rustmlx::rope::scaled_tables(0, t, rotary, theta, &scaling, t as u64, dev).unwrap();
+            let (sel, _, _) = idx
+                .select_keys_with(&x, None, None, None, 0, &cos, &sin, rotary, theta, &scaling, t as u64, rustmlx::MatmulImpl::Exact)
+                .unwrap();
+            let q = Array::from_slice(&q_v, &[1, h, t, hd], dev).unwrap();
+            let k = Array::from_slice(&k_round, &[1, hkv, t, hd], dev).unwrap().astype(kv_dt);
+            let v = Array::from_slice(&v_round, &[1, hkv, t, hd], dev).unwrap().astype(kv_dt);
+            bits(&rustmlx::qwen4::sparse_gqa_attention_gathered(&q, &k, &v, t, scale, &sel, 0).unwrap())
+        };
+        let gpu_all = run_uncached(Device::Gpu);
+        let cpu_all = run_uncached(Device::Cpu);
+        assert_eq!(gpu_all, cpu_all, "gathered QSA GPU != CPU for kv_dt={kv_dt:?}");
+
+        // Direct check against `reference::qwen4::qsa_selected_keys` + `qsa_sparse_attention_row`
+        let idx_cpu = make_idx(Device::Cpu);
+        let x_cpu = Array::from_slice(&x_v, &[1, t, d], Device::Cpu).unwrap();
+        let (cos_c, sin_c) = rustmlx::rope::scaled_tables(0, t, rotary, theta, &scaling, t as u64, Device::Cpu).unwrap();
+        let q_idx = idx_cpu
+            .q_proj
+            .forward(&x_cpu)
+            .unwrap()
+            .reshape(&[1, t, nh, kd])
+            .transpose(&[0, 2, 1, 3])
+            .try_rms_norm(&idx_cpu.q_norm, eps)
+            .unwrap()
+            .try_rope(&cos_c, &sin_c, false)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let n_pool = t / kpool;
+        let kc = idx_cpu
+            .k_proj
+            .forward(&x_cpu)
+            .unwrap()
+            .slice(1, 0, n_pool * kpool)
+            .reshape(&[1, n_pool, kpool, kd]);
+        let k_mean = (&kc.slice(2, 0, 1).reshape(&[1, n_pool, kd])
+            + &kc.slice(2, 1, 2).reshape(&[1, n_pool, kd]))
+            .binary(&Array::scalar(0.5, Device::Cpu).unwrap(), rustmlx::BinaryOp::Mul);
+        let pool_ix = Array::from_indices(&(0..n_pool as u32).map(|p| p * 2).collect::<Vec<_>>(), &[n_pool], Device::Cpu).unwrap();
+        let k_pool = k_mean
+            .try_rms_norm(&idx_cpu.k_norm, eps)
+            .unwrap()
+            .reshape(&[1, 1, n_pool, kd])
+            .try_rope(&cos_c.take_rows(&pool_ix), &sin_c.take_rows(&pool_ix), false)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let sel_lists = reference::qwen4::qsa_selected_keys(&q_idx, &k_pool, nh, t, t, kd, 0, kpool, top_k);
+        assert_eq!(sel_lists[t - 1].len(), top_k + (t % kpool));
+        let mut ref_out = vec![0u32; h * t * hd];
+        for hh in 0..h {
+            let hk = hh / gq;
+            let k_slice = &k_round[hk * t * hd..(hk + 1) * t * hd];
+            let v_slice = &v_round[hk * t * hd..(hk + 1) * t * hd];
+            for (qi, keys) in sel_lists.iter().enumerate() {
+                let q_row = &q_v[(hh * t + qi) * hd..(hh * t + qi + 1) * hd];
+                let row = reference::qwen4::qsa_sparse_attention_row(
+                    q_row,
+                    k_slice,
+                    v_slice,
+                    keys,
+                    hd,
+                    scale,
+                    reference::dtype::Dtype::F32,
+                );
+                for (dd, &val) in row.iter().enumerate() {
+                    ref_out[(hh * t + qi) * hd + dd] = val.to_bits();
+                }
+            }
+        }
+        assert_eq!(gpu_all, ref_out, "gathered QSA != reference::qwen4 for kv_dt={kv_dt:?}");
+
+        // Incremental `prev_k_buf` + `prev_pool_buf` across prefill(5) + 16 decode tokens == uncached!
+        for dev in [Device::Gpu, Device::Cpu] {
+            let idx = make_idx(dev);
+            let cfg = KvCacheConfig::default();
+            let k_full = Array::from_slice(&k_round, &[1, hkv, t, hd], dev).unwrap().astype(kv_dt);
+            let v_full = Array::from_slice(&v_round, &[1, hkv, t, hd], dev).unwrap().astype(kv_dt);
+            let q_full = Array::from_slice(&q_v, &[1, h, t, hd], dev).unwrap();
+
+            let x5 = Array::from_slice(&x_v[..5 * d], &[1, 5, d], dev).unwrap();
+            let (c5, s5) = rustmlx::rope::scaled_tables(0, 5, rotary, theta, &scaling, 5, dev).unwrap();
+            let (sel5, mut kbuf, mut pbuf) = idx
+                .select_keys_with(&x5, None, None, Some(&cfg), 0, &c5, &s5, rotary, theta, &scaling, 5, rustmlx::MatmulImpl::Exact)
+                .unwrap();
+            assert!(pbuf.is_some(), "pool cache must be populated once n_pool >= 1");
+            let o5 = rustmlx::qwen4::sparse_gqa_attention_gathered(&q_full.slice(2, 0, 5), &k_full, &v_full, 5, scale, &sel5, 0).unwrap();
+            let mut step_per_head: Vec<Vec<u32>> = (0..h).map(|hh| bits(&o5.slice(1, hh, hh + 1))).collect();
+
+            for pos in 5..t {
+                let xp = Array::from_slice(&x_v[pos * d..(pos + 1) * d], &[1, 1, d], dev).unwrap();
+                let (cp, sp) = rustmlx::rope::scaled_tables(pos as u32, 1, rotary, theta, &scaling, (pos + 1) as u64, dev).unwrap();
+                let (selp, kb, pb) = idx
+                    .select_keys_with(
+                        &xp,
+                        kbuf.as_ref(),
+                        pbuf.as_ref(),
+                        Some(&cfg),
+                        pos,
+                        &cp,
+                        &sp,
+                        rotary,
+                        theta,
+                        &scaling,
+                        (pos + 1) as u64,
+                        rustmlx::MatmulImpl::Exact,
+                    )
+                    .unwrap();
+                kbuf = kb;
+                pbuf = pb;
+                let op = rustmlx::qwen4::sparse_gqa_attention_gathered(
+                    &q_full.slice(2, pos, pos + 1),
+                    &k_full,
+                    &v_full,
+                    pos + 1,
+                    scale,
+                    &selp,
+                    pos as u32,
+                )
+                .unwrap();
+                for (hh, dst) in step_per_head.iter_mut().enumerate() {
+                    dst.extend(bits(&op.slice(1, hh, hh + 1)));
+                }
+            }
+            let assembled: Vec<u32> = step_per_head.into_iter().flatten().collect();
+            assert_eq!(assembled, gpu_all, "incremental k_pool cached decode != uncached on {dev:?} ({kv_dt:?})");
+        }
+    }
+
+    // Signed-zero (`-0.0`) FTZ-underflow regression on padded multi-query `QsaSelection::Gathered`:
+    // row 0 has `cnt = 2 < max_keys = 3` (`!all_full`), `scores = [0.0, -50.0]` (`probs = [1.0, ~1.93e-22]`),
+    // and `V = [0.0, -1.0e-20, 0.0]`, so `dot_chain` FTZ-underflows to `-0.0` (`0x8000_0000`).
+    // Padded slot 2 must preserve `0x8000_0000` identically to single-row decode (`max_keys = 2`) and reference.
+    let ref_neg_zero = reference::qwen4::qsa_sparse_attention_row(
+        &[1.0f32, 0.0],
+        &[0.0f32, 0.0, -50.0, 0.0, 5.0, 0.0],
+        &[0.0f32, 0.0, -1.0e-20, 0.0, 9.0, 0.0],
+        &[0, 1],
+        2,
+        1.0,
+        reference::dtype::Dtype::F32,
+    );
+    assert_eq!(ref_neg_zero[0].to_bits(), (-0.0f32).to_bits());
+    for dev in [Device::Gpu, Device::Cpu] {
+        let q_nz = Array::from_slice(&[1.0f32, 0.0, 1.0, 0.0], &[1, 1, 2, 2], dev).unwrap();
+        let k_nz = Array::from_slice(&[0.0f32, 0.0, -50.0, 0.0, 5.0, 0.0], &[1, 1, 3, 2], dev).unwrap();
+        let v_nz = Array::from_slice(&[0.0f32, 0.0, -1.0e-20, 0.0, 9.0, 0.0], &[1, 1, 3, 2], dev).unwrap();
+        let sel_padded = rustmlx::qwen4::QsaSelection::Gathered {
+            key_idx: Array::from_indices(&[0u32, 1, 0, 0, 1, 2], &[1, 2, 3], dev).unwrap(),
+            row_counts: vec![2, 3],
+            max_keys: 3,
+        };
+        let out_padded = rustmlx::qwen4::sparse_gqa_attention_gathered(&q_nz, &k_nz, &v_nz, 3, 1.0, &sel_padded, 0).unwrap();
+        assert_eq!(bits(&out_padded)[0], (-0.0f32).to_bits(), "padded slot flipped -0.0 -> +0.0 on {dev:?}");
+    }
+}
+
+#[test]
 fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
     let dir = std::env::temp_dir().join(format!("rustmlx-qwen4-err-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

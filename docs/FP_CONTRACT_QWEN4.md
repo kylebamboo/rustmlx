@@ -75,13 +75,18 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
    (`T_k = offset + T`), tracking the attention KV cache cell for cell.
 2. **Block pooling (`N_pool = T_k / r` complete blocks):**
    - If `N_pool == 0` (`T_k < r`), every position `j <= offset + i` lies in query `i`'s incomplete tail,
-     so the QSA mask reduces to the standard causal mask (`0.0` for `j <= offset + i`, `-inf` for `j > offset + i`).
+     so the QSA selection reduces to the full causal prefix `J(p) = [0, 1, ..., p]`.
    - If `N_pool > 0`, block `b in 0..N_pool` covers consecutive keys `[b*r .. (b+1)*r)`:
      a. Sequential left fold over `m = 0, 1, ..., r - 1`:
         `k_mean[b] = (sum_{m=0}^{r-1} k_raw[b*r + m]) * (1.0 / r as f32)` (`f32`).
      b. `k_norm[b] = rms_norm(k_mean[b], f32(indexer.k_norm), eps)` (`f32`).
      c. Rotate the first `rotary_dim` features of `k_norm[b]` with split-half RoPE at block `b`'s first
         member position **`pos = b * r`**, yielding `k_pool[b]` (`[D_idx]`, `f32`).
+     - **Incremental block caching:** under position-only RoPE schemes (every scheme except
+       `Scaling::Dynamic`), `k_pool[b]` depends only on `k_raw[b*r .. (b+1)*r]` and `b * r`. Cached
+       generation stores finalized `k_pool` blocks in `KvCache` (`[1, 1, pool_cap, D_idx]`, `f32`) and
+       pools/rotates only newly completed blocks `prev_pool_n .. N_pool` (`prev_pool_n = offset / r`;
+       `0` blocks on `r - 1` of every `r` single-token decode steps), changing zero bits.
 3. **Indexer queries and rectified head scores:**
    - `q_raw = f32(linear(indexer.q_proj, cur)).reshape([B, T, H_idx, D_idx])`.
    - `q_norm = rms_norm(q_raw, f32(indexer.q_norm), eps).transpose([0, 2, 1, 3])` (`[B, H_idx, T, D_idx]`).
@@ -89,21 +94,35 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
    - Per head dot products `qk = matmul(q_idx, k_pool^T)` (`[B, H_idx, T, N_pool]`, `f32` FMA chain over `D_idx`),
      rectified and scaled by `scale_idx = rsqrt(D_idx as f32)` (`reference::ops::rsqrt`, single rounding from `f64`): `h_s = relu(qk) * scale_idx`.
    - **Sequential left fold across heads** `h = 0, 1, ..., H_idx - 1`: `s_vis = sum_{h=0}^{H_idx-1} h_s[:, h]`.
-   - Visibility: for query `i` (`p = offset + i`), `nv(p) = (p + 1) / r` complete blocks are visible;
-     `score[b_seq, i, b] = s_vis[b_seq, i, b]` if `b < nv(p)`, else `-inf`.
-4. **Deterministic `top_k` selection and attention mask:**
-   - `K_sel = min(N_pool, B_top)`. `top_pools = top_k(score, K_sel)` (rank-based `argsort_ranks(-score) < K_sel`, bit-identical to `Prim::TopK` without `MAX_EXPERTS = 4096`: bit-flushed comparison,
-     `-0 == +0`, ties to lower block index `b`).
-   - Query `i` (`p = offset + i`) retains key `j in 0..T_k` (`sel_mask = +0.0` in `dt`, else `-inf`) iff:
-     - `j < nv(p) * r` and block `b = j / r` is in `top_pools[b_seq, i, :]` with `b < nv(p)`, OR
-     - `nv(p) * r <= j <= p` (the incomplete causal tail).
-5. **Sparse GQA softmax attention:**
-   - Main `Q, K, V` are projected, `q_norm`/`k_norm`-normalised, and partial-RoPE rotated exactly as in
+   - Visibility: for query `i` (`p = offset + i`), `nv(p) = (p + 1) / r` complete blocks are visible.
+4. **Deterministic `top_k` block selection and ascending key index list `J(p)`:**
+   - For query `i` (`p = offset + i`), `kb(p) = min(nv(p), B_top)` visible complete blocks are selected:
+     `top_vis = top_k(s_vis[b_seq, i, 0..nv(p)], kb(p))` in **strictly ascending block order**
+     `b_0 < b_1 < ... < b_{kb(p) - 1} < nv(p)` (bit-flushed descending value order, `-0 == +0`, ties to
+     lower block index `b`, `NaN` last; implemented without host readback via `argsort` with invisible
+     blocks `b >= nv(p)` keyed as `NaN` so every visible block precedes every invisible block).
+   - Expanding each selected block `b_u` to `[b_u*r, b_u*r + 1, ..., b_u*r + r - 1]` and appending the
+     incomplete causal tail `[nv(p)*r ..= p]` yields the **compacted strictly ascending key list**
+     `J(p) = [j_0 < j_1 < ... < j_{M(p) - 1}]` of length `M(p) = kb(p)*r + ((p + 1) - nv(p)*r) <= K_budget + r - 1`.
+   - Whenever `N_pool <= B_top` (`T_k < K_budget + r`), `kb(p) == nv(p)` for every query row `i`, so
+     `J(p) = [0, 1, ..., p]` reduces identically to standard causal GQA attention.
+5. **Gathered sparse GQA softmax attention:**
+   - Main `Q, K, V` are projected, `q_norm`/`k_norm`-normalised, and partial-RoPE rotated as in
      Qwen3.5 (`[query | gate]` per head). In cached mode `K, V` are stored in `KvCacheConfig::store_dt(dt)`
-     (`bf16` by default under `f32` activations; [FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) and
-     widened on read.
-   - `K, V` repeat `H / H_kv` times per KV head; `scores = (Q @ K^T) * R_dt(1.0 / sqrt(head_dim)) + sel_mask`;
-     `probs = softmax(scores, -1)`; `out = probs @ V`; gated by `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
+     (`bf16` by default under `f32` activations; [FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)).
+   - For `N_pool <= B_top`, standard causal GQA attention runs directly over `K[0..T_k], V[0..T_k]`.
+   - For `N_pool > B_top`, only the `M(p)` selected rows `K_{J(p)}, V_{J(p)}` are gathered per query in
+     ascending `J(p)` order (from the `store_dt` cache buffer before widening to `dt`) and attended over
+     compacted width `M(p)`:
+     `scores_m = R_dt(dot_chain(head_dim, q_p, K_{j_m})) * R_dt(1.0 / sqrt(head_dim))`,
+     `probs = softmax(scores[0..M(p)])`, `out = dot_chain(M(p), probs, V_{J(p)})`, gated by
+     `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
+   - In multi-query tiles (`T_q > 1`) where `M(p) < M_tile_max`, trailing slots `M(p) .. M_tile_max` are
+     filled with `scores = -inf` (`exp(-inf - max) = +0.0`) and `V = -0.0`; because `+0.0` is the exact
+     IEEE-754 RNE identity for `>= +0.0` `softmax` tree lanes and `(+0.0) * (-0.0) = -0.0` is the universal
+     IEEE-754 RNE additive identity (`(-0.0) + acc == acc` even when FTZ underflow yields `acc = -0.0`),
+     tiled multi-query prefill, uncached full forward, and single-token decode (`M_tile_max == M(p)`)
+     are 0-ULP bit-identical.
 
 ---
 

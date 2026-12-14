@@ -283,6 +283,26 @@ pub(crate) fn upload(offset: u32, t: usize, inv: &[f64], scale: f64, amp: f64, d
 /// RoPE cos/sin tables `[t, dims/2]` (F32 on `device`) of a scaling scheme for positions
 /// `offset..offset + t`; `seq_len` is the forward's sequence length (read by dynamic NTK).
 pub fn scaled_tables(offset: u32, t: usize, dims: usize, base: f64, scaling: &Scaling, seq_len: u64, device: Device) -> Result<(Array, Array)> {
+    scaled_strided_tables(offset, t, 1, dims, base, scaling, seq_len, device)
+}
+
+/// RoPE cos/sin tables `[t, dims/2]` (F32 on `device`) at strided positions
+/// `(offset + p) * stride` for `p in 0..t` (`stride >= 1`, e.g. Qwen4 QSA block start positions
+/// `b * r` for `b in b0..b0 + t`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scaled_strided_tables(
+    offset: u32,
+    t: usize,
+    stride: usize,
+    dims: usize,
+    base: f64,
+    scaling: &Scaling,
+    seq_len: u64,
+    device: Device,
+) -> Result<(Array, Array)> {
+    if stride == 0 {
+        return Err(Error::InvalidArgument("rope stride must be >= 1".into()));
+    }
     if dims == 0 || !dims.is_multiple_of(2) {
         return Err(Error::InvalidArgument(format!("rope dims must be even and > 0, got {dims}")));
     }
@@ -291,5 +311,5 @@ pub fn scaled_tables(offset: u32, t: usize, dims: usize, base: f64, scaling: &Sc
     }
     check_dims(scaling, dims)?;
     let inv = reference::rope::inv_freq(dims, base, scaling, seq_len);
-    upload(offset, t, &inv, 1.0, scaling.attention_factor(), device)
+    upload(offset, t, &inv, stride as f64, scaling.attention_factor(), device)
 }

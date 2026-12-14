@@ -10,6 +10,7 @@
 pub mod chat;
 pub mod engine;
 pub mod http;
+pub mod stream;
 
 use crate::json::{self, Json};
 use crate::kvcache::KvCacheConfig;
@@ -280,6 +281,8 @@ struct ParsedGenOpts {
     include_usage: bool,
     stop_strings: Vec<String>,
     split_reasoning: bool,
+    cache_prompt: bool,
+    cache_prefix_tokens: Option<usize>,
 }
 
 fn parse_gen_opts(root: &Json, sched: &SharedScheduler) -> std::result::Result<ParsedGenOpts, (u16, &'static str, String)> {
@@ -364,6 +367,19 @@ fn parse_gen_opts(root: &Json, sched: &SharedScheduler) -> std::result::Result<P
         None => sched.reasoning_split,
     };
 
+    let cache_prompt = match root.get("cache_prompt").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad("\"cache_prompt\" must be a boolean".into()))?,
+    };
+    let cache_prefix_tokens = match root.get("cache_prefix_tokens").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| bad("\"cache_prefix_tokens\" must be a non-negative integer".into()))?;
+            let n = usize::try_from(n).map_err(|_| bad("\"cache_prefix_tokens\" overflow".into()))?;
+            (n > 0).then_some(n)
+        }
+    };
+
     Ok(ParsedGenOpts {
         params,
         seed,
@@ -372,6 +388,8 @@ fn parse_gen_opts(root: &Json, sched: &SharedScheduler) -> std::result::Result<P
         include_usage,
         stop_strings,
         split_reasoning,
+        cache_prompt,
+        cache_prefix_tokens,
     })
 }
 
@@ -402,8 +420,18 @@ fn handle_chat_completions(
             format!("prompt length ({} tokens) exceeds server ctx_size ({})", enc.tokens.len(), sched.ctx_size),
         ));
     }
+    if let Some(cp) = opts.cache_prefix_tokens
+        && cp >= enc.tokens.len()
+    {
+        return Err((
+            400,
+            "invalid_request_error",
+            format!("\"cache_prefix_tokens\" ({cp}) must be strictly less than encoded prompt length ({})", enc.tokens.len()),
+        ));
+    }
     let budget = sched.ctx_size - enc.tokens.len();
     let max_new = opts.max_tokens.min(budget);
+    let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
 
     let req_id = sched.alloc_req_id();
     let chat_id = format!("chatcmpl-rx-{req_id}");
@@ -415,6 +443,9 @@ fn handle_chat_completions(
         .enqueue(GenerationJob {
             req_id,
             prompt_tokens: enc.tokens,
+            system_prefix_len: enc.system_prefix_len,
+            explicit_prefix_len,
+            cache_prompt: opts.cache_prompt,
             protocol: enc.protocol,
             split_reasoning: opts.split_reasoning,
             max_new,
@@ -547,6 +578,15 @@ fn handle_raw_completions(
             format!("prompt length ({} tokens) exceeds server ctx_size ({})", tokens.len(), sched.ctx_size),
         ));
     }
+    if let Some(cp) = opts.cache_prefix_tokens
+        && cp >= tokens.len()
+    {
+        return Err((
+            400,
+            "invalid_request_error",
+            format!("\"cache_prefix_tokens\" ({cp}) must be strictly less than encoded prompt length ({})", tokens.len()),
+        ));
+    }
     let max_new = opts.max_tokens.min(sched.ctx_size - tokens.len());
     let req_id = sched.alloc_req_id();
     let cmpl_id = format!("cmpl-rx-{req_id}");
@@ -558,6 +598,9 @@ fn handle_raw_completions(
         .enqueue(GenerationJob {
             req_id,
             prompt_tokens: tokens,
+            system_prefix_len: 0,
+            explicit_prefix_len: opts.cache_prefix_tokens,
+            cache_prompt: opts.cache_prompt,
             protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
             split_reasoning: false,
             max_new,
