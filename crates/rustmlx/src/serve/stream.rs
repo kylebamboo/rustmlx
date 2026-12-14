@@ -12,6 +12,8 @@ pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
         "<|endoftext|>",
         "<|eot_id|>",
         "<|eot|>",
+        "<|eom_id|>",
+        "<|eom|>",
         "<|end_of_text|>",
         "<｜end▁of▁sentence｜>",
         "<|content_model_end_sampling|>",
@@ -23,6 +25,45 @@ pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
     .iter()
     .filter_map(|s| tok.token_to_id(s))
     .collect()
+}
+
+const IN_BAND_SPECIAL_TAGS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<|python_tag|>",
+];
+
+fn decode_answer_tokens(tok: &Tokenizer, ids: &[u32]) -> Result<String> {
+    let mut special_map: Vec<(u32, &'static str)> = Vec::new();
+    for &tag in IN_BAND_SPECIAL_TAGS {
+        if let Some(id) = tok.token_to_id(tag) {
+            special_map.push((id, tag));
+        }
+    }
+    if special_map.is_empty()
+        || !ids
+            .iter()
+            .any(|id| special_map.iter().any(|(sid, _)| sid == id))
+    {
+        return tok.decode(ids, true);
+    }
+    let mut out = String::new();
+    let mut run_start = 0usize;
+    for (i, &id) in ids.iter().enumerate() {
+        if let Some(&(_, tag)) = special_map.iter().find(|&&(sid, _)| sid == id) {
+            if run_start < i {
+                out.push_str(&tok.decode(&ids[run_start..i], true)?);
+            }
+            out.push_str(tag);
+            run_start = i + 1;
+        }
+    }
+    if run_start < ids.len() {
+        out.push_str(&tok.decode(&ids[run_start..], true)?);
+    }
+    Ok(out)
 }
 
 fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
@@ -209,6 +250,22 @@ impl ThinkSplitter {
             ThinkPhase::DetectOpen | ThinkPhase::InContent => (String::new(), rest),
         }
     }
+
+    pub fn is_in_content(&self) -> bool {
+        !self.enabled || self.phase == ThinkPhase::InContent
+    }
+
+    pub fn is_awaiting_open(&self) -> bool {
+        self.enabled && self.phase == ThinkPhase::DetectOpen && self.buf.is_empty()
+    }
+
+    pub fn has_buffered_detect_bytes(&self) -> bool {
+        self.enabled && self.phase == ThinkPhase::DetectOpen && !self.buf.is_empty()
+    }
+
+    pub fn is_stripping_post_close_newline(&self) -> bool {
+        self.enabled && self.phase == ThinkPhase::StripPostCloseNewline
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -247,6 +304,7 @@ pub struct TokenStreamDecoder {
     reason_toks: Vec<u32>,
     reason_emitted: usize,
     gemma_stripped_header: bool,
+    inkling_saw_content: bool,
     answer_toks: Vec<u32>,
     stop_matcher: StopMatcher,
     xml_splitter: ThinkSplitter,
@@ -268,6 +326,7 @@ impl TokenStreamDecoder {
             reason_toks: Vec::new(),
             reason_emitted: 0,
             gemma_stripped_header: false,
+            inkling_saw_content: false,
             answer_toks: Vec::new(),
             stop_matcher: StopMatcher::new(stop_strings),
             xml_splitter: ThinkSplitter::new(
@@ -415,7 +474,8 @@ impl TokenStreamDecoder {
             (
                 ThoughtProtocol::Inkling2 { content_id, .. },
                 ChannelState::InklingAnswer,
-            ) if content_id == Some(sampled) && self.answer_toks.is_empty() => {
+            ) if !self.inkling_saw_content && content_id == Some(sampled) && self.answer_toks.is_empty() => {
+                self.inkling_saw_content = true;
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
             }
             _ => {}
@@ -425,7 +485,7 @@ impl TokenStreamDecoder {
             return self.finish_on_eos(tok);
         }
         self.answer_toks.push(sampled);
-        let decoded = tok.decode(&self.answer_toks, true)?;
+        let decoded = decode_answer_tokens(tok, &self.answer_toks)?;
         let clean = decoded.trim_end_matches('\u{fffd}');
         let (delta, hit_stop_str) = self.stop_matcher.step(clean);
         let (mut r, mut c) = self.xml_splitter.push(&delta);
@@ -458,11 +518,76 @@ impl TokenStreamDecoder {
         self.flush_remaining(tok, true)
     }
 
+    /// Whether the decoder has exited any model thought channel and is currently emitting answer tokens
+    /// (`docs/FP_CONTRACT_GRAMMAR_MASK.md` §3).
+    pub fn is_in_answer_channel(&self) -> bool {
+        match self.state {
+            ChannelState::XmlOnly => {
+                self.xml_splitter.is_in_content() || self.xml_splitter.has_buffered_detect_bytes()
+            }
+            ChannelState::MuseUser | ChannelState::GemmaAnswer | ChannelState::InklingAnswer => true,
+            _ => false,
+        }
+    }
+
+    /// Query the thought/answer boundary before sampling the next token:
+    /// - `None`: inside an active thought/header channel (`OnAnswerStart` stays dormant).
+    /// - `Some((allow_strip_newlines, preamble_ids))`: at or inside the answer channel, where any
+    ///   `preamble_ids` (such as optional `<think>`, `<|thought|>`, `<|model|>`, `<|content|>`) or
+    ///   post-`</think>` stripped `'\n'` tokens are allowed alongside grammar-valid answer tokens.
+    pub fn answer_preamble_allowlist(&self, tok: &Tokenizer) -> Option<(bool, Vec<u32>)> {
+        match (self.protocol, self.state) {
+            (ThoughtProtocol::XmlThink { .. }, ChannelState::XmlOnly) => {
+                if self.xml_splitter.is_in_content() || self.xml_splitter.has_buffered_detect_bytes() {
+                    Some((false, Vec::new()))
+                } else if self.xml_splitter.is_awaiting_open() {
+                    let ids = tok.token_to_id("<think>").into_iter().collect();
+                    Some((false, ids))
+                } else if self.xml_splitter.is_stripping_post_close_newline() {
+                    Some((true, Vec::new()))
+                } else {
+                    None
+                }
+            }
+            (ThoughtProtocol::MuseAtem { .. }, ChannelState::MuseUser) => Some((false, Vec::new())),
+            (ThoughtProtocol::MuseAtem { .. }, _) => None,
+            (ThoughtProtocol::GemmaChannel { open_id, .. }, ChannelState::GemmaStart) => {
+                let ids = if self.split_reasoning { vec![open_id] } else { Vec::new() };
+                Some((false, ids))
+            }
+            (ThoughtProtocol::GemmaChannel { .. }, ChannelState::GemmaAnswer) => Some((false, Vec::new())),
+            (ThoughtProtocol::GemmaChannel { .. }, ChannelState::GemmaThought) => None,
+            (
+                ThoughtProtocol::Inkling2 { thought_id, model_id, content_id, .. },
+                ChannelState::InklingAwaitBlock,
+            ) => {
+                let mut ids = vec![model_id];
+                if self.split_reasoning {
+                    ids.push(thought_id);
+                }
+                if let Some(cid) = content_id {
+                    ids.push(cid);
+                }
+                Some((false, ids))
+            }
+            (ThoughtProtocol::Inkling2 { content_id, .. }, ChannelState::InklingAnswer) => {
+                let ids = if !self.inkling_saw_content && self.answer_toks.is_empty() {
+                    content_id.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                Some((false, ids))
+            }
+            (ThoughtProtocol::Inkling2 { .. }, ChannelState::InklingThought) => None,
+            _ => None,
+        }
+    }
+
     fn flush_remaining(&mut self, tok: &Tokenizer, flush_held_stop: bool) -> Result<(String, String)> {
         let mut r = String::new();
         let mut c = String::new();
         if flush_held_stop && !self.answer_toks.is_empty() {
-            let decoded = tok.decode(&self.answer_toks, true).unwrap_or_default();
+            let decoded = decode_answer_tokens(tok, &self.answer_toks).unwrap_or_default();
             let clean = decoded.trim_end_matches('\u{fffd}');
             let tail = self.stop_matcher.finish(clean);
             if !tail.is_empty() {

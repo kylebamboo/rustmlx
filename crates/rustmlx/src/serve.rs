@@ -7,12 +7,15 @@
 //!   `reasoning_content` splitting and multi-turn KV prefix reuse)
 //! - `POST /v1/completions` / `POST /completion` (`stream: false` and `stream: true`)
 
+pub mod anthropic;
 pub mod chat;
+pub mod embed;
 pub mod engine;
 pub mod http;
 pub mod params;
 mod radix;
 pub mod stream;
+pub mod tools;
 
 use crate::json::{self, Json};
 use crate::kvcache::KvCacheConfig;
@@ -256,6 +259,26 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
             let body = format!("[{}]", items.join(","));
             let _ = write_json(stream, 200, &body);
         }
+        ("POST", "/v1/embeddings" | "/embeddings") => {
+            if let Err((code, kind, msg)) = embed::handle_embeddings(stream, &req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/rerank" | "/rerank") => {
+            if let Err((code, kind, msg)) = embed::handle_rerank(stream, &req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/messages" | "/messages") => {
+            if let Err((code, kind, msg)) = anthropic::handle_messages(stream, &req, sched, tok) {
+                anthropic::write_anthropic_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/messages/count_tokens" | "/messages/count_tokens") => {
+            if let Err((code, kind, msg)) = anthropic::handle_count_tokens(stream, &req, sched, tok) {
+                anthropic::write_anthropic_error(stream, code, kind, &msg);
+            }
+        }
         ("POST", "/v1/chat/completions" | "/chat/completions") => {
             if let Err((code, kind, msg)) = handle_chat_completions(stream, &req, sched, tok) {
                 let _ = write_error(stream, code, kind, &msg);
@@ -289,11 +312,31 @@ fn handle_chat_completions(
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
     let opts = parse_gen_opts(&root, sched)?;
-    let messages: Vec<ChatMessage> = parse_messages(&root)
+    let raw_messages: Vec<ChatMessage> = parse_messages(&root)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
+    let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&root)
+        .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let messages = tools::apply_tools_to_messages(
+        &raw_messages,
+        root.get("messages"),
+        &tool_defs,
+        &tool_choice,
+        family,
+    );
     let disable_think = thinking_disabled(&root);
     let enc = encode_chat_messages(tok, &messages, sched.is_qwen4, disable_think)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let grammar_pair = match opts.grammar {
+        Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),
+        None => tools::compile_tool_grammar(&tool_defs, &tool_choice, family)
+            .map_err(|e| (400, "invalid_request_error", e.to_string()))?,
+    };
+    let active_tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
+        None
+    } else {
+        Some((family, tool_defs))
+    };
 
     if enc.tokens.len() >= sched.ctx_size {
         return Err((
@@ -335,6 +378,8 @@ fn handle_chat_completions(
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
             stop_strings: opts.stop_strings,
+            grammar: grammar_pair,
+            tools: active_tools,
             cancelled: Arc::clone(&cancelled),
             tx,
         })
@@ -357,13 +402,33 @@ fn handle_chat_completions(
         }
         while let Ok(ev) = rx.recv() {
             match ev {
-                JobEvent::Delta { reasoning, content } => {
+                JobEvent::Delta { reasoning, content, tool_calls } => {
                     let mut fields = Vec::new();
                     if !reasoning.is_empty() {
                         fields.push(format!("\"reasoning_content\":{}", json_quote(&reasoning)));
                     }
                     if !content.is_empty() {
                         fields.push(format!("\"content\":{}", json_quote(&content)));
+                    }
+                    if !tool_calls.is_empty() {
+                        let mut tc_items = Vec::with_capacity(tool_calls.len());
+                        for tc in tool_calls {
+                            let mut fn_fields = Vec::new();
+                            if let Some(name) = tc.name {
+                                fn_fields.push(format!("\"name\":{}", json_quote(&name)));
+                            }
+                            fn_fields.push(format!("\"arguments\":{}", json_quote(&tc.arguments_delta)));
+                            let id_part = match tc.id {
+                                Some(id) => format!("\"id\":{},\"type\":\"function\",", json_quote(&id)),
+                                None => String::new(),
+                            };
+                            tc_items.push(format!(
+                                "{{\"index\":{},{id_part}\"function\":{{{}}}}}",
+                                tc.index,
+                                fn_fields.join(",")
+                            ));
+                        }
+                        fields.push(format!("\"tool_calls\":[{}]", tc_items.join(",")));
                     }
                     if fields.is_empty() {
                         continue;
@@ -377,7 +442,7 @@ fn handle_chat_completions(
                         return Ok(());
                     }
                 }
-                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens } => {
+                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens, .. } => {
                     let usage_field = if opts.include_usage {
                         format!(
                             ",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}",
@@ -408,19 +473,39 @@ fn handle_chat_completions(
         let mut full_content = String::new();
         while let Ok(ev) = rx.recv() {
             match ev {
-                JobEvent::Delta { reasoning, content } => {
+                JobEvent::Delta { reasoning, content, .. } => {
                     full_reasoning.push_str(&reasoning);
                     full_content.push_str(&content);
                 }
-                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens } => {
+                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens, tool_calls } => {
                     let reasoning_field = if !full_reasoning.is_empty() {
                         format!(",\"reasoning_content\":{}", json_quote(&full_reasoning))
                     } else {
                         String::new()
                     };
+                    let (content_repr, tc_field) = if tool_calls.is_empty() {
+                        (json_quote(&full_content), String::new())
+                    } else {
+                        let crepr = if full_content.is_empty() {
+                            "null".to_string()
+                        } else {
+                            json_quote(&full_content)
+                        };
+                        let items: Vec<String> = tool_calls
+                            .iter()
+                            .map(|tc| {
+                                format!(
+                                    "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                                    json_quote(&tc.id),
+                                    json_quote(&tc.name),
+                                    json_quote(&tc.arguments_json)
+                                )
+                            })
+                            .collect();
+                        (crepr, format!(",\"tool_calls\":[{}]", items.join(",")))
+                    };
                     let body = format!(
-                        "{{\"id\":{id_q},\"object\":\"chat.completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning_field}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",
-                        json_quote(&full_content),
+                        "{{\"id\":{id_q},\"object\":\"chat.completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_repr}{reasoning_field}{tc_field}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
@@ -491,6 +576,8 @@ fn handle_raw_completions(
             custom_dry_breakers: opts.custom_dry_breakers,
             seed: opts.seed,
             stop_strings: opts.stop_strings,
+            grammar: opts.grammar.map(|g| (g, crate::grammar::GrammarActivation::OnAnswerStart)),
+            tools: None,
             cancelled: Arc::clone(&cancelled),
             tx,
         })
@@ -517,7 +604,7 @@ fn handle_raw_completions(
                     }
                 }
                 JobEvent::Delta { .. } => {}
-                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens } => {
+                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens, .. } => {
                     let usage_field = if opts.include_usage {
                         format!(
                             ",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}",
@@ -548,7 +635,7 @@ fn handle_raw_completions(
         while let Ok(ev) = rx.recv() {
             match ev {
                 JobEvent::Delta { content, .. } => text_out.push_str(&content),
-                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens } => {
+                JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens, .. } => {
                     let tq = json_quote(&text_out);
                     let body = format!(
                         "{{\"id\":{id_q},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_q},\"content\":{tq},\"choices\":[{{\"index\":0,\"text\":{tq},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",

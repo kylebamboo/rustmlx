@@ -48,15 +48,58 @@ fn push_tag(tok: &Tokenizer, ids: &mut Vec<u32>, tag: &str) -> Result<()> {
     Ok(())
 }
 
+const IN_BODY_TOOL_TAGS: &[&str] = &[
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<|python_tag|>",
+];
+
+fn encode_plain_segment(tok: &Tokenizer, seg: &str) -> Result<Vec<u32>> {
+    if seg.is_empty() {
+        return Ok(Vec::new());
+    }
+    match tok.encode_with(seg, false, false) {
+        Ok(b) => Ok(b),
+        Err(Error::Unsupported(_)) => tok.encode(seg, false),
+        Err(e) => Err(e),
+    }
+}
+
 fn encode_body(tok: &Tokenizer, body: &str) -> Result<Vec<u32>> {
     if body.is_empty() {
         return Ok(Vec::new());
     }
-    match tok.encode_with(body, false, false) {
-        Ok(b) => Ok(b),
-        Err(Error::Unsupported(_)) => tok.encode(body, false),
-        Err(e) => Err(e),
+    let active_tags: Vec<(&str, u32)> = IN_BODY_TOOL_TAGS
+        .iter()
+        .filter_map(|&t| tok.token_to_id(t).map(|id| (t, id)))
+        .collect();
+    if active_tags.is_empty() || !active_tags.iter().any(|&(t, _)| body.contains(t)) {
+        return encode_plain_segment(tok, body);
     }
+    let mut out = Vec::new();
+    let mut rem = body;
+    while !rem.is_empty() {
+        let earliest = active_tags
+            .iter()
+            .filter_map(|&(t, id)| rem.find(t).map(|pos| (pos, t, id)))
+            .min_by_key(|&(pos, _, _)| pos);
+        match earliest {
+            Some((pos, tag, id)) => {
+                if pos > 0 {
+                    out.extend(encode_plain_segment(tok, &rem[..pos])?);
+                }
+                out.push(id);
+                rem = &rem[pos + tag.len()..];
+            }
+            None => {
+                out.extend(encode_plain_segment(tok, rem)?);
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn push_body(tok: &Tokenizer, ids: &mut Vec<u32>, body: &str) -> Result<()> {

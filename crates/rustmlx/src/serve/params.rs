@@ -16,6 +16,7 @@ pub(crate) struct ParsedGenOpts {
     pub split_reasoning: bool,
     pub cache_prompt: bool,
     pub cache_prefix_tokens: Option<usize>,
+    pub grammar: Option<crate::grammar::Grammar>,
 }
 
 fn parse_f32_opt(
@@ -255,6 +256,8 @@ pub(crate) fn parse_gen_opts(
         }
     };
 
+    let grammar = parse_response_grammar(root)?;
+
     Ok(ParsedGenOpts {
         params,
         custom_dry_breakers,
@@ -266,5 +269,66 @@ pub(crate) fn parse_gen_opts(
         split_reasoning,
         cache_prompt,
         cache_prefix_tokens,
+        grammar,
     })
+}
+
+fn parse_response_grammar(
+    root: &Json,
+) -> std::result::Result<Option<crate::grammar::Grammar>, (u16, &'static str, String)> {
+    let bad = |m: String| (400u16, "invalid_request_error", m);
+    if let Some(g_val) = root.get("grammar").filter(|v| !v.is_null()) {
+        let g_str = g_val
+            .as_str()
+            .ok_or_else(|| bad("\"grammar\" must be a GBNF string".into()))?;
+        let compiled = crate::grammar::compile_gbnf(g_str).map_err(|e| bad(e.to_string()))?;
+        return Ok(Some(compiled));
+    }
+    if let Some(js_val) = root.get("json_schema").filter(|v| !v.is_null()) {
+        let compiled =
+            crate::grammar::compile_json_schema(js_val).map_err(|e| bad(e.to_string()))?;
+        return Ok(Some(compiled));
+    }
+    let Some(rf) = root.get("response_format").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(s) = rf.as_str() {
+        return match s {
+            "json" | "json_object" => crate::grammar::compile_json_object_grammar()
+                .map(Some)
+                .map_err(|e| bad(e.to_string())),
+            "text" => Ok(None),
+            other => Err(bad(format!("unsupported response_format {other:?}"))),
+        };
+    }
+    let ty = rf
+        .get("type")
+        .and_then(Json::as_str)
+        .ok_or_else(|| bad("\"response_format.type\" must be a string".into()))?;
+    match ty {
+        "text" => Ok(None),
+        "json_object" => {
+            if let Some(sch) = rf.get("schema").filter(|v| !v.is_null()) {
+                let compiled =
+                    crate::grammar::compile_json_schema(sch).map_err(|e| bad(e.to_string()))?;
+                Ok(Some(compiled))
+            } else {
+                crate::grammar::compile_json_object_grammar()
+                    .map(Some)
+                    .map_err(|e| bad(e.to_string()))
+            }
+        }
+        "json_schema" => {
+            let js_obj = rf.get("json_schema").unwrap_or(rf);
+            let schema = js_obj
+                .get("schema")
+                .ok_or_else(|| bad("\"response_format.json_schema.schema\" is required".into()))?;
+            let compiled =
+                crate::grammar::compile_json_schema(schema).map_err(|e| bad(e.to_string()))?;
+            Ok(Some(compiled))
+        }
+        other => Err(bad(format!(
+            "unsupported response_format.type {other:?} (expected \"text\", \"json_object\", or \"json_schema\")"
+        ))),
+    }
 }

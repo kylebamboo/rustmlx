@@ -16,6 +16,7 @@
 pub mod alloc;
 mod array;
 pub mod dpo;
+pub mod embed;
 mod eval;
 mod filemap;
 pub mod finetune;
@@ -27,6 +28,7 @@ mod gguf_quant;
 pub mod gguf_quantize;
 pub mod gguf_write;
 pub mod grad;
+pub mod grammar;
 pub mod hf_to_gguf;
 pub mod imatrix;
 pub mod inkling2;

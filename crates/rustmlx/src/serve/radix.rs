@@ -13,7 +13,9 @@
 
 use super::chat::TokenStreamDecoder;
 use super::engine::{GenerationJob, JobEvent};
-use crate::kvcache::{KvCacheConfig, KvPrefixSnapshot, KvSharedPrefix};
+use super::tools::{ToolCallDelta, ToolStreamParser};
+use crate::grammar::{GrammarSession, MaskStep, VocabByteTrie};
+use crate::kvcache::{KvCacheConfig, KvPrefixSnapshot};
 use crate::nn::{KvCache, LlamaModel};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain};
 use crate::tokenizer::Tokenizer;
@@ -67,6 +69,9 @@ pub(super) struct ActiveJob {
     pub(super) sampler: SamplerState,
     pub(super) completion_tokens: usize,
     pub(super) decoder: TokenStreamDecoder,
+    pub(super) emitted_answer: String,
+    pub(super) grammar_session: Option<GrammarSession>,
+    pub(super) tool_parser: ToolStreamParser,
     pub(super) started_at: Instant,
     pub(super) prefill_done_at: Option<Instant>,
 }
@@ -242,68 +247,125 @@ fn sample_one(
     logits: &Array,
     params: &SamplerChainParams,
     sampler: &mut SamplerState,
+    grammar: Option<(&mut GrammarSession, &VocabByteTrie)>,
     seed: u64,
     step: usize,
 ) -> Result<u32> {
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+    if let Some((gs, trie)) = grammar {
+        match gs.mask_logits(logits, trie)? {
+            Some(MaskStep::Forced(only_tok)) => {
+                if params.mirostat == 2 {
+                    // Surprise of probability-1 token is `-log2(1) = 0`: `mu -= eta * (0 - tau)`.
+                    sampler.mirostat_mu = reference::ops::add(
+                        sampler.mirostat_mu,
+                        reference::ops::mul(params.mirostat_eta, params.mirostat_tau),
+                    );
+                }
+                return Ok(only_tok);
+            }
+            Some(MaskStep::Masked(masked)) => {
+                crate::eval(&[&masked])?;
+                return sample_chain(&masked, params, sampler, Key::new(seed).fold_in(s32));
+            }
+            None => {}
+        }
+    }
     sample_chain(logits, params, sampler, Key::new(seed).fold_in(s32))
 }
 
-fn send_delta(tx: &mpsc::Sender<JobEvent>, reasoning: String, content: String) -> bool {
-    if reasoning.is_empty() && content.is_empty() {
+fn send_delta(
+    tx: &mpsc::Sender<JobEvent>,
+    reasoning: String,
+    content: String,
+    tool_calls: Vec<ToolCallDelta>,
+) -> bool {
+    if reasoning.is_empty() && content.is_empty() && tool_calls.is_empty() {
         return true;
     }
-    tx.send(JobEvent::Delta { reasoning, content }).is_ok()
+    tx.send(JobEvent::Delta { reasoning, content, tool_calls }).is_ok()
 }
 
-/// Emit one verified token through `act.decoder` and `act.job.tx`. Returns `Ok(true)` if the job
-/// finished (`stop`, `max_new`, or client disconnect), or `Ok(false)` to continue decoding.
+/// Emit one verified token through `act.decoder`, `act.grammar_session`, `act.tool_parser`, and
+/// `act.job.tx`. Returns `Ok(true)` if the job finished (`stop`, `tool_calls`, `max_new`, or
+/// client disconnect), or `Ok(false)` to continue decoding.
 fn emit_verified_token(
     tok: &Tokenizer,
     stop_ids: &[u32],
+    vocab_trie: Option<&VocabByteTrie>,
     prompt_len: usize,
     act: &mut ActiveJob,
     sampled: u32,
 ) -> Result<bool> {
     act.sampler.accept(sampled);
+    if let (Some(gs), Some(trie)) = (act.grammar_session.as_mut(), vocab_trie) {
+        gs.accept_token(trie, sampled)?;
+    }
     let out = act.decoder.push_token(tok, stop_ids, sampled)?;
     if !out.stopped_by_token {
         act.completion_tokens += 1;
     }
-    if !send_delta(&act.job.tx, out.reasoning_delta, out.content_delta) {
+    if !out.content_delta.is_empty() {
+        act.emitted_answer.push_str(&out.content_delta);
+    }
+    if let Some(gs) = act.grammar_session.as_mut() {
+        gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
+    }
+    let (vis_content, mut tc_deltas) = act.tool_parser.push(&out.content_delta);
+    if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas.split_off(0)) {
         act.job.cancelled.store(true, Ordering::Relaxed);
         return Ok(true);
     }
     if out.stopped {
+        let (tail_c, tail_tc) = act.tool_parser.finish();
+        let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc);
+        let reason = if act.tool_parser.has_tool_calls() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
         let _ = act.job.tx.send(JobEvent::Done {
-            finish_reason: "stop",
+            finish_reason: reason,
             prompt_tokens: prompt_len,
             reused_tokens: act.reused_tokens,
             completion_tokens: act.completion_tokens,
+            tool_calls: act.tool_parser.completed_calls().to_vec(),
         });
         return Ok(true);
     }
     if act.completion_tokens >= act.job.max_new {
         let (rf, cf) = act.decoder.finish_on_length(tok)?;
-        let _ = send_delta(&act.job.tx, rf, cf);
+        let (vis_cf, mut tc_f) = act.tool_parser.push(&cf);
+        let (tail_c, tail_tc) = act.tool_parser.finish();
+        tc_f.extend(tail_tc);
+        let combined_c = format!("{vis_cf}{tail_c}");
+        let _ = send_delta(&act.job.tx, rf, combined_c, tc_f);
+        let reason = if act.tool_parser.has_tool_calls() {
+            "tool_calls"
+        } else {
+            "length"
+        };
         let _ = act.job.tx.send(JobEvent::Done {
-            finish_reason: "length",
+            finish_reason: reason,
             prompt_tokens: prompt_len,
             reused_tokens: act.reused_tokens,
             completion_tokens: act.completion_tokens,
+            tool_calls: act.tool_parser.completed_calls().to_vec(),
         });
         return Ok(true);
     }
     Ok(false)
 }
 
-/// Execute one cooperative prefill chunk or one token (with lossless Prompt-Lookup speculative
-/// verification up to `M <= 4`) decode step on `slot`.
+/// Execute one cooperative prefill chunk or one token (with Rank 8 Grammar PDA forced-token
+/// batched fast-forward and lossless Prompt-Lookup speculative verification up to `M <= 4`)
+/// decode step on `slot`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_slot(
     model: &LlamaModel,
     tok: &Tokenizer,
     stop_ids: &[u32],
+    vocab_trie: Option<&VocabByteTrie>,
     prefill_chunk: usize,
     allow_prefix_reuse: bool,
     allow_spec_lookup: bool,
@@ -382,6 +444,7 @@ pub(super) fn step_slot(
                 prompt_tokens: prompt_len,
                 reused_tokens: act.reused_tokens,
                 completion_tokens: 0,
+                tool_calls: Vec::new(),
             });
             return Ok(true);
         }
@@ -392,13 +455,58 @@ pub(super) fn step_slot(
         .next_logits
         .take()
         .ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
+    if let Some(gs) = act.grammar_session.as_mut() {
+        gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
+    }
     let step_idx = act.completion_tokens;
-    let sampled = sample_one(&logits, &act.job.params, &mut act.sampler, act.job.seed, step_idx)?;
-    if emit_verified_token(tok, stop_ids, prompt_len, act, sampled)? {
+    let g_arg = match (act.grammar_session.as_mut(), vocab_trie) {
+        (Some(gs), Some(tr)) => Some((gs, tr)),
+        _ => None,
+    };
+    let sampled = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
+    if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, sampled)? {
         return Ok(true);
     }
 
     let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+
+    // Rank 8 Forced-Token Batched Fast-Forward (`docs/FP_CONTRACT_GRAMMAR_MASK.md` §5):
+    // When the active grammar PDA deterministically forces a multi-token chain `[t_0, ..., t_{k-1}]`
+    // (100% acceptance without evaluating logits at intermediate forced tokens, works on BOTH
+    // stateless AND hybrid/recurrent Qwen4/Qwen3.5/Inkling2 models!), emit the forced run and
+    // advance `[sampled, t_0, ..., t_{k-1}]` in ONE batched `model.forward` pass!
+    if rem_budget > 0
+        && act.job.stop_strings.is_empty()
+        && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
+    {
+        let forced_run = gs.peek_forced_run(trie, rem_budget)?;
+        if !forced_run.is_empty() {
+            let mut batch_in = Vec::with_capacity(1 + forced_run.len());
+            batch_in.push(sampled);
+            for &ftok in &forced_run {
+                if act.job.params.mirostat == 2 {
+                    act.sampler.mirostat_mu = reference::ops::add(
+                        act.sampler.mirostat_mu,
+                        reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
+                    );
+                }
+                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
+                    return Ok(true);
+                }
+                batch_in.push(ftok);
+            }
+            let next = model.forward(&batch_in, &mut slot.cache, true)?;
+            {
+                let mut roots = slot.cache.arrays();
+                roots.push(&next);
+                crate::eval(&roots)?;
+            }
+            slot.cached_tokens.extend_from_slice(&batch_in);
+            act.next_logits = Some(next);
+            return Ok(false);
+        }
+    }
+
     let draft = if allow_spec_lookup && rem_budget > 1 {
         slot.cached_tokens.push(sampled);
         let d = propose_prompt_lookup(&slot.cached_tokens, stop_ids, (rem_budget - 1).min(MAX_DRAFT_TOKENS));
@@ -434,8 +542,12 @@ pub(super) fn step_slot(
         slot.cached_tokens.push(sampled);
         for (i, &d_tok) in draft.iter().enumerate() {
             let row = all_logits.try_slice(0, i, i + 1)?;
-            let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, act.job.seed, act.completion_tokens)?;
-            if emit_verified_token(tok, stop_ids, prompt_len, act, v_tok)? {
+            let g_step = match (act.grammar_session.as_mut(), vocab_trie) {
+                (Some(gs), Some(tr)) => Some((gs, tr)),
+                _ => None,
+            };
+            let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens)?;
+            if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)? {
                 let keep = base_len + 1 + i;
                 let _ = slot.cache.truncate_stateless(keep);
                 slot.cached_tokens.truncate(keep);
@@ -474,170 +586,5 @@ pub(super) fn step_slot(
     Ok(false)
 }
 
-/// Maximum shareable CoW prefix checkpoints retained across slots (bounded memory; evicted by LRU).
-const MAX_RADIX_ENTRIES: usize = 16;
-
-/// Maximum speculative draft tokens verified in one `M = K + 1 <= 4` decode pass.
-pub(super) const MAX_DRAFT_TOKENS: usize = 3;
-
-fn default_radix_max_bytes() -> usize {
-    const MIN_CAP: usize = 64 << 20;
-    const MAX_CAP: usize = 1 << 30;
-    const FALLBACK: usize = 512 << 20;
-    crate::device_info()
-        .ok()
-        .and_then(|d| d.physical_memory)
-        .map_or(FALLBACK, |ram| {
-            usize::try_from(ram / 32)
-                .unwrap_or(MAX_CAP)
-                .clamp(MIN_CAP, MAX_CAP)
-        })
-}
-
-struct RadixEntry {
-    tokens: Vec<u32>,
-    prefix: KvSharedPrefix,
-    bytes: usize,
-    last_used: u64,
-}
-
-/// Cross-slot LRU prefix cache of evaluated Copy-on-Write [`KvSharedPrefix`] checkpoints
-/// (disabled when `num_slots <= 1`, and bounded by both `cap` and `max_bytes` so stale prefixes
-/// never retain unbounded VRAM or force single-slot CoW forks).
-pub(super) struct RadixPrefixCache {
-    entries: Vec<RadixEntry>,
-    recent_prompts: std::collections::VecDeque<Vec<u32>>,
-    cap: usize,
-    max_bytes: usize,
-    total_bytes: usize,
-}
-
-impl RadixPrefixCache {
-    pub(super) fn new(num_slots: usize) -> Self {
-        let (cap, max_bytes) = if num_slots <= 1 {
-            (0, 0)
-        } else {
-            (
-                (num_slots.saturating_mul(4)).clamp(4, MAX_RADIX_ENTRIES),
-                default_radix_max_bytes(),
-            )
-        };
-        Self {
-            entries: Vec::new(),
-            recent_prompts: std::collections::VecDeque::new(),
-            cap,
-            max_bytes,
-            total_bytes: 0,
-        }
-    }
-
-    /// Record a completed prompt's token IDs (zero KV buffer retention) so cross-slot `best_lcp`
-    /// can discover shared preambles without exporting a CoW `KvSharedPrefix` at `end == prompt_len`.
-    pub(super) fn record_prompt(&mut self, tokens: Vec<u32>) {
-        if tokens.is_empty() || self.recent_prompts.iter().any(|p| *p == tokens) {
-            return;
-        }
-        if self.recent_prompts.len() >= MAX_RADIX_ENTRIES {
-            self.recent_prompts.pop_front();
-        }
-        self.recent_prompts.push_back(tokens);
-    }
-
-    /// Longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`.
-    pub(super) fn lookup(&mut self, prompt_tokens: &[u32], max_reuse: usize, clock: u64) -> Option<(usize, KvSharedPrefix)> {
-        let mut best: Option<usize> = None;
-        for (i, e) in self.entries.iter().enumerate() {
-            let n = e.tokens.len();
-            if n > 0 && n <= max_reuse && prompt_tokens.starts_with(&e.tokens)
-                && best.is_none_or(|bi| n > self.entries[bi].tokens.len())
-            {
-                best = Some(i);
-            }
-        }
-        let idx = best?;
-        self.entries[idx].last_used = clock;
-        Some((self.entries[idx].tokens.len(), self.entries[idx].prefix.clone()))
-    }
-
-    /// Longest common prefix length (`>= min_len`, `<= max_reuse`) shared with any existing entry
-    /// or recently completed prompt across slots.
-    pub(super) fn best_lcp(&self, prompt_tokens: &[u32], max_reuse: usize, min_len: usize) -> usize {
-        self.entries
-            .iter()
-            .map(|e| e.tokens.as_slice())
-            .chain(self.recent_prompts.iter().map(Vec::as_slice))
-            .map(|toks| common_prefix_len(toks, prompt_tokens).min(max_reuse))
-            .filter(|&l| l >= min_len)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Insert or refresh an evaluated CoW prefix checkpoint for `tokens` when `num_slots > 1`
-    /// and within the `max_bytes` memory cap.
-    pub(super) fn insert(&mut self, tokens: Vec<u32>, prefix: KvSharedPrefix, clock: u64) {
-        if tokens.is_empty() {
-            return;
-        }
-        self.record_prompt(tokens.clone());
-        if self.cap == 0 || self.max_bytes == 0 {
-            return;
-        }
-        let entry_bytes = prefix.storage_bytes();
-        if entry_bytes > self.max_bytes {
-            return;
-        }
-        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
-            let old = self.entries.swap_remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.cap || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
-        {
-            let Some((evict_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) else {
-                break;
-            };
-            let removed = self.entries.swap_remove(evict_idx);
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.push(RadixEntry { tokens, prefix, bytes: entry_bytes, last_used: clock });
-    }
-}
-
-/// Prompt-Lookup Decoding (PLD): find the most recent N-gram (`n = 4, 3, 2`) in `history` matching
-/// the trailing `n` tokens of `history`, and return up to `max_draft` (`<= 3`) continuation tokens
-/// (excluding `stop_ids`). Zero extra parameters, zero VRAM overhead, and 2-3.5x speedup on RAG,
-/// code edits, JSON extraction, and multi-turn tool calls.
-pub(super) fn propose_prompt_lookup(history: &[u32], stop_ids: &[u32], max_draft: usize) -> Vec<u32> {
-    let k_max = max_draft.min(MAX_DRAFT_TOKENS);
-    if k_max == 0 || history.len() < 4 {
-        return Vec::new();
-    }
-    // Bound reverse search window to the most recent 4096 tokens so host lookup is < 2 microseconds.
-    let search_start = history.len().saturating_sub(4096);
-    let win = &history[search_start..];
-    for ngram in (2..=4).rev() {
-        if win.len() <= ngram + 1 {
-            continue;
-        }
-        let needle = &win[win.len() - ngram..];
-        let limit = win.len() - ngram;
-        // Scan backwards from the most recent occurrence strictly before the suffix itself.
-        for pos in (0..limit - 1).rev() {
-            if &win[pos..pos + ngram] == needle {
-                let mut draft = Vec::with_capacity(k_max);
-                for &tok in &win[pos + ngram..(pos + ngram + k_max).min(win.len())] {
-                    if stop_ids.contains(&tok) {
-                        break;
-                    }
-                    draft.push(tok);
-                }
-                if !draft.is_empty() {
-                    return draft;
-                }
-                break;
-            }
-        }
-    }
-    Vec::new()
-}
+mod cache;
+pub(super) use cache::{MAX_DRAFT_TOKENS, RadixPrefixCache, propose_prompt_lookup};

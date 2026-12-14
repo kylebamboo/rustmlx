@@ -7,10 +7,13 @@
 //! automatic multi-turn prefix KV cache reuse and LRU slot eviction.
 
 use super::chat::{ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
+use super::embed::{EmbedJob, RerankJob};
 use super::radix::{
     ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache, apply_reuse_plan,
     common_prefix_len, plan_slot_reuse, select_idle_slot, step_slot,
 };
+use super::tools::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily, ToolStreamParser};
+use crate::grammar::{Grammar, GrammarActivation, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
 use crate::random::{
@@ -30,12 +33,14 @@ pub enum JobEvent {
     Delta {
         reasoning: String,
         content: String,
+        tool_calls: Vec<ToolCallDelta>,
     },
     Done {
         finish_reason: &'static str,
         prompt_tokens: usize,
         reused_tokens: usize,
         completion_tokens: usize,
+        tool_calls: Vec<ParsedToolCall>,
     },
     Error {
         code: u16,
@@ -57,6 +62,8 @@ pub struct GenerationJob {
     pub custom_dry_breakers: bool,
     pub seed: u64,
     pub stop_strings: Vec<String>,
+    pub grammar: Option<(Grammar, GrammarActivation)>,
+    pub tools: Option<(ToolFamily, Vec<ToolDef>)>,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
 }
@@ -74,6 +81,8 @@ pub struct SlotStatus {
 
 struct QueueInner {
     pending: VecDeque<GenerationJob>,
+    pending_embed: VecDeque<EmbedJob>,
+    pending_rerank: VecDeque<RerankJob>,
     slots: Vec<SlotStatus>,
     shutdown: bool,
 }
@@ -113,7 +122,13 @@ impl SharedScheduler {
             })
             .collect();
         Arc::new(SharedScheduler {
-            inner: Mutex::new(QueueInner { pending: VecDeque::new(), slots, shutdown: false }),
+            inner: Mutex::new(QueueInner {
+                pending: VecDeque::new(),
+                pending_embed: VecDeque::new(),
+                pending_rerank: VecDeque::new(),
+                slots,
+                shutdown: false,
+            }),
             cv: Condvar::new(),
             next_req_id: AtomicU64::new(1),
             alias,
@@ -136,6 +151,26 @@ impl SharedScheduler {
             return Err(Error::Io("server is shutting down".into()));
         }
         g.pending.push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_embed(&self, job: EmbedJob) -> Result<()> {
+        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(Error::Io("server is shutting down".into()));
+        }
+        g.pending_embed.push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_rerank(&self, job: RerankJob) -> Result<()> {
+        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(Error::Io("server is shutting down".into()));
+        }
+        g.pending_rerank.push_back(job);
         self.cv.notify_one();
         Ok(())
     }
@@ -202,16 +237,26 @@ pub fn run_engine_loop(
         })
         .collect::<Result<_>>()?;
 
+    let mut rerank_cache = model.new_cache_with(kv_cfg)?;
+    let mut vocab_trie: Option<VocabByteTrie> = None;
+
     loop {
         // 1. Dequeue pending jobs into available idle slots (longest prefix match first, else LRU).
-        {
+        let (embed_jobs, rerank_jobs) = {
             let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-            while !g.shutdown && g.pending.is_empty() && slots.iter().all(|s| s.active.is_none()) {
+            while !g.shutdown
+                && g.pending.is_empty()
+                && g.pending_embed.is_empty()
+                && g.pending_rerank.is_empty()
+                && slots.iter().all(|s| s.active.is_none())
+            {
                 g = sched.cv.wait(g).map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
             }
             if g.shutdown {
                 return Ok(());
             }
+            let embed_jobs: Vec<EmbedJob> = g.pending_embed.drain(..).collect();
+            let rerank_jobs: Vec<RerankJob> = g.pending_rerank.drain(..).collect();
             while slots.iter().any(|s| s.active.is_none()) {
                 let Some(job) = g.pending.pop_front() else {
                     break;
@@ -295,16 +340,6 @@ pub fn run_engine_loop(
 
                 let req_id = job.req_id;
                 let prompt_len = job.prompt_tokens.len();
-                eprintln!(
-                    "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
-                    slot.id, prompt_len, reused, job.max_new
-                );
-                if let Some(st) = g.slots.get_mut(slot.id) {
-                    st.is_processing = true;
-                    st.req_id = Some(req_id);
-                    st.n_past = reused;
-                    st.n_decoded = 0;
-                }
                 let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
                     if job.custom_dry_breakers {
                         match dry_breakers_from_tokenizer(tok, &job.params.dry_sequence_breakers) {
@@ -322,6 +357,44 @@ pub fn run_engine_loop(
                 };
                 let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
                 let decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
+                let grammar_session = if let Some((ref g_spec, ref act_mode)) = job.grammar {
+                    if vocab_trie.is_none() {
+                        match VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size) {
+                            Ok(vt) => vocab_trie = Some(vt),
+                            Err(e) => {
+                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                                continue;
+                            }
+                        }
+                    }
+                    let v_sz = vocab_trie.as_ref().map_or(model.config.vocab_size, |t| t.vocab_size);
+                    match GrammarSession::new(g_spec, act_mode.clone(), false, v_sz) {
+                        Ok(mut gs) => {
+                            gs.update_channel_gate(decoder.answer_preamble_allowlist(tok), "");
+                            Some(gs)
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let tool_parser = match &job.tools {
+                    Some((fam, defs)) => ToolStreamParser::new(true, *fam, defs.clone(), job.req_id),
+                    None => ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), job.req_id),
+                };
+                eprintln!(
+                    "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
+                    slot.id, prompt_len, reused, job.max_new
+                );
+                if let Some(st) = g.slots.get_mut(slot.id) {
+                    st.is_processing = true;
+                    st.req_id = Some(req_id);
+                    st.n_past = reused;
+                    st.n_decoded = 0;
+                }
                 slot.active = Some(ActiveJob {
                     job,
                     reused_tokens: reused,
@@ -333,10 +406,53 @@ pub fn run_engine_loop(
                     sampler,
                     completion_tokens: 0,
                     decoder,
+                    emitted_answer: String::new(),
+                    grammar_session,
+                    tool_parser,
                     started_at: Instant::now(),
                     prefill_done_at: None,
                 });
             }
+            (embed_jobs, rerank_jobs)
+        };
+
+        for ej in embed_jobs {
+            let mut out_vecs = Vec::with_capacity(ej.inputs.len());
+            let mut err_out: Option<(u16, String)> = None;
+            for toks in &ej.inputs {
+                match crate::embed::embed_tokens(model, toks, ej.opts) {
+                    Ok(v) => out_vecs.push(v),
+                    Err(Error::InvalidArgument(m)) => {
+                        err_out = Some((400, m));
+                        break;
+                    }
+                    Err(e) => {
+                        err_out = Some((500, e.to_string()));
+                        break;
+                    }
+                }
+            }
+            let _ = ej.tx.send(match err_out {
+                Some(err) => Err(err),
+                None => Ok(out_vecs),
+            });
+        }
+
+        for rj in rerank_jobs {
+            let res = crate::embed::rerank_documents(
+                model,
+                tok,
+                &mut rerank_cache,
+                &rj.query,
+                &rj.documents,
+                rj.instruction.as_deref(),
+                rj.top_n,
+            );
+            let mapped = res.map_err(|e| match e {
+                Error::InvalidArgument(m) | Error::Unsupported(m) => (400, m),
+                other => (500, other.to_string()),
+            });
+            let _ = rj.tx.send(mapped);
         }
 
         // 2. Cooperative round-robin step across all active slots.
@@ -354,6 +470,7 @@ pub fn run_engine_loop(
                 model,
                 tok,
                 &stop_ids,
+                vocab_trie.as_ref(),
                 prefill_chunk,
                 allow_prefix_reuse,
                 allow_spec_lookup,
