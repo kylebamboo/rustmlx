@@ -431,21 +431,6 @@ const MAX_LINE_BYTES: usize = 2000;
 /// when it is under the cap, delete its entry. New entries are not allowed: split the file
 /// instead (docs/FILE_SIZES.md has the plan for each one below).
 const OVERSIZED: &[(&str, usize, usize)] = &[
-    // fold order pinned (kill matrix) + link to FP_CONTRACT_LINEAR_ATTENTION.md
-    // +106 B: matvec narrow-layer mutants; GGUF MoE experts in the family and MoE sections;
-    // +744 B: the fused MoE nodes and `matvec1n` (schedules of existing definitions)
-    // +397 B: stubs linking FP_CONTRACT_FLASH_KV.md (flash over the window and quantised caches)
-    // +877 B: the exp VJP guard (Autodiff) and the link to FP_CONTRACT_LINEAR_ATTENTION_GRAD.md
-    // (LoRA on hybrids); +298 B, +3 lines: the KV store dtype in "KV cache modes" (bf16 by
-    // default under f32 activations, FP_CONTRACT_KV_DTYPE.md); -9 B merged with the
-    // DeepSeek-Qwen / full fine-tuning / MoE LoRA branch; +295 B, +2 lines: links to
-    // FP_CONTRACT_ATTENTION_SCRATCH.md (the decode scratch cap); +314 B, +3 lines: links to
-    // FP_CONTRACT_QWEN4.md and FP_CONTRACT_LLAMA4.md; +571 B, +5 lines: links to companion
-    // LoRA contracts incl. FP_CONTRACT_LORA_MERGE.md; +191 B, +2 lines: link to
-    // FP_CONTRACT_INKLING2.md; +218 B, +2 lines: link to FP_CONTRACT_MUSE_GLIMMER.md;
-    // +215 B, +2 lines: link to FP_CONTRACT_GEMMA4.md; +186 B, +2 lines: links to
-    // FP_CONTRACT_DORA.md and FP_CONTRACT_DPO.md
-    ("docs/FP_CONTRACT.md", 1350, 116_899),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),

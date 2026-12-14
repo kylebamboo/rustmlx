@@ -617,7 +617,7 @@ fn fold_mutants_reach_the_fused_gate_up() {
 }
 
 /// The matrix has exactly one row per (mutant, consumer), and every consumer of the family named
-/// in docs/FP_CONTRACT.md "Quantised matmul family" maps to rows here: a new consumer path
+/// in docs/fp-contract/quant.md "Quantised matmul family" maps to rows here: a new consumer path
 /// (a new op or kernel name in that section) fails this test until it is added.
 #[test]
 fn matrix_covers_the_family_and_every_cell() {
@@ -646,7 +646,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Decode]),
         ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Prefill]),
     ];
-    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/FP_CONTRACT.md")).unwrap();
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/fp-contract/quant.md")).unwrap();
     let start = doc.find("## Quantised matmul family").expect("the section");
     // the consumers paragraph (what follows "Nothing else changes" is outside the family)
     let end = start + doc[start..].find("Nothing else changes").expect("the section's consumers paragraph");

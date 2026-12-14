@@ -47,7 +47,7 @@ and reference math only through `ops`.
   - leak tests on the eval path;
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
-- **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) before code.**
+- **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) (the index, or the `docs/fp-contract/` / `docs/FP_CONTRACT_*.md` area file it links to) before code.**
 - **Deterministic kernel selection.** Which kernel or fusion runs is a pure function of the graph,
   its shapes and the source: a reviewed static rule (e.g. "matrix-vector when M <= 4"), with a comment
   citing the measurement and chip. No runtime or per-device autotuning, startup benchmarks or on-disk
