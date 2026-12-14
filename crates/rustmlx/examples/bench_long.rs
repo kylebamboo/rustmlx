@@ -138,7 +138,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         }
     }
     alloc::set_kernel_profile(false);
-    let attn: f64 = alloc::kernel_profile().iter().filter(|(k, _, _)| k.contains("ttention")).map(|(_, _, s)| s).sum();
+    let dec_prof = alloc::kernel_profile();
+    if profile_prefill {
+        for (k, n, secs) in dec_prof.iter().take(12) {
+            println!("  decode {k}: {n} nodes, {:.2} ms", secs * 1e3);
+        }
+    }
+    let attn: f64 = dec_prof.iter().filter(|(k, _, _)| k.contains("ttention")).map(|(_, _, s)| s).sum();
     ts.sort_by(f64::total_cmp);
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;

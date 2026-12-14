@@ -326,3 +326,69 @@ fn stateless_radix_slices_arbitrary_lcp_on_interleaved_validation_retry() {
     handle.shutdown();
     jh.join().unwrap();
 }
+
+#[test]
+fn select_idle_slot_prefers_native_body_anchor_rewind_without_evicting_unrelated_short_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let jh = std::thread::spawn(move || {
+        let tok = build_chatml_tokenizer();
+        let model = build_tiny_hybrid();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            slots: 2,
+            ctx_size: 512,
+            prefill_chunk: 16,
+            default_max_tokens: 18,
+            alias: "hybrid-native".into(),
+            api_key: None,
+            reasoning_split: false,
+            kv_config: KvCacheConfig::default(),
+            mtp_draft_k: None,
+        };
+        let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
+    });
+    let handle = rx.recv().unwrap();
+    let addr = handle.local_addr();
+
+    let mk = |sys: &str, usr: &str, max_tok: usize, cold: bool| -> String {
+        format!(
+            "{{\"temperature\":0.0,\"max_tokens\":{max_tok},\"cache_prompt\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
+            !cold,
+            rustmlx::serve::chat::json_quote(sys),
+            rustmlx::serve::chat::json_quote(usr)
+        )
+    };
+
+    // 1. Slot 0 handles a short unrelated conversation (`total_tokens` < Slot 1's completion length!).
+    let (pt_short, ct_s0, _) = post_chat(addr, &mk("Short chat", "Hi", 2, false));
+    assert_eq!(ct_s0, 0);
+
+    // 2. Slot 1 handles a long recurrent document and decodes 24 completion tokens (`wasted` on
+    //    Slot 1 > `slot0.cached_tokens.len()`!).
+    let doc = "LONG 10-K FILING BODY: Consolidated revenue segment cashflow balance sheet 2025-Q4 metrics.";
+    let (pt_doc, ct_d0, _) = post_chat(addr, &mk("Analyst Rubric", doc, 24, false));
+    assert_eq!(ct_d0, 0);
+
+    // 3. A warm probe on `doc` (`body_anchor` hit) MUST reuse Slot 1 natively in-place rather than
+    //    overwriting Slot 0 with a cross-slot CoW fork — verified both by 0-ULP output parity and
+    //    by Slot 0 still retaining its independent short prompt on a subsequent continuation!
+    let doc_warm = format!("{doc}\nWARM_PROBE");
+    let (_, ct_warm, out_warm) = post_chat(addr, &mk("Analyst Rubric", &doc_warm, 6, false));
+    assert!(ct_warm >= pt_doc - 16, "expected body_anchor hit on warm probe, got {ct_warm}/{pt_doc}");
+    let (_, _, out_warm_cold) = post_chat(addr, &mk("Analyst Rubric", &doc_warm, 6, true));
+    assert_eq!(out_warm, out_warm_cold);
+
+    // 4. Because Slot 1 rewound natively instead of evicting Slot 0, continuing Slot 0's short
+    //    chat still hits Slot 0's cached prefix (`pt_short - 1` or `body_anchor`)!
+    let (_, ct_s1, _) = post_chat(addr, &mk("Short chat", "Hi", 2, false));
+    assert_eq!(
+        ct_s1,
+        pt_short - 1,
+        "Slot 0's independent cached prompt was needlessly evicted by cross-slot import"
+    );
+
+    handle.shutdown();
+    jh.join().unwrap();
+}

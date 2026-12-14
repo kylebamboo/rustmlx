@@ -180,11 +180,10 @@ pub(in crate::serve) fn select_idle_slot(
                 } else {
                     return None;
                 };
-                // When multiple idle slots tie on effective reuse `eff_n`, prefer the slot that
-                // discards the FEWEST cached tokens (`wasted`: only trailing tokens beyond `slot_n`
-                // when `slot` already holds `eff_n` natively in-place, else all of `cached_tokens`
-                // if importing from `RadixPrefixCache` would overwrite `slot`), then prefer
-                // native in-place reuse (`slot_n >= radix_reuse`) to avoid unnecessary CoW forks.
+                // When multiple idle slots tie on effective reuse `eff_n`, prefer native in-place
+                // reuse (`slot_n >= radix_reuse`) first so the slot rewinds in O(1) without any
+                // cross-slot CoW buffer fork or evicting another idle slot's unrelated prompt,
+                // then break remaining ties by discarding the FEWEST cached tokens (`wasted`).
                 let native = u8::from(slot_n > 0 && slot_n >= radix_reuse);
                 let wasted = if native != 0 {
                     s.cached_tokens.len().saturating_sub(slot_n)
@@ -194,14 +193,14 @@ pub(in crate::serve) fn select_idle_slot(
                 Some((
                     i,
                     tier,
-                    std::cmp::Reverse(wasted),
                     native,
+                    std::cmp::Reverse(wasted),
                     lcp,
                     s.last_used,
                 ))
             })
-            .max_by_key(|&(_, tier, keep_short, native, lcp, lu)| {
-                (tier, keep_short, native, lcp, std::cmp::Reverse(lu))
+            .max_by_key(|&(_, tier, native, keep_short, lcp, lu)| {
+                (tier, native, keep_short, lcp, std::cmp::Reverse(lu))
             })
             .map(|(i, _, _, _, _, _)| i);
         if best_prefix.is_some() {
