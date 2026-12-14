@@ -205,20 +205,35 @@ impl Gguf {
 
         let embd_info = self.need("token_embd.weight")?;
         let act = if opts.f32_residual { Dtype::F32 } else { embd_info.ty.dtype().unwrap_or(Dtype::F32) };
+        let has_quant = self.tensors().iter().any(|t| t.ty.dtype().is_none());
         let mut seen = HashSet::with_capacity(self.tensors().len());
+        let detach = |a: Array| -> Result<Array> {
+            let mut root = a.clone();
+            while let Some((crate::array::Prim::View, mut ins)) = root.pending() {
+                let Some(src) = ins.pop() else { break };
+                root = src;
+            }
+            if has_quant && root.storage().is_some() {
+                a.try_copy()
+            } else {
+                Ok(a)
+            }
+        };
 
-        let load_f32 = |seen: &mut HashSet<String>, name: &str, want: &[usize]| -> Result<Array> {
+        let load_f32_raw = |seen: &mut HashSet<String>, name: &str, want: &[usize]| -> Result<Array> {
             let t = self.need(name)?;
             if t.ty.dtype().is_none() {
                 return Err(Error::Unsupported(format!("GGUF tensor {name:?} is {}: expected float tensor", t.ty.name())));
             }
             seen.insert(name.to_string());
-            let a = self.array(name)?.try_astype(Dtype::F32)?.try_contiguous()?;
+            let a = self.array(name)?.try_astype(Dtype::F32)?;
             if a.shape() != want {
                 return Err(Error::Format(format!("GGUF tensor {name:?} has shape {:?}, expected {want:?}", a.shape())));
             }
-            crate::eval(&[&a])?;
             Ok(a)
+        };
+        let load_f32 = |seen: &mut HashSet<String>, name: &str, want: &[usize]| -> Result<Array> {
+            detach(load_f32_raw(seen, name, want)?.try_contiguous()?)
         };
         let load_norm = |seen: &mut HashSet<String>, name: &str| -> Result<RmsNorm> {
             Ok(RmsNorm { weight: load_f32(seen, name, &[c.hidden_size])?, eps: c.rms_norm_eps, zc_raw: None })
@@ -235,9 +250,7 @@ impl Gguf {
             if !ok {
                 return Err(Error::Format(format!("GGUF tensor {name:?} has shape {:?}, expected [{q_cnt}, {}]", a.shape(), c.hidden_size)));
             }
-            let a = a.try_reshape(&[q_cnt, c.hidden_size])?.try_contiguous()?;
-            crate::eval(&[&a])?;
-            Ok(a)
+            detach(a.try_reshape(&[q_cnt, c.hidden_size])?.try_contiguous()?)
         };
         let load_lin = |seen: &mut HashSet<String>, name: &str, out_f: usize, in_f: usize, keep_f32: bool| -> Result<Linear> {
             let t = self.need(name)?;
@@ -259,7 +272,7 @@ impl Gguf {
             } else if !opts.f32_residual {
                 a = a.try_astype(act)?;
             }
-            Ok(Linear::Dense { w: a, bias: None })
+            Ok(Linear::Dense { w: detach(a)?, bias: None })
         };
         let load_exps = |seen: &mut HashSet<String>, name: &str, e: usize, out_f: usize, in_f: usize| -> Result<Experts> {
             let t = self.need(name)?;
@@ -279,7 +292,14 @@ impl Gguf {
             if !opts.f32_residual {
                 a = a.try_astype(act)?;
             }
-            Ok(Experts::Dense { w: a })
+            Ok(Experts::Dense { w: detach(a)? })
+        };
+        let load_conv = |seen: &mut HashSet<String>, name: &str, ch: usize| -> Result<ShortConvWeight> {
+            let mut sw = ShortConvWeight::from_weight(&load_f32_raw(seen, name, &[ch, ic.shortconv_l_cache])?)?;
+            for tap in &mut sw.taps {
+                *tap = detach(tap.clone())?;
+            }
+            Ok(sw)
         };
 
         let embed_lin = load_lin(&mut seen, "token_embd.weight", c.vocab_size, c.hidden_size, false)?;
@@ -312,15 +332,14 @@ impl Gguf {
 
             let q_clip = load_f32(&mut seen, &p("attn_q_clip.weight"), &[h, hd])?;
             let rel_clip = load_f32(&mut seen, &p("attn_rel_clip.weight"), &[h, ic.relative_length])?;
-            let rel_bias = load_f32(&mut seen, &p("attn_rel_bias.weight"), &[e_layer, ic.relative_length])?;
+            let rel_bias = load_f32_raw(&mut seen, &p("attn_rel_bias.weight"), &[e_layer, ic.relative_length])?;
             let zero_row = Array::scalar(0.0, self.device)?.try_broadcast_to(&[1, ic.relative_length])?;
             let rel_bias_padded = Array::try_concatenate(&[&rel_bias, &zero_row], 0)?.try_contiguous()?;
-            crate::eval(&[&rel_bias_padded])?;
 
-            let k_conv_w = ShortConvWeight::from_weight(&load_f32(&mut seen, &p("attn_k_conv.weight"), &[kv_dim, k_conv])?)?;
-            let v_conv_w = ShortConvWeight::from_weight(&load_f32(&mut seen, &p("attn_v_conv.weight"), &[kv_dim, k_conv])?)?;
-            let ap_conv_w = ShortConvWeight::from_weight(&load_f32(&mut seen, &p("attn_post_conv.weight"), &[d, k_conv])?)?;
-            let fp_conv_w = ShortConvWeight::from_weight(&load_f32(&mut seen, &p("ffn_post_conv.weight"), &[d, k_conv])?)?;
+            let k_conv_w = load_conv(&mut seen, &p("attn_k_conv.weight"), kv_dim)?;
+            let v_conv_w = load_conv(&mut seen, &p("attn_v_conv.weight"), kv_dim)?;
+            let ap_conv_w = load_conv(&mut seen, &p("attn_post_conv.weight"), d)?;
+            let fp_conv_w = load_conv(&mut seen, &p("ffn_post_conv.weight"), d)?;
 
             let kind = if is_swa {
                 Inkling2AttnKind::Swa { norm: load_norm(&mut seen, &p("attn_norm.weight"))? }
@@ -412,9 +431,8 @@ impl Gguf {
 
         let unit_d = Array::from_slice(&vec![1.0f32; d], &[d], self.device)?;
         let unit_hd = Array::from_slice(&vec![1.0f32; hd], &[hd], self.device)?;
-        crate::eval(&[&unit_d, &unit_hd])?;
 
-        Ok(LlamaModel {
+        let model = LlamaModel {
             config: c.clone(),
             embed: Embedding(embed_lin, opts.f32_residual),
             layers: Vec::new(),
@@ -441,6 +459,14 @@ impl Gguf {
             muse: None,
             gemma4: None,
             f32_residual: opts.f32_residual,
-        })
+        };
+        let mut held = crate::lora::base_arrays(&model);
+        if let Some(ik) = &model.inkling2 {
+            held.push(ik.unit_d.clone());
+            held.push(ik.unit_hd.clone());
+        }
+        let refs: Vec<&Array> = held.iter().collect();
+        crate::eval(&refs)?;
+        Ok(model)
     }
 }

@@ -184,6 +184,58 @@ impl LlamaModel {
         self.f32_residual
     }
 
+    /// Resident GPU/unified-memory weight bytes held by `self`'s base model (excluding any
+    /// attached [`LlamaModel::adapter`]), deduplicated by underlying buffer allocation.
+    pub fn base_weight_bytes(&self) -> usize {
+        self.count_weight_bytes(false)
+    }
+
+    /// Resident GPU/unified-memory weight bytes held by `self` (including any attached
+    /// [`LlamaModel::adapter`]), deduplicated by underlying buffer allocation so multiple views
+    /// into one mapped `.safetensors` shard or looped weight sharing are counted once.
+    pub fn weight_bytes(&self) -> usize {
+        self.count_weight_bytes(true)
+    }
+
+    fn count_weight_bytes(&self, include_adapter: bool) -> usize {
+        let mut seen_bufs = std::collections::HashSet::new();
+        let mut total = 0usize;
+        let orig_map = if !include_adapter {
+            self.adapter.as_ref().map_or_else(Vec::new, |ad| ad.saved_installed_originals())
+        } else {
+            Vec::new()
+        };
+        let mut add = |mut a: Array| {
+            if let Some((_, orig)) = orig_map.iter().find(|(id, _)| *id == a.ptr_id() as usize) {
+                a = orig.clone();
+            }
+            while let Some((crate::array::Prim::View, mut ins)) = a.pending() {
+                let Some(src) = ins.pop() else { break };
+                a = src;
+            }
+            if let Some(s) = a.storage() {
+                if seen_bufs.insert(std::sync::Arc::as_ptr(&s) as usize) {
+                    total = total.saturating_add(s.buffer().len());
+                }
+            } else {
+                total = total.saturating_add(crate::alloc::bucket(a.size().saturating_mul(a.dtype().size())));
+            }
+        };
+        for a in crate::lora::base_arrays(self) {
+            add(a);
+        }
+        if let Some(ik) = &self.inkling2 {
+            add(ik.unit_d.clone());
+            add(ik.unit_hd.clone());
+        }
+        if include_adapter && let Some(ad) = &self.adapter {
+            for a in ad.resident_arrays() {
+                add(a);
+            }
+        }
+        total
+    }
+
     /// Logical KV cache slots (`config.num_layers`, or `cache_slots()` on `inkling2_loop`).
     pub(crate) fn cache_layers(&self) -> usize {
         self.inkling2.as_ref().map_or(self.layers.len(), |ink| ink.config.cache_slots())

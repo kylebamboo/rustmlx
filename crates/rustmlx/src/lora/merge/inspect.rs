@@ -14,7 +14,7 @@ pub struct LoraMemoryEstimate {
     pub is_qlora: bool,
     /// Human-readable summary of the base model's weight storage (e.g. `"bf16 dense"`, `"MLX 4-bit"`, `"GGUF"`).
     pub base_summary: String,
-    /// Total resident base-model weight bytes.
+    /// Resident base-model weight bytes (excluding any attached adapter).
     pub base_weight_bytes: u64,
     /// Trainable LoRA `A` + `B` parameter elements.
     pub lora_param_elements: usize,
@@ -53,9 +53,7 @@ pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMe
         saved_elems = saved_elems.saturating_add(k.model_weight(model)?.size());
     }
     let total = lora_elems.saturating_add(saved_elems);
-    let base_weight_bytes = saved::base_arrays(model)
-        .iter()
-        .fold(0u64, |acc, a| acc.saturating_add((a.size() as u64).saturating_mul(a.dtype().size() as u64)));
+    let base_weight_bytes = model.base_weight_bytes() as u64;
     let n = total as u64;
     Ok(LoraMemoryEstimate {
         is_qlora: !model.is_dense_float(),

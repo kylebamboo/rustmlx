@@ -264,7 +264,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if adapter.is_some() { ", with LoRA adapter" } else { "" },
         if resolved_attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
     );
-    let weight_bytes = rustmlx::alloc::live_bytes().max(0) as usize;
+    let weight_bytes = model.weight_bytes();
 
     let text = if flags.iter().any(|a| a == "--raw") {
         prompt.to_string()

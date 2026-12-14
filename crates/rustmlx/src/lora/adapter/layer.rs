@@ -81,6 +81,10 @@ impl LoraLayer {
         LoraLayer { a, b, scale, slot, dora, ia3, neg_b_cache: Arc::new(Mutex::new(None)) }
     }
 
+    pub(in crate::lora) fn cached_neg_b(&self) -> Option<Array> {
+        self.neg_b_cache.lock().ok().and_then(|g| g.as_ref().map(|(_, a)| a.clone()))
+    }
+
     /// `-B`: during inference (`!grad::is_tracing()`) when `self.b` is a ready weight leaf,
     /// caches the `Array` keyed by `self.b.ptr_id()` so `neg(B)` evaluates once on the first
     /// forward and is reused (`State::Ready`) on every subsequent token (eliminating hundreds of

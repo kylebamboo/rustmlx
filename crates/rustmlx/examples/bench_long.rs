@@ -75,9 +75,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let json = rustmlx::json::parse(&cfg).map_err(|e| rustmlx::Error::InvalidArgument(format!("--yarn: {e:?}")))?;
         m.config.rope_scaling = rustmlx::rope::scaling_from_config(&json)?;
     }
-    let weights = alloc::live_bytes();
+    let weights = m.weight_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
-    rustmlx::kvcache::check_memory(weights.max(0) as usize, &est)?;
+    rustmlx::kvcache::check_memory(weights, &est)?;
     let mut cache = m.new_cache_with(kv)?;
     let vocab = m.config.vocab_size.max(1) as u32;
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| (1000 + (i.wrapping_mul(7919)) % 50000) % vocab).collect();
@@ -120,7 +120,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0]
     };
     let prefill = t.elapsed().as_secs_f64();
-    let prefill_peak = alloc::peak_bytes() - weights;
+    let prefill_peak = (alloc::peak_bytes().max(0) as usize).saturating_sub(weights);
     if profile_prefill {
         alloc::set_kernel_profile(false);
         for (k, n, secs) in alloc::kernel_profile().iter().take(8) {

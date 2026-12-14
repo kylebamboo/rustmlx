@@ -241,7 +241,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     // Validate KV cache configuration and multi-slot working-set memory upfront.
     let _ = model.new_cache_with(cfg.kv_config)?;
-    let weight_bytes = rustmlx::alloc::live_bytes().max(0) as usize;
+    let weight_bytes = model.weight_bytes();
     let weight_gib = weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let est = model.kv_estimate(
         cfg.prefill_chunk.min(cfg.ctx_size),

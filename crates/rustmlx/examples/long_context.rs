@@ -179,7 +179,7 @@ fn warm_up(m: &LlamaModel, mode: &Mode) -> Result<()> {
 /// Refuse a run whose KV estimate does not fit ([`rustmlx::kvcache::check_memory`]); returns the
 /// weight bytes (live after load), the estimate and the limit.
 fn check(m: &LlamaModel, prompt: usize, steps: usize, mode: &Mode) -> Result<(usize, rustmlx::kvcache::KvEstimate, u64)> {
-    let weights = alloc::live_bytes().max(0) as usize;
+    let weights = m.weight_bytes();
     let est = m.kv_estimate(prompt, prompt + steps, &mode.kv, KvUse::PromptThenDecode);
     let limit = rustmlx::kvcache::check_memory(weights, &est)?;
     Ok((weights, est, limit))

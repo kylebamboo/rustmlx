@@ -4,7 +4,7 @@
 
 use super::PEFT_PREFIX;
 use super::config::{canonical_path, prefixed_path};
-use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, Result};
 
 /// A decoder module that can be trained full-rank via `modules_to_save`.
@@ -260,11 +260,34 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
         }
         lin(&m.up, v);
     };
+    let push_norm = |n: &RmsNorm, v: &mut Vec<Array>| {
+        v.push(n.weight.clone());
+        if let Some(raw) = &n.zc_raw {
+            v.push(raw.clone());
+        }
+    };
     lin(model.embed.linear(), &mut v);
     for b in &model.layers {
         let (p, o, extra) = match &b.mixer {
-            Mixer::Attention(a) => (&a.qkv, &a.o, a.q_norm.iter().chain(&a.k_norm).map(|n| n.weight.clone()).collect()),
-            Mixer::Linear(la) => (&la.proj, &la.out, [&la.conv_w, &la.dt_bias, &la.neg_a, &la.norm_w, &la.ones].into_iter().chain(&la.conv_taps).cloned().collect::<Vec<_>>()),
+            Mixer::Attention(a) => (
+                &a.qkv,
+                &a.o,
+                a.q_norm
+                    .iter()
+                    .chain(&a.k_norm)
+                    .flat_map(|n| std::iter::once(n.weight.clone()).chain(n.zc_raw.clone()))
+                    .collect(),
+            ),
+            Mixer::Linear(la) => (
+                &la.proj,
+                &la.out,
+                [&la.conv_w, &la.dt_bias_raw, &la.dt_bias, &la.neg_a, &la.norm_w, &la.ones]
+                    .into_iter()
+                    .chain(la.a_log.as_ref())
+                    .chain(&la.conv_taps)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
         };
         proj(p, &mut v);
         lin(o, &mut v);
@@ -288,9 +311,10 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 }
             }
         }
-        v.extend([b.input_norm.weight.clone(), b.post_attn_norm.weight.clone()]);
+        push_norm(&b.input_norm, &mut v);
+        push_norm(&b.post_attn_norm, &mut v);
     }
-    v.push(model.norm.weight.clone());
+    push_norm(&model.norm, &mut v);
     if let Some(h) = &model.lm_head {
         lin(h, &mut v);
     }

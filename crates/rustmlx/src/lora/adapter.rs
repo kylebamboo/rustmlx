@@ -196,6 +196,40 @@ impl LoraAdapter {
         out
     }
 
+    /// All resident arrays owned by this adapter (trainable parameters, detached DoRA norms,
+    /// `modules_to_save` original/installed/inherited backups, and cached `-B` copies).
+    pub(crate) fn resident_arrays(&self) -> Vec<Array> {
+        let mut out = self.params();
+        for l in self.layers.iter().flatten().flatten() {
+            if let Some(d) = &l.dora {
+                out.push(d.norm.clone());
+            }
+            if let Some(nb) = l.cached_neg_b() {
+                out.push(nb);
+            }
+        }
+        for s in &self.saved {
+            out.push(s.original.clone());
+            if let Some(inst) = &s.installed {
+                out.push(inst.clone());
+            }
+            if let Some(inh) = &s.inherited {
+                out.push(inh.clone());
+            }
+        }
+        out
+    }
+
+    /// `(installed.ptr_id(), original)` pairs for installed `modules_to_save` entries so
+    /// [`LlamaModel::base_weight_bytes`] measures the base model's original tensors rather than
+    /// adapter-allocated replacements.
+    pub(crate) fn saved_installed_originals(&self) -> Vec<(usize, Array)> {
+        self.saved
+            .iter()
+            .filter_map(|s| s.installed.as_ref().map(|inst| (inst.ptr_id() as usize, s.original.clone())))
+            .collect()
+    }
+
     /// Per-parameter LoRA+ learning-rate multipliers matching [`LoraAdapter::params`] order
     /// (`docs/FP_CONTRACT_DORA.md` §1): `loraplus_lr_ratio` on every `lora_B`, `1.0` on `lora_A`,
     /// DoRA `lora_magnitude_vector` (`m`), IA³ `ia3_l`, and `modules_to_save` masters.
