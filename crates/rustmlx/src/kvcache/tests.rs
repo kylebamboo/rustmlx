@@ -275,10 +275,11 @@ fn attend_window_aligned_slicing_and_d512_match_full_history() {
         let q_full = Array::from_slice(&q_all, &[1, h, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
         let k_full = Array::from_slice(&k_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
         let v_full = Array::from_slice(&v_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
-        let want_all = eff
+        let want_out = eff
             .attend(&q_full, &k_full, &v_full, 0.125, AttnMask::Causal { offset: 0, window: win })
-            .unwrap()
-            .to_bits()
+            .unwrap();
+        let want_all = crate::eval::eval_with(&[&want_out], crate::eval::EvalOptions { fuse: false })
+            .and_then(|()| want_out.to_bits())
             .unwrap();
 
         let mut cache = KvCache::new(1, KvCacheConfig { store_dtype: Some(Dtype::BF16), ..Default::default() });
@@ -287,7 +288,9 @@ fn attend_window_aligned_slicing_and_d512_match_full_history() {
             .attend_window(0, &q_full.slice(2, 0, pre), &k_full.slice(2, 0, pre), &v_full.slice(2, 0, pre), 0.125, win, attn)
             .unwrap();
         cache.commit(vec![Some(kv_pre)], vec![None], pre);
-        let pre_bits = o_pre.to_bits().unwrap();
+        let pre_bits = crate::eval::eval_with(&[&o_pre], crate::eval::EvalOptions { fuse: false })
+            .and_then(|()| o_pre.to_bits())
+            .unwrap();
         for pos in 0..pre {
             for hh in 0..h {
                 let a = (hh * pre + pos) * d;
@@ -300,7 +303,9 @@ fn attend_window_aligned_slicing_and_d512_match_full_history() {
                 .attend_window(0, &q_full.slice(2, pos, pos + 1), &k_full.slice(2, pos, pos + 1), &v_full.slice(2, pos, pos + 1), 0.125, win, attn)
                 .unwrap();
             cache.commit(vec![Some(kv_step)], vec![None], 1);
-            let step_bits = o_step.to_bits().unwrap();
+            let step_bits = crate::eval::eval_with(&[&o_step], crate::eval::EvalOptions { fuse: false })
+                .and_then(|()| o_step.to_bits())
+                .unwrap();
             for hh in 0..h {
                 let a = hh * d;
                 let b = (hh * total + pos) * d;

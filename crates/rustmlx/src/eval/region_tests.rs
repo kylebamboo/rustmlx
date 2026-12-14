@@ -326,13 +326,16 @@ fn an_unhealthy_environment_recovers_after_env_retry_evals() {
     assert_eq!(run(true), (want.clone(), unfused), "the failing eval runs per node");
     assert!(matches!(ctx.generated_environment(), kernels::Environment::Unhealthy { .. }));
     ctx.set_generated_fault(false); // the compiler works again; nothing notices until the retry
+    let mut stored_epoch = None;
     for i in 1..kernels::ENV_RETRY_EVALS {
-        let epoch = plan::plan_epoch();
+        let before = plan::plan_epoch();
         let s0 = plan::plan_cache_thread_stats();
         assert_eq!(run(true), (want.clone(), unfused), "eval {i}: still per node");
-        if i > 1 && plan::plan_epoch() == epoch {
+        let after = plan::plan_epoch();
+        if stored_epoch == Some(before) && after == before {
             assert_eq!(plan::plan_cache_thread_stats().0 - s0.0, 1, "eval {i}: the per-node plan is cached");
         }
+        stored_epoch = (after == before).then_some(after);
     }
     assert_eq!(run(true), (want, 1), "the retry at ENV_RETRY_EVALS: fused again");
     assert_eq!(ctx.generated_environment(), kernels::Environment::Healthy);
