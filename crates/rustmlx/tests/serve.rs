@@ -332,7 +332,7 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
         alias: "qwen4-test".into(),
         api_key: Some("secret-key".into()),
         reasoning_split: true,
-        kv_config: KvCacheConfig::default(),
+        kv_config: KvCacheConfig::default(), mtp_draft_k: None,
     };
     let (handle, jh) = spawn_test_server(cfg);
     let addr = handle.local_addr();
@@ -653,7 +653,7 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
             alias: "hybrid-test".into(),
             api_key: None,
             reasoning_split: false,
-            kv_config: KvCacheConfig::default(),
+            kv_config: KvCacheConfig::default(), mtp_draft_k: None,
         };
         let _ = serve_with_listener(listener, &model, &tok, scfg, Some(tx)).unwrap();
     });
@@ -719,7 +719,7 @@ fn cross_slot_cow_radix_prefix_cache_and_lossless_speculative_verification_are_b
         alias: "radix-spec-test".into(),
         api_key: None,
         reasoning_split: false,
-        kv_config: KvCacheConfig::default(),
+        kv_config: KvCacheConfig::default(), mtp_draft_k: None,
     };
     let (handle, jh) = spawn_test_server(cfg);
     let addr = handle.local_addr();

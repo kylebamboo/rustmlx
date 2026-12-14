@@ -1,13 +1,18 @@
 [package]
 name = "kernels"
+description = "Contract-exact Metal Shading Language (MSL) kernels and pipeline archive loader for rustmlx"
 edition.workspace = true
 version.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-metal = { path = "../metal" }
-reference = { path = "../reference" }
+metal = { path = "../metal", version = "0.3.1" }
+reference = { path = "../reference", version = "0.3.1" }
 
 [lints]
 workspace = true

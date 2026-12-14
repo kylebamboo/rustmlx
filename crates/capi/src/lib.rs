@@ -39,7 +39,7 @@ pub const RX_ERR_UNSUPPORTED: i32 = 4;
 pub const RX_ERR_INTERNAL: i32 = 5;
 pub const RX_ERR_INVALID_HANDLE: i32 = 6;
 
-const VERSION_CSTR: &[u8] = b"0.0.1\0";
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
 
 thread_local! {

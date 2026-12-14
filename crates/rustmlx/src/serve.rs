@@ -12,6 +12,7 @@ pub mod chat;
 pub mod embed;
 pub mod engine;
 pub mod http;
+pub mod ollama;
 pub mod params;
 mod radix;
 pub mod stream;
@@ -50,6 +51,9 @@ pub struct ServeConfig {
     pub api_key: Option<String>,
     pub reasoning_split: bool,
     pub kv_config: KvCacheConfig,
+    /// Optional Qwen4 NextN/MTP speculative draft depth override (`None` = `QWEN4_MTP_DEFAULT_K` (`2`);
+    /// `Some(0)` disables MTP speculation).
+    pub mtp_draft_k: Option<usize>,
 }
 
 impl Default for ServeConfig {
@@ -65,6 +69,7 @@ impl Default for ServeConfig {
             api_key: None,
             reasoning_split: true,
             kv_config: KvCacheConfig::default(),
+            mtp_draft_k: None,
         }
     }
 }
@@ -176,7 +181,10 @@ pub fn serve_with_listener(
             let _ = tx.send(handle.clone());
         }
 
-        let res = run_engine_loop(model, tok, &sched, kv_cfg, prefill_chunk);
+        let mtp_k = cfg
+            .mtp_draft_k
+            .unwrap_or(crate::qwen4::QWEN4_MTP_DEFAULT_K);
+        let res = run_engine_loop(model, tok, &sched, kv_cfg, prefill_chunk, mtp_k);
         sched.signal_shutdown();
         let _ = TcpStream::connect(addr);
         res
@@ -287,6 +295,29 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
         ("POST", "/v1/completions" | "/completions" | "/completion") => {
             if let Err((code, kind, msg)) = handle_raw_completions(stream, &req, sched, tok) {
                 let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("GET", "/api/version") => ollama::handle_version(stream),
+        ("GET", "/api/tags") => ollama::handle_tags(stream, sched),
+        ("GET", "/api/ps") => ollama::handle_ps(stream, sched),
+        ("POST", "/api/chat") => {
+            if let Err((code, msg)) = ollama::handle_chat(stream, &req, sched, tok) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/generate") => {
+            if let Err((code, msg)) = ollama::handle_generate(stream, &req, sched, tok) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/embed") => {
+            if let Err((code, msg)) = ollama::handle_embed(stream, &req, sched, tok, false) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/embeddings") => {
+            if let Err((code, msg)) = ollama::handle_embed(stream, &req, sched, tok, true) {
+                ollama::write_ollama_error(stream, code, &msg);
             }
         }
         ("GET" | "POST", _) => {

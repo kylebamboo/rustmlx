@@ -13,7 +13,7 @@ fn last_err_str() -> String {
 fn handle_safety_null_guards_and_gpu_cpu_bit_parity() {
     // SAFETY: `rx_version` returns a static NUL-terminated string.
     let ver = unsafe { CStr::from_ptr(rx_version()).to_str().unwrap() };
-    assert_eq!(ver, "0.0.1");
+    assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
     // Forged, zero, and double-freed handles fail cleanly with RX_ERR_INVALID_HANDLE (never UB)
     assert_eq!(rx_array_eval(0), RX_ERR_INVALID_HANDLE);

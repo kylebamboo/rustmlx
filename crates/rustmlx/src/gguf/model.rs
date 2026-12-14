@@ -531,7 +531,7 @@ impl Gguf {
         }
         let q4_extra = match &mc.qwen4 {
             Some(q4) => {
-                let extra = self.load_qwen4_extra(c, q4, act, opts.f32_residual)?;
+                let extra = self.load_qwen4_extra(c, q4, mc.mtp_layers, act, opts.f32_residual)?;
                 let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;
                 crate::eval(&[&unit])?;
                 arrays.insert("model.norm.weight".into(), unit.clone());

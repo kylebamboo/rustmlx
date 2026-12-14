@@ -5,8 +5,12 @@
 use super::model::md_err;
 use super::{GgmlType, Gguf, SUPPORTED_QUANT};
 use crate::linear::LayerKind;
-use crate::nn::{Config, Linear};
-use crate::qwen4::{HcMixer, PleConfig, PleLayer, PleTable, QsaIndexer, Qwen4Config, Qwen4Extra, Qwen4Layer};
+use crate::moe::{Experts, SharedExpert, SparseMoe};
+use crate::nn::{Attention, Config, FeedForward, Linear, Mlp, Projections, RmsNorm};
+use crate::qwen4::{
+    HcMixer, PleConfig, PleLayer, PleTable, QsaIndexer, Qwen4Config, Qwen4Extra, Qwen4Layer,
+    Qwen4MtpHead,
+};
 use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
 
 /// Whether `gguf` is a `qwen4exp`-only tensor (handled by [`Gguf::load_qwen4_extra`] rather than
@@ -82,16 +86,25 @@ impl Gguf {
         }
         let indexer_top_k = need_pos("attention.indexer.top_k")?;
 
-        let compress_ratios = match self.get(&k("attention.compress_ratios")) {
+        let (compress_ratios, extra_mtp_r) = match self.get(&k("attention.compress_ratios")) {
             Some(v) if v.as_array().is_some() => {
                 let raw = self.u64_array_key(&k("attention.compress_ratios"), layers)?.unwrap_or_default();
-                raw[..layers].iter().map(|&x| usize::try_from(x).map_err(|_| md_err("compress_ratio overflow"))).collect::<Result<Vec<_>>>()?
+                let base = raw[..layers]
+                    .iter()
+                    .map(|&x| usize::try_from(x).map_err(|_| md_err("compress_ratio overflow")))
+                    .collect::<Result<Vec<_>>>()?;
+                let mr = raw
+                    .get(layers)
+                    .copied()
+                    .map(|x| usize::try_from(x).map_err(|_| md_err("compress_ratio overflow")))
+                    .transpose()?;
+                (base, mr)
             }
             Some(v) => {
                 let r = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or_else(|| md_err(format!("{} must be a non-negative integer or array", k("attention.compress_ratios"))))?;
-                layer_types.iter().map(|&lt| if lt == LayerKind::Full { r } else { 0 }).collect()
+                (layer_types.iter().map(|&lt| if lt == LayerKind::Full { r } else { 0 }).collect(), Some(r))
             }
-            None => vec![0; layers],
+            None => (vec![0; layers], None),
         };
         let mut common_r = 0usize;
         for (i, (&r, &lt)) in compress_ratios.iter().zip(layer_types).enumerate() {
@@ -109,6 +122,16 @@ impl Gguf {
             }
             common_r = r;
         }
+        let mtp_compress_ratio = match extra_mtp_r {
+            None => None,
+            Some(0) => Some(0),
+            Some(r) => {
+                if r == 1 || !indexer_top_k.is_multiple_of(r) || (common_r != 0 && common_r != r) {
+                    return Err(md_err(format!("QSA MTP compress_ratio {r} invalid or disagrees with {common_r}")));
+                }
+                Some(r)
+            }
+        };
 
         let ple = match self.get(&k("ple.layers")) {
             Some(v) => {
@@ -176,11 +199,24 @@ impl Gguf {
             indexer_key_length,
             indexer_top_k,
             compress_ratios,
+            mtp_compress_ratio,
             ple,
         })
     }
 
-    pub(super) fn load_qwen4_extra(&self, c: &Config, q4: &Qwen4Config, act: Dtype, f32_residual: bool) -> Result<Qwen4Extra> {
+    pub(super) fn load_qwen4_extra(
+        &self,
+        c: &Config,
+        q4: &Qwen4Config,
+        mtp_layers: usize,
+        act: Dtype,
+        f32_residual: bool,
+    ) -> Result<Qwen4Extra> {
+        if mtp_layers > 1 {
+            return Err(Error::Unsupported(format!(
+                "qwen4exp: nextn_predict_layers = {mtp_layers} > 1 is not supported (expected 0 or 1)"
+            )));
+        }
         let (d, hc, lr, eps) = (c.hidden_size, q4.hc_count, q4.hc_low_rank, c.rms_norm_eps);
         let hc_dim = hc.checked_mul(d).ok_or_else(|| Error::Format("Qwen4 hc_count * hidden_size overflow".into()))?;
         let lr_plus_hc = lr.checked_add(hc).ok_or_else(|| Error::Format("Qwen4 hc_low_rank + hc_count overflow".into()))?;
@@ -344,6 +380,232 @@ impl Gguf {
             layers.push(Qwen4Layer { hc_attn, hc_ffn, indexer, ple });
         }
 
-        Ok(Qwen4Extra { config: q4.clone(), layers, head_hc, ple_table })
+        let mtp = if mtp_layers == 1
+            && [
+                "enorm.weight",
+                "hnorm.weight",
+                "hc_head_norm.weight",
+                "hc_head_down.weight",
+                "hc_head_up.weight",
+            ]
+            .iter()
+            .any(|s| self.info(&format!("blk.{}.nextn.{s}", c.num_layers)).is_some())
+        {
+            let im = c.num_layers;
+            let enorm = RmsNorm {
+                weight: norm_f32(&format!("blk.{im}.nextn.enorm.weight"), &[d])?,
+                eps,
+                zc_raw: None,
+            };
+            let hnorm_w = norm_f32(&format!("blk.{im}.nextn.hnorm.weight"), &[hc, d])?;
+            let eh_proj = lin_2d(&format!("blk.{im}.nextn.eh_proj.weight"), d, 2 * d)?;
+            let hc_attn = load_hc(&format!("blk.{im}.hc_attn"), true)?;
+            let hc_ffn = load_hc(&format!("blk.{im}.hc_ffn"), true)?;
+            let hc_head = load_hc(&format!("blk.{im}.nextn.hc_head"), false)?;
+
+            let q_base = c.num_heads * c.head_dim;
+            let q_name = format!("blk.{im}.attn_q.weight");
+            let qt = self
+                .info(&q_name)
+                .ok_or_else(|| Error::Format(format!("missing Qwen4 MTP tensor {q_name:?}")))?;
+            let q_rows = qt.shape().first().copied().unwrap_or(0);
+            let output_gate = if q_rows == 2 * q_base {
+                true
+            } else if q_rows == q_base {
+                false
+            } else {
+                return Err(Error::Format(format!(
+                    "GGUF tensor {q_name:?} has {q_rows} rows, expected {q_base} or {}",
+                    2 * q_base
+                )));
+            };
+            let kv_out = c.num_kv_heads * c.head_dim;
+            let q_lin = lin_2d(&q_name, q_rows, d)?;
+            let k_lin = lin_2d(&format!("blk.{im}.attn_k.weight"), kv_out, d)?;
+            let v_lin = lin_2d(&format!("blk.{im}.attn_v.weight"), kv_out, d)?;
+            let o_lin = lin_2d(&format!("blk.{im}.attn_output.weight"), d, q_base)?;
+            let q_norm = self
+                .info(&format!("blk.{im}.attn_q_norm.weight"))
+                .map(|_| -> Result<RmsNorm> {
+                    Ok(RmsNorm {
+                        weight: norm_f32(&format!("blk.{im}.attn_q_norm.weight"), &[c.head_dim])?,
+                        eps,
+                        zc_raw: None,
+                    })
+                })
+                .transpose()?;
+            let k_norm = self
+                .info(&format!("blk.{im}.attn_k_norm.weight"))
+                .map(|_| -> Result<RmsNorm> {
+                    Ok(RmsNorm {
+                        weight: norm_f32(&format!("blk.{im}.attn_k_norm.weight"), &[c.head_dim])?,
+                        eps,
+                        zc_raw: None,
+                    })
+                })
+                .transpose()?;
+            let attn = Attention {
+                qkv: Projections::new(vec![q_lin, k_lin, v_lin])?,
+                o: o_lin,
+                q_norm,
+                k_norm,
+                output_gate,
+            };
+
+            let r_mtp = match q4.mtp_compress_ratio {
+                Some(r) => r,
+                None if self.info(&format!("blk.{im}.indexer.q_proj.weight")).is_some() => {
+                    let r = q4.compress_ratios.iter().copied().find(|&r| r > 0).unwrap_or(0);
+                    if r == 0 {
+                        return Err(Error::Format(format!(
+                            "MTP block {im} has indexer tensors without a non-zero compress_ratio"
+                        )));
+                    }
+                    r
+                }
+                None => 0,
+            };
+            let indexer = if r_mtp > 0 {
+                let (nh, kd) = (q4.indexer_head_count, q4.indexer_key_length);
+                let q_out = nh * kd;
+                Some(QsaIndexer {
+                    q_proj: lin_2d(&format!("blk.{im}.indexer.q_proj.weight"), q_out, d)?,
+                    k_proj: lin_2d(&format!("blk.{im}.indexer.k_proj.weight"), kd, d)?,
+                    q_norm: norm_f32(&format!("blk.{im}.indexer.q_norm.weight"), &[kd])?,
+                    k_norm: norm_f32(&format!("blk.{im}.indexer.k_norm.weight"), &[kd])?,
+                    num_heads: nh,
+                    head_dim: kd,
+                    top_k: q4.indexer_top_k,
+                    kpool: r_mtp,
+                    eps,
+                })
+            } else {
+                for sub in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+                    let name = format!("blk.{im}.indexer.{sub}.weight");
+                    if self.info(&name).is_some() {
+                        return Err(Error::Format(format!(
+                            "unexpected indexer tensor {name:?} on MTP layer {im} with compress_ratio 0"
+                        )));
+                    }
+                }
+                None
+            };
+
+            let load_exp_3d = |name: &str, e: usize, out_f: usize, in_f: usize| -> Result<Experts> {
+                let t = self
+                    .info(name)
+                    .ok_or_else(|| Error::Format(format!("missing Qwen4 MTP MoE tensor {name:?}")))?;
+                if t.shape() != [e, out_f, in_f] {
+                    return Err(Error::Format(format!(
+                        "GGUF tensor {name:?} has shape {:?}, expected [{e}, {out_f}, {in_f}]",
+                        t.shape()
+                    )));
+                }
+                if t.ty.dtype().is_some() {
+                    let w = if f32_residual {
+                        self.array(name)?.try_copy()?
+                    } else {
+                        self.array(name)?.try_astype(act)?.try_copy()?
+                    };
+                    crate::eval(&[&w])?;
+                    return Ok(Experts::Dense { w });
+                }
+                let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}",
+                        t.ty.name()
+                    ))
+                })?;
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                Ok(Experts::Gguf {
+                    w: GgufWeight::from_blocks(raw, fmt, &[e, out_f, in_f], self.device)?,
+                })
+            };
+
+            let ffn = match &c.moe {
+                Some(mc) if self.info(&format!("blk.{im}.ffn_gate_inp.weight")).is_some() => {
+                    let (e, iff) = (mc.num_experts, mc.moe_intermediate_size);
+                    let router = lin_2d(&format!("blk.{im}.ffn_gate_inp.weight"), e, d)?;
+                    let gate = load_exp_3d(&format!("blk.{im}.ffn_gate_exps.weight"), e, iff, d)?;
+                    let up = load_exp_3d(&format!("blk.{im}.ffn_up_exps.weight"), e, iff, d)?;
+                    let down = load_exp_3d(&format!("blk.{im}.ffn_down_exps.weight"), e, d, iff)?;
+                    let shared = if self.info(&format!("blk.{im}.ffn_gate_shexp.weight")).is_some() {
+                        let sff = mc.shared_intermediate_size.unwrap_or(iff);
+                        let sg = lin_2d(&format!("blk.{im}.ffn_gate_shexp.weight"), sff, d)?;
+                        let su = lin_2d(&format!("blk.{im}.ffn_up_shexp.weight"), sff, d)?;
+                        let sd = lin_2d(&format!("blk.{im}.ffn_down_shexp.weight"), d, sff)?;
+                        let sgate = match self.info(&format!("blk.{im}.ffn_gate_inp_shexp.weight")) {
+                            Some(gt) => {
+                                if gt.ty.dtype().is_none() || !(gt.shape() == [d] || gt.shape() == [1, d]) {
+                                    return Err(Error::Format(format!(
+                                        "MTP shared expert gate has unexpected shape {:?} {}",
+                                        gt.shape(),
+                                        gt.ty.name()
+                                    )));
+                                }
+                                let w = if f32_residual {
+                                    self.array(&format!("blk.{im}.ffn_gate_inp_shexp.weight"))?
+                                        .try_reshape(&[1, d])?
+                                        .try_copy()?
+                                } else {
+                                    self.array(&format!("blk.{im}.ffn_gate_inp_shexp.weight"))?
+                                        .try_astype(act)?
+                                        .try_reshape(&[1, d])?
+                                        .try_copy()?
+                                };
+                                crate::eval(&[&w])?;
+                                Some(Linear::Dense { w, bias: None })
+                            }
+                            None => None,
+                        };
+                        Some(SharedExpert {
+                            mlp: Mlp {
+                                gate_up: Projections::new(vec![sg, su])?,
+                                down: sd,
+                            },
+                            gate: sgate,
+                        })
+                    } else {
+                        None
+                    };
+                    FeedForward::Moe(Box::new(SparseMoe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                        top_k: mc.num_experts_per_tok,
+                        norm_topk_prob: mc.norm_topk_prob,
+                        sigmoid_pre_input: mc.sigmoid_pre_input,
+                        shared,
+                    }))
+                }
+                _ => {
+                    let g = lin_2d(&format!("blk.{im}.ffn_gate.weight"), c.intermediate_size, d)?;
+                    let u = lin_2d(&format!("blk.{im}.ffn_up.weight"), c.intermediate_size, d)?;
+                    let dn = lin_2d(&format!("blk.{im}.ffn_down.weight"), d, c.intermediate_size)?;
+                    FeedForward::Dense(Mlp {
+                        gate_up: Projections::new(vec![g, u])?,
+                        down: dn,
+                    })
+                }
+            };
+
+            Some(Box::new(Qwen4MtpHead {
+                enorm,
+                hnorm_w,
+                eh_proj,
+                hc_attn,
+                attn,
+                indexer,
+                hc_ffn,
+                ffn,
+                hc_head,
+                eps,
+            }))
+        } else {
+            None
+        };
+
+        Ok(Qwen4Extra { config: q4.clone(), layers, head_hc, ple_table, mtp })
     }
 }

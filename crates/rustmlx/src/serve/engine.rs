@@ -209,6 +209,7 @@ pub fn run_engine_loop(
     sched: &Arc<SharedScheduler>,
     kv_cfg: KvCacheConfig,
     prefill_chunk: usize,
+    mtp_draft_k: usize,
 ) -> Result<()> {
     let prefill_chunk = prefill_chunk.max(1);
     let mut kv_cfg = kv_cfg;
@@ -220,13 +221,21 @@ pub fn run_engine_loop(
     let allow_spec_lookup = allow_prefix_reuse;
     let is_recurrent_model =
         model.config.hybrid.is_some() || model.qwen4.is_some() || model.inkling2.is_some();
+    let use_q4_mtp = allow_spec_lookup
+        && mtp_draft_k > 0
+        && model.adapter.is_none()
+        && model.qwen4.as_deref().is_some_and(|q| q.mtp.is_some());
     let mut radix = RadixPrefixCache::new(sched.num_slots);
     let mut clock: u64 = 0;
     let mut slots: Vec<EngineSlot> = (0..sched.num_slots)
         .map(|id| {
+            let mut cache = model.new_cache_with(kv_cfg)?;
+            cache.qwen4_capture_res_hc = use_q4_mtp;
             Ok(EngineSlot {
                 id,
-                cache: model.new_cache_with(kv_cfg)?,
+                cache,
+                mtp_state: use_q4_mtp.then(|| crate::qwen4::Qwen4MtpState::new(kv_cfg)),
+                mtp_last_hc: None,
                 cached_tokens: Vec::new(),
                 system_anchor: None,
                 shared_anchor: None,
@@ -290,9 +299,24 @@ pub fn run_engine_loop(
                 } else {
                     None
                 };
-                let reused = match radix_hit.filter(|(rn, _)| *rn > plan.tokens()) {
-                    Some((rn, shared_pfx)) => match slot.cache.import_shared_prefix(&shared_pfx) {
+                let reused = match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
+                    Some((rn, shared_pfx, shared_mtp)) => match slot.cache.import_shared_prefix(&shared_pfx) {
                         Ok(()) => {
+                            slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+                            if slot.mtp_state.is_some() {
+                                match shared_mtp {
+                                    Some((ms, lhc)) => {
+                                        slot.mtp_state = Some(ms);
+                                        slot.mtp_last_hc = Some(lhc);
+                                    }
+                                    None => {
+                                        if let Some(ms) = slot.mtp_state.as_mut() {
+                                            ms.clear();
+                                        }
+                                        slot.mtp_last_hc = None;
+                                    }
+                                }
+                            }
                             slot.cached_tokens.clear();
                             slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
                             slot.system_anchor = None;
@@ -474,6 +498,7 @@ pub fn run_engine_loop(
                 prefill_chunk,
                 allow_prefix_reuse,
                 allow_spec_lookup,
+                mtp_draft_k,
                 &mut radix,
                 clock,
                 slot,
@@ -511,9 +536,14 @@ pub fn run_engine_loop(
                 Err(e) => {
                     eprintln!("[slot {}] req #{}: error: {e}", slot.id, act.job.req_id);
                     let _ = act.job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                    if let Ok(fresh) = model.new_cache_with(kv_cfg) {
+                    if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
+                        fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
                         slot.cache = fresh;
                     }
+                    if let Some(ms) = slot.mtp_state.as_mut() {
+                        ms.clear();
+                    }
+                    slot.mtp_last_hc = None;
                     slot.cached_tokens.clear();
                     slot.system_anchor = None;
                     slot.shared_anchor = None;

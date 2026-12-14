@@ -243,6 +243,10 @@ pub struct KvCache {
     pub(crate) qwen4_prev_tokens: Vec<u32>,
     /// Inkling 2 per-slot shortconv histories (`[1, K_conv - 1, C_total]` in `f32`).
     pub(crate) inkling2_conv: Vec<Option<Array>>,
+    /// When `true` (`rustmlx serve` / `--mtp`), `qwen4::forward_hidden` records the post-block
+    /// multi-stream residual `res_hc` (`[1, T, H_c, D]`) in `qwen4_last_res_hc` for MTP drafting.
+    pub(crate) qwen4_capture_res_hc: bool,
+    pub(crate) qwen4_last_res_hc: Option<Array>,
     len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
@@ -277,6 +281,8 @@ impl KvCache {
             qwen4_ple_conv: (0..layers).map(|_| None).collect(),
             qwen4_prev_tokens: Vec::new(),
             inkling2_conv: (0..layers).map(|_| None).collect(),
+            qwen4_capture_res_hc: false,
+            qwen4_last_res_hc: None,
             len: 0,
             poisoned: false,
         }
@@ -446,6 +452,8 @@ impl KvCache {
             qwen4_ple_conv,
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv,
+            qwen4_capture_res_hc: self.qwen4_capture_res_hc,
+            qwen4_last_res_hc: cp_opt(&self.qwen4_last_res_hc)?,
             len: self.len,
             poisoned: self.poisoned,
         };

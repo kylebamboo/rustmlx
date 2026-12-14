@@ -2,7 +2,11 @@
 //! Speculative Draft Generator (`M = K + 1 <= 4`, `0 B` extra VRAM) for `rustmlx serve`.
 
 use super::common_prefix_len;
+use crate::Array;
 use crate::kvcache::KvSharedPrefix;
+use crate::qwen4::Qwen4MtpState;
+
+pub(in crate::serve) type SharedMtpPrefix = Option<(Qwen4MtpState, Array)>;
 
 /// Maximum shareable CoW prefix checkpoints retained across slots (bounded memory; evicted by LRU).
 const MAX_RADIX_ENTRIES: usize = 16;
@@ -27,6 +31,7 @@ fn default_radix_max_bytes() -> usize {
 struct RadixEntry {
     tokens: Vec<u32>,
     prefix: KvSharedPrefix,
+    mtp: SharedMtpPrefix,
     bytes: usize,
     last_used: u64,
 }
@@ -79,7 +84,7 @@ impl RadixPrefixCache {
         prompt_tokens: &[u32],
         max_reuse: usize,
         clock: u64,
-    ) -> Option<(usize, KvSharedPrefix)> {
+    ) -> Option<(usize, KvSharedPrefix, SharedMtpPrefix)> {
         let mut best: Option<usize> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
@@ -96,6 +101,7 @@ impl RadixPrefixCache {
         Some((
             self.entries[idx].tokens.len(),
             self.entries[idx].prefix.clone(),
+            self.entries[idx].mtp.clone(),
         ))
     }
 
@@ -119,7 +125,13 @@ impl RadixPrefixCache {
 
     /// Insert or refresh an evaluated CoW prefix checkpoint for `tokens` when `num_slots > 1`
     /// and within the `max_bytes` memory cap.
-    pub(in crate::serve) fn insert(&mut self, tokens: Vec<u32>, prefix: KvSharedPrefix, clock: u64) {
+    pub(in crate::serve) fn insert(
+        &mut self,
+        tokens: Vec<u32>,
+        prefix: KvSharedPrefix,
+        mtp: SharedMtpPrefix,
+        clock: u64,
+    ) {
         if tokens.is_empty() {
             return;
         }
@@ -127,7 +139,8 @@ impl RadixPrefixCache {
         if self.cap == 0 || self.max_bytes == 0 {
             return;
         }
-        let entry_bytes = prefix.storage_bytes();
+        let mtp_bytes = mtp.as_ref().map_or(0, |(ms, hc)| ms.storage_bytes(hc));
+        let entry_bytes = prefix.storage_bytes().saturating_add(mtp_bytes);
         if entry_bytes > self.max_bytes {
             return;
         }
@@ -154,6 +167,7 @@ impl RadixPrefixCache {
         self.entries.push(RadixEntry {
             tokens,
             prefix,
+            mtp,
             bytes: entry_bytes,
             last_used: clock,
         });

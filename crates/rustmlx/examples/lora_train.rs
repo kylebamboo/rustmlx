@@ -118,6 +118,7 @@ training & optimiser options:
   --batch B                        Sequences per micro-batch, right-padded (default: 1)
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
+  --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
   --cpu                            Run on CPU reference stream (bit-identical to GPU)
 
 adapter rank, targets & PEFT options:
@@ -161,7 +162,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
-    let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
+    let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
@@ -184,6 +185,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         match a.as_str() {
             "--cpu" => cpu = true,
+            "--low-mem" => low_mem = true,
             "--mlp" => mlp = true,
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
@@ -258,6 +260,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
     // PEFT tools resolve the base model from the adapter config: record what was trained on
+    if low_mem {
+        rustmlx::alloc::set_max_cached_bytes(256 << 20);
+    }
     cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = std::path::Path::new(&model_path);

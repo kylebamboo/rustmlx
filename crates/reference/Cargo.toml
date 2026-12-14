@@ -1,9 +1,14 @@
 [package]
 name = "reference"
+description = "Contract-pinned pure-Rust floating-point and GGUF quantisation reference arithmetic for rustmlx"
 edition.workspace = true
 version.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 

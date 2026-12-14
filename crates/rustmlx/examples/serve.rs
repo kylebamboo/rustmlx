@@ -39,14 +39,20 @@ adapter, attention & KV cache options:
   --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
+  --mtp[=K]                        Qwen4 NextN/MTP speculative draft depth (default: 2; --no-mtp disables)
+  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
   --cpu                            Run on pure-Rust CPU reference stream (GPU == CPU bit-exact)
   -h, --help                       Print this help and exit
 
 endpoints:
   GET  /health, /v1/models, /props, /slots
-  POST /v1/chat/completions        OpenAI chat completions (stream: true SSE & stream: false JSON)
-  POST /v1/completions, /completion Raw text completions (stream: true SSE & stream: false JSON)
+  POST /v1/chat/completions        OpenAI chat (SSE/JSON, response_format, grammar, 3-family tools)
+  POST /v1/completions, /completion Raw text completions (SSE/JSON, grammar, extended samplers)
+  POST /v1/embeddings, /v1/rerank  Causal embeddings (Last/Mean, Matryoshka, base64) & reranking
+  POST /v1/messages                Anthropic Messages API (+ /v1/messages/count_tokens)
+  GET  /api/version, /api/tags, /api/ps  Ollama discovery shim
+  POST /api/chat, /api/generate, /api/embed  Ollama NDJSON/JSON chat, generate, and embeddings
 
 example:
   rustmlx serve --port 8090 --slots 2 --ctx-size 32768 --alias qwen4-35b model.gguf";
@@ -82,8 +88,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut alias_opt: Option<String> = None;
     let mut model_opt: Option<String> = None;
     let mut adapter: Option<String> = None;
-    let mut attn = AttnImpl::Exact;
+    let mut attn: Option<AttnImpl> = None;
+    let mut prefill_set = false;
     let mut matmul = MatmulImpl::Exact;
+    let mut low_mem = false;
     let mut f32_residual = false;
     let mut cpu = false;
     let mut only_pos = false;
@@ -105,6 +113,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cpu = true;
         } else if a == "--f32-residual" {
             f32_residual = true;
+        } else if a == "--low-mem" {
+            low_mem = true;
+        } else if a == "--mtp" {
+            cfg.mtp_draft_k = Some(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K);
+        } else if a == "--no-mtp" {
+            cfg.mtp_draft_k = Some(0);
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -124,7 +138,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "-p" | "--port" => cfg.port = val.parse().unwrap_or_else(|_| bad("a TCP port 0..=65535")),
                 "-np" | "--slots" | "--parallel" => cfg.slots = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "-c" | "--ctx-size" => cfg.ctx_size = val.parse().unwrap_or_else(|_| bad("an integer >= 2")),
-                "--prefill-chunk" => cfg.prefill_chunk = val.parse().unwrap_or_else(|_| bad("a positive integer")),
+                "--prefill-chunk" => {
+                    cfg.prefill_chunk = val.parse().unwrap_or_else(|_| bad("a positive integer"));
+                    prefill_set = true;
+                }
                 "--max-tokens" | "-n" => cfg.default_max_tokens = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--alias" => alias_opt = Some(val),
                 "--api-key" => cfg.api_key = Some(val),
@@ -134,8 +151,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     _ => bad("deepseek or none"),
                 },
                 "--adapter" => adapter = Some(val),
-                "--attn" => attn = val.parse().unwrap_or_else(|_| bad("exact or flash")),
+                "--attn" => attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
+                "--mtp" => cfg.mtp_draft_k = Some(val.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
                 "--kv-window" => cfg.kv_config.window = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-sinks" => cfg.kv_config.sinks = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--kv-quant" => {
@@ -188,7 +206,37 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if let Some(ad) = &adapter {
         rustmlx::lora::LoraAdapter::load_into(ad, &mut model)?;
     }
-    model.attn_impl = attn;
+    if low_mem {
+        rustmlx::alloc::set_max_cached_bytes(256 << 20);
+        if !prefill_set {
+            cfg.prefill_chunk = 512;
+        }
+        if attn.is_none()
+            && model.qwen4.is_none()
+            && model.inkling2.is_none()
+            && model.llama4.is_none()
+            && model.gemma4.is_none()
+            && model.config.head_dim <= 256
+        {
+            attn = Some(AttnImpl::Flash);
+        }
+        cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+        let prelim_attn = attn.unwrap_or(AttnImpl::Exact);
+        if cfg.kv_config.quant.is_none()
+            && cfg.kv_config.store_dtype.is_none()
+            && !(prelim_attn == AttnImpl::Flash && cfg.kv_config.window.is_some())
+        {
+            let probe = rustmlx::kvcache::KvCacheConfig {
+                quant: Some(rustmlx::kvcache::KvQuant::Q8),
+                ..cfg.kv_config
+            };
+            if model.new_cache_with(probe).is_ok() {
+                cfg.kv_config.quant = Some(rustmlx::kvcache::KvQuant::Q8);
+            }
+        }
+    }
+    cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;
 
     // Validate KV cache configuration and multi-slot working-set memory upfront.

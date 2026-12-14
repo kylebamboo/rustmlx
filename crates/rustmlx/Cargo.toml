@@ -1,13 +1,18 @@
 [package]
 name = "rustmlx"
+description = "Zero-dependency bit-exact Apple Silicon Metal LLM engine (inference, serving, GGUF quantisation, LoRA/QLoRA/DoRA/DPO)"
 edition.workspace = true
 version.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-kernels = { path = "../kernels" }
-reference = { path = "../reference" }
+kernels = { path = "../kernels", version = "0.3.1" }
+reference = { path = "../reference", version = "0.3.1" }
 
 [lints]
 workspace = true

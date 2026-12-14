@@ -311,6 +311,46 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 v.extend(ple.conv_taps.iter().cloned());
             }
         }
+        if let Some(mtp) = &q4.mtp {
+            v.extend([mtp.enorm.weight.clone(), mtp.hnorm_w.clone()]);
+            lin(&mtp.eh_proj, &mut v);
+            hc(&mtp.hc_attn, &mut v);
+            hc(&mtp.hc_ffn, &mut v);
+            hc(&mtp.hc_head, &mut v);
+            proj(&mtp.attn.qkv, &mut v);
+            lin(&mtp.attn.o, &mut v);
+            v.extend(
+                mtp.attn
+                    .q_norm
+                    .iter()
+                    .chain(&mtp.attn.k_norm)
+                    .map(|n| n.weight.clone()),
+            );
+            if let Some(idx) = &mtp.indexer {
+                lin(&idx.q_proj, &mut v);
+                lin(&idx.k_proj, &mut v);
+                v.extend([idx.q_norm.clone(), idx.k_norm.clone()]);
+            }
+            match &mtp.ffn {
+                FeedForward::Dense(m) => {
+                    proj(&m.gate_up, &mut v);
+                    lin(&m.down, &mut v);
+                }
+                FeedForward::Moe(m) => {
+                    lin(&m.router, &mut v);
+                    for e in [&m.gate, &m.up, &m.down] {
+                        v.extend(e.arrays());
+                    }
+                    if let Some(sh) = &m.shared {
+                        proj(&sh.mlp.gate_up, &mut v);
+                        lin(&sh.mlp.down, &mut v);
+                        if let Some(g) = &sh.gate {
+                            lin(g, &mut v);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(mu) = &model.muse {
         for ml in &mu.layers {

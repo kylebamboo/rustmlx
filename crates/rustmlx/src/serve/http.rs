@@ -244,3 +244,26 @@ pub fn write_sse_data(stream: &mut TcpStream, data: &str) -> std::io::Result<()>
     stream.write_all(b"\n\n")?;
     stream.flush()
 }
+
+/// Begin an HTTP/1.1 newline-delimited JSON (`application/x-ndjson`) stream (Ollama `/api/*`).
+pub fn begin_ndjson(stream: &mut TcpStream) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/x-ndjson; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Headers: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         X-Accel-Buffering: no\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    stream.flush()
+}
+
+/// Send one `<json>\n` NDJSON frame and flush immediately.
+pub fn write_ndjson_line(stream: &mut TcpStream, line: &str) -> std::io::Result<()> {
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}

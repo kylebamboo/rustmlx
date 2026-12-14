@@ -58,6 +58,7 @@ training & optimiser options:
   --batch B                        Preference pairs per micro-batch (default: 1)
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
+  --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
   --cpu                            Run on CPU reference stream (bit-identical to GPU)
 
 adapter rank, DoRA, IA3, targets & export options:
@@ -166,6 +167,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         match a.as_str() {
             "--cpu" => cpu = true,
+            "--low-mem" => rustmlx::alloc::set_max_cached_bytes(256 << 20),
             "--raw" => raw_mode = true,
             "--dora" => cfg.use_dora = true,
             "--ia3" => use_ia3 = true,

@@ -7,6 +7,7 @@ use rustmlx::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask
 use rustmlx::{AttnImpl, Error};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 struct GTensor {
     name: String,
     ty: GgmlType,
@@ -393,6 +394,88 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
     write_gguf_at(&bad_s1, &[("split.no".into(), Value::U32(0)), ("split.count".into(), Value::U32(2))], &s1_ts[..1]);
     write_gguf_at(&bad_s2, &[], &s2_ts[..1]);
     assert!(matches!(Gguf::open(&bad_s1, Device::Cpu), Err(Error::Format(_))));
+
+    // Full `blk.4.nextn.*` MTP head: static rule lock (`QWEN4_MTP_DEFAULT_K == 2`), fail-closed
+    // partial-MTP tensor validation, `Device::Gpu == Device::Cpu` 0-ULP forward parity, and
+    // lossless `generate_with_sampler_in` parity against non-speculative decoding!
+    assert_eq!(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K, 2);
+    let mut rng_mtp = super::Rng(0x51a7_4242);
+    let (d, hc, lr) = (64usize, 4usize, 32usize);
+    let hc_dim = hc * d;
+    let norm_v = |r: &mut super::Rng, len: usize| -> Vec<f32> {
+        r.vec(len, 0.15).into_iter().map(|x| 1.0 + x).collect()
+    };
+    let mut partial_ts = s1_ts.clone();
+    partial_ts.push(gt("blk.4.nextn.enorm.weight", &norm_v(&mut rng_mtp, d), &[d], GgmlType::F32));
+    let mut full_md = write_synth_qwen4_split(&dir, "q4_mtp_base").md1;
+    full_md.retain(|(k, _)| !k.starts_with("split."));
+    let mut single_full_ts = partial_ts.clone();
+    single_full_ts.extend(s2_ts.iter().cloned());
+    let part_p = dir.join("partial_mtp.gguf");
+    write_gguf_at(&part_p, &full_md, &single_full_ts);
+    // Only `enorm` + `eh_proj` without `hnorm` / `hc_head_*` -> fail-closed Format error!
+    assert!(matches!(Gguf::open(&part_p, Device::Cpu).unwrap().load_model(), Err(Error::Format(_))));
+
+    single_full_ts.push(gt("blk.4.nextn.hnorm.weight", &norm_v(&mut rng_mtp, hc_dim), &[hc_dim], GgmlType::F32));
+    single_full_ts.push(gt("blk.4.nextn.hc_head_norm.weight", &norm_v(&mut rng_mtp, hc_dim), &[hc_dim], GgmlType::F32));
+    single_full_ts.push(gt("blk.4.nextn.hc_head_down.weight", &rng_mtp.vec(lr * hc_dim, 0.25), &[lr, hc_dim], GgmlType::Q8_0));
+    single_full_ts.push(gt("blk.4.nextn.hc_head_up.weight", &rng_mtp.vec(hc_dim * lr, 0.25), &[hc_dim, lr], GgmlType::Q8_0));
+    let mtp_p = dir.join("full_mtp.gguf");
+    write_gguf_at(&mtp_p, &full_md, &single_full_ts);
+
+    let mg = Gguf::open(&mtp_p, Device::Gpu).unwrap().load_model().unwrap();
+    let mc = Gguf::open(&mtp_p, Device::Cpu).unwrap().load_model().unwrap();
+    let mtp_g = mg.qwen4.as_ref().unwrap().mtp.as_ref().expect("expected loaded Qwen4MtpHead");
+    let mtp_c = mc.qwen4.as_ref().unwrap().mtp.as_ref().unwrap();
+
+    // 1. `Qwen4MtpHead::forward_step` GPU == CPU 0-ULP bit-exact
+    let hc_prev_vals = rng_mtp.vec(2 * hc * d, 0.4);
+    let hc_g = Array::from_slice(&hc_prev_vals, &[1, 2, hc, d], Device::Gpu).unwrap();
+    let hc_c = Array::from_slice(&hc_prev_vals, &[1, 2, hc, d], Device::Cpu).unwrap();
+    let mut st_g = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let mut st_c = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let (rg, lg) = mtp_g.forward_step(&mg, &hc_g, &[5, 9], Some(&mut st_g), true).unwrap();
+    let (rc, lc) = mtp_c.forward_step(&mc, &hc_c, &[5, 9], Some(&mut st_c), true).unwrap();
+    assert_eq!(bits(&rg), bits(&rc), "Qwen4MtpHead res_mtp GPU != CPU 0-ULP");
+    assert_eq!(bits(&lg.unwrap()), bits(&lc.unwrap()), "Qwen4MtpHead draft logits GPU != CPU 0-ULP");
+
+    // 2. Lossless `generate_with_sampler_in` (MTP K=2) == non-speculative `LlamaModel::generate_with_sampler_in`
+    let prompt = [2u32, 7, 11, 19, 5, 13];
+    let sp = rustmlx::random::SamplerChainParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        ..Default::default()
+    };
+    let mut ss_base = rustmlx::random::SamplerState::new(&sp, Default::default(), &prompt);
+    let mut ss_mtp = rustmlx::random::SamplerState::new(&sp, Default::default(), &prompt);
+    let mut c_base = mg.new_cache();
+    let mut c_mtp = mg.new_cache();
+    let mut ms_mtp = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let base_toks = mg
+        .generate_with_sampler_in(&mut c_base, &prompt, 10, &[3], &sp, &mut ss_base, rustmlx::random::Key::new(77), |_| {})
+        .unwrap();
+    let (mtp_toks, _acc, prop) = mtp_g
+        .generate_with_sampler_in(&mg, &mut c_mtp, &mut ms_mtp, &prompt, 10, &[3], &sp, &mut ss_mtp, rustmlx::random::Key::new(77), rustmlx::qwen4::QWEN4_MTP_DEFAULT_K, |_| {})
+        .unwrap();
+    assert!(prop > 0);
+    assert_eq!(mtp_toks, base_toks, "MTP speculative decoding must be 100% lossless vs non-speculative sampling");
+
+    // 3. Multi-turn non-empty `c_mtp` fallback & `base_arrays` coverage of `q4.mtp`
+    let follow = [14u32, 8];
+    let fb_base = mg
+        .generate_with_sampler_in(&mut c_base, &follow, 4, &[3], &sp, &mut ss_base, rustmlx::random::Key::new(78), |_| {})
+        .unwrap();
+    let (fb_mtp, fb_acc, fb_prop) = mtp_g
+        .generate_with_sampler_in(&mg, &mut c_mtp, &mut ms_mtp, &follow, 4, &[3], &sp, &mut ss_mtp, rustmlx::random::Key::new(78), rustmlx::qwen4::QWEN4_MTP_DEFAULT_K, |_| {})
+        .unwrap();
+    assert_eq!((fb_acc, fb_prop), (0, 0));
+    assert_eq!(fb_mtp, fb_base);
+    let mtp_ba = rustmlx::lora::base_arrays(&mg);
+    let hnorm_bits = bits(&mtp_g.hnorm_w);
+    assert!(
+        mtp_ba.iter().any(|a| a.shape() == mtp_g.hnorm_w.shape() && bits(a) == hnorm_bits),
+        "base_arrays omitted Qwen4MtpHead weights"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

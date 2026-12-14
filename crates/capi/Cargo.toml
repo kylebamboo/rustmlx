@@ -1,16 +1,21 @@
 [package]
 name = "rustmlx-capi"
+description = "Zero-dependency C11 ABI and Python ctypes bindings for rustmlx"
 edition.workspace = true
 version.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 name = "rustmlx_capi"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-rustmlx = { path = "../rustmlx" }
+rustmlx = { path = "../rustmlx", version = "0.3.1" }
 
 [lints]
 workspace = true

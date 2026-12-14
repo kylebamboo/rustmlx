@@ -15,8 +15,9 @@ use super::chat::TokenStreamDecoder;
 use super::engine::{GenerationJob, JobEvent};
 use super::tools::{ToolCallDelta, ToolStreamParser};
 use crate::grammar::{GrammarSession, MaskStep, VocabByteTrie};
-use crate::kvcache::{KvCacheConfig, KvPrefixSnapshot};
+use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::{KvCache, LlamaModel};
+use crate::qwen4::Qwen4MtpState;
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
@@ -32,6 +33,7 @@ pub(super) const MIN_LEARNED_PREFIX_TOKENS: usize = 16;
 pub(super) struct PrefixAnchor {
     pub(super) tokens: Vec<u32>,
     pub(super) snap: KvPrefixSnapshot,
+    pub(super) mtp_last_hc: Option<Array>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub(super) struct ActiveJob {
 pub(super) struct EngineSlot {
     pub(super) id: usize,
     pub(super) cache: KvCache,
+    pub(super) mtp_state: Option<Qwen4MtpState>,
+    pub(super) mtp_last_hc: Option<Array>,
     pub(super) cached_tokens: Vec<u32>,
     pub(super) system_anchor: Option<PrefixAnchor>,
     pub(super) shared_anchor: Option<PrefixAnchor>,
@@ -91,140 +95,8 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-pub(super) fn plan_slot_reuse(slot: &EngineSlot, job: &GenerationJob, allow_prefix_reuse: bool) -> ReusePlan {
-    if !allow_prefix_reuse || !job.cache_prompt || job.prompt_tokens.len() <= 1 || slot.cached_tokens.is_empty() {
-        return ReusePlan::Fresh;
-    }
-    let max_reuse = job.prompt_tokens.len() - 1;
-    if slot.cached_tokens.len() <= max_reuse && job.prompt_tokens.starts_with(&slot.cached_tokens) {
-        return ReusePlan::Continue(slot.cached_tokens.len());
-    }
-    if !slot.cache.has_recurrent_state() {
-        let lcp = common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse);
-        return if lcp > 0 { ReusePlan::TruncateStateless(lcp) } else { ReusePlan::Fresh };
-    }
-    let valid_anchor = |a: &PrefixAnchor| -> Option<usize> {
-        let n = a.tokens.len();
-        (n > 0
-            && n <= max_reuse
-            && n <= slot.cache.len()
-            && slot.cached_tokens.starts_with(&a.tokens)
-            && job.prompt_tokens.starts_with(&a.tokens))
-        .then_some(n)
-    };
-    let best = [
-        slot.prompt_anchor.as_ref().and_then(valid_anchor).map(|n| (n, AnchorKind::Prompt)),
-        slot.shared_anchor.as_ref().and_then(valid_anchor).map(|n| (n, AnchorKind::Shared)),
-        slot.system_anchor.as_ref().and_then(valid_anchor).map(|n| (n, AnchorKind::System)),
-    ]
-    .into_iter()
-    .flatten()
-    .max_by_key(|&(n, _)| n);
-    match best {
-        Some((n, kind)) => ReusePlan::RestoreAnchor(kind, n),
-        None => ReusePlan::Fresh,
-    }
-}
-
-pub(super) fn apply_reuse_plan(
-    model: &LlamaModel,
-    kv_cfg: KvCacheConfig,
-    slot: &mut EngineSlot,
-    plan: ReusePlan,
-) -> Result<usize> {
-    let reused = match plan {
-        ReusePlan::Continue(n) => n,
-        ReusePlan::TruncateStateless(n) => {
-            if slot.cache.truncate_stateless(n).is_ok() {
-                slot.cached_tokens.truncate(n);
-                n
-            } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-                0
-            }
-        }
-        ReusePlan::RestoreAnchor(kind, n) => {
-            let snap = match kind {
-                AnchorKind::System => slot.system_anchor.as_ref().map(|a| a.snap.clone()),
-                AnchorKind::Shared => slot.shared_anchor.as_ref().map(|a| a.snap.clone()),
-                AnchorKind::Prompt => slot.prompt_anchor.as_ref().map(|a| a.snap.clone()),
-            };
-            if let Some(sn) = snap
-                && slot.cache.restore_prefix(&sn).is_ok()
-            {
-                slot.cached_tokens.truncate(n);
-                n
-            } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-                0
-            }
-        }
-        ReusePlan::Fresh => {
-            if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cached_tokens.clear();
-            }
-            0
-        }
-    };
-    if slot
-        .system_anchor
-        .as_ref()
-        .is_some_and(|a| a.tokens.len() > reused || !slot.cached_tokens.starts_with(&a.tokens))
-    {
-        slot.system_anchor = None;
-    }
-    if slot
-        .shared_anchor
-        .as_ref()
-        .is_some_and(|a| a.tokens.len() > reused || !slot.cached_tokens.starts_with(&a.tokens))
-    {
-        slot.shared_anchor = None;
-    }
-    if slot
-        .prompt_anchor
-        .as_ref()
-        .is_some_and(|a| a.tokens.len() > reused || !slot.cached_tokens.starts_with(&a.tokens))
-    {
-        slot.prompt_anchor = None;
-    }
-    Ok(reused)
-}
-
-pub(super) fn select_idle_slot(slots: &[EngineSlot], job: &GenerationJob, allow_prefix_reuse: bool) -> Option<usize> {
-    if allow_prefix_reuse && job.cache_prompt && job.prompt_tokens.len() > 1 {
-        let max_reuse = job.prompt_tokens.len() - 1;
-        let best_prefix = slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.active.is_none())
-            .filter_map(|(i, s)| {
-                let n = plan_slot_reuse(s, job, true).tokens();
-                let lcp = common_prefix_len(&s.cached_tokens, &job.prompt_tokens).min(max_reuse);
-                let tier = if n > 0 {
-                    (2u8, n)
-                } else if lcp >= MIN_LEARNED_PREFIX_TOKENS {
-                    (1u8, lcp)
-                } else {
-                    return None;
-                };
-                Some((i, tier, lcp, s.last_used))
-            })
-            .max_by_key(|&(_, tier, lcp, lu)| (tier, lcp, lu))
-            .map(|(i, _, _, _)| i);
-        if best_prefix.is_some() {
-            return best_prefix;
-        }
-    }
-    slots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.active.is_none())
-        .min_by_key(|(_, s)| (!s.cached_tokens.is_empty(), s.last_used))
-        .map(|(i, _)| i)
-}
+mod reuse;
+pub(super) use reuse::{apply_reuse_plan, plan_slot_reuse, select_idle_slot};
 
 fn next_prefill_end(
     pos: usize,
@@ -369,11 +241,17 @@ pub(super) fn step_slot(
     prefill_chunk: usize,
     allow_prefix_reuse: bool,
     allow_spec_lookup: bool,
+    mtp_draft_k: usize,
     radix: &mut RadixPrefixCache,
     clock: u64,
     slot: &mut EngineSlot,
     act: &mut ActiveJob,
 ) -> Result<bool> {
+    let q4_mtp = model
+        .qwen4
+        .as_deref()
+        .and_then(|q| q.mtp.as_deref())
+        .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
         let end = next_prefill_end(
@@ -386,41 +264,82 @@ pub(super) fn step_slot(
         );
         let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
         let logits = model.forward(chunk, &mut slot.cache, true)?;
+        let new_last_hc = match (q4_mtp, slot.mtp_state.as_mut(), slot.cache.qwen4_last_res_hc.take()) {
+            (Some(mtp), Some(ms), Some(ch_hc))
+                if (act.prefill_pos == 0 && ms.is_empty())
+                    || (act.prefill_pos > 0
+                        && ms.len() + 1 == act.prefill_pos
+                        && slot.mtp_last_hc.is_some()) =>
+            {
+                let prev = if act.prefill_pos == 0 {
+                    None
+                } else {
+                    slot.mtp_last_hc.as_ref()
+                };
+                Some(mtp.advance_prefill_chunk(model, prev, &ch_hc, chunk, ms)?)
+            }
+            (_, ms_opt, _) => {
+                if let Some(ms) = ms_opt {
+                    ms.clear();
+                }
+                None
+            }
+        };
         {
             let mut roots = slot.cache.arrays();
+            if let Some(ms) = slot.mtp_state.as_ref() {
+                roots.extend(ms.arrays());
+            }
+            if let Some(ref lhc) = new_last_hc {
+                roots.push(lhc);
+            }
             if end == prompt_len && act.job.max_new > 0 {
                 roots.push(&logits);
             }
             crate::eval(&roots)?;
         }
+        slot.mtp_last_hc = new_last_hc;
         slot.cached_tokens.extend_from_slice(chunk);
         act.prefill_pos = end;
+        let export_mtp = |s: &EngineSlot| -> Option<(Qwen4MtpState, Array)> {
+            match (s.mtp_state.as_ref(), s.mtp_last_hc.as_ref()) {
+                (Some(ms), Some(hc)) if ms.len() + 1 == s.cached_tokens.len() => {
+                    Some((ms.clone(), hc.clone()))
+                }
+                _ => None,
+            }
+        };
         if act.sys_anchor_at == Some(end) {
             slot.system_anchor = Some(PrefixAnchor {
                 tokens: slot.cached_tokens.clone(),
                 snap: slot.cache.snapshot_prefix()?,
+                mtp_last_hc: slot.mtp_last_hc.clone(),
             });
-            if allow_prefix_reuse && act.job.cache_prompt
+            if allow_prefix_reuse
+                && act.job.cache_prompt
                 && let Ok(shared) = slot.cache.export_shared_prefix()
             {
-                radix.insert(slot.cached_tokens.clone(), shared, clock);
+                radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
             }
         }
         if act.shared_anchor_at == Some(end) {
             slot.shared_anchor = Some(PrefixAnchor {
                 tokens: slot.cached_tokens.clone(),
                 snap: slot.cache.snapshot_prefix()?,
+                mtp_last_hc: slot.mtp_last_hc.clone(),
             });
-            if allow_prefix_reuse && act.job.cache_prompt
+            if allow_prefix_reuse
+                && act.job.cache_prompt
                 && let Ok(shared) = slot.cache.export_shared_prefix()
             {
-                radix.insert(slot.cached_tokens.clone(), shared, clock);
+                radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
             }
         }
         if act.prompt_anchor_at == Some(end) {
             slot.prompt_anchor = Some(PrefixAnchor {
                 tokens: slot.cached_tokens.clone(),
                 snap: slot.cache.snapshot_prefix()?,
+                mtp_last_hc: slot.mtp_last_hc.clone(),
             });
         }
         if end == prompt_len && allow_prefix_reuse && act.job.cache_prompt && prompt_len >= MIN_LEARNED_PREFIX_TOKENS {
@@ -496,47 +415,84 @@ pub(super) fn step_slot(
                 batch_in.push(ftok);
             }
             let next = model.forward(&batch_in, &mut slot.cache, true)?;
+            let ff_last_hc = match (
+                q4_mtp,
+                slot.mtp_state.as_mut(),
+                slot.mtp_last_hc.as_ref(),
+                slot.cache.qwen4_last_res_hc.take(),
+            ) {
+                (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
+                    if ms.len() + 1 == slot.cached_tokens.len() =>
+                {
+                    Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &batch_in, ms)?)
+                }
+                (_, ms_opt, _, _) => {
+                    if let Some(ms) = ms_opt {
+                        ms.clear();
+                    }
+                    None
+                }
+            };
             {
                 let mut roots = slot.cache.arrays();
+                if let Some(ms) = slot.mtp_state.as_ref() {
+                    roots.extend(ms.arrays());
+                }
+                if let Some(ref lhc) = ff_last_hc {
+                    roots.push(lhc);
+                }
                 roots.push(&next);
                 crate::eval(&roots)?;
             }
+            slot.mtp_last_hc = ff_last_hc;
             slot.cached_tokens.extend_from_slice(&batch_in);
             act.next_logits = Some(next);
             return Ok(false);
         }
     }
 
-    let draft = if allow_spec_lookup && rem_budget > 1 {
-        slot.cached_tokens.push(sampled);
-        let d = propose_prompt_lookup(&slot.cached_tokens, stop_ids, (rem_budget - 1).min(MAX_DRAFT_TOKENS));
-        slot.cached_tokens.pop();
-        d
-    } else {
-        Vec::new()
-    };
-
-    if draft.is_empty() {
-        let next = model.forward(&[sampled], &mut slot.cache, true)?;
-        {
-            let mut roots = slot.cache.arrays();
-            roots.push(&next);
-            crate::eval(&roots)?;
+    // Rank 9 Qwen4 `blk.40` NextN/MTP Lossless `0-ULP` Speculative Verification (`K = 2`, `M = 3`,
+    // `docs/FP_CONTRACT_QWEN4.md` §5):
+    if allow_spec_lookup
+        && rem_budget > 0
+        && let (Some(mtp), Some(ms), Some(prev_hc)) =
+            (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.clone())
+        && ms.len() + 1 == slot.cached_tokens.len()
+        && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k)
+    {
+        let kd = mtp_draft_k.min(3).min(rem_budget);
+        let draft = mtp.propose_draft(model, &prev_hc, sampled, ms, stop_ids, kd)?;
+        if draft.is_empty() {
+            let next = model.forward(&[sampled], &mut slot.cache, true)?;
+            let nhc = slot.cache.qwen4_last_res_hc.take();
+            {
+                let mut roots = slot.cache.arrays();
+                if let Some(ref h) = nhc {
+                    roots.push(h);
+                }
+                roots.push(&next);
+                crate::eval(&roots)?;
+            }
+            slot.mtp_last_hc = nhc;
+            slot.cached_tokens.push(sampled);
+            act.next_logits = Some(next);
+            return Ok(false);
         }
-        slot.cached_tokens.push(sampled);
-        act.next_logits = Some(next);
-        return Ok(false);
-    }
-
-    if !slot.cache.has_recurrent_state() && slot.cache.config().chunk().is_none_or(|c| c > draft.len()) {
         let base_len = slot.cache.len();
+        let snap = slot.cache.snapshot_prefix()?;
         let mut verify_in = Vec::with_capacity(1 + draft.len());
         verify_in.push(sampled);
         verify_in.extend_from_slice(&draft);
         let all_logits = model.forward(&verify_in, &mut slot.cache, false)?;
+        let batch_hc = slot
+            .cache
+            .qwen4_last_res_hc
+            .take()
+            .ok_or_else(|| Error::Internal("Qwen4 MTP verify missing res_hc".into()))?;
         {
             let mut roots = slot.cache.arrays();
             roots.push(&all_logits);
+            roots.push(&batch_hc);
             crate::eval(&roots)?;
         }
         slot.cached_tokens.push(sampled);
@@ -546,41 +502,166 @@ pub(super) fn step_slot(
                 (Some(gs), Some(tr)) => Some((gs, tr)),
                 _ => None,
             };
-            let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens)?;
+            let v_tok = sample_one(
+                &row,
+                &act.job.params,
+                &mut act.sampler,
+                g_step,
+                act.job.seed,
+                act.completion_tokens,
+            )?;
             if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)? {
-                let keep = base_len + 1 + i;
-                let _ = slot.cache.truncate_stateless(keep);
-                slot.cached_tokens.truncate(keep);
+                let _ = slot.cache.restore_prefix(&snap);
+                slot.cached_tokens.truncate(base_len);
+                ms.truncate(base_len.saturating_sub(1));
+                slot.mtp_last_hc = Some(prev_hc);
                 return Ok(true);
             }
             if v_tok != d_tok {
-                let keep = base_len + 1 + i;
-                slot.cache.truncate_stateless(keep)?;
-                slot.cached_tokens.truncate(keep);
-                let next = model.forward(&[v_tok], &mut slot.cache, true)?;
+                let mut committed = Vec::with_capacity(i + 2);
+                committed.extend_from_slice(&verify_in[..=i]);
+                committed.push(v_tok);
+                slot.cache.restore_prefix(&snap)?;
+                slot.cached_tokens.truncate(base_len);
+                let next = model.forward(&committed, &mut slot.cache, true)?;
+                let fix_hc = slot
+                    .cache
+                    .qwen4_last_res_hc
+                    .take()
+                    .ok_or_else(|| Error::Internal("Qwen4 MTP recovery missing res_hc".into()))?;
+                let mtp_in = fix_hc.try_slice(1, 0, i + 1)?;
+                let _ = mtp.forward_step(model, &mtp_in, &committed[1..], Some(ms), false)?;
+                let lhc = fix_hc.try_slice(1, i + 1, i + 2)?.try_contiguous()?;
                 {
                     let mut roots = slot.cache.arrays();
+                    roots.extend(ms.arrays());
+                    roots.push(&lhc);
                     roots.push(&next);
                     crate::eval(&roots)?;
                 }
-                slot.cached_tokens.push(v_tok);
+                slot.mtp_last_hc = Some(lhc);
+                slot.cached_tokens.extend_from_slice(&committed);
                 act.next_logits = Some(next);
                 return Ok(false);
             }
             slot.cached_tokens.push(v_tok);
         }
-        let last_row = all_logits.try_slice(0, draft.len(), draft.len() + 1)?.try_contiguous()?;
-        crate::eval(&[&last_row])?;
+        let n_d = draft.len();
+        let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
+        let _ = mtp.forward_step(model, &mtp_in, &draft, Some(ms), false)?;
+        let lhc = batch_hc.try_slice(1, n_d, n_d + 1)?.try_contiguous()?;
+        let last_row = all_logits.try_slice(0, n_d, n_d + 1)?.try_contiguous()?;
+        {
+            let mut roots = ms.arrays();
+            roots.push(&lhc);
+            roots.push(&last_row);
+            crate::eval(&roots)?;
+        }
+        slot.mtp_last_hc = Some(lhc);
         act.next_logits = Some(last_row);
         return Ok(false);
     }
 
+    if allow_spec_lookup
+        && q4_mtp.is_none()
+        && !slot.cache.has_recurrent_state()
+        && rem_budget > 1
+    {
+        slot.cached_tokens.push(sampled);
+        let draft = propose_prompt_lookup(
+            &slot.cached_tokens,
+            stop_ids,
+            (rem_budget - 1).min(MAX_DRAFT_TOKENS),
+        );
+        slot.cached_tokens.pop();
+        if !draft.is_empty() && slot.cache.config().chunk().is_none_or(|c| c > draft.len()) {
+            let base_len = slot.cache.len();
+            let mut verify_in = Vec::with_capacity(1 + draft.len());
+            verify_in.push(sampled);
+            verify_in.extend_from_slice(&draft);
+            let all_logits = model.forward(&verify_in, &mut slot.cache, false)?;
+            {
+                let mut roots = slot.cache.arrays();
+                roots.push(&all_logits);
+                crate::eval(&roots)?;
+            }
+            slot.cached_tokens.push(sampled);
+            for (i, &d_tok) in draft.iter().enumerate() {
+                let row = all_logits.try_slice(0, i, i + 1)?;
+                let g_step = match (act.grammar_session.as_mut(), vocab_trie) {
+                    (Some(gs), Some(tr)) => Some((gs, tr)),
+                    _ => None,
+                };
+                let v_tok = sample_one(
+                    &row,
+                    &act.job.params,
+                    &mut act.sampler,
+                    g_step,
+                    act.job.seed,
+                    act.completion_tokens,
+                )?;
+                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)? {
+                    let keep = base_len + 1 + i;
+                    let _ = slot.cache.truncate_stateless(keep);
+                    slot.cached_tokens.truncate(keep);
+                    return Ok(true);
+                }
+                if v_tok != d_tok {
+                    let keep = base_len + 1 + i;
+                    slot.cache.truncate_stateless(keep)?;
+                    slot.cached_tokens.truncate(keep);
+                    let next = model.forward(&[v_tok], &mut slot.cache, true)?;
+                    {
+                        let mut roots = slot.cache.arrays();
+                        roots.push(&next);
+                        crate::eval(&roots)?;
+                    }
+                    slot.cached_tokens.push(v_tok);
+                    act.next_logits = Some(next);
+                    return Ok(false);
+                }
+                slot.cached_tokens.push(v_tok);
+            }
+            let last_row = all_logits
+                .try_slice(0, draft.len(), draft.len() + 1)?
+                .try_contiguous()?;
+            crate::eval(&[&last_row])?;
+            act.next_logits = Some(last_row);
+            return Ok(false);
+        }
+    }
+
     let next = model.forward(&[sampled], &mut slot.cache, true)?;
+    let single_lhc = match (
+        q4_mtp,
+        slot.mtp_state.as_mut(),
+        slot.mtp_last_hc.as_ref(),
+        slot.cache.qwen4_last_res_hc.take(),
+    ) {
+        (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
+            if ms.len() + 1 == slot.cached_tokens.len() =>
+        {
+            Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &[sampled], ms)?)
+        }
+        (_, ms_opt, _, _) => {
+            if let Some(ms) = ms_opt {
+                ms.clear();
+            }
+            None
+        }
+    };
     {
         let mut roots = slot.cache.arrays();
+        if let Some(ms) = slot.mtp_state.as_ref() {
+            roots.extend(ms.arrays());
+        }
+        if let Some(ref h) = single_lhc {
+            roots.push(h);
+        }
         roots.push(&next);
         crate::eval(&roots)?;
     }
+    slot.mtp_last_hc = single_lhc;
     slot.cached_tokens.push(sampled);
     act.next_logits = Some(next);
     Ok(false)

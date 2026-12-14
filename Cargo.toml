@@ -4,9 +4,13 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.0.1"
-publish = false
+version = "0.3.1"
 license = "MIT"
+repository = "https://github.com/kylebamboo/rustmlx"
+homepage = "https://github.com/kylebamboo/rustmlx"
+readme = "README.md"
+keywords = ["apple-silicon", "metal", "llm", "gguf", "lora"]
+categories = ["science", "hardware-support", "command-line-utilities"]
 
 # Zero external dependencies: every [dependencies] entry in this workspace must be a path crate.
 

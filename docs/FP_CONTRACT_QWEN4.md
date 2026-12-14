@@ -174,3 +174,34 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      `conv_out = silu(conv_raw).reshape([B, T, H_c, D])`;
      `new_hist = padded[:, T .. T + hist, :]`.
    - `res_hc' = res_hc + (gated + conv_out)`.
+
+---
+
+## 5. Multi-Token Prediction Head (`blk.N.nextn`, Lossless Speculative Draft)
+
+When `{arch}.nextn_predict_layers == 1` and the `blk.N.nextn.*` tensors (`N = num_layers`) are
+present in a `qwen4exp` GGUF checkpoint, block `N` defines a single-layer QSA + `SparseMoe`
+Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-decoder stream state
+`res_hc_{N-1}[p]` (`[B, T, H_c, D]`) and shifted token $t_{p+1}$ (`[B, T]`):
+
+1. **Stream and Embedding Normalisation + Per-Stream Projection (`eh_proj`):**
+   - `h_norm = grouped_rms_norm(res_hc_prev, nextn.hnorm, eps)` (`[B, T, H_c, D]`).
+   - `e_norm = rms_norm(embed(tok_next), nextn.enorm, eps).reshape([B, T, 1, D]).broadcast_to([B, T, H_c, D])`.
+   - `eh_in = concat([e_norm, h_norm], axis = -1)` (`[B, T, H_c, 2 * D]`).
+   - `res_mtp_0 = linear(nextn.eh_proj, eh_in)` (`[B, T, H_c, D]`).
+2. **MTP Decoder Block (`blk.N`, RoPE positions `offset .. offset + T`):**
+   - Applies `hc_mix` (`blk.N.hc_attn_*`) -> QSA attention (`blk.N.attn_*` + `blk.N.indexer.*`) ->
+     `hc_combine`, then `hc_mix` (`blk.N.hc_ffn_*`) -> `SparseMoe` (`blk.N.ffn_*`) -> `hc_combine`,
+     yielding `res_mtp` (`[B, T, H_c, D]`), which also serves as `res_hc_prev` when chaining
+     $K \ge 2$ autoregressive MTP draft steps.
+3. **MTP Output Mixer and Shared LM Head:**
+   - `(h_mtp, _) = hc_mix(res_mtp, nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up)` (`[B, T, D]`).
+   - `draft_logits = lm_head(h_mtp)` (`[B, T, V]`, sharing the main decoder's `output.weight` / tied embeddings).
+4. **0-ULP Lossless Speculative Verification:**
+   - Every operation in steps 1–3 is a fixed composition of Tier T2 primitives (`Device::Gpu == Device::Cpu` 0-ULP).
+   - During generation (`rustmlx serve`, `generate --mtp`, `bench-decode --mtp`), MTP draft tokens
+     $[d_1, \dots, d_K]$ are verified in one batched main-decoder call `model.forward(&[t_L, d_1, ...], &mut cache, false)`
+     using the exact target sampler (`sample_chain` + active `GrammarSession`) at each row $i$ and
+     O(1) `KvPrefixSnapshot` / `Qwen4MtpState::truncate` rollback on mismatch. By Tier T2 `M`-invariance
+     and causal masking, accepted tokens and sampler states are **0-ULP bit-identical** to single-token
+     non-speculative decoding.

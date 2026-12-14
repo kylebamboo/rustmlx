@@ -80,6 +80,8 @@ adapter, attention & long-context KV options:
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
+  --mtp[=K]                        Qwen4 NextN/MTP lossless speculative decoding (K=1..3 draft tokens; 0 disables)
+  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
   --cpu                            Run on pure-Rust CPU reference stream (identical bits to GPU)
   -h, --help                       Print this help and exit
@@ -102,8 +104,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
-    let mut attn = rustmlx::AttnImpl::Exact;
+    let mut attn: Option<rustmlx::AttnImpl> = None;
     let mut matmul = rustmlx::MatmulImpl::Exact;
+    let mut mtp_draft_k: Option<usize> = None;
+    let mut low_mem = false;
     let mut only_pos = false;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
@@ -116,6 +120,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             only_pos = true;
         } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" {
             flags.push(a);
+        } else if a == "--low-mem" {
+            low_mem = true;
+        } else if a == "--mtp" {
+            mtp_draft_k = Some(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K);
+        } else if a == "--no-mtp" {
+            mtp_draft_k = Some(0);
         } else if a == "--no-dry-breakers" {
             custom_breakers = Some(Vec::new());
         } else {
@@ -170,8 +180,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         usage()
                     })
                 }
-                "--attn" => attn = value.parse().unwrap_or_else(|_| bad("exact or flash")),
+                "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
+                "--mtp" => mtp_draft_k = Some(value.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -216,7 +227,34 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if let Some(a) = &adapter {
         rustmlx::lora::LoraAdapter::load_into(a, &mut model)?;
     }
-    model.attn_impl = attn;
+    if low_mem {
+        rustmlx::alloc::set_max_cached_bytes(256 << 20);
+        kv.prefill_chunk = kv.prefill_chunk.or(Some(512));
+        if attn.is_none()
+            && model.qwen4.is_none()
+            && model.inkling2.is_none()
+            && model.llama4.is_none()
+            && model.gemma4.is_none()
+            && model.config.head_dim <= 256
+        {
+            attn = Some(rustmlx::AttnImpl::Flash);
+        }
+        let prelim_attn = attn.unwrap_or(rustmlx::AttnImpl::Exact);
+        if kv.quant.is_none()
+            && kv.store_dtype.is_none()
+            && !(prelim_attn == rustmlx::AttnImpl::Flash && kv.window.is_some())
+        {
+            let probe = KvCacheConfig {
+                quant: Some(rustmlx::kvcache::KvQuant::Q8),
+                ..kv
+            };
+            if model.new_cache_with(probe).is_ok() {
+                kv.quant = Some(rustmlx::kvcache::KvQuant::Q8);
+            }
+        }
+    }
+    let resolved_attn = attn.unwrap_or(rustmlx::AttnImpl::Exact);
+    model.attn_impl = resolved_attn;
     model.matmul_impl = matmul;
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
@@ -224,7 +262,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         model.config.num_layers,
         device,
         if adapter.is_some() { ", with LoRA adapter" } else { "" },
-        if attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
+        if resolved_attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
     );
     let weight_bytes = rustmlx::alloc::live_bytes().max(0) as usize;
 
@@ -284,6 +322,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         "<|end_of_text|>",
         "<｜end▁of▁sentence｜>",
         "<|content_model_end_sampling|>",
+        "<|eom_id|>",
+        "<|eom|>",
         "<turn|>",
         "<eos>",
         "<|tool_response>",
@@ -322,10 +362,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         DryBreakers::default()
     };
     let mut sampler_state = SamplerState::new(&params, breakers, &ids);
-    let out = model.generate_with_sampler_in(&mut cache, &ids, max_new, &stop, &params, &mut sampler_state, Key::new(seed), |t| {
+    let mut on_tok = |t: u32| {
         first.get_or_insert(t1.elapsed());
         all.push(t);
-        // print the newly completed text (the decoded prefix only grows once characters complete)
         if let Ok(s) = tok.decode(&all, true) {
             let s = s.trim_end_matches('\u{fffd}');
             if s.len() > printed {
@@ -334,7 +373,41 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 printed = s.len();
             }
         }
-    })?;
+    };
+    let (out, mtp_acc, mtp_prop) = match (
+        mtp_draft_k.filter(|&k| k > 0 && adapter.is_none()),
+        model.qwen4.as_deref().and_then(|q| q.mtp.as_deref()),
+    ) {
+        (Some(k), Some(mtp)) => {
+            let mut mtp_state = rustmlx::qwen4::Qwen4MtpState::new(kv);
+            mtp.generate_with_sampler_in(
+                &model,
+                &mut cache,
+                &mut mtp_state,
+                &ids,
+                max_new,
+                &stop,
+                &params,
+                &mut sampler_state,
+                Key::new(seed),
+                k,
+                &mut on_tok,
+            )?
+        }
+        _ => {
+            let toks = model.generate_with_sampler_in(
+                &mut cache,
+                &ids,
+                max_new,
+                &stop,
+                &params,
+                &mut sampler_state,
+                Key::new(seed),
+                &mut on_tok,
+            )?;
+            (toks, 0, 0)
+        }
+    };
     println!();
     let total = t1.elapsed();
     if std::env::var("RX_STATS").is_ok() {
@@ -342,13 +415,25 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let prefill = first.unwrap_or(total);
     let decode_n = out.len().saturating_sub(1);
-    eprintln!(
-        "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s",
-        ids.len(),
-        prefill,
-        ids.len() as f64 / prefill.as_secs_f64(),
-        out.len(),
-        decode_n as f64 / (total - prefill).as_secs_f64().max(1e-9)
-    );
+    if mtp_prop > 0 {
+        eprintln!(
+            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s (MTP accepted {mtp_acc}/{mtp_prop} = {:.1}%)",
+            ids.len(),
+            prefill,
+            ids.len() as f64 / prefill.as_secs_f64(),
+            out.len(),
+            decode_n as f64 / (total - prefill).as_secs_f64().max(1e-9),
+            100.0 * mtp_acc as f64 / mtp_prop as f64
+        );
+    } else {
+        eprintln!(
+            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s",
+            ids.len(),
+            prefill,
+            ids.len() as f64 / prefill.as_secs_f64(),
+            out.len(),
+            decode_n as f64 / (total - prefill).as_secs_f64().max(1e-9)
+        );
+    }
     Ok(())
 }

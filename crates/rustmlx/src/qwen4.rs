@@ -8,9 +8,11 @@ use crate::linear::{sigmoid_f32, silu_f32};
 use crate::nn::{KvCache, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
+mod mtp;
 mod ple;
 mod qsa;
 mod qsa_attn;
+pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use ple::*;
 pub use qsa::*;
 pub(crate) use qsa_attn::{encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
@@ -24,6 +26,7 @@ pub struct Qwen4Config {
     pub indexer_key_length: usize,
     pub indexer_top_k: usize,
     pub compress_ratios: Vec<usize>,
+    pub mtp_compress_ratio: Option<usize>,
     pub ple: Option<PleConfig>,
 }
 
@@ -118,6 +121,7 @@ pub struct Qwen4Extra {
     pub layers: Vec<Qwen4Layer>,
     pub head_hc: HcMixer,
     pub ple_table: Option<PleTable>,
+    pub mtp: Option<Box<Qwen4MtpHead>>,
 }
 
 pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
@@ -324,6 +328,9 @@ pub(crate) fn forward_hidden(
 
     let (head_out, _) = q4.head_hc.forward_with(&res_hc, model.matmul_impl)?;
     if let Some(ca) = cache {
+        if ca.qwen4_capture_res_hc {
+            ca.qwen4_last_res_hc = Some(res_hc);
+        }
         let hist_toks = q4.config.ple.as_ref().map_or(0, |p| p.ngram_size.saturating_sub(1));
         ca.commit_qwen4(new_kv, new_lin, new_idx_k, new_idx_pool, new_ple_conv, tokens, hist_toks);
     }
@@ -355,31 +362,45 @@ pub(crate) fn adjust_kv_estimate(
 
     let mut max_sel_keys = 0usize;
     let mut max_idx_scores = 0usize;
+    let mut add_indexer = |idx: &QsaIndexer, est: &mut crate::kvcache::KvEstimate| {
+        let r = idx.kpool.max(1);
+        let row_b = idx.head_dim.saturating_mul(4);
+        est.bytes_per_token = est.bytes_per_token.saturating_add(row_b);
+        est.bytes = est.bytes.saturating_add(bucket(rows.saturating_mul(row_b)));
+        if grew {
+            est.growth_bytes = est
+                .growth_bytes
+                .saturating_add(bucket(prev_rows.saturating_mul(row_b)));
+        }
+        if can_cache_pool {
+            let pool_rows = rows.div_ceil(r);
+            let first_pool = first_rows.div_ceil(r);
+            est.bytes_per_token = est.bytes_per_token.saturating_add(row_b.div_ceil(r));
+            est.bytes = est
+                .bytes
+                .saturating_add(bucket(pool_rows.saturating_mul(row_b)));
+            if pool_rows > first_pool {
+                let prev_pool = prev_rows.div_ceil(r).max(first_pool);
+                est.growth_bytes = est
+                    .growth_bytes
+                    .saturating_add(bucket(prev_pool.saturating_mul(row_b)));
+            }
+        }
+        let n_pool = context / r;
+        if n_pool > idx.top_k / r {
+            max_sel_keys = max_sel_keys.max((idx.top_k + r - 1).min(context));
+            let idx_sc = 2usize.saturating_mul(bucket(
+                idx.num_heads
+                    .saturating_mul(t_call)
+                    .saturating_mul(n_pool)
+                    .saturating_mul(4),
+            ));
+            max_idx_scores = max_idx_scores.max(idx_sc);
+        }
+    };
     for (i, ql) in q4.layers.iter().enumerate() {
         if let Some(idx) = &ql.indexer {
-            let r = idx.kpool.max(1);
-            let row_b = idx.head_dim.saturating_mul(4);
-            est.bytes_per_token = est.bytes_per_token.saturating_add(row_b);
-            est.bytes = est.bytes.saturating_add(bucket(rows.saturating_mul(row_b)));
-            if grew {
-                est.growth_bytes = est.growth_bytes.saturating_add(bucket(prev_rows.saturating_mul(row_b)));
-            }
-            if can_cache_pool {
-                let pool_rows = rows.div_ceil(r);
-                let first_pool = first_rows.div_ceil(r);
-                est.bytes_per_token = est.bytes_per_token.saturating_add(row_b.div_ceil(r));
-                est.bytes = est.bytes.saturating_add(bucket(pool_rows.saturating_mul(row_b)));
-                if pool_rows > first_pool {
-                    let prev_pool = prev_rows.div_ceil(r).max(first_pool);
-                    est.growth_bytes = est.growth_bytes.saturating_add(bucket(prev_pool.saturating_mul(row_b)));
-                }
-            }
-            let n_pool = context / r;
-            if n_pool > idx.top_k / r {
-                max_sel_keys = max_sel_keys.max((idx.top_k + r - 1).min(context));
-                let idx_sc = 2usize.saturating_mul(bucket(idx.num_heads.saturating_mul(t_call).saturating_mul(n_pool).saturating_mul(4)));
-                max_idx_scores = max_idx_scores.max(idx_sc);
-            }
+            add_indexer(idx, est);
         }
         if ql.ple.is_some()
             && let Some(pc) = q4.config.ple.as_ref().filter(|p| p.layer == i)
@@ -390,6 +411,21 @@ pub(crate) fn adjust_kv_estimate(
             if usage == crate::kvcache::KvUse::MultiTurn {
                 est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(ple_b);
             }
+        }
+    }
+    if let Some(mtp) = &q4.mtp {
+        let kv_row_b = c.num_kv_heads.saturating_mul(config.row_bytes(c.head_dim, dt));
+        est.bytes_per_token = est.bytes_per_token.saturating_add(2usize.saturating_mul(kv_row_b));
+        est.bytes = est
+            .bytes
+            .saturating_add(2usize.saturating_mul(bucket(rows.saturating_mul(kv_row_b))));
+        if grew {
+            est.growth_bytes = est
+                .growth_bytes
+                .saturating_add(2usize.saturating_mul(bucket(prev_rows.saturating_mul(kv_row_b))));
+        }
+        if let Some(idx) = &mtp.indexer {
+            add_indexer(idx, est);
         }
     }
     if max_sel_keys > 0 && context > 0 {

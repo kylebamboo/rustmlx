@@ -162,7 +162,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
 #include <string.h>
 
 int main(void) {
-    assert(strcmp(rx_version(), "0.0.1") == 0);
+    assert(strcmp(rx_version(), "0.3.1") == 0);
     assert(rx_array_eval(0) == RX_ERR_INVALID_HANDLE);
 
     const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
@@ -209,7 +209,7 @@ int main(void) {
 import os, sys
 import rustmlx as rx
 
-assert rx.version() == "0.0.1"
+assert rx.version() == "0.3.1"
 
 # Array GPU == CPU 0-ULP parity
 ag = rx.Array.from_f32([1.5, -0.5, 2.0, 0.25, -1.0, 3.0], [2, 3], rx.Device.GPU)
