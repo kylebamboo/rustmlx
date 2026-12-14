@@ -77,6 +77,31 @@ fn compose_pair(l: u32, c: u32) -> Option<u32> {
     CANON_COMP.binary_search_by_key(&key, |&(k, _)| k).ok().map(|idx| CANON_COMP[idx].1)
 }
 
+/// Canonical NFD decomposition (recursive decomposition + canonical `ccc > 0` ordering).
+pub(super) fn decompose_nfd(text: &str) -> String {
+    let mut buf = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        decompose_one(ch as u32, &mut buf);
+    }
+    let mut i = 0;
+    let n = buf.len();
+    while i < n {
+        if ccc(buf[i]) > 0 {
+            let mut j = i + 1;
+            while j < n && ccc(buf[j]) > 0 {
+                j += 1;
+            }
+            if j - i > 1 {
+                buf[i..j].sort_by_key(|&cp| ccc(cp));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    buf.into_iter().filter_map(char::from_u32).collect()
+}
+
 /// Normalize `text` to Unicode Normalization Form C (NFC). Borrows `text` without allocating
 /// whenever every character is already NFC-stable.
 pub fn normalize_nfc(text: &str) -> Cow<'_, str> {

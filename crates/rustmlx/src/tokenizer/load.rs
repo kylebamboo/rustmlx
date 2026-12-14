@@ -16,6 +16,9 @@ impl Tokenizer {
     }
 
     pub fn from_json(j: &Json) -> Result<Tokenizer> {
+        if let Some(wp) = super::wordpiece::WordPiece::from_hf_json(j)? {
+            return Ok(wp);
+        }
         let get = |k: &str| j.get(k).unwrap_or(&Json::Null);
         // normalizer
         let nfc = match get("normalizer") {
@@ -187,12 +190,13 @@ impl Tokenizer {
             suffix,
             bos: None,
             spm_bpe: None,
+            wordpiece: None,
         })
     }
 }
 
 /// (prefix ids, suffix ids) of the single-sequence template.
-fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>, Vec<u32>)> {
+pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>, Vec<u32>)> {
     match p.get("type").and_then(Json::as_str) {
         None if p.is_null() => Ok((vec![], vec![])),
         Some("ByteLevel") => Ok((vec![], vec![])),

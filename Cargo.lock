@@ -29,3 +29,10 @@ dependencies = [
  "kernels",
  "reference",
 ]
+
+[[package]]
+name = "rustmlx-capi"
+version = "0.0.1"
+dependencies = [
+ "rustmlx",
+]

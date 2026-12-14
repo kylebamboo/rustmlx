@@ -7,11 +7,11 @@
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
 - **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
   `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
-  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, so standard `_K_M`, `_K_S` and legacy files load. Each
-  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2/IQ3, TQ, MXFP4) is
+  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, so standard `_K_M`, `_K_S`, `IQ3_*`/`IQ4_*` and legacy files load. Each
+  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2, TQ, MXFP4) is
   refused at load with an error naming the tensor and its type.
-- **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), and Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)).
+- **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustmlx::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -275,5 +275,20 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
   results are defined by [the contract](contract.md).
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
   approximately. Model directories (`config.json`) support the `rope_type`s `default`, `linear`,
-  `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); GGUF
-  files refuse any RoPE scaling for now. Positions stop at 1.6 million (the range of the RoPE tables).
+  `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); Phi-3/4 LongRoPE checkpoints (`rope_factors_{long,short}.weight`) are refused fail-closed. Positions stop at 1.6 million (the range of the RoPE tables).
+
+## Bidirectional embeddings: BERT & `nomic-bert` (`rustmlx::bert`)
+
+Bidirectional encoder models (`bert` and `nomic-bert` / `nomic_bert`) load from Hugging Face / `sentence-transformers` directories (`config.json`, `tokenizer.json`, `model.safetensors`, optional `1_Pooling/config.json` and `2_Dense/` projection) or single/quantised GGUF files (`BertModel::from_gguf`), paired with `Tokenizer` (`WordPiece` in `tokenizer.json` or GGUF `tokenizer.ggml.model = "bert"` / `"wpm"` phantom-space `▁` metadata; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md)):
+
+```rust
+use rustmlx::{bert::{BertModel, Pooling}, gguf::Gguf, tokenizer::Tokenizer, Device};
+
+let g = Gguf::open("nomic-embed-text-v1.5.Q8_0.gguf", Device::Gpu)?;
+let tok = Tokenizer::from_gguf(&g)?;
+let bert = BertModel::from_gguf(&g)?; // or BertModel::load("path/to/bert-dir", Device::Gpu)?
+let ids = tok.encode("search_query: bit-exact Metal runtime", true)?;
+let emb = bert.embed_truncated(&ids, Pooling::Mean, Some(256), true)?; // 256-D Matryoshka + L2 norm
+```
+
+For C11 (`include/rustmlx.h`) and zero-dependency Python `ctypes` (`import rustmlx`) embedding and causal-decoder APIs, see [capi.md](capi.md).

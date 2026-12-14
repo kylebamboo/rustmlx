@@ -152,3 +152,14 @@ GPU and the CPU.
   - Inputs keep the existing zero-copy upload path (`newBufferWithBytesNoCopy`).
 - `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
 
+## Mixture of experts v1 merge & historical open-issue log
+
+*(Moved from [ROADMAP.md](ROADMAP.md); subsequent rounds landed fused MoE routing + gate/up/SwiGLU decode, packed 3-D & PEFT 2-D MoE LoRA/QLoRA, single-dispatch `GatherMatmulDw` backward, and GGUF/SafeTensors loaders for `qwen35moe`, `qwen4exp`, `gemma4`, `inkling2`, `llama4`, and `mixtral`.)*
+
+- **v1 attention-only LoRA merge notes:** `Block.attn` stacked `Projections::Fused` vs `Separate`; `Block.mlp` became `FeedForward::{Dense(Mlp), Moe(Box<SparseMoe>)}`; adapter gradients flowed through MoE layers via `gather_matmul` / `gather_qmatmul` x-VJP and `f32` routing weights.
+- **v1 open-issues snapshot (since resolved except router aux-loss training):**
+  - Decode routing chain (`RouteTopK` + `RouteWeights`) and `gather_{gguf_}qmatvec_swiglu` fused.
+  - GGUF MoE extended across `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, `gemma4`, `inkling2`/`inkling2_loop`, `llama4`, and `llama` Mixtral (stacked `_exps` and legacy split `ffn_{gate,up,down}.{e}.weight`).
+  - Expert LoRA/QLoRA (`--targets attn+experts` / `attn+shared-expert`) and bucketed `GatherMatmulDw` backward landed ([FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)).
+  - Still out of scope: router auxiliary load-balancing loss training.
+

@@ -43,11 +43,14 @@ pub enum Arch {
     /// Gemma 4 (`gemma4`, e.g. `gemma-4-26B-A4B-it` parallel Dense + 128E MoE and `gemma-4-31B-it`
     /// dense): heterogeneous 5:1 SWA / global `k_eq_v` GeGLU decoder and proportional RoPE.
     Gemma4,
+    /// Phi-4 / Phi-3 (`phi3`, e.g. `microsoft/phi-4` 14B): fused `attn_qkv` (`qkv_proj`) and
+    /// `ffn_up` (`gate_up_proj`), NeoX split-half RoPE.
+    Phi3,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 13] = [
+const ARCH_NAMES: [(&str, Arch); 14] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -61,6 +64,7 @@ const ARCH_NAMES: [(&str, Arch); 13] = [
     ("inkling2_loop", Arch::Inkling2Loop),
     ("muse-glimmer", Arch::MuseGlimmer),
     ("gemma4", Arch::Gemma4),
+    ("phi3", Arch::Phi3),
 ];
 
 impl Arch {
@@ -242,11 +246,11 @@ impl Gguf {
         {
             return Err(Error::Unsupported(format!("partial RoPE ({rd} of {head_dim} dimensions)")));
         }
-        if !arch.is_moe() && arch != Arch::Gemma4 && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
+        if !arch.is_moe() && !matches!(arch, Arch::Llama | Arch::Gemma4) && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
             return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
         let ff = self.usize_key(&k("feed_forward_length"))?;
-        let moe = if arch == Arch::Qwen4Exp {
+        let moe = if matches!(arch, Arch::Llama | Arch::Qwen4Exp) {
             if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
                 Some(self.moe_config(arch, name, num_layers, ff)?)
             } else {
@@ -314,7 +318,13 @@ impl Gguf {
             finetuned: self.get(&k("rope.scaling.finetuned")).and_then(Value::as_bool),
             scale_linear: self.f64_key(&k("rope.scale_linear"))?,
             freq_factors: self.info("rope_freqs.weight").is_some()
-                || (0..num_layers).any(|i| self.info(&format!("blk.{i}.rope_freqs.weight")).is_some()),
+                || self.info("rope_factors_long.weight").is_some()
+                || self.info("rope_factors_short.weight").is_some()
+                || (0..num_layers).any(|i| {
+                    self.info(&format!("blk.{i}.rope_freqs.weight")).is_some()
+                        || self.info(&format!("blk.{i}.rope_factors_long.weight")).is_some()
+                        || self.info(&format!("blk.{i}.rope_factors_short.weight")).is_some()
+                }),
         };
         let config = Config {
             hidden_size,
@@ -409,6 +419,9 @@ impl Gguf {
             if mc.arch == Arch::MuseGlimmer && super::muse::is_muse_tensor(&t.name, c.num_layers) {
                 continue; // loaded and validated in `load_muse_extra`
             }
+            if mc.arch == Arch::Llama && c.moe.is_some() && super::moe::parse_split_expert(&t.name, c.num_layers).is_some() {
+                continue; // stacked into 3-D switch_mlp experts by `load_split_moe_experts`
+            }
             if mc.arch == Arch::Llama4
                 && (t.name == "rope_freqs.weight"
                     || layer.is_some_and(|i| i < c.num_layers && t.name == format!("blk.{i}.rope_freqs.weight")))
@@ -491,6 +504,9 @@ impl Gguf {
                 }
                 arrays.insert(hf, a);
             }
+        }
+        if mc.arch == Arch::Llama && c.moe.is_some() {
+            self.load_split_moe_experts(&mc, act, opts.f32_residual, &mut arrays, &mut quantised)?;
         }
         // When quantised weights have been repacked into their own buffers, detach the small
         // float tensors (norms, routers, biases) from the multi-GB raw GGUF file mapping so
@@ -608,15 +624,17 @@ pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
     let (base, suffix) = p.split_once('.').map_or((p, None), |(b, s)| (b, Some(s)));
     let moe_mod = || super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight"));
     let module = match arch {
-        Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 => moe_mod(),
+        Arch::Llama | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 => moe_mod(),
         Arch::Qwen35 => super::hybrid::hf_module(base, suffix),
         Arch::Qwen35Moe | Arch::Qwen4Exp => moe_mod().or_else(|| super::hybrid::hf_module(base, suffix)),
+        Arch::Phi3 => super::moe::phi3_hf_module(base, suffix),
         _ => None,
     };
     match module {
         Some(m) => Some(format!("model.layers.{i}.{m}")),
-        // qwen35 / qwen35moe name post_attention_layernorm `post_attention_norm`, never `ffn_norm`
-        None if arch.is_hybrid() && base == "ffn_norm" => None,
+        // qwen35 / qwen35moe name post_attention_layernorm `post_attention_norm`, never `ffn_norm`;
+        // phi3 fuses gate+up in `ffn_up` and never carries a separate `ffn_gate`.
+        None if (arch.is_hybrid() && base == "ffn_norm") || (arch == Arch::Phi3 && base == "ffn_gate") => None,
         None => hf_name(gguf, layers),
     }
 }

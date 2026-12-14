@@ -7,6 +7,7 @@
 //! SiLU gate is computed in f32 and rounded once.
 
 mod layers;
+mod mixtral_phi;
 mod model;
 mod weights;
 
@@ -128,7 +129,10 @@ impl Config {
         let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings")).and_then(Json::as_bool);
         let num_layers = need("num_hidden_layers")?;
         let head_dim = int("head_dim").unwrap_or(hidden_size / num_heads);
-        let moe = crate::moe::MoeConfig::from_json(t)?;
+        let moe = match crate::moe::MoeConfig::from_json(t)? {
+            Some(m) => Some(m),
+            None => mixtral_phi::mixtral_moe_from_json(t)?,
+        };
         let hybrid = crate::linear::hybrid_from_json(t, head_dim, num_layers, moe.is_some())?;
         // ConditionalGeneration: a nested text_config or that architecture; a Qwen3.5 hybrid
         // unless it says it is the text-only CausalLM (every published one is a VL checkpoint)

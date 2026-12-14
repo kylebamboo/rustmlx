@@ -22,9 +22,9 @@ materialising dense `[N, K]` or `[E, N, K]` weight buffers:
      `acc_0 = +0.0f`, `acc_{n+1} = fma(R_f32(g[b, m, n]), w_dt(n, k), acc_n)`,
      `dx[b, m, k] = store_dt(acc_N)`.
 
-2. **`Prim::GgufMatmulT(fmt)`** (VJP of `y = gguf_matmul(x, w)` w.r.t. `x`, for all 12 supported
+2. **`Prim::GgufMatmulT(fmt)`** (VJP of `y = gguf_matmul(x, w)` w.r.t. `x`, for all 14 supported
    GGUF block formats: `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
-   `Q6_K`, `IQ4_NL`, `IQ4_XS`):
+   `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`):
    - Per weight element `(n, k)`, dequantise and **round to `dt`** (`Prim::GgufDequantize(fmt)`):
      `w_dt(n, k) = R_dt(dequant_f32(fmt, planes, K, n, k))`.
    - Per output element `(b, m, k)`, accumulate one ascending FMA chain over `n = 0..N` from `+0.0f`

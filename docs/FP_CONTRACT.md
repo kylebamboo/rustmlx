@@ -137,9 +137,9 @@ Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-ri
 
 MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quantize`: [fp-contract/quant.md](fp-contract/quant.md).
 
-## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`)
+## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`, `gguf_iq3.metal`)
 
-Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, and `IQ4_XS`: [fp-contract/quant.md](fp-contract/quant.md).
+Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, and `IQ3_S`: [fp-contract/quant.md](fp-contract/quant.md).
 
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
@@ -187,7 +187,11 @@ residuals: [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`mu
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:
 [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md). Gemma 4 (`gemma4`) owned `tanh`-GeGLU, heterogeneous
 5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, and SPM-BPE tokenizer / QLoRA:
-[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md).
+[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md). Mixtral (`mixtral` / `llama` MoE, incl. legacy split-expert GGUF)
+and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE check):
+[FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). BERT & `nomic-bert` bidirectional encoders, owned
+2-region `erf_f32`/`gelu_erf_f32`, pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
+[FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

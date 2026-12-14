@@ -95,7 +95,7 @@ pub enum GgmlType {
 }
 
 /// The block-quantised ggml types that [`Gguf::load_model`] loads (as [`crate::GgufFormat`]).
-pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS";
+pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS";
 
 /// (type, id, elements per block, bytes per block), as ggml defines them.
 const GGML_TYPES: [(GgmlType, u32, usize, usize); 33] = [

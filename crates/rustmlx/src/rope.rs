@@ -18,6 +18,11 @@ fn cfg_err(m: impl std::fmt::Display) -> Error {
 pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("llama", 1.0),
     ("mistral", 1.0),
+    ("mixtral", 1.0),
+    ("phi3", 1.0),
+    ("bert", 0.0),
+    ("nomic-bert", 1.0),
+    ("nomic_bert", 1.0),
     ("qwen2", 1.0),
     ("qwen2_moe", 1.0),
     ("qwen3", 1.0),

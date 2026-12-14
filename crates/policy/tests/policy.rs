@@ -277,25 +277,27 @@ fn objc_msgsend_confined_to_private_objc_module() {
     report(v, "raw objc_msgSend/transmute must stay in the private objc module");
 }
 
-/// Rule 6: `unsafe` exists only in the metal crate, which is the only crate that may opt
-/// out of the workspace `unsafe_code` lint (and only at its root).
+/// Rule 6: `unsafe` exists only in the two FFI boundary crates (`crates/metal` for Objective-C /
+/// Metal runtime calls, and `crates/capi` for exported `extern "C"` ABI entry points), which may
+/// opt out of the workspace `unsafe_code` lint only at their crate root (`src/lib.rs`).
 #[test]
 fn unsafe_confined_to_metal_crate() {
     let mut v = vec![];
     for f in rust_files() {
         let r = rel(&f);
-        let in_metal_src = r.starts_with("crates/metal/src/");
+        let in_ffi_src = r.starts_with("crates/metal/src/") || r.starts_with("crates/capi/src/");
+        let is_ffi_root = r == "crates/metal/src/lib.rs" || r == "crates/capi/src/lib.rs";
         for (n, l) in code_lines(&f) {
-            if l.contains("allow(unsafe_code)") && r != "crates/metal/src/lib.rs" {
-                v.push(format!("{r}:{n}: unsafe_code opt-out outside crates/metal/src/lib.rs"));
+            if l.contains("allow(unsafe_code)") && !is_ffi_root {
+                v.push(format!("{r}:{n}: unsafe_code opt-out outside crates/{{metal,capi}}/src/lib.rs"));
             }
-            let has_unsafe = ["unsafe {", "unsafe fn", "unsafe impl", "unsafe extern", "unsafe trait"].iter().any(|k| l.contains(k));
-            if has_unsafe && !in_metal_src {
-                v.push(format!("{r}:{n}: `unsafe` outside crates/metal/src"));
+            let has_unsafe = ["unsafe {", "unsafe fn", "unsafe impl", "unsafe extern", "unsafe trait", "unsafe("].iter().any(|k| l.contains(k));
+            if has_unsafe && !in_ffi_src {
+                v.push(format!("{r}:{n}: `unsafe` outside crates/{{metal,capi}}/src"));
             }
         }
     }
-    report(v, "unsafe code is confined to the metal crate");
+    report(v, "unsafe code is confined to the metal and capi FFI boundary crates");
 }
 
 /// Every crate inherits the workspace lints (deny unsafe_code / unwrap / expect /
@@ -779,7 +781,7 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
                 if q.ends_with('_') {
                     continue;
                 }
-                let model_type = ["qwen", "llama", "mistral", "inkling", "muse", "gemma"].iter().any(|px| q.starts_with(px))
+                let model_type = ["qwen", "llama", "mistral", "mixtral", "phi", "bert", "nomic", "inkling", "muse", "gemma"].iter().any(|px| q.starts_with(px))
                     && q.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
                 if model_type && !known.contains(&q) && !refused.contains(&q.as_str()) {
                     v.push(format!("{r}:{n}: model_type {q:?} has no entry in rope::DEFAULT_PARTIAL_FACTORS"));

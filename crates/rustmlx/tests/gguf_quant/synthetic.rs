@@ -151,6 +151,52 @@ fn known_blocks_of_the_other_formats() {
     // e = 0: -32 * -127; e = 32: 31 * -127; e = 48: 31 * kvalues[15]
     assert_eq!((iq4xs(0), iq4xs(32), iq4xs(48)), (4064.0, -3937.0, 3503.0));
     check_block(GgufFormat::IQ4XS, &raw, iq4xs);
+
+    // IQ3_XXS: d = 0.5 (0x3800); qs[g] = g*4 (64 groups of 4); aux32[ib] packs 4-bit scale = ib*2
+    // and four 7-bit sign words (0x00 -> signs 0x00, 0x01 -> odd popcount -> bit 7 set = 0x81,
+    // 0x03 -> even popcount -> 0x03, 0x7f -> 7 ones -> bit 7 set = 0xff).
+    let mut raw = vec![0x00, 0x38];
+    raw.extend((0..64u8).map(|g| g.wrapping_mul(4)));
+    let s7s: [u32; 4] = [0x00, 0x01, 0x03, 0x7f];
+    let signs8: [u8; 4] = [0x00, 0x81, 0x03, 0xff];
+    for ib in 0..8u32 {
+        let aux32 = ((ib * 2) << 28) | s7s[0] | (s7s[1] << 7) | (s7s[2] << 14) | (s7s[3] << 21);
+        raw.extend(aux32.to_le_bytes());
+    }
+    let iq3xxs = |e: usize| {
+        let ib = e / 32;
+        let l = (e % 32) / 8;
+        let db = 0.5 * (0.5 + (ib * 2) as f64) * 0.5;
+        let g_idx = ((e / 4) as u8).wrapping_mul(4) as usize;
+        let mag = reference::gguf::IQ3XXS_GRID[g_idx].to_le_bytes()[e % 4] as f64;
+        let sign = if (signs8[l] >> (e % 8)) & 1 != 0 { -1.0 } else { 1.0 };
+        db * mag * sign
+    };
+    // e = 0: db = 0.125, grid[0][0] = 4, sign +1 -> 0.5; e = 8: l = 1 (signs 0x81, bit 0 = 1) -> neg;
+    // e = 15: l = 1 (signs 0x81, bit 7 parity = 1) -> neg; e = 31: l = 3 (signs 0xff) -> neg
+    assert!(iq3xxs(0) == 0.5 && iq3xxs(8) < 0.0 && iq3xxs(15) < 0.0 && iq3xxs(31) < 0.0);
+    check_block(GgufFormat::IQ3XXS, &raw, iq3xxs);
+
+    // IQ3_S: d = 0.25 (0x3400); qs[g] = g*3; qh[b] = 0xaa (9th bit set on odd 4-groups);
+    // signs[s] = 0x5a; scales = [0x10, 0x32, 0x54, 0x76] (sub-block ib has sc = ib).
+    let mut raw = vec![0x00, 0x34];
+    raw.extend((0..64u8).map(|g| g.wrapping_mul(3)));
+    raw.extend([0xaau8; 8]);
+    raw.extend([0x5au8; 32]);
+    raw.extend([0x10u8, 0x32, 0x54, 0x76]);
+    let iq3s = |e: usize| {
+        let ib = e / 32;
+        let db = 0.25 * (1 + 2 * ib) as f64;
+        let grp = e / 4;
+        let idx = ((grp as u8).wrapping_mul(3) as usize) | if grp % 2 == 1 { 256 } else { 0 };
+        let mag = reference::gguf::IQ3S_GRID[idx].to_le_bytes()[e % 4] as f64;
+        let sign = if (0x5au8 >> (e % 8)) & 1 != 0 { -1.0 } else { 1.0 };
+        db * mag * sign
+    };
+    // e = 0: ib = 0 (db = 0.25), idx = 0 (grid = 0x01010101 -> 1), bit 0 of 0x5a is 0 -> +0.25
+    // e = 1: bit 1 of 0x5a is 1 -> -0.25
+    assert_eq!((iq3s(0), iq3s(1)), (0.25, -0.25));
+    check_block(GgufFormat::IQ3S, &raw, iq3s);
 }
 
 #[test]
@@ -277,4 +323,45 @@ fn rejects_bad_input() {
     let w3 = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[1, 2, 32], Device::Gpu).unwrap();
     assert_eq!(w3.dequantize(Dtype::F32).shape(), &[1, 2, 32]);
     assert!(x.try_gguf_matmul(&w3).is_err(), "matmul needs a 2-D weight");
+}
+
+/// 0-ULP bit parity against llama.cpp's C reference `dequantize_row_iq3_xxs` and
+/// `dequantize_row_iq3_s` (`libggml-base.dylib`), pinned as FNV-1a hashes across 64 super-blocks
+/// (16,384 weights each) covering positive/negative exponents, all sub-block scales, and parity signs.
+#[test]
+fn iq3_matches_pinned_llama_cpp_dequantize() {
+    let make_corpus = |nb: usize, bb: usize, mut state: u64| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(nb * bb);
+        let mut step = || -> u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state
+        };
+        for _ in 0..nb {
+            let u = (step() >> 32) as u32;
+            let d = (((u & 1) << 15) | ((1 + ((u >> 1) % 24)) << 10) | ((u >> 10) & 0x3ff)) as u16;
+            raw.extend_from_slice(&d.to_le_bytes());
+            for _ in 0..bb - 2 {
+                raw.push((step() >> 56) as u8);
+            }
+        }
+        raw
+    };
+    let fnv1a = |words: &[u32]| -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &w in words {
+            for b in w.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    };
+    for (fmt, seed, want_hash) in [
+        (GgufFormat::IQ3XXS, 0x0193_0001u64, 0xc231_2a7a_3c51_c829u64),
+        (GgufFormat::IQ3S, 0x0193_0002u64, 0x1f13_e28e_a306_969au64),
+    ] {
+        let raw = make_corpus(64, fmt.block_bytes(), seed);
+        let w = GgufWeight::from_blocks(&raw, fmt, &[64, 256], Device::Gpu).unwrap();
+        let bits = on_both(|d| w.on(d).dequantize(Dtype::F32));
+        assert_eq!(fnv1a(&bits), want_hash, "{fmt:?} differs from llama.cpp dequantize_row");
+    }
 }

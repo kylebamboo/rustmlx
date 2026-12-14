@@ -36,6 +36,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("moe.metal", include_str!("msl/moe.metal")),
     ("moe_grad.metal", include_str!("msl/moe_grad.metal")),
     ("gguf_moe.metal", include_str!("msl/gguf_moe.metal")),
+    ("gguf_iq3.metal", include_str!("msl/gguf_iq3.metal")),
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
@@ -196,8 +197,20 @@ pub const FOLD_MUTANTS: u32 = 6;
 /// The sources of a fold-mutant library: the quantised matmul family's kernels (affine, GGUF,
 /// MoE) and what they build on, plus the elementwise casts and copies of their inputs. Less
 /// than the whole library, so the six mutant libraries compile faster.
-const FOLD_MUTANT_SOURCES: &[&str] =
-    &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal", "quant.metal", "gguf.metal", "elementwise.metal", "sort.metal", "moe.metal", "gguf_moe.metal"];
+const FOLD_MUTANT_SOURCES: &[&str] = &[
+    "dtype.metal",
+    "math.metal",
+    "reduce.metal",
+    "matmul.metal",
+    "matvec.metal",
+    "quant.metal",
+    "gguf.metal",
+    "elementwise.metal",
+    "sort.metal",
+    "moe.metal",
+    "gguf_moe.metal",
+    "gguf_iq3.metal",
+];
 
 impl Context {
     pub fn new() -> Result<Self> {

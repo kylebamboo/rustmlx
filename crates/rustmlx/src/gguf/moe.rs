@@ -61,11 +61,14 @@ impl Gguf {
         let width = match width_val {
             Some(w) if w > 0 => w,
             Some(_) => return Err(md_err(format!("{} must be positive", k("expert_feed_forward_length")))),
+            // Mixtral (`general.architecture = "llama"` with `expert_count > 0`) writes the per-expert
+            // width directly in `llama.feed_forward_length` without `llama.expert_feed_forward_length`.
+            None if arch == Arch::Llama => ff.filter(|&w| w > 0).ok_or_else(|| md_err(format!("missing {}", k("feed_forward_length"))))?,
             None => ff.map(|f| f / used).filter(|&w| w > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_feed_forward_length"))))?,
         };
         let norm = match self.get(&k("expert_weights_norm")) {
             Some(v) => v.as_bool().ok_or_else(|| md_err("expert_weights_norm must be a bool"))?,
-            None => matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Inkling2 | Arch::Inkling2Loop),
+            None => matches!(arch, Arch::Llama | Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Inkling2 | Arch::Inkling2Loop),
         };
         let decoder_sparse_step = self.usize_key(&k("interleave_moe_layer_step"))?.unwrap_or(1).max(1);
         let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();
@@ -104,4 +107,127 @@ pub(super) fn hf_module(part: &str) -> Option<&'static str> {
         "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
         _ => return None,
     })
+}
+
+/// Hugging Face module name for `phi3` / Phi-4 fused QKV and Gate+Up GGUF tensors.
+pub(super) fn phi3_hf_module(base: &str, suffix: Option<&str>) -> Option<String> {
+    let s = suffix.filter(|&s| s == "weight" || s == "bias")?;
+    let m = match base {
+        "attn_qkv" => "self_attn.qkv_proj",
+        "ffn_up" => "mlp.gate_up_proj",
+        _ => return None,
+    };
+    Some(format!("{m}.{s}"))
+}
+
+/// Whether `name` is a legacy split per-expert GGUF tensor `blk.{i}.ffn_{gate,up,down}.{e}.weight`.
+pub(super) fn parse_split_expert(name: &str, layers: usize) -> Option<(usize, &'static str, usize)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (l_str, tail) = rest.split_once('.')?;
+    let layer = l_str.parse::<usize>().ok().filter(|&i| i < layers && l_str == i.to_string())?;
+    let (part, tail2) = tail.split_once('.')?;
+    let proj = match part {
+        "ffn_gate" => "gate_proj",
+        "ffn_up" => "up_proj",
+        "ffn_down" => "down_proj",
+        _ => return None,
+    };
+    let (e_str, suffix) = tail2.split_once('.')?;
+    if suffix != "weight" {
+        return None;
+    }
+    let exp = e_str.parse::<usize>().ok().filter(|&e| e_str == e.to_string())?;
+    Some((layer, proj, exp))
+}
+
+impl Gguf {
+    /// Stack legacy split per-expert GGUF tensors `blk.{i}.ffn_{gate,up,down}.{0..E}.weight`
+    /// into 3-D `model.layers.{i}.mlp.switch_mlp.{gate,up,down}_proj.weight` entries.
+    pub(super) fn load_split_moe_experts(
+        &self,
+        mc: &super::ModelConfig,
+        act: crate::Dtype,
+        f32_residual: bool,
+        arrays: &mut std::collections::HashMap<String, crate::Array>,
+        quantised: &mut std::collections::HashMap<String, crate::GgufWeight>,
+    ) -> Result<()> {
+        let Some(moe) = &mc.config.moe else { return Ok(()) };
+        let num_layers = mc.config.num_layers;
+        let num_experts = moe.num_experts;
+        for t in self.tensors() {
+            if let Some((_, _, e)) = parse_split_expert(&t.name, num_layers)
+                && e >= num_experts
+            {
+                return Err(Error::Format(format!(
+                    "GGUF tensor {:?}: expert index {e} >= expert_count {num_experts}",
+                    t.name
+                )));
+            }
+        }
+        for i in 0..num_layers {
+            if !moe.is_sparse(i) {
+                continue;
+            }
+            for (gg_part, hf_proj) in [("ffn_gate", "gate_proj"), ("ffn_up", "up_proj"), ("ffn_down", "down_proj")] {
+                let first_name = format!("blk.{i}.{gg_part}.0.weight");
+                let Some(t0) = self.info(&first_name) else { continue };
+                let hf_key = format!("model.layers.{i}.mlp.switch_mlp.{hf_proj}.weight");
+                if arrays.contains_key(&hf_key) || quantised.contains_key(&hf_key) {
+                    return Err(Error::Format(format!(
+                        "GGUF layer {i} mixes packed {gg_part}_exps and split {gg_part}.N.weight"
+                    )));
+                }
+                let s0 = t0.shape();
+                if s0.len() != 2 {
+                    return Err(Error::Format(format!("{first_name} has shape {s0:?}, expected 2-D")));
+                }
+                if t0.ty.dtype().is_none() {
+                    let fmt = crate::GgufFormat::from_ggml_type(t0.ty.id()).ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "GGUF tensor {first_name:?} is {}: supported quantised types are {}",
+                            t0.ty.name(),
+                            super::SUPPORTED_QUANT
+                        ))
+                    })?;
+                    let mut raw = Vec::with_capacity(num_experts * t0.nbytes);
+                    for e in 0..num_experts {
+                        let en = format!("blk.{i}.{gg_part}.{e}.weight");
+                        let te = self.need(&en)?;
+                        if te.ty != t0.ty || te.shape() != s0 {
+                            return Err(Error::Format(format!(
+                                "{en} has {:?} {}, expected {s0:?} {}",
+                                te.shape(),
+                                te.ty.name(),
+                                t0.ty.name()
+                            )));
+                        }
+                        raw.extend_from_slice(self.tensor_slice(&en, te.offset, te.offset + te.nbytes)?);
+                    }
+                    quantised.insert(hf_key, crate::GgufWeight::from_blocks(&raw, fmt, &[num_experts, s0[0], s0[1]], self.device)?);
+                } else {
+                    let mut parts = Vec::with_capacity(num_experts);
+                    for e in 0..num_experts {
+                        let en = format!("blk.{i}.{gg_part}.{e}.weight");
+                        let te = self.need(&en)?;
+                        if te.ty != t0.ty || te.shape() != s0 {
+                            return Err(Error::Format(format!(
+                                "{en} has {:?} {}, expected {s0:?} {}",
+                                te.shape(),
+                                te.ty.name(),
+                                t0.ty.name()
+                            )));
+                        }
+                        let mut a = self.array(&en)?.try_reshape(&[1, s0[0], s0[1]])?;
+                        if !f32_residual {
+                            a = a.try_astype(act)?;
+                        }
+                        parts.push(a);
+                    }
+                    let refs: Vec<&crate::Array> = parts.iter().collect();
+                    arrays.insert(hf_key, crate::Array::try_concatenate(&refs, 0)?);
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -15,6 +15,7 @@
 
 pub mod alloc;
 mod array;
+pub mod bert;
 pub mod dpo;
 mod eval;
 mod filemap;

@@ -230,6 +230,62 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
                 }
             }
         }
+        GgufFormat::IQ3XXS => {
+            // Literal transcription of llama.cpp dequantize_row_iq3_xxs (ggml-quants.c:2591).
+            for b in raw.chunks(98) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let mut qs = &b[2..66];
+                let scales_and_signs = &b[66..98];
+                for ib32 in 0..8 {
+                    let aux32 = u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+                    let db = d * (0.5 + (aux32 >> 28) as f64) * 0.5;
+                    for l in 0..4 {
+                        let s7 = ((aux32 >> (7 * l)) & 127) as u8;
+                        let signs = s7 | (((s7.count_ones() as u8) & 1) << 7);
+                        let g1 = reference::gguf::IQ3XXS_GRID[qs[2 * l] as usize].to_le_bytes();
+                        let g2 = reference::gguf::IQ3XXS_GRID[qs[2 * l + 1] as usize].to_le_bytes();
+                        let mut y = [0f64; 8];
+                        for j in 0..4 {
+                            y[j] = db * g1[j] as f64 * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                            y[j + 4] = db * g2[j] as f64 * if (signs & (1 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                        }
+                        out.extend(y);
+                    }
+                    qs = &qs[8..];
+                }
+            }
+        }
+        GgufFormat::IQ3S => {
+            // Literal transcription of llama.cpp dequantize_row_iq3_s (ggml-quants.c:2623).
+            for b in raw.chunks(110) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let mut qs = &b[2..66];
+                let mut qh = &b[66..74];
+                let mut signs = &b[74..106];
+                let scales = &b[106..110];
+                for ib32 in (0..8).step_by(2) {
+                    let db1 = d * (1 + 2 * (scales[ib32 / 2] & 0xf) as i32) as f64;
+                    let db2 = d * (1 + 2 * (scales[ib32 / 2] >> 4) as i32) as f64;
+                    for (half_idx, db) in [(0usize, db1), (1usize, db2)] {
+                        for l in 0..4 {
+                            let i1 = (qs[2 * l] as usize) | (((qh[half_idx] as usize) << (8 - 2 * l)) & 256);
+                            let i2 = (qs[2 * l + 1] as usize) | (((qh[half_idx] as usize) << (7 - 2 * l)) & 256);
+                            let g1 = reference::gguf::IQ3S_GRID[i1].to_le_bytes();
+                            let g2 = reference::gguf::IQ3S_GRID[i2].to_le_bytes();
+                            let mut y = [0f64; 8];
+                            for j in 0..4 {
+                                y[j] = db * g1[j] as f64 * if (signs[l] & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                                y[j + 4] = db * g2[j] as f64 * if (signs[l] & (1 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                            }
+                            out.extend(y);
+                        }
+                        qs = &qs[8..];
+                        signs = &signs[4..];
+                    }
+                    qh = &qh[2..];
+                }
+            }
+        }
     }
     assert!(out.len().is_multiple_of(k));
     out.into_iter().map(|v| dt.store(v as f32)).collect()
