@@ -163,6 +163,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     // a model directory (safetensors + tokenizer.json) or a single .gguf file
     let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(dir, device)?;
+        g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?)
     } else {
         if f32_residual {

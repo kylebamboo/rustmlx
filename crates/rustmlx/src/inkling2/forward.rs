@@ -220,13 +220,19 @@ fn run_layer(
         }
     };
 
-    // Self-attention: [Q, R, sink, gate] share `inputs[0]`.
+    // Self-attention: [Q, R, sink, gate] share `inputs[0]`; physical layer `ip` owns any adapter.
+    use crate::lora::Module as M;
+    let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(ip, m));
     let qrsg = layer.q_rel_sink_gate.forward_with(&inputs[0], mm)?;
-    let [q_raw, r_raw, sink_raw, gate_raw] = qrsg.as_slice() else {
+    let [q0, r_raw, sink_raw, g0] = qrsg.as_slice() else {
         return Err(Error::Internal("q_rel_sink_gate yields four outputs".into()));
     };
-    let k_lin = layer.k_proj.forward_with(&inputs[1], mm)?;
-    let v_lin = layer.v_proj.forward_with(&inputs[2], mm)?;
+    let qg = crate::lora::adapt_all(vec![q0.clone(), g0.clone()], &inputs[0], &[lora(M::Q), lora(M::AttnGate)])?;
+    let [q_raw, gate_raw] = qg.as_slice() else {
+        return Err(Error::Internal("inkling2 q/gate adapt yields two outputs".into()));
+    };
+    let k_lin = crate::lora::linear_adapted(&layer.k_proj, &inputs[1], lora(M::K), mm)?;
+    let v_lin = crate::lora::linear_adapted(&layer.v_proj, &inputs[2], lora(M::V), mm)?;
     let (k_conv, next_k) = shortconv(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref())?;
     let (v_conv, next_v) = shortconv(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref())?;
 
@@ -283,7 +289,8 @@ fn run_layer(
 
     let attn_flat = attn_ctx.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
     let gate_sig = sigmoid_f32(&gate_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-    let o_lin = layer.o_proj.forward_with(&attn_flat.try_binary(&gate_sig, BinaryOp::Mul)?, mm)?;
+    let gated_attn = attn_flat.try_binary(&gate_sig, BinaryOp::Mul)?;
+    let o_lin = crate::lora::linear_adapted(&layer.o_proj, &gated_attn, lora(M::O), mm)?;
     let (attn_out, next_ap) = shortconv(&past_ap, &o_lin, &layer.attn_post_conv, None)?;
 
     // Block attention residual boundary vs intra-block residual (`inkling2.cpp:405-410`).
@@ -301,7 +308,7 @@ fn run_layer(
         h_ffn = loop_control(&h_ffn, &msg_ffn, &ll.ctrls[3], &ink.unit_d, mm)?;
     }
     let h_ffn = layer.ffn_norm.forward(&h_ffn)?;
-    let moe_out = layer.moe.forward_with(&h_ffn, mm)?;
+    let moe_out = layer.moe.forward_adapted_with(&h_ffn, [lora(M::Gate), lora(M::Up), lora(M::Down)], mm)?;
     let (ffn_out, next_fp) = shortconv(&past_fp, &moe_out, &layer.ffn_post_conv, None)?;
 
     if state.cache.is_some() {
@@ -326,6 +333,12 @@ pub fn forward_hidden(
     }
     if cache.as_deref().is_some_and(|ca| ca.poisoned) {
         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
+    }
+    if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= cfg.vocab_size_unpadded) {
+        return Err(Error::InvalidArgument(format!(
+            "token id {bad} >= unpadded vocabulary size {}",
+            cfg.vocab_size_unpadded
+        )));
     }
     let t = tokens.len() / b;
     let n_slots = cfg.cache_slots();

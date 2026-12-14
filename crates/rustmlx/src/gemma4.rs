@@ -349,9 +349,7 @@ pub(crate) fn forward_hidden_tapped(
             }
         };
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
-        let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, mm)?], &o, &[lora(M::O)])?
-            .try_into()
-            .map_err(|_| Error::Internal("o yields one output".into()))?;
+        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
         let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
 
         // Dense GeGLU branch (Block.mlp)
@@ -364,9 +362,7 @@ pub(crate) fn forward_hidden_tapped(
             return Err(Error::Internal("gate_up yields two outputs".into()));
         };
         let act_mlp = geglu(yg, yu)?;
-        let [yd_mlp] = crate::lora::adapt_all(vec![mlp.down.forward_with(&act_mlp, mm)?], &act_mlp, &[lora(M::Down)])?
-            .try_into()
-            .map_err(|_| Error::Internal("down yields one output".into()))?;
+        let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
 
         let y_ffn = match &gl.moe {
             None => gl.post_ffn_norm.forward(&yd_mlp)?,

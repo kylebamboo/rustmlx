@@ -5,6 +5,7 @@
 
 use super::adapter::{DropoutSlot, LoraAdapter, LoraLayer, next_adapter_id};
 use super::config::{Targets, canonical_path};
+use super::dora::{self, DoraBase, DoraState};
 use super::saved::{self, SavedKind, SavedModule};
 use super::{CONFIG_FILE, LoraConfig, Module, PEFT_PREFIX, WEIGHTS_FILE};
 use crate::json;
@@ -35,6 +36,9 @@ impl LoraAdapter {
     }
 
     fn save_with_layout(&self, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
+        if let Some(ia3_cfg) = &self.ia3_cfg {
+            return super::ia3::save_ia3(self, ia3_cfg, dir, unstack_peft_experts);
+        }
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut owned: Vec<(String, Array)> = vec![];
         let mut num_experts_seen = None;
@@ -53,6 +57,10 @@ impl LoraAdapter {
                             let be = x.b.try_slice(0, e, e + 1)?.try_reshape(&[fout, r])?.try_contiguous()?;
                             owned.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), ae));
                             owned.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), be));
+                            if let Some(d) = &x.dora {
+                                let me = d.m.try_slice(0, e, e + 1)?.try_reshape(&[fout])?.try_contiguous()?;
+                                owned.push((format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"), me));
+                            }
                         }
                     } else {
                         let path = if x.num_experts().is_some() {
@@ -62,6 +70,9 @@ impl LoraAdapter {
                         };
                         owned.push((format!("{PEFT_PREFIX}{path}.lora_A.weight"), x.a.clone()));
                         owned.push((format!("{PEFT_PREFIX}{path}.lora_B.weight"), x.b.clone()));
+                        if let Some(d) = &x.dora {
+                            owned.push((format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"), d.m.clone()));
+                        }
                     }
                 }
             }
@@ -80,8 +91,7 @@ impl LoraAdapter {
         }
         let refs: Vec<(&str, &Array)> = owned.iter().map(|(n, a)| (n.as_str(), a)).collect();
         crate::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[("format", "pt")])?;
-        let cfg = dir.join(CONFIG_FILE);
-        std::fs::write(&cfg, cfg_text).map_err(|e| Error::Io(format!("{}: {e}", cfg.display())))
+        write_atomic_text(&dir.join(CONFIG_FILE), &cfg_text)
     }
 
     fn peft_json_for_adapter(&self, num_experts_seen: Option<usize>) -> Result<String> {
@@ -186,7 +196,11 @@ impl LoraAdapter {
         }
         let cfg_path = dir.join(CONFIG_FILE);
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
-        let config = LoraConfig::from_json(&json::parse_bytes(&text)?)?;
+        let parsed_json = json::parse_bytes(&text)?;
+        if parsed_json.get("peft_type").and_then(json::Json::as_str) == Some("IA3") {
+            return super::ia3::load_ia3(dir, &parsed_json, model, allow_saved);
+        }
+        let config = LoraConfig::from_json(&parsed_json)?;
         let c = &model.config;
         config.validate(c)?;
         let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
@@ -196,7 +210,7 @@ impl LoraAdapter {
         let st = SafeTensors::open(dir.join(WEIGHTS_FILE), model.device)?;
         let fmt = |m: String| Error::Format(format!("{WEIGHTS_FILE}: {m}"));
         let num_experts = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
-        let mut a_b: Vec<[[Option<Array>; 2]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
+        let mut a_b: Vec<[[Option<Array>; 3]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
         let mut per_exp: HashMap<(usize, Module, usize), Vec<Option<Array>>> = HashMap::new();
         let mut saved_loaded: HashMap<SavedKind, Array> = HashMap::new();
 
@@ -219,6 +233,9 @@ impl LoraAdapter {
                 continue;
             }
             if let Some((layer, exp_idx, m, which)) = parse_peft_expert_tensor(name, c.num_layers) {
+                if which == 2 && !config.use_dora {
+                    return Err(fmt(format!("tensor {name:?} present, but use_dora is false")));
+                }
                 if !m.is_moe_expert(c, layer) || num_experts == 0 {
                     return Err(Error::Unsupported(format!("{WEIGHTS_FILE}: per-expert tensor {name:?} on non-MoE layer {layer}")));
                 }
@@ -237,9 +254,13 @@ impl LoraAdapter {
                 }
                 let (r, _) = config.rank_alpha_at(c, layer, m);
                 let (fin, fout) = m.dims_at(c, layer);
-                let want = if which == 0 { [r, fin] } else { [fout, r] };
+                let want: Vec<usize> = match which {
+                    0 => vec![r, fin],
+                    1 => vec![fout, r],
+                    _ => vec![fout],
+                };
                 let t = st.get(name)?;
-                if t.shape() != want {
+                if t.shape() != want.as_slice() {
                     return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {want:?} (r = {r})", t.shape())));
                 }
                 if !t.dtype().is_float() {
@@ -249,20 +270,24 @@ impl LoraAdapter {
                 if vec_e[exp_idx].is_some() {
                     return Err(fmt(format!("tensor {name:?}: duplicate expert {exp_idx} tensor")));
                 }
-                vec_e[exp_idx] = Some(t.try_astype(Dtype::F32)?.try_reshape(&[1, want[0], want[1]])?);
+                let plane_shape: Vec<usize> = std::iter::once(1).chain(want).collect();
+                vec_e[exp_idx] = Some(t.try_astype(Dtype::F32)?.try_reshape(&plane_shape)?);
                 continue;
             }
             let (layer, m, which, is_expert) = parse_name(name, c.num_layers).ok_or_else(|| {
                 if ["embed", "lm_head", "magnitude", "modules_to_save", "lora_embedding", "visual.", "mtp.", "conv1d", "shared_expert_gate", ".experts.", ".mlp.gate."].iter().any(|s| name.contains(s)) {
-                    Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?} (only dense, shared_expert, switch_mlp, or uniform per-expert experts.0..E lora_A/lora_B and supported modules_to_save tensors are supported)"))
+                    Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?} (only dense, shared_expert, switch_mlp, or uniform per-expert experts.0..E lora_A/lora_B/lora_magnitude_vector and supported modules_to_save tensors are supported)"))
                 } else {
                     fmt(format!("unknown tensor {name:?}"))
                 }
             })?;
+            if which == 2 && !config.use_dora {
+                return Err(fmt(format!("tensor {name:?} present, but use_dora is false")));
+            }
             if is_expert != m.is_moe_expert(c, layer) {
                 return Err(fmt(format!("tensor {name:?} does not match layer {layer}'s {} MLP layout", if m.is_moe_expert(c, layer) { "sparse MoE" } else { "dense" })));
             }
-            if is_expert && (per_exp.contains_key(&(layer, m, 0)) || per_exp.contains_key(&(layer, m, 1))) {
+            if is_expert && (0..3).any(|w| per_exp.contains_key(&(layer, m, w))) {
                 return Err(Error::Unsupported(format!(
                     "{WEIGHTS_FILE}: tensor {name:?} mixes packed switch_mlp and per-expert experts.N tensors"
                 )));
@@ -275,12 +300,13 @@ impl LoraAdapter {
             }
             let (r, _) = config.rank_alpha_at(c, layer, m);
             let (fin, fout) = m.dims_at(c, layer);
-            let want: Vec<usize> = if is_expert {
-                if which == 0 { vec![num_experts, r, fin] } else { vec![num_experts, fout, r] }
-            } else if which == 0 {
-                vec![r, fin]
-            } else {
-                vec![fout, r]
+            let want: Vec<usize> = match (is_expert, which) {
+                (true, 0) => vec![num_experts, r, fin],
+                (true, 1) => vec![num_experts, fout, r],
+                (true, _) => vec![num_experts, fout],
+                (false, 0) => vec![r, fin],
+                (false, 1) => vec![fout, r],
+                (false, _) => vec![fout],
             };
             let t = st.get(name)?;
             if t.shape() != want.as_slice() {
@@ -291,17 +317,21 @@ impl LoraAdapter {
             }
             let slot = &mut a_b[layer][m.index()][which];
             if slot.is_some() {
-                return Err(fmt(format!("tensor {name:?}: the same module is also stored under the other decoder prefix")));
+                return Err(fmt(format!("tensor {name:?}: duplicate tensor for module")));
             }
             *slot = Some(t.try_astype(Dtype::F32)?.try_contiguous()?);
         }
 
         for ((layer, m, which), planes) in per_exp {
             if let Some(miss) = planes.iter().position(Option::is_none) {
+                let kind_name = match which {
+                    0 => "lora_A",
+                    1 => "lora_B",
+                    _ => "lora_magnitude_vector",
+                };
                 return Err(Error::Unsupported(format!(
-                    "{WEIGHTS_FILE}: layer {layer} mlp.experts.{} has partial per-expert LoRA tensors (missing expert {miss} of {num_experts} for lora_{})",
+                    "{WEIGHTS_FILE}: layer {layer} mlp.experts.{} has partial per-expert LoRA tensors (missing expert {miss} of {num_experts} for {kind_name})",
                     m.name(),
-                    if which == 0 { "A" } else { "B" }
                 )));
             }
             let unwrapped: Vec<Array> = planes.into_iter().flatten().collect();
@@ -312,10 +342,11 @@ impl LoraAdapter {
         let prefix = peft_prefix(model);
         let id = next_adapter_id();
         let mut layers = vec![];
+        let mut pending_mag: Vec<[Option<Array>; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
         for (i, slots) in a_b.into_iter().enumerate() {
             let li = u32::try_from(i).map_err(|_| Error::Unsupported("more than 2^32 layers".into()))?;
             let mut out: [Option<LoraLayer>; Module::COUNT] = Default::default();
-            for (m, [a, b]) in Module::ALL.into_iter().zip(slots) {
+            for (m, [a, b, mag]) in Module::ALL.into_iter().zip(slots) {
                 if !config.targets_at(c, i, m) || !m.exists(c, i) {
                     continue;
                 }
@@ -323,7 +354,15 @@ impl LoraAdapter {
                 let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
                 let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
                 match (a, b) {
-                    (Some(a), Some(b)) => out[m.index()] = Some(LoraLayer { a, b, scale, slot }),
+                    (Some(a), Some(b)) => {
+                        if config.use_dora {
+                            let Some(mv) = mag else {
+                                return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_magnitude_vector", m.path_in_at(c, &prefix, i))));
+                            };
+                            pending_mag[i][m.index()] = Some(mv);
+                        }
+                        out[m.index()] = Some(LoraLayer { a, b, scale, slot, dora: None, ia3: None });
+                    }
                     (a, _) => return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_{}.weight", m.path_in_at(c, &prefix, i), if a.is_none() { "A" } else { "B" }))),
                 }
             }
@@ -335,9 +374,27 @@ impl LoraAdapter {
             let w = kind.model_weight(model)?;
             saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: None, inherited: None });
         }
-        let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
+        let all_eval: Vec<&Array> = layers
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|l| [&l.a, &l.b])
+            .chain(pending_mag.iter().flatten().flatten())
+            .chain(saved.iter().map(|s| &s.master))
+            .collect();
         crate::eval(&all_eval)?;
-        Ok(LoraAdapter { config, layers, saved, prefix, id })
+        if config.use_dora {
+            for ((i, slots), mags) in layers.iter_mut().enumerate().zip(pending_mag) {
+                for (m, mv_opt) in Module::ALL.into_iter().zip(mags) {
+                    if let (Some(l), Some(mv)) = (&mut slots[m.index()], mv_opt) {
+                        let (base, bias) = DoraBase::extract(model, i, m)?;
+                        let norm = dora::compute_dora_norm(&base, &l.a, &l.b, l.scale)?;
+                        l.dora = Some(DoraState { m: mv, norm, base, bias });
+                    }
+                }
+            }
+        }
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id })
     }
 }
 
@@ -348,37 +405,43 @@ fn parse_uint(s: &str) -> Option<usize> {
     s.parse().ok()
 }
 
-/// `base_model.model.{model.|model.language_model.}layers.{i}.mlp.experts.{e}.{gate,up,down}_proj.lora_{A|B}.weight`
-/// -> `(layer, expert_idx, module, 0 for A / 1 for B)`.
+fn strip_lora_kind(rest: &str) -> Option<(&str, usize)> {
+    if let Some(p) = rest.strip_suffix(".lora_A.weight") {
+        Some((p, 0))
+    } else if let Some(p) = rest.strip_suffix(".lora_B.weight") {
+        Some((p, 1))
+    } else if let Some(p) = rest
+        .strip_suffix(".lora_magnitude_vector.weight")
+        .or_else(|| rest.strip_suffix(".lora_magnitude_vector"))
+    {
+        Some((p, 2))
+    } else {
+        None
+    }
+}
+
+/// `base_model.model.{model.|model.language_model.}layers.{i}.mlp.experts.{e}.{gate,up,down}_proj.{lora_A.weight|lora_B.weight|lora_magnitude_vector[.weight]}`
+/// -> `(layer, expert_idx, module, 0 for A / 1 for B / 2 for magnitude)`.
 fn parse_peft_expert_tensor(name: &str, num_layers: usize) -> Option<(usize, usize, Module, usize)> {
     let rest = name.strip_prefix(PEFT_PREFIX)?;
     let rest = rest.strip_prefix("model.layers.").or_else(|| rest.strip_prefix("model.language_model.layers."))?;
     let (ls, rest) = rest.split_once(".mlp.experts.")?;
     let layer = parse_uint(ls).filter(|&l| l < num_layers)?;
-    let (module_path, which) = if let Some(p) = rest.strip_suffix(".lora_A.weight") {
-        (p, 0)
-    } else {
-        (rest.strip_suffix(".lora_B.weight")?, 1)
-    };
+    let (module_path, which) = strip_lora_kind(rest)?;
     let (es, proj) = module_path.split_once('.')?;
     let exp_idx = parse_uint(es)?;
     let m = [Module::Gate, Module::Up, Module::Down].into_iter().find(|m| m.name() == proj)?;
     Some((layer, exp_idx, m, which))
 }
 
-/// `base_model.model.model.layers.{i}.{parent}.{name}.lora_{A|B}.weight` (or
-/// `model.language_model.layers`, or `mlp.switch_mlp.{gate,up,down}_proj` for packed MoE experts)
-/// -> `(i, module, 0 for A / 1 for B, is_moe_expert)`.
+/// `base_model.model.model.layers.{i}.{parent}.{name}.{lora_A.weight|lora_B.weight|lora_magnitude_vector[.weight]}`
+/// -> `(i, module, 0 for A / 1 for B / 2 for magnitude, is_moe_expert)`.
 fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bool)> {
     let rest = name.strip_prefix(PEFT_PREFIX)?;
     let rest = rest.strip_prefix("model.layers.").or_else(|| rest.strip_prefix("model.language_model.layers."))?;
     let (i, rest) = rest.split_once('.')?;
     let layer = parse_uint(i).filter(|&l| l < num_layers)?;
-    let (module_path, which) = if let Some(p) = rest.strip_suffix(".lora_A.weight") {
-        (p, 0)
-    } else {
-        (rest.strip_suffix(".lora_B.weight")?, 1)
-    };
+    let (module_path, which) = strip_lora_kind(rest)?;
     if let Some(ex) = module_path.strip_prefix("mlp.switch_mlp.") {
         let m = [Module::Gate, Module::Up, Module::Down].into_iter().find(|m| m.name() == ex)?;
         return Some((layer, m, which, true));
@@ -398,4 +461,18 @@ fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bo
 /// text-only `Qwen3_5ForCausalLM`).
 pub(super) fn peft_prefix(model: &LlamaModel) -> String {
     if model.config.language_model_prefix { "model.language_model.".into() } else { "model.".into() }
+}
+
+pub(super) fn write_atomic_text(path: &Path, text: &str) -> Result<()> {
+    let name = path.file_name().ok_or_else(|| Error::InvalidArgument(format!("{} is not a file path", path.display())))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    std::fs::write(&tmp, text).map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }

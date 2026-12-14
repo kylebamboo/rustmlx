@@ -1,10 +1,31 @@
-# LoRA / QLoRA fine-tuning
+# Post-training: LoRA, QLoRA, LoRA+, DoRA / QDoRA, IA³, DPO / SimPO / ORPO & full fine-tuning
 
-`rustmlx::lora` trains low-rank adapters on a frozen `LlamaModel` (Llama, Qwen2, Qwen3, Qwen3.5 hybrids), whatever
-the base weights are: dense (f32/f16/bf16), MLX 4/8-bit, or GGUF Q8_0/Q4_K/Q6_K ("QLoRA").
-Training is deterministic: the same data, seed and settings give the same losses, gradient norms and
-adapter bits on every run, on the GPU or the CPU. The arithmetic is pinned in
-[FP_CONTRACT.md](FP_CONTRACT.md) "LoRA".
+`rustmlx::lora` and `rustmlx::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
+(Llama, Llama 4, Mistral, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
+Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2), whatever the base
+weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/...).
+Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
+[FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
+[FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md)).
+
+## Post-training offerings & execution commands
+
+| Method | Base Weights | How to execute in `rustmlx` |
+|---|---|---|
+| **Ordinary LoRA** | Dense `bf16`/`f16`/`f32` dir | `rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out adapter --save-merged merged <bf16-dir>` |
+| **QLoRA** | GGUF or MLX 4/8-bit | `rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --batch 1 --accum 8 --steps 100 --data train.jsonl --out adapter <model.gguf>` |
+| **LoRA+** ($\eta_B = R\,\eta_A$) | Dense, MLX 4/8-bit, or GGUF | `rustmlx lora-train --loraplus-lr-ratio 16 --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --rank 16 --alpha 32 --steps 100 --data train.jsonl --out adapter <model>` |
+| **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustmlx lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
+| **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustmlx lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
+| **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter] <model>` |
+| **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
+| **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
+| **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
+| **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir | `rustmlx lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
+| **`imatrix` + GGUF export** | Dense dir or float `.gguf` | `rustmlx imatrix -f calib.txt -o imatrix.gguf <merged-dir> && rustmlx quantize --type q4_k_m --imatrix imatrix.gguf --input <merged-dir> --output model-q4_k_m.gguf` |
+| **Procrustes steering** | Dense, MLX 4/8-bit, or GGUF | `rustmlx steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
+
+*(Note: `"peft_type": "PREFIX_TUNING"` is refused fail-closed with `Error::Unsupported` because virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.)*
 
 ## Quick start
 
@@ -110,14 +131,14 @@ A freshly created adapter has B = 0 and leaves the model's logits unchanged bit 
   `rank_pattern`, `alpha_pattern`, `layers_to_transform`, `modules_to_save`, `bias: "none"`, `task_type: "CAUSAL_LM"`, and
   PEFT's other fields at their defaults.
 
-Loading accepts adapters written by PEFT or Unsloth: f32, f16 or bf16 tensors; `target_modules` as leaf
-names, full module paths or `"all-linear"`; `rank_pattern`/`alpha_pattern` keys that are module names
-(PEFT treats them as regexes; other regex syntax is refused); `layers_to_transform`; and supported
-`modules_to_save` via `LoraAdapter::load_into`. These are refused with
-`Unsupported`: DoRA, `fan_in_fan_out`, unsupported `modules_to_save` (`embed_tokens`, tied/quantised
-`lm_head`, zero-centred norms), adapters on the embedding or `lm_head`, bias
-modes other than `"none"`, and any other non-default PEFT field. Unknown tensors, missing A/B or
-saved-module tensors, and shape mismatches are `Format` errors.
+Loading accepts adapters written by PEFT or Unsloth: f32, f16 or bf16 tensors; `"peft_type": "LORA"`
+(including `"use_dora": true` DoRA `.lora_magnitude_vector` / `.lora_magnitude_vector.weight`) and
+`"peft_type": "IA3"` (`.ia3_l` / `.ia3_l.weight`); `target_modules` as leaf names, full module paths
+or `"all-linear"`; `rank_pattern`/`alpha_pattern` keys that are module names (other regex syntax is
+refused); `layers_to_transform`; and supported `modules_to_save` via `LoraAdapter::load_into`. These
+are refused fail-closed with `Unsupported`: `"PREFIX_TUNING"`, `fan_in_fan_out`, PiSSA/OLoRA/CorDA/LoftQ
+`init_lora_weights`, unsupported `modules_to_save` (`embed_tokens`, tied/quantised `lm_head`,
+zero-centred norms), adapters on the embedding or `lm_head`, and bias modes other than `"none"`.
 
 Moving adapters between rustmlx and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
 underlying PEFT and Unsloth facts, with sources, are in [LORA_INTEROP.md](LORA_INTEROP.md). On MoE
@@ -239,8 +260,11 @@ cargo run --release -p rustmlx --example generate -- my-model "<prompt>"
 
 - Training computes in f32 (adapters, master weights, gradients, optimizer); QLoRA backward reads packed MLX affine and GGUF weights directly ([FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md)) without materialising dequantised weights.
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
-- No AdaLoRA or DoRA yet (attention + FFN + MoE expert LoRA, Philox dropout,
-  `modules_to_save` for decoder RMSNorms and untied dense `lm_head`, deterministic dense LoRA
-  merging/export, and `rustmlx::finetune` full dense fine-tuning are all supported). Merging into
-  quantised (MLX affine or GGUF) base weights is refused fail-closed; merge against the dense
+- **Supported post-training surface:** LoRA, QLoRA, LoRA+ (`--loraplus-lr-ratio`), DoRA & QDoRA
+  (`--dora`, row-chunked `||W + s BA||_2` with zero persistent dequant cache), IA³ (`--ia3`),
+  preference optimization (`rustmlx dpo-train`: `DPO` with zero-extra-RAM `DetachedRefGuard`,
+  `SimPO`, and `ORPO`), MoE `attn` / `shared-expert` / `experts` (`3-D switch_mlp` & `2-D PEFT`),
+  Philox dropout, `modules_to_save` (`RMSNorm` + untied dense `lm_head`), deterministic dense
+  `lora-merge` (`LoRA`, `DoRA`, and `IA³`), and `rustmlx full-train`. Merging into quantised
+  (MLX affine or GGUF) base weights is refused fail-closed; merge against the dense
   `bf16`/`f16`/`f32` safetensors base instead.

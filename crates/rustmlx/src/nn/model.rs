@@ -449,7 +449,7 @@ impl LlamaModel {
                 Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
                 None => o,
             };
-            let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, self.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.matmul_impl)?;
             x = add(&x, &yo)?;
             let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;

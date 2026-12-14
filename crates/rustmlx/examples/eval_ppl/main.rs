@@ -289,6 +289,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
     let mut tokenizer: Option<Tokenizer> = None;
     let mut source = if let Some(m) = &a.model {
         let g = Gguf::open(m, device)?;
+        g.check_arch()?;
         let n_vocab = match g.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
             Some(t) => t.len(),
             None => return Err(Error::Format(format!("{m}: no tokenizer.ggml.tokens"))),

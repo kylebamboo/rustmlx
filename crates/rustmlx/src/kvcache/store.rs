@@ -146,11 +146,9 @@ impl KvCache {
                 "Muse-Glimmer per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),
             ));
         }
-        if m.gemma4.as_ref().is_some_and(|g4| g4.config.sliding_window > 0 && g4.config.is_swa.iter().any(|&s| s))
-            && (config.window.is_some() || config.quant.is_some())
-        {
+        if m.gemma4.is_some() && (config.window.is_some() || config.quant.is_some()) {
             return Err(crate::Error::Unsupported(
-                "Gemma 4 per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),
+                "Gemma 4 heterogeneous SWA / global-512 attention does not support --kv-window or --kv-quant cache overrides".into(),
             ));
         }
         config.validate(m.config.head_dim)?;

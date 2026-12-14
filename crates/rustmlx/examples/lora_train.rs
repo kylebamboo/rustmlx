@@ -35,10 +35,11 @@
 //! models and checks; train real models on the GPU. Then try the adapter with
 //! `generate --adapter <adapter-dir> <model> "<prompt>"`.
 
+use rustmlx::dpo::chat::ChatDelimiters;
 use rustmlx::json;
 use rustmlx::lora::{
-    Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask, estimate_memory, parse_merge_dtype,
-    save_merged_checkpoint,
+    Batch, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, completion_mask, estimate_memory,
+    parse_merge_dtype, save_merged_checkpoint,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::optim::{LrSchedule, LrScheduleKind};
@@ -54,7 +55,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -113,6 +114,7 @@ training & optimiser options:
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
   --warmup-steps W                 Linear warmup steps from lr/W to lr (default: 0)
   --min-lr M                       Floor learning rate at final decay step (default: 0.0)
+  --loraplus-lr-ratio R            LoRA+ lora_B / lora_A LR ratio (default: 1.0; 16.0 recommended)
   --batch B                        Sequences per micro-batch, right-padded (default: 1)
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
@@ -122,6 +124,9 @@ adapter rank, targets & PEFT options:
   --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)
   --alpha A                        LoRA alpha > 0 (default: 16.0; typically 2 * rank)
   --rslora                         Rank-stabilised scaling alpha / sqrt(r) (recommended for rank >= 32)
+  --dora                           Weight-Decomposed LoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
+  --ia3                            Train lightweight IA3 scaling vectors (PEFT peft_type = IA3, ia3_l)
+  --feedforward-modules LIST       IA3 input-scaled feedforward modules (default: down_proj, or o_proj on MoE)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
   --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
                                    attn+shared-expert | linear-attn | a,b
@@ -150,11 +155,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let (mut steps, mut lr, mut cfg) = (60usize, 1e-3f32, LoraConfig::default());
     let (mut sched_kind, mut warmup_steps, mut min_lr) = (LrScheduleKind::Constant, 0usize, 0.0f32);
+    let mut loraplus_lr_ratio = 1.0f32;
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut mlp, mut data, mut out, mut model_path) = (false, false, None, None, None);
     let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
+    let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = |what: &str| -> String {
@@ -180,6 +187,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--mlp" => mlp = true,
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
+            "--dora" => cfg.use_dora = true,
+            "--ia3" => use_ia3 = true,
+            "--feedforward-modules" => {
+                ia3_ffn_spec = Some(val("comma-separated module names").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+            }
+            "--loraplus-lr-ratio" => loraplus_lr_ratio = num(val("a positive ratio")) as f32,
             "--peft-experts" => peft_experts = true,
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
@@ -251,6 +264,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let t0 = Instant::now();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, device)?;
+        g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model()?)
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
@@ -299,8 +313,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             )));
         }
     }
+    if use_ia3 && cfg.use_dora {
+        return Err(rustmlx::Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
+    }
     let mem_est = estimate_memory(&model, &cfg)?;
-    let mode_tag = if mem_est.is_qlora { "QLoRA" } else { "LoRA" };
+    let mode_tag = if use_ia3 {
+        "IA3"
+    } else {
+        match (mem_est.is_qlora, cfg.use_dora) {
+            (true, true) => "QDoRA",
+            (false, true) => "DoRA",
+            (true, false) => "QLoRA",
+            (false, false) => "LoRA",
+        }
+    };
     eprintln!(
         "loaded in {:.2?} ({} layers, {device:?}, {mode_tag} on {} base, {:.2} GiB base weights)",
         t0.elapsed(),
@@ -323,43 +349,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 .collect::<Result<_>>()?
         }
     };
-    let (open, close) = if tok.token_to_id("<|im_start|>").is_some() {
-        (("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n"), "<|im_end|>")
-    } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
-        let user = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜><｜User｜>" } else { "<｜User｜>" };
-        let asst = if tok.token_to_id("<think>").is_some() { "<｜Assistant｜><think>\n" } else { "<｜Assistant｜>" };
-        ((user, asst), "<｜end▁of▁sentence｜>")
-    } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
-        let user = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|><|header_start|>user<|header_end|>\n\n" } else { "<|header_start|>user<|header_end|>\n\n" };
-        ((user, "<|eot|><|header_start|>assistant<|header_end|>\n\n"), "<|eot|>")
-    } else if tok.token_to_id("<|start_header_id|>").is_some() {
-        (("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n", "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"), "<|eot_id|>")
-    } else if tok.token_to_id("<|start|>").is_some()
-        && tok.token_to_id("<|message|>").is_some()
-        && tok.token_to_id("<|eot|>").is_some()
-    {
-        let user = if tok.token_to_id("<|begin_of_text|>").is_some() {
-            "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>"
-        } else {
-            "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>"
-        };
-        ((user, "<|eot|><|start|>assistant to=user<|message|>"), "<|eot|>")
-    } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
-        let user = if tok.token_to_id("<bos>").is_some() { "<bos><|turn>user\n" } else { "<|turn>user\n" };
-        let model_hdr = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
-            "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-        } else {
-            "<turn|>\n<|turn>model\n"
-        };
-        ((user, model_hdr), "<turn|>")
-    } else {
-        eprintln!("unknown chat format (no ChatML, Llama 3, or DeepSeek special tokens)");
-        std::process::exit(2);
-    };
+    let delim = ChatDelimiters::detect(&tok).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
     let mut examples = vec![];
     for (p, r) in &pairs {
-        let prompt = tok.encode(&format!("{}{p}{}", open.0, open.1), false)?;
-        let full = tok.encode(&format!("{}{p}{}{r}{close}", open.0, open.1), false)?;
+        let prompt = tok.encode(&format!("{}{p}{}", delim.user_open, delim.assistant_open), false)?;
+        let full = tok.encode(&format!("{}{p}{}{r}{}", delim.user_open, delim.assistant_open, delim.turn_close), false)?;
         if full.get(..prompt.len()) != Some(&prompt[..]) {
             eprintln!("the prompt's tokens are not a prefix of the full sequence: {p:?}");
             std::process::exit(2);
@@ -372,7 +369,21 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     }
 
-    let adapter = LoraAdapter::new(&model, cfg)?;
+    let adapter = if use_ia3 {
+        let mut ic = Ia3Config::for_model(&model.config);
+        if targets_spec.is_some() || mlp || linear_attn {
+            ic.target_modules = cfg.target_modules.clone();
+        }
+        if let Some(ffn_list) = ia3_ffn_spec {
+            ic.feedforward_modules = ffn_list;
+        }
+        ic.layers_to_transform = cfg.layers_to_transform.clone();
+        ic.modules_to_save = cfg.modules_to_save.clone();
+        ic.base_model_name_or_path = cfg.base_model_name_or_path.clone();
+        LoraAdapter::new_ia3(&model, ic)?
+    } else {
+        LoraAdapter::new(&model, cfg)?
+    };
     let n_params: usize = adapter.params().iter().map(|p| p.size()).sum();
     let est_mb = (n_params as f64 * 12.0) / (1u64 << 20) as f64; // f32 params + AdamW m/v
     eprintln!("trainable: {:.2}M params (~{est_mb:.1} MiB f32 params + AdamW state)", n_params as f64 / 1e6);
@@ -381,7 +392,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
     model.adapter = Some(adapter);
-    let mut trainer = LoraTrainer::new(&model, lr, 0.0)?;
+    let mut trainer = LoraTrainer::new(&model, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are
     // never attended by real tokens and never targets)
     // (only if it is a row of the model's embedding: some tokenizers list added tokens beyond it)

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 mod batching;
 mod deepseek_qwen;
+mod dora;
 mod dropout_targets;
 mod files;
 mod hybrid;

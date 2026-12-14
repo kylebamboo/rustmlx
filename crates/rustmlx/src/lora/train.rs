@@ -36,7 +36,7 @@ fn head_nll_chunk(head: &Linear, hc: &Array, ids_slice: &[u32], post: crate::mus
 
 /// Per-target negative log-likelihoods `[n]` (`F32`) from gathered hidden rows `x_tgt` (`[n, D]`),
 /// evaluated in checkpointed target-row chunks when `n > chunk` (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
-fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
+pub(crate) fn target_nlls(model: &LlamaModel, x_tgt: &Array, ids: &[u32]) -> Result<Array> {
     let n = ids.len();
     let h = model.norm_hidden_for_logits(x_tgt)?;
     let head = model.head_linear();
@@ -237,7 +237,7 @@ pub fn loss(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<Array> 
     let rows: Vec<u32> = targets.iter().map(|&i| to_u32(i - 1)).collect::<Result<_>>()?;
     let ids: Vec<u32> = targets.iter().map(|&i| tokens[i]).collect();
     // every other token is checked by the embedding; targets are only ever gathered
-    let v = model.config.vocab_size;
+    let v = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
     if let Some(&bad) = ids.iter().find(|&&id| id as usize >= v) {
         return Err(Error::InvalidArgument(format!("target token id {bad} >= vocabulary size {v}")));
     }
@@ -365,7 +365,7 @@ pub fn batch_nll_sum(model: &LlamaModel, batch: &Batch) -> Result<Array> {
     let tr = batch.target_rows();
     let n = tr.len();
     let dev = model.device;
-    let v = model.config.vocab_size;
+    let v = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
     if let Some(&(_, bad)) = tr.iter().find(|&&(_, id)| id as usize >= v) {
         return Err(Error::InvalidArgument(format!("target token id {bad} >= vocabulary size {v}")));
     }
@@ -419,23 +419,24 @@ struct Accum {
 /// per update. All state lives in the trainer.
 pub struct LoraTrainer {
     pub opt: AdamW,
+    loraplus_lr_ratio: f32,
     accum: Option<Accum>,
     /// Completed optimizer steps (key component for deterministic LoRA dropout).
     dropout_step: u32,
 }
 
-struct Trainable {
-    /// f32 master parameters (LoRA A/B then saved f32 masters) — updated by AdamW.
-    masters: Vec<Array>,
-    /// Differentiation leaves in `LlamaModel` (LoRA A/B then saved model weights in their storage dtype).
-    leaves: Vec<Array>,
-    /// Number of LoRA A/B tensors preceding any `modules_to_save` tensors.
-    n_lora: usize,
+pub(crate) struct Trainable {
+    /// f32 master parameters (LoRA A/B[/m] then saved f32 masters) — updated by AdamW.
+    pub(crate) masters: Vec<Array>,
+    /// Differentiation leaves in `LlamaModel` (LoRA A/B[/m] then saved model weights in their storage dtype).
+    pub(crate) leaves: Vec<Array>,
+    /// Number of LoRA/DoRA tensors preceding any `modules_to_save` tensors.
+    pub(crate) n_lora: usize,
     /// Storage dtypes of the saved modules (`leaves[n_lora..]`).
-    saved_dtypes: Vec<Dtype>,
+    pub(crate) saved_dtypes: Vec<Dtype>,
 }
 
-fn trainable(model: &LlamaModel) -> Result<Trainable> {
+pub(crate) fn trainable(model: &LlamaModel) -> Result<Trainable> {
     if model.is_f32_residual() {
         return Err(Error::Unsupported("LoRA training is not supported on --f32-residual models (inference-only)".into()));
     }
@@ -451,13 +452,13 @@ fn trainable(model: &LlamaModel) -> Result<Trainable> {
     Ok(Trainable { masters, leaves, n_lora, saved_dtypes: ad.saved_dtypes() })
 }
 
-fn leaf_ids(t: &Trainable) -> Vec<usize> {
+pub(crate) fn leaf_ids(t: &Trainable) -> Vec<usize> {
     t.masters.iter().chain(&t.leaves[t.n_lora..]).map(|p| p.ptr_id() as usize).collect()
 }
 
 /// Exact widening of `modules_to_save` gradients from their storage dtype `dt` to f32: bit-identical
 /// to the VJP of `Cast(F32 -> dt)` (docs/FP_CONTRACT_MODULES_TO_SAVE.md).
-fn widen_saved_grads(mut grads: Vec<Array>, n_lora: usize) -> Result<Vec<Array>> {
+pub(crate) fn widen_saved_grads(mut grads: Vec<Array>, n_lora: usize) -> Result<Vec<Array>> {
     for g in &mut grads[n_lora..] {
         if g.dtype() != Dtype::F32 {
             *g = g.try_astype(Dtype::F32)?;
@@ -466,7 +467,7 @@ fn widen_saved_grads(mut grads: Vec<Array>, n_lora: usize) -> Result<Vec<Array>>
     Ok(grads)
 }
 
-fn scalar_value(a: &Array) -> Result<f32> {
+pub(crate) fn scalar_value(a: &Array) -> Result<f32> {
     a.to_vec()?.first().copied().ok_or_else(|| Error::Internal("empty scalar".into()))
 }
 
@@ -474,7 +475,37 @@ impl LoraTrainer {
     /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
         let t = trainable(model)?;
-        Ok(LoraTrainer { opt: AdamW::new(&t.masters, lr, weight_decay)?, accum: None, dropout_step: 0 })
+        Ok(LoraTrainer {
+            opt: AdamW::new(&t.masters, lr, weight_decay)?,
+            loraplus_lr_ratio: 1.0,
+            accum: None,
+            dropout_step: 0,
+        })
+    }
+
+    /// Current LoRA+ `lora_B / lora_A` learning-rate ratio (`1.0` = standard uniform LR).
+    pub fn loraplus_lr_ratio(&self) -> f32 {
+        self.loraplus_lr_ratio
+    }
+
+    /// Configure LoRA+ (`eta_B = ratio * eta_A`, `1.0` on `lora_A`, DoRA `m`, and `modules_to_save`
+    /// masters; `docs/FP_CONTRACT_DORA.md` §1).
+    pub fn set_loraplus_lr_ratio(&mut self, model: &LlamaModel, ratio: f32) -> Result<()> {
+        let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let mults = ad.param_lr_mults(ratio)?;
+        if ratio == 1.0 {
+            self.opt.clear_lr_mults();
+        } else {
+            self.opt.set_lr_mults(mults)?;
+        }
+        self.loraplus_lr_ratio = ratio;
+        Ok(())
+    }
+
+    /// Builder form of [`LoraTrainer::set_loraplus_lr_ratio`].
+    pub fn with_loraplus(mut self, model: &LlamaModel, ratio: f32) -> Result<Self> {
+        self.set_loraplus_lr_ratio(model, ratio)?;
+        Ok(self)
     }
 
     /// Current AdamW learning rate.

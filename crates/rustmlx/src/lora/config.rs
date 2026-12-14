@@ -265,6 +265,10 @@ pub struct LoraConfig {
     pub target_modules: Targets,
     /// Rank-stabilised LoRA: scale `alpha / sqrt(r)` instead of `alpha / r`.
     pub use_rslora: bool,
+    /// Weight-Decomposed Low-Rank Adaptation (`PEFT use_dora`; default `false`): decomposes
+    /// `W + s * B @ A` into trainable row magnitude `m` (`lora_magnitude_vector`) and unit-norm
+    /// direction (`docs/FP_CONTRACT_DORA.md` §2).
+    pub use_dora: bool,
     /// Training-time input dropout probability in `[0, 1)` (PEFT `lora_dropout`; default `0.0`).
     /// Bit-exact Philox-4x32-10 during training; never applied during inference
     /// (docs/FP_CONTRACT_LORA_DROPOUT.md).
@@ -294,6 +298,7 @@ impl Default for LoraConfig {
             alpha: 16.0,
             target_modules: Targets::Modules(["q_proj", "k_proj", "v_proj", "o_proj"].iter().map(|s| s.to_string()).collect()),
             use_rslora: false,
+            use_dora: false,
             dropout: 0.0,
             rank_pattern: vec![],
             alpha_pattern: vec![],

@@ -520,6 +520,8 @@ impl GatedDeltaNet {
         let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
         let gate = if self.sigmoid_gate { sigmoid_f32(&zf)? } else { silu_f32(&zf)? };
         let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
+        let g_flat = crate::lora::scale_input(&g.try_reshape(&[b, t, nv])?, lora[4])?;
+        let g = g_flat.try_reshape(&[b, t, hv, dv])?;
         let mut gt = g.clone();
         if let Some(hk) = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
             // grouped head g * R + r -> tiled position r * Hk + g
@@ -527,7 +529,7 @@ impl GatedDeltaNet {
         }
         let out = self.out.forward_with(&gt.try_reshape(&[b, t, nv])?, mm)?;
         // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
-        let [out] = crate::lora::adapt_all(vec![out], &g.try_reshape(&[b, t, nv])?, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
+        let [out] = crate::lora::adapt_all(vec![out], &g_flat, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
         Ok((out, LinearState { conv: conv_next, s: s1 }))
     }
 }

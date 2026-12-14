@@ -127,6 +127,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let t0 = Instant::now();
     let (tok, mut model) = if is_gguf {
         let g = Gguf::open(&model_path, device)?;
+        g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model_with(GgufLoadOptions { f32_residual })?)
     } else {
         if f32_residual {

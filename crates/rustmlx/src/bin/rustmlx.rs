@@ -11,6 +11,8 @@ mod bench_long;
 mod bench_prefill;
 #[path = "../../examples/device_info.rs"]
 mod device_info;
+#[path = "../../examples/dpo_train.rs"]
+mod dpo_train;
 #[path = "../../examples/eval_ppl/main.rs"]
 mod eval_ppl;
 #[path = "../../examples/full_train.rs"]
@@ -40,8 +42,9 @@ usage:
 
 subcommands:
   generate      (gen, run)       Generate text from a safetensors dir or .gguf (with optional --adapter)
-  lora-train    (lora_train)     Train a LoRA (bf16/f16/f32) or QLoRA (MLX 4/8-bit, GGUF) adapter
-  lora-merge    (lora_merge)     Merge a LoRA adapter into a dense safetensors base checkpoint
+  lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
+  dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO) over LoRA / QLoRA / DoRA
+  lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
   quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q5_K_M, Q3_K_M, ...)
@@ -59,6 +62,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
     match cmd {
         "generate" | "gen" | "run" => generate::run_cli(rest),
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
+        "dpo-train" | "dpo_train" | "dpo" => dpo_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),
         "full-train" | "full_train" | "finetune" => full_train::run_cli(rest),
         "imatrix" => imatrix::run_cli(rest),

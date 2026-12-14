@@ -1,14 +1,19 @@
 //! The adapted layer, the adapters of a model, and PEFT-layout save/load (docs/FP_CONTRACT.md
 //! "LoRA").
 
+use super::dora::{self, DoraBase, DoraState};
+use super::ia3::{self, Ia3Config, Ia3State};
 use super::io::peft_prefix;
 use super::saved::{self, SavedKind, SavedModule};
 use super::{LoraConfig, Module};
-use crate::nn::{FeedForward, LlamaModel};
+use crate::nn::LlamaModel;
 use crate::random::Key;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+type ReboundDora = (usize, Module, DoraBase, Option<Array>, Array);
+pub(crate) type SuspendedRef = (LoraAdapter, Vec<(usize, Array)>);
 
 /// Domain-separation mask for dropout RNG seed (distinct from A initialisation).
 const DROPOUT_SEED_MASK: u64 = 0x4452_4F50_4F55_5400;
@@ -60,19 +65,41 @@ impl Drop for DropoutGuard {
 }
 
 /// One adapter: `A` `[r, in]` and `B` `[out, r]` (or `[E, r, in]` and `[E, out, r]` for packed
-/// MoE experts), f32, and its scale.
+/// MoE experts), f32, optional DoRA magnitude/norm state, and its scale.
 #[derive(Clone)]
 pub struct LoraLayer {
     pub a: Array,
     pub b: Array,
     pub scale: f32,
     pub(super) slot: Option<DropoutSlot>,
+    pub(super) dora: Option<DoraState>,
+    pub(super) ia3: Option<Ia3State>,
 }
 
 impl LoraLayer {
-    /// Construct a standalone adapted layer without dropout.
+    /// Construct a standalone adapted layer without dropout or DoRA.
     pub fn new(a: Array, b: Array, scale: f32) -> LoraLayer {
-        LoraLayer { a, b, scale, slot: None }
+        LoraLayer { a, b, scale, slot: None, dora: None, ia3: None }
+    }
+
+    /// Trainable DoRA `lora_magnitude_vector` (`F32 [out]` or `F32 [E, out]`), if `use_dora`.
+    pub fn magnitude(&self) -> Option<&Array> {
+        self.dora.as_ref().map(|d| &d.m)
+    }
+
+    /// Detached DoRA row L2 norm `||W + scale * (B @ A)||_2` (`F32 [out]` or `F32 [E, out]`), if `use_dora`.
+    pub fn dora_norm(&self) -> Option<&Array> {
+        self.dora.as_ref().map(|d| &d.norm)
+    }
+
+    /// Trainable IA³ scaling vector `ia3_l` (`F32`), if this is an IA³ layer.
+    pub fn ia3_vector(&self) -> Option<&Array> {
+        self.ia3.as_ref().map(|s| &s.l)
+    }
+
+    /// Whether this layer is a pre-projection input-scaled IA³ `feedforward_modules` layer.
+    pub fn is_ia3_feedforward(&self) -> bool {
+        self.ia3.as_ref().is_some_and(|s| s.is_feedforward)
     }
 
     fn dropout_input<'a>(&self, x32: &'a Array, slot_buf: &'a mut Option<Array>) -> Result<&'a Array> {
@@ -106,8 +133,14 @@ impl LoraLayer {
     /// docs/FP_CONTRACT_LORA_DROPOUT.md). During training with active dropout, `x_in` is
     /// `where(u >= p, x32 * inv_keep, +0.0)`; otherwise `x_in = x32`.
     pub fn apply(&self, x32: &Array, base: &Array) -> Result<Array> {
+        if let Some(ia3_st) = &self.ia3 {
+            return ia3::apply_ia3_2d(ia3_st, base);
+        }
         let mut x_drop = None;
         let x_in = self.dropout_input(x32, &mut x_drop)?;
+        if let Some(dora) = &self.dora {
+            return dora::apply_dora_2d(x_in, &self.a, &self.b, self.scale, dora, base);
+        }
         let h = x_in.try_matmul(&self.a.t())?;
         let u = h.try_matmul(&self.b.try_neg()?.t())?;
         let d = u.try_binary(&Array::scalar(self.scale, u.device())?, BinaryOp::Mul)?;
@@ -118,22 +151,34 @@ impl LoraLayer {
     /// idx, neg(B))) * s)` for routed input `x32` `[T, top_k, in]` (f32), expert indices `idx`
     /// `U32 [T, top_k]`, and base output `base` `[T, top_k, out]` (docs/FP_CONTRACT_MOE_LORA.md).
     pub fn apply_gathered(&self, x32: &Array, idx: &Array, base: &Array) -> Result<Array> {
+        if let Some(ia3_st) = &self.ia3 {
+            return ia3::apply_ia3_gathered(ia3_st, idx, base);
+        }
         let mut x_drop = None;
         let x_in = self.dropout_input(x32, &mut x_drop)?;
+        if let Some(dora) = &self.dora {
+            return dora::apply_dora_gathered(x_in, idx, &self.a, &self.b, self.scale, dora, base);
+        }
         let h = x_in.try_gather_matmul(idx, &self.a)?;
         let u = h.try_gather_matmul(idx, &self.b.try_neg()?)?;
         let d = u.try_binary(&Array::scalar(self.scale, u.device())?, BinaryOp::Mul)?;
         base.try_astype(Dtype::F32)?.try_binary(&d, BinaryOp::Sub)?.try_astype(base.dtype())
     }
 
-    /// Rank (`A.shape()[0]` for dense `[r, in]`, `A.shape()[1]` for packed experts `[E, r, in]`).
+    /// Rank (`A.shape()[0]` for dense `[r, in]`, `A.shape()[1]` for packed experts `[E, r, in]`; `1` for IA³).
     pub fn rank(&self) -> usize {
-        if self.a.ndim() == 3 { self.a.shape()[1] } else { self.a.shape()[0] }
+        if self.ia3.is_some() { 1 } else if self.a.ndim() == 3 { self.a.shape()[1] } else { self.a.shape()[0] }
     }
 
-    /// Expert count `E` for packed MoE expert adapters (`[E, r, in]`), or `None` for dense adapters.
+    /// Expert count `E` for packed MoE expert adapters (`[E, r, in]` or `[E, ..]` IA³), or `None` for dense adapters.
     pub fn num_experts(&self) -> Option<usize> {
-        if self.a.ndim() == 3 { Some(self.a.shape()[0]) } else { None }
+        if let Some(ia3_st) = &self.ia3 {
+            if ia3_st.l.ndim() == 3 { Some(ia3_st.l.shape()[0]) } else { None }
+        } else if self.a.ndim() == 3 {
+            Some(self.a.shape()[0])
+        } else {
+            None
+        }
     }
 }
 
@@ -179,6 +224,7 @@ pub(crate) fn adapt_gathered_all(base: Vec<Array>, x: &Array, idx: &Array, ls: &
 /// any full-rank `modules_to_save` master weights (docs/FP_CONTRACT_MODULES_TO_SAVE.md).
 pub struct LoraAdapter {
     pub config: LoraConfig,
+    pub(super) ia3_cfg: Option<Ia3Config>,
     pub(super) layers: Vec<[Option<LoraLayer>; Module::COUNT]>,
     pub(super) saved: Vec<SavedModule>,
     /// The model's decoder prefix (`model.`, or `model.language_model.` for Qwen3.5): the
@@ -210,20 +256,27 @@ impl Clone for LoraAdapter {
             })
             .collect();
         let saved = self.saved.iter().map(|s| SavedModule { installed: None, inherited: s.installed.clone().or_else(|| s.inherited.clone()), ..s.clone() }).collect();
-        LoraAdapter { config: self.config.clone(), layers, saved, prefix: self.prefix.clone(), id }
+        LoraAdapter { config: self.config.clone(), ia3_cfg: self.ia3_cfg.clone(), layers, saved, prefix: self.prefix.clone(), id }
     }
 }
 
 impl LoraAdapter {
+    /// Whether this adapter is an IA³ (`peft_type = "IA3"`) adapter.
+    pub fn is_ia3(&self) -> bool {
+        self.ia3_cfg.is_some()
+    }
+
+    /// IA³ configuration if this adapter was created or loaded with `peft_type = "IA3"`.
+    pub fn ia3_config(&self) -> Option<&Ia3Config> {
+        self.ia3_cfg.as_ref()
+    }
+
     /// Fresh adapters for `model` (docs/FP_CONTRACT.md "LoRA", initialisation): B = +0, A
     /// uniform in (-1/sqrt(in), 1/sqrt(in)) from `Key::new(seed).fold_in(layer).fold_in(m)`.
     /// The model's logits are unchanged until B moves. Evaluated on the model's device.
     pub fn new(model: &LlamaModel, config: LoraConfig) -> Result<LoraAdapter> {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
-        }
-        if model.inkling2.is_some() {
-            return Err(Error::Unsupported("LoRA fine-tuning is not yet supported on Inkling 2 looped models".into()));
         }
         let c = &model.config;
         config.validate(c)?;
@@ -253,7 +306,7 @@ impl LoraAdapter {
                 let a = u.try_binary(&s(2.0)?, BinaryOp::Mul)?.try_binary(&s(1.0)?, BinaryOp::Sub)?.try_binary(&s(bound)?, BinaryOp::Mul)?;
                 let b = s(0.0)?.try_broadcast_to(&b_shape)?.try_contiguous()?;
                 let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
-                slots[m.index()] = Some(LoraLayer { a, b, scale, slot });
+                slots[m.index()] = Some(LoraLayer { a, b, scale, slot, dora: None, ia3: None });
             }
             layers.push(slots);
         }
@@ -271,7 +324,18 @@ impl LoraAdapter {
         }
         let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
         crate::eval(&all_eval)?;
-        Ok(LoraAdapter { config, layers, saved, prefix: peft_prefix(model), id })
+        if config.use_dora {
+            for (i, slots) in layers.iter_mut().enumerate() {
+                for m in Module::ALL {
+                    if let Some(l) = &mut slots[m.index()] {
+                        let (base, bias) = DoraBase::extract(model, i, m)?;
+                        let (raw_m, norm) = dora::compute_dora_raw_and_denom(&base, &l.a, &l.b, l.scale)?;
+                        l.dora = Some(DoraState { m: raw_m, norm, base, bias });
+                    }
+                }
+            }
+        }
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id })
     }
 
     /// Activate training-time dropout for `(step, micro_batch)` on this thread until the returned
@@ -312,22 +376,59 @@ impl LoraAdapter {
         self.saved.iter().map(|s| s.kind).collect()
     }
 
-    /// Number of LoRA A/B parameter tensors (preceding any `modules_to_save` master weights in
-    /// [`LoraAdapter::params`]).
+    /// Number of LoRA/DoRA/IA³ parameter tensors preceding any `modules_to_save` master weights
+    /// in [`LoraAdapter::params`].
     pub(crate) fn lora_param_count(&self) -> usize {
-        self.layers.iter().flatten().flatten().count() * 2
-    }
-
-    /// Every trainable array in the fixed order: LoRA A/B (layer, [`Module::index`], A before B),
-    /// then `modules_to_save` f32 master weights (layer norms, final norm, `lm_head`).
-    pub fn params(&self) -> Vec<Array> {
         self.layers
             .iter()
             .flatten()
             .flatten()
-            .flat_map(|l| [l.a.clone(), l.b.clone()])
-            .chain(self.saved.iter().map(|s| s.master.clone()))
-            .collect()
+            .map(|l| if l.ia3.is_some() { 1 } else if l.dora.is_some() { 3 } else { 2 })
+            .sum()
+    }
+
+    /// Every trainable array in the fixed order: per adapted `(layer, Module::index)`, `ia3_l`
+    /// (for IA³) or `A`, `B` (and DoRA `m` when `use_dora`), then `modules_to_save` f32 masters.
+    pub fn params(&self) -> Vec<Array> {
+        let mut out = Vec::with_capacity(self.lora_param_count() + self.saved.len());
+        for l in self.layers.iter().flatten().flatten() {
+            if let Some(ia3_st) = &l.ia3 {
+                out.push(ia3_st.l.clone());
+            } else {
+                out.push(l.a.clone());
+                out.push(l.b.clone());
+                if let Some(d) = &l.dora {
+                    out.push(d.m.clone());
+                }
+            }
+        }
+        out.extend(self.saved.iter().map(|s| s.master.clone()));
+        out
+    }
+
+    /// Per-parameter LoRA+ learning-rate multipliers matching [`LoraAdapter::params`] order
+    /// (`docs/FP_CONTRACT_DORA.md` §1): `loraplus_lr_ratio` on every `lora_B`, `1.0` on `lora_A`,
+    /// DoRA `lora_magnitude_vector` (`m`), IA³ `ia3_l`, and `modules_to_save` masters.
+    pub fn param_lr_mults(&self, loraplus_lr_ratio: f32) -> Result<Vec<f32>> {
+        if !(loraplus_lr_ratio.is_normal() && loraplus_lr_ratio > 0.0) {
+            return Err(Error::InvalidArgument(format!(
+                "loraplus_lr_ratio {loraplus_lr_ratio} must be a positive normal f32"
+            )));
+        }
+        let mut mults = Vec::with_capacity(self.lora_param_count() + self.saved.len());
+        for l in self.layers.iter().flatten().flatten() {
+            if l.ia3.is_some() {
+                mults.push(1.0);
+            } else {
+                mults.push(1.0);
+                mults.push(loraplus_lr_ratio);
+                if l.dora.is_some() {
+                    mults.push(1.0);
+                }
+            }
+        }
+        mults.resize(mults.len() + self.saved.len(), 1.0);
+        Ok(mults)
     }
 
     /// The corresponding `model` weight arrays for `modules_to_save` (in their storage dtype,
@@ -411,15 +512,60 @@ impl LoraAdapter {
     }
 
     fn set_lora_slice(&mut self, params: Vec<Array>) -> Result<()> {
-        let old: Vec<Array> = self.layers.iter().flatten().flatten().flat_map(|l| [l.a.clone(), l.b.clone()]).collect();
+        let mut old = Vec::with_capacity(self.lora_param_count());
+        for l in self.layers.iter().flatten().flatten() {
+            if let Some(ia3_st) = &l.ia3 {
+                old.push(ia3_st.l.clone());
+            } else {
+                old.push(l.a.clone());
+                old.push(l.b.clone());
+                if let Some(d) = &l.dora {
+                    old.push(d.m.clone());
+                }
+            }
+        }
         if params.len() != old.len() || params.iter().zip(&old).any(|(p, o)| p.shape() != o.shape() || p.dtype() != Dtype::F32 || p.device() != o.device()) {
             return Err(Error::InvalidArgument("LoRA parameters do not match the adapter".into()));
         }
+        enum StagedUpdate {
+            Ia3(Array),
+            Lora { a: Array, b: Array, dora: Option<(Array, Array)> },
+        }
         let mut it = params.into_iter();
-        for l in self.layers.iter_mut().flatten().flatten() {
-            if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                l.a = a;
-                l.b = b;
+        let mut staged: Vec<StagedUpdate> = Vec::new();
+        for l in self.layers.iter().flatten().flatten() {
+            if l.ia3.is_some() {
+                let lv = it.next().ok_or_else(|| Error::Internal("missing IA3 parameter".into()))?;
+                staged.push(StagedUpdate::Ia3(lv));
+            } else {
+                let a = it.next().ok_or_else(|| Error::Internal("missing LoRA A parameter".into()))?;
+                let b = it.next().ok_or_else(|| Error::Internal("missing LoRA B parameter".into()))?;
+                let dora_up = match &l.dora {
+                    Some(d) => {
+                        let m = it.next().ok_or_else(|| Error::Internal("missing DoRA magnitude parameter".into()))?;
+                        let norm = dora::compute_dora_norm(&d.base, &a, &b, l.scale)?;
+                        Some((m, norm))
+                    }
+                    None => None,
+                };
+                staged.push(StagedUpdate::Lora { a, b, dora: dora_up });
+            }
+        }
+        for (l, upd) in self.layers.iter_mut().flatten().flatten().zip(staged) {
+            match upd {
+                StagedUpdate::Ia3(lv) => {
+                    if let Some(ia3_st) = &mut l.ia3 {
+                        ia3_st.l = lv;
+                    }
+                }
+                StagedUpdate::Lora { a, b, dora: dora_up } => {
+                    l.a = a;
+                    l.b = b;
+                    if let (Some(d), Some((m, norm))) = (&mut l.dora, dora_up) {
+                        d.m = m;
+                        d.norm = norm;
+                    }
+                }
             }
         }
         Ok(())
@@ -435,9 +581,9 @@ impl LoraAdapter {
     /// on error `model` and `model.adapter` are unchanged and `self` is dropped (clone it first to
     /// keep it).
     pub fn install_into(mut self, model: &mut LlamaModel) -> Result<()> {
-        let ws = self.prepare_install(model)?;
+        let (ws, rebound_dora) = self.prepare_install(model)?;
         let prev = Self::detach_from(model)?;
-        if let Err(e) = self.commit_install(model, ws) {
+        if let Err(e) = self.commit_install(model, ws, rebound_dora) {
             if let Some(old) = prev
                 && let Err(e2) = old.install_into(model)
             {
@@ -449,9 +595,9 @@ impl LoraAdapter {
         Ok(())
     }
 
-    /// Validate this adapter against `model` and evaluate the `R_dt(master)` weights
-    /// [`Self::commit_install`] places, without mutating anything.
-    fn prepare_install(&self, model: &LlamaModel) -> Result<Vec<Array>> {
+    /// Validate this adapter against `model`, evaluate `R_dt(master)` weights, and rebind any DoRA
+    /// base handles + norms to `model` before mutating anything.
+    fn prepare_install(&self, model: &LlamaModel) -> Result<(Vec<Array>, Vec<ReboundDora>)> {
         self.check_lora_layers(model)?;
         let mut ws = Vec::with_capacity(self.saved.len());
         for s in &self.saved {
@@ -463,11 +609,37 @@ impl LoraAdapter {
         }
         let refs: Vec<&Array> = ws.iter().collect();
         crate::eval(&refs)?;
-        Ok(ws)
+        let mut rebound = Vec::new();
+        for (i, slots) in self.layers.iter().enumerate() {
+            for m in Module::ALL {
+                if let Some(l) = &slots[m.index()]
+                    && let Some(d) = &l.dora
+                {
+                    let (base, bias) = DoraBase::extract(model, i, m)?;
+                    let norm = dora::compute_dora_norm(&base, &l.a, &l.b, l.scale)?;
+                    if d.m.shape() != norm.shape() || d.m.device() != model.device {
+                        return Err(Error::InvalidArgument(format!(
+                            "{}: DoRA magnitude {:?} does not fit {:?}",
+                            m.path_at(&model.config, i),
+                            d.m.shape(),
+                            norm.shape()
+                        )));
+                    }
+                    rebound.push((i, m, base, bias, norm));
+                }
+            }
+        }
+        Ok((ws, rebound))
     }
 
-    /// Place weights from [`Self::prepare_install`] into `model`, recording originals.
-    fn commit_install(&mut self, model: &mut LlamaModel, ws: Vec<Array>) -> Result<()> {
+    /// Place weights from [`Self::prepare_install`] into `model`, recording originals and rebound
+    /// DoRA base handles.
+    fn commit_install(
+        &mut self,
+        model: &mut LlamaModel,
+        ws: Vec<Array>,
+        rebound_dora: Vec<ReboundDora>,
+    ) -> Result<()> {
         if ws.len() != self.saved.len() {
             return Err(Error::Internal("saved module weight count mismatch".into()));
         }
@@ -484,6 +656,15 @@ impl LoraAdapter {
             s.kind.set_model_weight(model, w)?;
             s.original = orig;
             s.installed = Some(handle);
+        }
+        for (i, m, base, bias, norm) in rebound_dora {
+            if let Some(l) = &mut self.layers[i][m.index()]
+                && let Some(d) = &mut l.dora
+            {
+                d.base = base;
+                d.bias = bias;
+                d.norm = norm;
+            }
         }
         Ok(())
     }
@@ -527,12 +708,46 @@ impl LoraAdapter {
         Ok(Some(ad))
     }
 
+    /// Temporarily suspend `model.adapter` and swap any installed `modules_to_save` weights back to
+    /// their recorded `original` base weights for a zero-extra-RAM reference forward pass
+    /// (`docs/FP_CONTRACT_DPO.md` §1). Pair with [`Self::resume_from_ref`].
+    pub(crate) fn suspend_for_ref(model: &mut LlamaModel) -> Result<Option<SuspendedRef>> {
+        let Some(ad) = model.adapter.take() else {
+            return Ok(None);
+        };
+        let mut swapped = Vec::new();
+        for (k, s) in ad.saved.iter().enumerate() {
+            if is_installed(s, model) {
+                let cur = match s.kind.model_weight(model) {
+                    Ok(w) => w.clone(),
+                    Err(e) => {
+                        Self::resume_from_ref(model, Some((ad, swapped)));
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = s.kind.set_model_weight(model, s.original.clone()) {
+                    Self::resume_from_ref(model, Some((ad, swapped)));
+                    return Err(e);
+                }
+                swapped.push((k, cur));
+            }
+        }
+        Ok(Some((ad, swapped)))
+    }
+
+    /// Restore a suspended adapter and its installed `modules_to_save` weights after a reference pass.
+    pub(crate) fn resume_from_ref(model: &mut LlamaModel, state: Option<SuspendedRef>) {
+        if let Some((ad, swapped)) = state {
+            for (k, prev) in swapped.into_iter().rev() {
+                let _ = ad.saved[k].kind.set_model_weight(model, prev);
+            }
+            model.adapter = Some(ad);
+        }
+    }
+
     pub(super) fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
-        }
-        if model.inkling2.is_some() {
-            return Err(Error::Unsupported("LoRA adapters are not yet supported on Inkling 2 looped models".into()));
         }
         if self.layers.len() != model.config.num_layers {
             return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), model.config.num_layers)));
@@ -542,6 +757,18 @@ impl LoraAdapter {
                 if let Some(x) = &l[m.index()] {
                     if !m.exists(&model.config, i) {
                         return Err(Error::InvalidArgument(format!("{}: the adapter has this module, but layer {i} of the model does not (another layer layout)", m.path(i))));
+                    }
+                    if let Some(ia3_st) = &x.ia3 {
+                        let want = ia3::want_ia3_shape(&model.config, i, m, ia3_st.is_feedforward);
+                        if ia3_st.l.shape() != want.as_slice() || ia3_st.l.device() != model.device {
+                            return Err(Error::InvalidArgument(format!(
+                                "{}: IA3 vector {:?} does not fit {want:?} on {:?}",
+                                m.path_at(&model.config, i),
+                                ia3_st.l.shape(),
+                                model.device
+                            )));
+                        }
+                        continue;
                     }
                     let (fin, fout) = m.dims_at(&model.config, i);
                     let r = x.rank();
@@ -559,6 +786,22 @@ impl LoraAdapter {
                             x.b.shape(),
                             model.device
                         )));
+                    }
+                    if let Some(d) = &x.dora {
+                        let want_m: Vec<usize> = if m.is_moe_expert(&model.config, i) {
+                            let e = model.config.moe.as_ref().map_or(0, |mc| mc.num_experts);
+                            vec![e, fout]
+                        } else {
+                            vec![fout]
+                        };
+                        if d.m.shape() != want_m.as_slice() || d.norm.shape() != want_m.as_slice() || d.m.device() != model.device {
+                            return Err(Error::InvalidArgument(format!(
+                                "{}: DoRA magnitude {:?} does not fit {want_m:?} on {:?}",
+                                m.path_at(&model.config, i),
+                                d.m.shape(),
+                                model.device
+                            )));
+                        }
                     }
                 }
             }
@@ -586,110 +829,12 @@ impl LoraAdapter {
     }
 }
 
-/// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA adapters (if any).
-pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &crate::nn::Block, h: &Array) -> Result<Array> {
-    use crate::lora::Module as M;
-    let mm = model.matmul_impl;
-    let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
-    match &layer.mlp {
-        FeedForward::Dense(mlp) => {
-            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[lora(M::Gate), lora(M::Up)])?;
-            let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-            let s = Array::try_swiglu(g, u)?;
-            let [yd] = crate::lora::adapt_all(vec![mlp.down.forward_with(&s, mm)?], &s, &[lora(M::Down)])?.try_into().map_err(|_| Error::Internal("down yields one output".into()))?;
-            Ok(yd)
-        }
-        FeedForward::Moe(moe) => moe_forward_adapted(
-            moe,
-            h,
-            [lora(M::Gate), lora(M::Up), lora(M::Down)],
-            [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
-            mm,
-        ),
-    }
-}
-
-/// Sparse MoE forward with optional packed-expert and shared-expert LoRA adapters
-/// (docs/FP_CONTRACT_MOE_LORA.md).
-fn moe_forward_adapted(
-    moe: &crate::moe::SparseMoe,
-    x: &Array,
-    [gate_l, up_l, down_l]: [Option<&LoraLayer>; 3],
-    [sh_gate_l, sh_up_l, sh_down_l]: [Option<&LoraLayer>; 3],
-    mm: crate::MatmulImpl,
-) -> Result<Array> {
-    if gate_l.is_none() && up_l.is_none() && down_l.is_none() && sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
-        return moe.forward_with(x, mm);
-    }
-    let d = x.shape().last().copied().unwrap_or(0);
-    let t = x.size().checked_div(d).unwrap_or(0);
-    let h = x.try_reshape(&[t, d])?;
-    let dt = h.dtype();
-    let logits = moe.router.forward_with(&h, mm)?;
-    let (idx, w, hb) = if moe.sigmoid_pre_input {
-        let l32 = logits.try_astype(Dtype::F32)?;
-        let idx = l32.try_top_k(moe.top_k)?;
-        let w = crate::moe::sigmoid(&l32.try_gather_last(&idx)?, dt)?;
-        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?.try_binary(&w.try_reshape(&[t, moe.top_k, 1])?, BinaryOp::Mul)?;
-        (idx, w, hb)
-    } else {
-        let (idx, w) = crate::moe::route(&logits, moe.top_k, moe.norm_topk_prob, dt)?;
-        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
-        (idx, w, hb)
-    };
-    let a = if gate_l.is_none() && up_l.is_none() {
-        match (&moe.gate, &moe.up) {
-            (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
-            (
-                crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
-                crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
-            ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
-        }
-    } else {
-        let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
-        let u_base = moe.up.forward_with(&hb, &idx, mm)?;
-        let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
-        let [g, u] = gu.as_slice() else { return Err(Error::Internal("expert gate_up yields two outputs".into())) };
-        Array::try_swiglu(g, u)?
-    };
-    let y_base = moe.down.forward_with(&a, &idx, mm)?;
-    let [y] = adapt_gathered_all(vec![y_base], &a, &idx, &[down_l])?.try_into().map_err(|_| Error::Internal("expert down yields one output".into()))?;
-    let mut out = if moe.sigmoid_pre_input {
-        let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
-        for s in 1..moe.top_k {
-            acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
-        }
-        acc
-    } else {
-        crate::moe::combine(&w, &y)?
-    };
-    if let Some(s) = &moe.shared {
-        let mut sh = if sh_gate_l.is_none() && sh_up_l.is_none() && sh_down_l.is_none() {
-            s.mlp.forward_with(&h, mm)?
-        } else {
-            let gu = crate::lora::adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
-            let [sg, su] = gu.as_slice() else { return Err(Error::Internal("shared gate_up yields two outputs".into())) };
-            let sa = Array::try_swiglu(sg, su)?;
-            let [sd] = crate::lora::adapt_all(vec![s.mlp.down.forward_with(&sa, mm)?], &sa, &[sh_down_l])?
-                .try_into()
-                .map_err(|_| Error::Internal("shared down yields one output".into()))?;
-            sd
-        };
-        if let Some(g) = &s.gate {
-            sh = crate::moe::sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
-        }
-        out = out.try_binary(&sh, BinaryOp::Add)?;
-    }
-    out.try_reshape(x.shape())
-}
-
 /// Whether saved module `s` is installed in `model` (the model holds its installed weight).
 pub(super) fn is_installed(s: &SavedModule, model: &LlamaModel) -> bool {
     s.installed.as_ref().zip(s.kind.model_weight(model).ok()).is_some_and(|(ins, w)| ins.ptr_id() == w.ptr_id())
 }
 
 /// Whether `model.adapter` has any `modules_to_save` weight installed in `model`.
-fn attached_has_installed(model: &LlamaModel) -> bool {
+pub(super) fn attached_has_installed(model: &LlamaModel) -> bool {
     model.adapter.as_ref().is_some_and(|a| a.saved.iter().any(|s| is_installed(s, model)))
 }

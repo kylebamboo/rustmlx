@@ -20,7 +20,7 @@ const KINDS_H: [bool; 3] = [true, false, true]; // linear, full, linear
 const ROT: usize = HD / 2; // partial_rotary_factor 0.5
 
 #[derive(Copy, Clone, Debug, PartialEq)]
-enum HKind {
+pub(super) enum HKind {
     F32,
     Bf16,
     Mlx4,
@@ -137,7 +137,7 @@ fn hbuild_big(k: HKind, dev: Device, big: f32) -> LlamaModel {
     hbuild_with(k, dev, big, "model.language_model", &KINDS_H)
 }
 
-fn hbuild(k: HKind, dev: Device) -> LlamaModel {
+pub(super) fn hbuild(k: HKind, dev: Device) -> LlamaModel {
     hbuild_big(k, dev, 1.0)
 }
 
@@ -147,7 +147,7 @@ pub(super) fn hbuild_f32(dev: Device) -> LlamaModel {
 
 /// A GGUF-style `out_proj` whose input columns are in llama.cpp's tiled value-head order: the
 /// base reads the tiled copy of the gated output, an adapter the Hugging Face order.
-fn tile_out_proj(m: &mut LlamaModel) {
+pub(super) fn tile_out_proj(m: &mut LlamaModel) {
     for b in &mut m.layers {
         if let Mixer::Linear(la) = &mut b.mixer {
             la.out_tiled = Some(HK);

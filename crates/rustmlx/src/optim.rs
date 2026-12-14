@@ -43,6 +43,7 @@ pub struct AdamW {
     pub b2: f32,
     pub eps: f32,
     pub weight_decay: f32,
+    lr_mults: Option<Vec<f32>>,
     t: u32,
     m: Vec<Array>,
     v: Vec<Array>,
@@ -58,10 +59,45 @@ impl AdamW {
             b2: 0.999,
             eps: 1e-8,
             weight_decay,
+            lr_mults: None,
             t: 0,
             m: params.iter().map(zeros).collect::<Result<_>>()?,
             v: params.iter().map(zeros).collect::<Result<_>>()?,
         })
+    }
+
+    /// Optional per-parameter learning-rate multipliers (`docs/FP_CONTRACT_DORA.md` §1).
+    pub fn lr_mults(&self) -> Option<&[f32]> {
+        self.lr_mults.as_deref()
+    }
+
+    /// Install per-parameter learning-rate multipliers (`lr_k = reference::ops::mul(self.lr, mults[k])`
+    /// when `mults[k] != 1.0`, `self.lr` when `mults[k] == 1.0`). Fails closed if `mults.len()`
+    /// mismatches parameter count or any multiplier is negative or non-finite.
+    pub fn set_lr_mults(&mut self, mults: Vec<f32>) -> Result<()> {
+        if mults.len() != self.m.len() {
+            return Err(Error::InvalidArgument(format!(
+                "AdamW: lr_mults length {} does not match parameter count {}",
+                mults.len(),
+                self.m.len()
+            )));
+        }
+        if let Some((i, &c)) = mults.iter().enumerate().find(|(_, c)| !(c.is_finite() && **c >= 0.0)) {
+            return Err(Error::InvalidArgument(format!("AdamW: lr_mults[{i}] = {c} must be finite and >= 0")));
+        }
+        self.lr_mults = Some(mults);
+        Ok(())
+    }
+
+    /// Clear per-parameter learning-rate multipliers (restoring uniform `self.lr`).
+    pub fn clear_lr_mults(&mut self) {
+        self.lr_mults = None;
+    }
+
+    /// Builder form of [`AdamW::set_lr_mults`].
+    pub fn with_lr_mults(mut self, mults: Vec<f32>) -> Result<Self> {
+        self.set_lr_mults(mults)?;
+        Ok(self)
     }
 
     /// Steps taken.
@@ -77,6 +113,26 @@ impl AdamW {
         if params.len() != self.m.len() {
             return Err(Error::InvalidArgument("AdamW: parameter count changed".into()));
         }
+        let lr_ks: Vec<f32> = match &self.lr_mults {
+            None => vec![self.lr; params.len()],
+            Some(ms) => {
+                if !self.lr.is_finite() {
+                    return Err(Error::InvalidArgument(format!("AdamW: base lr {} is not finite", self.lr)));
+                }
+                let mut out_lrs = Vec::with_capacity(ms.len());
+                for (k, &c) in ms.iter().enumerate() {
+                    let lk = if c == 1.0 { self.lr } else { reference::ops::mul(self.lr, c) };
+                    if !lk.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "AdamW: effective lr (lr={} * lr_mults[{k}]={c}) overflowed f32",
+                            self.lr
+                        )));
+                    }
+                    out_lrs.push(lk);
+                }
+                out_lrs
+            }
+        };
         self.t += 1;
         let pow = |b: f32| (0..self.t).fold(1.0f64, |acc, _| acc * f64::from(b));
         let (c1, c2) = ((1.0 - pow(self.b1)) as f32, (1.0 - pow(self.b2)) as f32);
@@ -90,7 +146,7 @@ impl AdamW {
             let mhat = bin(&m, &s(c1)?, BinaryOp::Div)?;
             let denom = bin(&bin(&v, &s(c2)?, BinaryOp::Div)?.try_sqrt()?, &s(self.eps)?, BinaryOp::Add)?;
             let upd = bin(&bin(&mhat, &denom, BinaryOp::Div)?, &bin(&p32, &s(self.weight_decay)?, BinaryOp::Mul)?, BinaryOp::Add)?;
-            let np = bin(&p32, &bin(&upd, &s(self.lr)?, BinaryOp::Mul)?, BinaryOp::Sub)?.try_astype(p.dtype())?;
+            let np = bin(&p32, &bin(&upd, &s(lr_ks[k])?, BinaryOp::Mul)?, BinaryOp::Sub)?.try_astype(p.dtype())?;
             self.m[k] = m;
             self.v[k] = v;
             out.push(np);

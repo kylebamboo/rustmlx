@@ -166,6 +166,7 @@ fn load_model(path: &Path, dev: Device, attn: AttnImpl) -> Result<(Tokenizer, Ll
     let t0 = Instant::now();
     let (tok, mut m) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, dev)?;
+        g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model()?)
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, dev)?)

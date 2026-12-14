@@ -45,7 +45,7 @@ impl LoraConfig {
             ("revision".into(), Json::Null),
             ("target_modules".into(), targets),
             ("task_type".into(), str_("CAUSAL_LM")),
-            ("use_dora".into(), Json::Bool(false)),
+            ("use_dora".into(), Json::Bool(self.use_dora)),
             ("use_rslora".into(), Json::Bool(self.use_rslora)),
         ];
         fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -73,15 +73,20 @@ impl LoraConfig {
         let get = |k: &str| j.get(k).filter(|v| !v.is_null());
         match get("peft_type").and_then(Json::as_str) {
             Some("LORA") => {}
-            other => return Err(Error::Unsupported(format!("{CONFIG_FILE}: peft_type {other:?} (only \"LORA\")"))),
+            Some("PREFIX_TUNING") => {
+                return Err(Error::Unsupported(format!(
+                    "{CONFIG_FILE}: peft_type \"PREFIX_TUNING\" is not supported (virtual prefix past_key_values are incompatible with recurrent GatedDeltaNet linear-attention states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots; use LORA, DoRA, or IA3)"
+                )));
+            }
+            other => return Err(Error::Unsupported(format!("{CONFIG_FILE}: peft_type {other:?} (only \"LORA\" or \"IA3\")"))),
         }
         match get("bias").map(|b| b.as_str()) {
             None | Some(Some("none")) => {}
             Some(b) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: bias {b:?} (only \"none\")"))),
         }
         // fields that change nothing at inference, or are honoured below
-        const KNOWN: [&str; 26] = [
-            "peft_type", "bias", "r", "lora_alpha", "use_rslora", "target_modules", "rank_pattern", "alpha_pattern",
+        const KNOWN: [&str; 27] = [
+            "peft_type", "bias", "r", "lora_alpha", "use_rslora", "use_dora", "target_modules", "rank_pattern", "alpha_pattern",
             "base_model_name_or_path", "revision", "task_type", "inference_mode", "lora_dropout", "init_lora_weights",
             "auto_mapping", "layers_pattern", "megatron_core", "loftq_config", "eva_config", "corda_config",
             "runtime_config", "peft_version", "qalora_group_size", "exclude_modules", "layers_to_transform",
@@ -128,6 +133,10 @@ impl LoraConfig {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| fmt("use_rslora must be a boolean".into()))?,
         };
+        let use_dora = match get("use_dora") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| fmt("use_dora must be a boolean".into()))?,
+        };
         let dropout = match get("lora_dropout") {
             None => 0.0,
             Some(v) => v.as_f64().ok_or_else(|| fmt("lora_dropout must be a number".into()))?,
@@ -164,6 +173,7 @@ impl LoraConfig {
             alpha,
             target_modules,
             use_rslora,
+            use_dora,
             dropout,
             rank_pattern,
             alpha_pattern,

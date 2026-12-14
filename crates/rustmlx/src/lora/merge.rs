@@ -56,7 +56,9 @@ pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMe
             let (r, _) = config.rank_alpha_at(c, i, m);
             let (fin, fout) = m.dims_at(c, i);
             let mult = if m.is_moe_expert(c, i) { c.moe.as_ref().map_or(1, |mc| mc.num_experts) } else { 1 };
-            lora_elems = lora_elems.saturating_add(mult.saturating_mul(r).saturating_mul(fin.saturating_add(fout)));
+            let ab_elems = mult.saturating_mul(r).saturating_mul(fin.saturating_add(fout));
+            let dora_elems = if config.use_dora { mult.saturating_mul(fout) } else { 0 };
+            lora_elems = lora_elems.saturating_add(ab_elems).saturating_add(dora_elems);
         }
     }
     let mut saved_elems = 0usize;
@@ -293,6 +295,12 @@ fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
 fn merge_weight(w: &Array, lora: Option<&LoraLayer>, target_dt: Option<Dtype>) -> Result<Option<Array>> {
     let dt_out = target_dt.unwrap_or(w.dtype());
     if let Some(l) = lora {
+        if let Some(ia3_st) = &l.ia3 {
+            return Ok(Some(super::ia3::merge_ia3_weight(w, ia3_st, dt_out)?));
+        }
+        if let Some(dora) = &l.dora {
+            return Ok(Some(super::dora::merge_dora_weight(w, &l.a, &l.b, l.scale, &dora.m, dt_out)?));
+        }
         let ba = l.b.try_matmul(&l.a)?;
         let delta = ba.try_binary(&Array::scalar(l.scale, w.device())?, BinaryOp::Mul)?;
         let w32 = w.try_astype(Dtype::F32)?.try_binary(&delta, BinaryOp::Add)?;
@@ -340,8 +348,9 @@ fn plan_linear(l: &Linear, lora: Option<&LoraLayer>, target_dt: Option<Dtype>) -
         return Err(Error::Internal("plan_linear called on non-dense Linear".into()));
     };
     let nw = merge_weight(w, lora, target_dt)?;
-    let nb = match (bias, target_dt) {
-        (Some(b), Some(dt)) if b.dtype() != dt => Some(b.try_astype(dt)?.try_contiguous()?),
+    let nb = match (bias, lora.and_then(|lo| lo.ia3.as_ref()), target_dt) {
+        (Some(b), Some(ia3_st), _) => super::ia3::merge_ia3_bias(b, ia3_st, target_dt.unwrap_or(b.dtype()))?,
+        (Some(b), None, Some(dt)) if b.dtype() != dt => Some(b.try_astype(dt)?.try_contiguous()?),
         _ => None,
     };
     Ok(LinPatch { w: nw, bias: nb })
@@ -402,9 +411,32 @@ fn plan_projections(p: &Projections, loras: &[Option<&LoraLayer>], target_dt: Op
                 let refs: Vec<&Array> = parts.iter().collect();
                 Some(Array::try_concatenate(&refs, 0)?.try_contiguous()?)
             };
-            let nb = match (bias, target_dt) {
-                (Some(b), Some(dt)) if b.dtype() != dt => Some(b.try_astype(dt)?.try_contiguous()?),
-                _ => None,
+            let nb = match bias {
+                None => None,
+                Some(b) => {
+                    let dt_b = target_dt.unwrap_or(b.dtype());
+                    let any_ia3_out = loras.iter().flatten().any(|lo| lo.ia3.as_ref().is_some_and(|s| !s.is_feedforward));
+                    if any_ia3_out {
+                        let mut b_parts = Vec::with_capacity(sizes.len());
+                        let mut b_off = 0usize;
+                        for (&sz, lo) in sizes.iter().zip(loras) {
+                            let b_sl = b.try_slice(0, b_off, b_off + sz)?;
+                            let upd = match lo.and_then(|l| l.ia3.as_ref()) {
+                                Some(ia3_st) => super::ia3::merge_ia3_bias(&b_sl, ia3_st, dt_b)?.unwrap_or(b_sl),
+                                None if b_sl.dtype() != dt_b => b_sl.try_astype(dt_b)?.try_contiguous()?,
+                                None => b_sl,
+                            };
+                            b_parts.push(upd);
+                            b_off += sz;
+                        }
+                        let refs: Vec<&Array> = b_parts.iter().collect();
+                        Some(Array::try_concatenate(&refs, 0)?.try_contiguous()?)
+                    } else if b.dtype() != dt_b {
+                        Some(b.try_astype(dt_b)?.try_contiguous()?)
+                    } else {
+                        None
+                    }
+                }
             };
             Ok(ProjPatch::Fused(LinPatch { w: nw, bias: nb }))
         }

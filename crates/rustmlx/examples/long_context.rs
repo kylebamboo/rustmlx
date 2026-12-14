@@ -128,6 +128,7 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
     let path = std::path::Path::new(path);
     let (tok, mut m) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, device)?;
+        g.check_arch()?;
         (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: mode.f32_residual })?)
     } else {
         if mode.f32_residual {
@@ -308,7 +309,9 @@ fn for_llama_file(prompt: &str) -> String {
 fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, prompt_only: bool, mode: &Mode) -> Result<()> {
     if prompt_only {
         // the tokenizer only (a .gguf file): write the prompt for another engine
-        let tok = Tokenizer::from_gguf(&rustmlx::gguf::Gguf::open(path, Device::Gpu)?)?;
+        let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?;
+        g.check_arch()?;
+        let tok = Tokenizer::from_gguf(&g)?;
         let hay = std::fs::read_to_string(hay).map_err(|e| Error::Io(format!("{hay}: {e}")))?;
         let prompt = needle_prompt(&tok, &hay, tokens, depth)?;
         let f = save.ok_or_else(|| Error::InvalidArgument("--prompt-only needs --save-prompt FILE".into()))?;

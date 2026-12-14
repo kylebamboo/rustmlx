@@ -443,8 +443,9 @@ const OVERSIZED: &[(&str, usize, usize)] = &[
     // FP_CONTRACT_QWEN4.md and FP_CONTRACT_LLAMA4.md; +571 B, +5 lines: links to companion
     // LoRA contracts incl. FP_CONTRACT_LORA_MERGE.md; +191 B, +2 lines: link to
     // FP_CONTRACT_INKLING2.md; +218 B, +2 lines: link to FP_CONTRACT_MUSE_GLIMMER.md;
-    // +215 B, +2 lines: link to FP_CONTRACT_GEMMA4.md
-    ("docs/FP_CONTRACT.md", 1348, 116_713),
+    // +215 B, +2 lines: link to FP_CONTRACT_GEMMA4.md; +186 B, +2 lines: links to
+    // FP_CONTRACT_DORA.md and FP_CONTRACT_DPO.md
+    ("docs/FP_CONTRACT.md", 1350, 116_899),
     // + short hybrid-linear-attention section; + dense matrix-vector round (performance analysis)
     // +3 B net: LoRA on hybrids and the VL prefix closed, merged with the flash-KV items
     ("docs/ROADMAP.md", 1092, 83_810),

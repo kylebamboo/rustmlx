@@ -202,13 +202,7 @@ pub(crate) fn forward_hidden_tapped(
         let gate = sigmoid_f32(&g_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let o_gated = o.try_binary(&gate, BinaryOp::Mul)?;
 
-        let [yo] = crate::lora::adapt_all(
-            vec![a.o.forward_with(&o_gated, model.matmul_impl)?],
-            &o_gated,
-            &[lora(M::O)],
-        )?
-        .try_into()
-        .map_err(|_| Error::Internal("o yields one output".into()))?;
+        let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), model.matmul_impl)?;
         x = add(&x, &ml.post_attn_norm.forward(&yo)?)?;
 
         // Pre-FFN norm (`layer.post_attn_norm` holds `blk.{i}.ffn_norm.weight`, eps = 1e-5),

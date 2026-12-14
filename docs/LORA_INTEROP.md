@@ -168,10 +168,11 @@ Loading (`PeftConfigMixin.from_pretrained`, checked by loading hand-trimmed conf
   `lora_alpha` and `target_modules` are required for a correct load, and `use_rslora`,
   `rank_pattern` and `alpha_pattern` are required whenever they are set.
 - Unknown keys are ignored with a warning (`_check_and_remove_unused_kwargs`, `config.py:43`), for forward
-  compatibility. rustmlx should likewise ignore unknown keys that are null, false or empty,
-  and refuse a non-default value of a setting that changes the forward (`use_dora`,
-  `fan_in_fan_out`, `lora_bias`, `modules_to_save`, `layer_replication`,
-  `layers_to_transform`, `target_parameters`, `trainable_token_indices`, ...).
+  compatibility. rustmlx likewise ignores unknown keys that are null, false or empty, honours
+  `use_dora: true` (`.lora_magnitude_vector` / `.lora_magnitude_vector.weight`) and
+  `peft_type: "IA3"` (`.ia3_l` / `.ia3_l.weight`, `feedforward_modules`), and refuses unsupported
+  non-default settings (`peft_type: "PREFIX_TUNING"`, `fan_in_fan_out`, `lora_bias`,
+  `layer_replication`, `target_parameters`, `trainable_token_indices`, ...).
 - A missing `task_type` loads as a bare `PeftModel`; the forward is the same.
 
 **rustmlx writing.** `peft_type`, `r`, `lora_alpha`, `target_modules`, `use_rslora`,

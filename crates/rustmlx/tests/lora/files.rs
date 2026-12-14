@@ -114,7 +114,8 @@ fn malformed_adapters_are_rejected() {
     };
     let unsupported = [
         ("peft_type", r#""LOHA""#),
-        ("use_dora", "true"),
+        ("peft_type", r#""PREFIX_TUNING""#),
+        ("use_qalora", "true"),
         ("fan_in_fan_out", "true"),
         ("bias", r#""all""#),
         ("modules_to_save", r#"["lm_head"]"#),
@@ -135,7 +136,7 @@ fn malformed_adapters_are_rejected() {
         let e = try_load(&format!("u-{k}"), &field(k, v), &tensors);
         assert!(matches!(e, Error::Unsupported(_)), "{k} = {v}: {e:?}");
     }
-    let format_or_arg = [("layers_to_transform", "[0]"), ("layers_to_transform", "1"), ("layers_to_transform", "[5]"), ("target_modules", r#"["foo_proj"]"#), ("r", "16"), ("r", "0"), ("lora_alpha", "-2"), ("lora_alpha", r#""x""#), ("target_modules", r#"["q_proj"]"#)];
+    let format_or_arg = [("use_dora", "true"), ("use_dora", r#""yes""#), ("layers_to_transform", "[0]"), ("layers_to_transform", "1"), ("layers_to_transform", "[5]"), ("target_modules", r#"["foo_proj"]"#), ("r", "16"), ("r", "0"), ("lora_alpha", "-2"), ("lora_alpha", r#""x""#), ("target_modules", r#"["q_proj"]"#)];
     for (k, v) in format_or_arg {
         let e = try_load(&format!("f-{k}-{v}"), &field(k, v), &tensors);
         assert!(matches!(e, Error::Format(_) | Error::InvalidArgument(_)), "{k} = {v}: {e:?}");

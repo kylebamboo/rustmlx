@@ -337,5 +337,38 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             }
         }
     }
+    if let Some(ink) = &model.inkling2 {
+        v.extend([ink.tok_norm.weight.clone(), ink.output_res_query.clone()]);
+        for il in &ink.layers {
+            match &il.kind {
+                crate::inkling2::Inkling2AttnKind::Swa { norm } => v.push(norm.weight.clone()),
+                crate::inkling2::Inkling2AttnKind::Global { q_norm, k_norm, v_norm, k_conv_proj, v_conv_proj } => {
+                    v.extend([q_norm.weight.clone(), k_norm.weight.clone(), v_norm.weight.clone()]);
+                    lin(k_conv_proj, &mut v);
+                    lin(v_conv_proj, &mut v);
+                }
+            }
+            proj(&il.q_rel_sink_gate, &mut v);
+            for l in [&il.k_proj, &il.v_proj, &il.o_proj, &il.moe.router] {
+                lin(l, &mut v);
+            }
+            v.extend([il.q_clip.clone(), il.rel_clip.clone(), il.rel_bias_padded.clone(), il.ffn_res_query.clone(), il.ffn_norm.weight.clone()]);
+            v.extend(il.attn_res_query.iter().cloned());
+            v.extend(il.moe.exp_probs_b.iter().cloned());
+            for ex in [&il.moe.gate_up, &il.moe.down] {
+                v.extend(ex.arrays());
+            }
+            for sc in [&il.k_conv, &il.v_conv, &il.attn_post_conv, &il.ffn_post_conv] {
+                v.extend(sc.taps.iter().cloned());
+            }
+        }
+        for ll in &ink.loop_layers {
+            v.push(ll.msg_query.clone());
+            for ctrl in &ll.ctrls {
+                lin(&ctrl.down, &mut v);
+                proj(&ctrl.gain_forget, &mut v);
+            }
+        }
+    }
     v
 }

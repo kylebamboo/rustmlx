@@ -947,7 +947,9 @@ on both streams by construction. These definitions pin the graph.
   `modules_to_save` full-rank norms and `lm_head`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md);
   packed MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md); transposed quantised matmul VJPs:
   [FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md); deterministic dense LoRA `merge_into`, merged safetensors
-  export, and HF `bf16` MoE / PEFT per-expert interop: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md).
+  export, and HF `bf16` MoE / PEFT per-expert interop: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md);
+  LoRA+, DoRA / QDoRA, IA³, and PEFT refusals: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md); preference
+  optimisation (`DPO`, `SimPO`, `ORPO`): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 Sampling is integer arithmetic plus exact selections plus graphs of the ops above, so seeded sampling gives

@@ -132,6 +132,15 @@ pub struct Inkling2Moe {
 
 impl Inkling2Moe {
     pub fn forward_with(&self, x: &Array, mm: MatmulImpl) -> Result<Array> {
+        self.forward_adapted_with(x, [None, None, None], mm)
+    }
+
+    pub(crate) fn forward_adapted_with(
+        &self,
+        x: &Array,
+        [gate_l, up_l, down_l]: [Option<&crate::lora::LoraLayer>; 3],
+        mm: MatmulImpl,
+    ) -> Result<Array> {
         let d = x.shape().last().copied().unwrap_or(0);
         let n_tok = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[n_tok, d])?;
@@ -157,10 +166,31 @@ impl Inkling2Moe {
         let hb = h.try_reshape(&[n_tok, 1, d])?.try_broadcast_to(&[n_tok, self.top_k, d])?;
         let gu = self.gate_up.forward_with(&hb, &idx, mm)?;
         let im = self.intermediate_size;
-        let gate = gu.try_slice(-1, 0, im)?.try_astype(Dtype::F32)?;
-        let up = gu.try_slice(-1, im, 2 * im)?.try_astype(Dtype::F32)?;
+        let (gate, up) = if gate_l.is_none() && up_l.is_none() {
+            (
+                gu.try_slice(-1, 0, im)?.try_astype(Dtype::F32)?,
+                gu.try_slice(-1, im, 2 * im)?.try_astype(Dtype::F32)?,
+            )
+        } else {
+            let g0 = gu.try_slice(-1, 0, im)?;
+            let u0 = gu.try_slice(-1, im, 2 * im)?;
+            let adapted = crate::lora::adapt_gathered_all(vec![g0, u0], &hb, &idx, &[gate_l, up_l])?;
+            let [ga, ua] = adapted.as_slice() else {
+                return Err(Error::Internal("inkling2 expert gate_up yields two outputs".into()));
+            };
+            (ga.try_astype(Dtype::F32)?, ua.try_astype(Dtype::F32)?)
+        };
         let act = situ_f32(&gate, &up, self.situ_beta, self.situ_linear_beta)?.try_astype(dt)?;
-        let y = self.down.forward_with(&act, &idx, mm)?;
+        let y = if down_l.is_none() {
+            self.down.forward_with(&act, &idx, mm)?
+        } else {
+            let act_in = crate::lora::scale_input_gathered(&act, &idx, down_l)?;
+            let y0 = self.down.forward_with(&act_in, &idx, mm)?;
+            let [ya] = crate::lora::adapt_gathered_all(vec![y0], &act_in, &idx, &[down_l])?
+                .try_into()
+                .map_err(|_| Error::Internal("inkling2 expert down yields one output".into()))?;
+            ya
+        };
         combine(&w, &y)?.try_reshape(x.shape())
     }
 }

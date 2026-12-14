@@ -364,14 +364,15 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
                     Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                     None => o,
                 };
+                let o_in = crate::lora::scale_input(&o, lora(M::O))?;
                 stats.push(Stat::Dense {
                     names: vec![format!("blk.{i}.attn_output.weight")],
-                    s2: col_sum2(&o.try_reshape(&[t, c.num_heads * c.head_dim])?)?,
+                    s2: col_sum2(&o_in.try_reshape(&[t, c.num_heads * c.head_dim])?)?,
                     rows,
                 });
-                let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, mm)?], &o, &[lora(M::O)])?
+                let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o_in, mm)?], &o_in, &[lora(M::O)])?
                     .try_into()
-                    .map_err(|_| Error::Internal("o yields one output".into()))?;
+                    .map_err(|_| Error::Internal("o_proj yields one output".into()))?;
                 yo
             }
         };
@@ -389,12 +390,13 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
                 let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_ffn, mm)?, &h_ffn, &[lora(M::Gate), lora(M::Up)])?;
                 let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
                 let sw = Array::try_swiglu(g, u)?;
+                let sw_in = crate::lora::scale_input(&sw, lora(M::Down))?;
                 stats.push(Stat::Dense {
                     names: vec![format!("blk.{i}.ffn_down.weight")],
-                    s2: col_sum2(&sw.try_reshape(&[t, mlp.down.in_features()])?)?,
+                    s2: col_sum2(&sw_in.try_reshape(&[t, mlp.down.in_features()])?)?,
                     rows,
                 });
-                let [yd] = crate::lora::adapt_all(vec![mlp.down.forward_with(&sw, mm)?], &sw, &[lora(M::Down)])?
+                let [yd] = crate::lora::adapt_all(vec![mlp.down.forward_with(&sw_in, mm)?], &sw_in, &[lora(M::Down)])?
                     .try_into()
                     .map_err(|_| Error::Internal("down yields one output".into()))?;
                 yd
@@ -481,6 +483,8 @@ fn gdn_forward_tapped(
     let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
     let gate = if la.sigmoid_gate { sigmoid_f32(&zf)? } else { silu_f32(&zf)? };
     let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
+    let g_flat = crate::lora::scale_input(&g.try_reshape(&[b, t, nv])?, lora[4])?;
+    let g = g_flat.try_reshape(&[b, t, hv, dv])?;
 
     // GGUF always stores `blk.{i}.ssm_out.weight` input columns in tiled value-head order when Hk < Hv.
     let g_gguf_tiled = if hk < hv && hk > 0 && hv.is_multiple_of(hk) {
@@ -490,7 +494,7 @@ fn gdn_forward_tapped(
     };
     let gt_base = if la.out_tiled.is_some() { g_gguf_tiled.clone() } else { g.clone() };
     let out = la.out.forward_with(&gt_base.try_reshape(&[b, t, nv])?, mm)?;
-    let [out] = crate::lora::adapt_all(vec![out], &g.try_reshape(&[b, t, nv])?, &lora[4..])?
+    let [out] = crate::lora::adapt_all(vec![out], &g_flat, &lora[4..])?
         .try_into()
         .map_err(|_| Error::Internal("out_proj yields one output".into()))?;
     Ok((out, g_gguf_tiled.try_reshape(&[b * t, nv])?))
@@ -548,15 +552,16 @@ fn moe_forward_tapped(
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("expert gate_up yields two outputs".into())) };
         Array::try_swiglu(g, u)?
     };
+    let a_in = crate::lora::scale_input_gathered(&a, &idx, down_l)?;
     stats.push(Stat::Moe {
         names: vec![format!("blk.{layer_idx}.ffn_down_exps.weight")],
-        s2: expert_sum2(&a, &idx_flat, num_experts)?,
+        s2: expert_sum2(&a_in, &idx_flat, num_experts)?,
         idx: idx_flat,
         num_experts,
     });
 
-    let y_base = moe.down.forward_with(&a, &idx, mm)?;
-    let [y] = crate::lora::adapt_gathered_all(vec![y_base], &a, &idx, &[down_l])?
+    let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
+    let [y] = crate::lora::adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
         .try_into()
         .map_err(|_| Error::Internal("expert down yields one output".into()))?;
     let mut out = if moe.sigmoid_pre_input {
@@ -577,12 +582,13 @@ fn moe_forward_tapped(
         let gu = crate::lora::adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
         let [sg, su] = gu.as_slice() else { return Err(Error::Internal("shared gate_up yields two outputs".into())) };
         let sw = Array::try_swiglu(sg, su)?;
+        let sw_in = crate::lora::scale_input(&sw, sh_down_l)?;
         stats.push(Stat::Dense {
             names: vec![format!("blk.{layer_idx}.ffn_down_shexp.weight")],
-            s2: col_sum2(&sw)?,
+            s2: col_sum2(&sw_in)?,
             rows,
         });
-        let [mut sh] = crate::lora::adapt_all(vec![s.mlp.down.forward_with(&sw, mm)?], &sw, &[sh_down_l])?
+        let [mut sh] = crate::lora::adapt_all(vec![s.mlp.down.forward_with(&sw_in, mm)?], &sw_in, &[sh_down_l])?
             .try_into()
             .map_err(|_| Error::Internal("shared down yields one output".into()))?;
         if let Some(g) = &s.gate {

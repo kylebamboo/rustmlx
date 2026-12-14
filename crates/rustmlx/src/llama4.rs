@@ -250,7 +250,7 @@ pub(crate) fn forward_hidden_tapped(
         };
 
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-        let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, model.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
+        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.matmul_impl)?;
         x = add(&x, &yo)?;
         let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
         x = add(&x, &yd)?;

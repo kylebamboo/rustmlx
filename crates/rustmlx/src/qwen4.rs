@@ -786,8 +786,7 @@ pub(crate) fn forward_hidden(
                     Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                     None => o,
                 };
-                let [yo] = crate::lora::adapt_all(vec![a.o.forward_with(&o, model.matmul_impl)?], &o, &[lora(M::O)])?.try_into().map_err(|_| Error::Internal("o yields one output".into()))?;
-                yo
+                crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.matmul_impl)?
             }
         };
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;

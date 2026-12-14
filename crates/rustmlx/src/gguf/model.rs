@@ -68,6 +68,18 @@ impl Arch {
         ARCH_NAMES.iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
     }
 
+    /// Single canonical supported-architecture check for GGUF `general.architecture` tags.
+    pub fn check_supported(name: &str) -> Result<Arch> {
+        if let Some(arch) = Self::from_name(name) {
+            return Ok(arch);
+        }
+        let supported = ARCH_NAMES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+        let hint = if name == "qwen4" { "; expected llama.cpp's \"qwen4exp\" tag" } else { "" };
+        Err(Error::Unsupported(format!(
+            "unsupported GGUF architecture {name:?}{hint} (supported: {supported})"
+        )))
+    }
+
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
         matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop)
@@ -173,15 +185,15 @@ impl Gguf {
     /// `qwen2`, `qwen3`, `qwen3moe`, `qwen2moe`, `qwen35`, `qwen35moe`, `qwen4exp`). Missing keys follow llama.cpp's defaults where it has one (RoPE base
     /// 10000, KV heads = heads, head dim = hidden / heads); scaling is recorded, not
     /// judged (see [`Gguf::load_model`]).
+    /// Validate `general.architecture` against [`Arch`]'s contracted set before loading tokenizer or weights.
+    pub fn check_arch(&self) -> Result<Arch> {
+        let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
+        Arch::check_supported(name)
+    }
+
     pub fn model_config(&self) -> Result<ModelConfig> {
         let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
-        let known: Vec<&str> = ARCH_NAMES.iter().map(|a| a.0).collect();
-        if name == "qwen4" {
-            return Err(Error::Unsupported(format!(
-                "GGUF architecture {name:?}: expected llama.cpp's \"qwen4exp\" architecture tag (supported: {known:?})"
-            )));
-        }
-        let arch = Arch::from_name(name).ok_or_else(|| Error::Unsupported(format!("GGUF architecture {name:?} (supported: {known:?})")))?;
+        let arch = Arch::check_supported(name)?;
         let k = |s: &str| format!("{name}.{s}");
         let need = |s: &str| self.usize_key(&k(s))?.ok_or_else(|| md_err(format!("missing {}", k(s))));
         let hidden_size = need("embedding_length")?;
@@ -325,7 +337,7 @@ impl Gguf {
             // a qwen35 file is converted from Qwen3_5ForConditionalGeneration (llama.cpp's converter)
             language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2() || arch == Arch::MuseGlimmer || arch == Arch::Gemma4,
             hybrid,
-            layer_attn: (arch == Arch::MuseGlimmer).then(|| {
+            layer_attn: (arch == Arch::MuseGlimmer || arch.is_inkling2()).then(|| {
                 vec![
                     crate::nn::LayerAttnLayout {
                         head_dim,
