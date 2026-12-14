@@ -395,10 +395,10 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
     write_gguf_at(&bad_s2, &[], &s2_ts[..1]);
     assert!(matches!(Gguf::open(&bad_s1, Device::Cpu), Err(Error::Format(_))));
 
-    // Full `blk.4.nextn.*` MTP head: static rule lock (`QWEN4_MTP_DEFAULT_K == 2`), fail-closed
+    // Full `blk.4.nextn.*` MTP head: static rule lock (`QWEN4_MTP_DEFAULT_K == 3`), fail-closed
     // partial-MTP tensor validation, `Device::Gpu == Device::Cpu` 0-ULP forward parity, and
     // lossless `generate_with_sampler_in` parity against non-speculative decoding!
-    assert_eq!(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K, 2);
+    assert_eq!(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K, 3);
     let mut rng_mtp = super::Rng(0x51a7_4242);
     let (d, hc, lr) = (64usize, 4usize, 32usize);
     let hc_dim = hc * d;
@@ -463,7 +463,7 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         assert_eq!(bits(ac), bits(af), "populate_state_only CPU != forward_step 0-ULP");
     }
 
-    // 2. Lossless `generate_with_sampler_in` (MTP K=2) == non-speculative `LlamaModel::generate_with_sampler_in`
+    // 2. Lossless `generate_with_sampler_in` (MTP K=3) == non-speculative `LlamaModel::generate_with_sampler_in`
     let prompt = [2u32, 7, 11, 19, 5, 13];
     let sp = rustmlx::random::SamplerChainParams {
         temperature: 0.7,

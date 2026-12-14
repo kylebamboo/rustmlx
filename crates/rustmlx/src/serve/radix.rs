@@ -524,14 +524,14 @@ pub(super) fn step_slot(
         }
     }
 
-    // Rank 9 Qwen4 `blk.40` NextN/MTP Lossless `0-ULP` Speculative Verification (`K = 2`, `M = 3`,
+    // Rank 9 Qwen4 `blk.40` NextN/MTP Lossless `0-ULP` Speculative Verification (`K = 3`, `M = 4`,
     // `docs/FP_CONTRACT_QWEN4.md` §5):
     if allow_spec_lookup
         && rem_budget > 0
         && let (Some(mtp), Some(ms), Some(prev_hc)) =
             (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.clone())
         && ms.len() + 1 == slot.cached_tokens.len()
-        && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k)
+        && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k.min(3))
     {
         let kd = mtp_draft_k.min(3).min(rem_budget);
         let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);

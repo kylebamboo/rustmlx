@@ -39,7 +39,7 @@ adapter, attention & KV cache options:
   --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --mtp[=K]                        Qwen4 NextN/MTP speculative draft depth (default: 2; --no-mtp disables)
+  --mtp[=K]                        Qwen4 NextN/MTP speculative draft depth (default: 3; --no-mtp disables)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
   --cpu                            Run on pure-Rust CPU reference stream (GPU == CPU bit-exact)

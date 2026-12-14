@@ -51,7 +51,7 @@ pub struct ServeConfig {
     pub api_key: Option<String>,
     pub reasoning_split: bool,
     pub kv_config: KvCacheConfig,
-    /// Optional Qwen4 NextN/MTP speculative draft depth override (`None` = `QWEN4_MTP_DEFAULT_K` (`2`);
+    /// Optional Qwen4 NextN/MTP speculative draft depth override (`None` = `QWEN4_MTP_DEFAULT_K` (`3`);
     /// `Some(0)` disables MTP speculation).
     pub mtp_draft_k: Option<usize>,
 }

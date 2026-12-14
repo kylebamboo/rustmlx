@@ -10,15 +10,13 @@ use crate::linear::sigmoid_f32;
 use crate::nn::{Attention, FeedForward, Linear, LlamaModel, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
-/// Default chained MTP draft depth (`K = 2`, verified in one `M = K + 1 = 3` target pass).
+/// Default chained MTP draft depth (`K = 3`, verified in one `M = K + 1 = 4` `gguf_qmatvec_mr4` pass).
 ///
-/// Static schedule rule measured on M3 Ultra (`Qwen4-35B-A3B` `UD-Q6_K_XL`, 128 greedy tokens,
-/// 0-ULP bit-identical across all `K`):
-/// - `K = 0` (no MTP): `29.5 tok/s`
-/// - `K = 1` (`M = 2`): `34.7 tok/s` (`89.1%` acceptance)
-/// - `K = 2` (`M = 3`): `43.3 tok/s` (`72.5%` acceptance, `+46.8%` peak throughput)
-/// - `K = 3` (`M = 4`): `39.8 tok/s` (`64.8%` acceptance)
-pub const QWEN4_MTP_DEFAULT_K: usize = 2;
+/// Static schedule rule measured on M3 Ultra (`Qwen4-35B-A3B` `UD-Q6_K_XL`, 0-ULP bit-identical across all `K`):
+/// - Unconstrained greedy prose (`generate`, 96 tokens): `K = 2` `35.1 tok/s` vs `K = 3` `41.1 tok/s` (`+17.1%`)
+/// - 18.2k-token `json_object` (`rustmlx serve`, 512 tokens): `K = 2` `53.12 tok/s` vs `K = 3` `60.32 tok/s` (`+13.6%`)
+/// - 18.2k-token `json_schema` (`rustmlx serve`, 250 tokens): `K = 2` `52.65 tok/s` vs `K = 3` `62.59 tok/s` (`+18.9%`)
+pub const QWEN4_MTP_DEFAULT_K: usize = 3;
 
 /// Stateless 1-layer attention KV and QSA indexer cache for [`Qwen4MtpHead`].
 ///
