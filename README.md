@@ -11,8 +11,8 @@ orthogonal Procrustes residual-stream steering.
 
 ## Size
 
-`rustmlx` is a single 4.9 MB binary (zero third-party crates).
-It includes inference, HF → GGUF conversion + quantize, `imatrix`, and full LoRA / QLoRA / DoRA / DPO training + merge.
+`rustmlx` is a single ~5 MB binary (zero third-party crates).
+It includes inference, a multi-slot OpenAI-compatible HTTP server (`rustmlx serve`), HF → GGUF conversion + quantize, `imatrix`, and full LoRA / QLoRA / DoRA / DPO training + merge.
 
 For comparison on the same machine:
 - `llama.cpp` native runtime ≈ 36 MB (plus OpenSSL)
@@ -35,8 +35,9 @@ rustmlx device-info                   # verify GPU working set & FP contract
 ### Most common commands
 
 ```sh
-# 1. Chat / text generation (any HF / MLX safetensors dir, .gguf, or *-00001-of-0000N.gguf)
+# 1. Chat generation or multi-slot OpenAI HTTP server (any safetensors dir or single/split .gguf)
 rustmlx generate model.gguf "What is the capital of France?"
+rustmlx serve --port 8090 --slots 2 --ctx-size 32768 --alias local-llm model.gguf
 
 # 2. QLoRA fine-tune (quantised GGUF or MLX 4/8-bit model) with cosine LR warmup + chat test
 rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 \
@@ -196,17 +197,17 @@ let sampling = SamplingParams { temperature: 0.7, top_k: 40, top_p: 0.9 };
 let out = model.generate_sampled_in(&mut cache, &prompt_ids, 256, &eos_ids, &sampling, Key::new(42), |_| {})?;
 ```
 
-### 1.2 `rustmlx long-context` harness parameters
+### 1.2 `rustmlx long-context` harness & 1.3 `rustmlx serve` HTTP daemon
 
-`rustmlx long-context` (`examples/long_context.rs`) stress-tests, profiles, and verifies long-context modes up to `128k+`:
-
-```sh
-rustmlx long-context bench ./Qwen3-8B-Q4_K_M.gguf 131072 32 --yarn 4 --attn flash --quant q8 --chunk 2048
-rustmlx long-context needle ./Qwen3-8B-Q4_K_M.gguf haystack.txt 65536 --depth 0.1 --yarn 2 --attn flash --chunk 2048
-```
-
-- **Subcommands:** `bench <model> <context> [steps=32]`, `needle <model> <haystack.txt> <tokens>`, `exact <model> <text.txt> <tokens> [steps=3]` (verifies cached decode == fresh prefill and `GPU == CPU`), `profile <model> <context> <chunk> [samples=8]`.
-- **Mode flags:** `--window N`, `--sinks S`, `--chunk N`, `--quant q8|q4`, `--attn exact|flash`, `--yarn F` (YaRN RoPE factor `F`, e.g. `4` for `32k -> 128k`), `--yarn-orig N` (default `32768`), `--depth F` (`0.0..=1.0`, `needle`), `--save-prompt FILE` + `--prompt-only`, `--no-cpu`.
+- **`rustmlx long-context`** (`examples/long_context.rs`) stress-tests and profiles `32k–128k+` contexts (`bench`, `needle`, `exact`, `profile`; `--window N`, `--sinks S`, `--chunk N`, `--quant q8|q4`, `--attn exact|flash`, `--yarn F`, `--yarn-orig N`, `--depth F`, `--no-cpu`):
+  ```sh
+  rustmlx long-context bench ./Qwen3-8B-Q4_K_M.gguf 131072 32 --yarn 4 --attn flash --quant q8 --chunk 2048
+  ```
+- **`rustmlx serve`** (`server`, `llama-server`; `examples/serve.rs`, `rustmlx::serve`) runs a zero-crate multi-slot OpenAI- & `llama-server`-compatible HTTP/SSE daemon sharing one loaded model in unified memory across `--slots N` (`-np N`, default `2`) cooperative KV caches (with multi-turn prefix KV reuse, `<think>` `reasoning_content` splitting, and `--api-key` auth):
+  ```sh
+  rustmlx serve --host 127.0.0.1 --port 8090 --slots 2 --ctx-size 32768 --prefill-chunk 512 --alias my-model model.gguf
+  ```
+  Exposes `POST /v1/chat/completions` & `POST /v1/completions` (`stream: true` SSE & `stream: false` JSON), `GET /v1/models`, `GET /health`, `GET /props`, and `GET /slots`; accepts all `generate` KV/attention/adapter flags (`--adapter`, `--attn`, `--matmul`, `--kv-dtype`, `--kv-quant`, `--kv-window`, `--kv-sinks`, `--f32-residual`, `--reasoning-format deepseek|none`).
 
 ---
 
@@ -242,7 +243,7 @@ rustmlx long-context needle ./Qwen3-8B-Q4_K_M.gguf haystack.txt 65536 --depth 0.
 | **`imatrix` + GGUF Export** | Calibrates `Σx²` (incl. 3-D MoE) and writes `llama-quantize`-exact GGUF | `rustmlx imatrix -f calib.txt -o im.gguf <merged> && rustmlx quantize --type q4_k_m --imatrix im.gguf --input <merged> --output out.gguf` |
 | **Procrustes Steering** | Zero-step orthogonal donor->recipient residual alignment (`+0.1 ms` latency) | `rustmlx steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
 
-*(Refused fail-closed: `"PREFIX_TUNING"` — virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots; use LoRA, DoRA, or IA³.)*
+*(Refused fail-closed: `"PREFIX_TUNING"` — virtual past-KV prefixes conflict with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots; use LoRA, DoRA, or IA³.)*
 
 ### 2.2 `rustmlx lora-train` & `rustmlx dpo-train` CLI flags
 
@@ -253,16 +254,16 @@ rustmlx dpo-train  [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [
 
 | Flag Group | Flags & Defaults | Guidance |
 |---|---|---|
-| **Data & steps** | `--data FILE.jsonl` (`{"prompt","response"}` for `lora-train`; `{"prompt","chosen","rejected"}` for `dpo-train`), `--steps 60`, `--batch 1`, `--accum 1`, `--seed 0`, `--raw`, `--cpu` | Auto-wraps all 7 chat formats (ChatML, DeepSeek-R1, Llama 3/4, Muse ATEM, Gemma 4, Inkling 2). Prefer `--batch 1 --accum 8` on variable-length chats. |
-| **LR & LoRA+** | `--lr` (`1e-3` smoke / `1e-4..3e-4` SFT / `5e-5` DPO), `--lr-schedule constant\|cosine\|linear`, `--warmup-steps 0`, `--min-lr 0.0`, `--loraplus-lr-ratio 1.0` | Use `--lr-schedule cosine --warmup-steps 10` on real runs; add `--loraplus-lr-ratio 8..16` (with base `--lr` lowered `2x–4x`) to accelerate `lora_B`. |
-| **Method & rank** | `--rank 8`, `--alpha 16.0`, `--rslora`, `--dora`, `--ia3`, `--feedforward-modules LIST`, `--dropout 0.0` | `--dora` decomposes magnitude + direction (`use_dora: true`); `--ia3` trains `[out, 1]` / `[1, in]` `ia3_l` vectors; `--rslora` stabilises `rank >= 32`. |
-| **Targets & layers** | `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or list), `--peft-experts`, `--rank-pattern`, `--alpha-pattern`, `--layers 16..32` | Default: `all-linear` on dense/hybrid, `attn` on MoE. Pass `--peft-experts` to write 2-D `mlp.experts.{0..E}.*` keys for HF `peft` / Unsloth (`rustmlx` loads both 3-D and 2-D). |
-| **Full-rank & merge** | `--train-norms`, `--train-lm-head`, `--modules-to-save LIST`, `--save-merged DIR`, `--merged-dtype bf16\|f16\|f32` | `modules_to_save` trains norms / untied dense `lm_head` in `f32`; `--save-merged` exports a standalone HF safetensors dir (dense base dirs only). |
-| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo` (`dpo`), `--beta` (`0.1` dpo / `2.0` simpo), `--gamma 0.5` (simpo), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR` | `--init-adapter` warm-starts DPO/SimPO/ORPO from an SFT LoRA/DoRA/IA³ adapter; DPO `DetachedRefGuard` evaluates $\pi_{\text{ref}}$ with zero extra model RAM. |
+| **Data & steps** | `--data FILE.jsonl` (`{"prompt","response"}` SFT; `{"prompt","chosen","rejected"}` DPO), `--steps 60`, `--batch 1`, `--accum 1`, `--seed 0`, `--raw`, `--cpu` | Auto-wraps all 7 chat formats. Prefer `--batch 1 --accum 8` on variable-length chats. |
+| **LR & LoRA+** | `--lr` (`1e-3` smoke / `1e-4..3e-4` SFT / `5e-5` DPO), `--lr-schedule constant\|cosine\|linear`, `--warmup-steps 0`, `--min-lr 0.0`, `--loraplus-lr-ratio 1.0` | Use `--lr-schedule cosine --warmup-steps 10`; add `--loraplus-lr-ratio 8..16` (lowering base `--lr` `2x–4x`) to accelerate `lora_B`. |
+| **Method & rank** | `--rank 8`, `--alpha 16.0`, `--rslora`, `--dora`, `--ia3`, `--feedforward-modules LIST`, `--dropout 0.0` | `--dora` splits magnitude + direction (`use_dora: true`); `--ia3` trains `ia3_l` vectors; `--rslora` stabilises `rank >= 32`. |
+| **Targets & layers** | `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or list), `--peft-experts`, `--rank-pattern`, `--alpha-pattern`, `--layers 16..32` | Default: `all-linear` on dense/hybrid, `attn` on MoE. `--peft-experts` writes 2-D `mlp.experts.{0..E}.*` keys (`rustmlx` loads 3-D & 2-D). |
+| **Full-rank & merge** | `--train-norms`, `--train-lm-head`, `--modules-to-save LIST`, `--save-merged DIR`, `--merged-dtype bf16\|f16\|f32` | `modules_to_save` trains norms / untied dense `lm_head` in `f32`; `--save-merged` exports a standalone HF dir (dense bases only). |
+| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo` (`dpo`), `--beta` (`0.1` dpo / `2.0` simpo), `--gamma 0.5` (simpo), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR` | `--init-adapter` warm-starts from an SFT adapter; DPO `DetachedRefGuard` scores $\pi_{\text{ref}}$ with zero extra model RAM. |
 
 ### 2.3 `rustmlx lora-merge` & Rust API
 
-Merge any saved `rustmlx`, Hugging Face PEFT, or Unsloth **LoRA, QLoRA, DoRA/QDoRA, or IA³** adapter into a non-quantised dense (`bf16`/`f16`/`f32`) safetensors base checkpoint (preserving 24-token greedy parity with `--adapter`):
+Merge any saved `rustmlx`, HF PEFT, or Unsloth **LoRA, QLoRA, DoRA/QDoRA, or IA³** adapter into a dense (`bf16`/`f16`/`f32`) safetensors checkpoint (preserving 24-token greedy parity):
 
 ```sh
 rustmlx lora-merge [--cpu] [--dtype bf16|f16|f32] --base <base-model-dir> --adapter <adapter-dir> --out <merged-model-dir>
@@ -455,15 +456,15 @@ recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when
 
 ### When to use Procrustes rotation & steering (vs. LoRA)
 
-- **Choosing the steering pattern:**
-  - **`SteerOp::BlendTarget` (donor transfer, any `D_in -> D_out`):** Inject a larger, less-quantised, or specialist donor's `~85%–92%`-depth signal (`alpha = 0.5–0.85`) with zero gradient steps and `+0.07–0.17 ms` GPU latency.
-  - **`SteerOp::Transform` (in-place Procrustes rotation, `D_in == D_out`):** Align a model's late-layer frame (`s · (x - mu_x) R^T + mu_y` with `--proper` and `--scale norm`) across checkpoints/depths without running a donor at serving time.
-  - **Dense vs. QR-factored (`--rank`):** Dense fits automatically when `N_calib >= min(D_in, D_out)`; QR-factored `U, V` engages when `N_calib < min(D_in, D_out)` (or set `--rank 256..1024` on `D = 2560–5120`).
-- **Measured expectations (24 held-out factual swaps, `R_rand` & mismatch controls at `0.0%`, [STEER_RESULTS.md](docs/STEER_RESULTS.md)):**
-  - **Same-family dense -> dense** (`Qwen3-VL-4B -> 8B`): scaling `--calib` `160 -> 1,800` lifts held-out variance `0.59 -> 0.94 / 0.87` and donor median rank `195 -> 4` (**29.2% top-1 flips** vs `4.2%` at 160).
-  - **Same-model cross-layer & ceiling** (`0.8B L20 -> L22`): **37.5% top-1 flips** (median rank `63 -> 2.0`); `30B-A3B @ L44` identity ceiling hits **91.7%**.
-  - **Cross-architecture MoE -> dense** (`30B-A3B @ L44 -> 4B/8B @ L32`): target median rank `~200 -> ~27` (**8.3%–12.5% top-1 flips**).
-- **When NOT to use steering (use `rustmlx lora-train` or `rustmlx dpo-train` instead):** Cross-vocabulary pairs (`248k -> 152k`), held-out variance `< 0.80`, multi-layer skill learning, permanent hook-free deployment, `batch > 1`, or `Qwen4` / `Inkling 2` (steering is refused fail-closed on multi-stream HC / looped residual stacks; both support QLoRA, QDoRA, LoRA+, IA³, and DPO/SimPO/ORPO).
+- **Patterns:**
+  - **`SteerOp::BlendTarget` (donor transfer, any `D_in -> D_out`):** Inject a larger or specialist donor's `~85%–92%`-depth signal (`alpha = 0.5–0.85`, zero gradient steps, `+0.07–0.17 ms` GPU latency).
+  - **`SteerOp::Transform` (in-place rotation, `D_in == D_out`):** Align a late-layer frame (`s · (x - mu_x) R^T + mu_y`, `--proper --scale norm`) without running a donor at serving time.
+  - **Dense vs. QR (`--rank`):** Dense when `N_calib >= min(D_in, D_out)`; QR `U, V` when `N_calib < min(D_in, D_out)` (or `--rank 256..1024`).
+- **Measured results (24 held-out swaps, `R_rand` & mismatch controls `0.0%`, [STEER_RESULTS.md](docs/STEER_RESULTS.md)):**
+  - **Same-family dense** (`Qwen3-VL-4B -> 8B`): `--calib` `160 -> 1,800` lifts variance `0.59 -> 0.94 / 0.87` and median rank `195 -> 4` (**29.2% top-1 flips** vs `4.2%`).
+  - **Cross-layer & ceiling** (`0.8B L20 -> L22`): **37.5% top-1 flips** (rank `63 -> 2.0`); `30B-A3B @ L44` ceiling **91.7%**.
+  - **Cross-arch MoE -> dense** (`30B-A3B @ L44 -> 4B/8B @ L32`): median rank `~200 -> ~27` (**8.3%–12.5% flips**).
+- **When NOT to steer (use `lora-train` or `dpo-train`):** Cross-vocab pairs (`248k -> 152k`), variance `< 0.80`, multi-layer skill learning, hook-free deploy, `batch > 1`, or `Qwen4` / `Inkling 2` (multi-stream HC / looped stacks fail closed on steering; both support QLoRA, QDoRA, LoRA+, IA³, and DPO).
 
 ---
 

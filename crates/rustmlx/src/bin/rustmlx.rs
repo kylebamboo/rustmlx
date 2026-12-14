@@ -29,6 +29,8 @@ mod lora_merge;
 mod lora_train;
 #[path = "../../examples/quantize.rs"]
 mod quantize;
+#[path = "../../examples/serve.rs"]
+mod serve;
 #[path = "../../examples/steer_poc.rs"]
 mod steer_poc;
 
@@ -42,6 +44,7 @@ usage:
 
 subcommands:
   generate      (gen, run)       Generate text from a safetensors dir or .gguf (with optional --adapter)
+  serve         (server)         Multi-slot OpenAI-compatible HTTP server (/v1/chat/completions, SSE)
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
   dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO) over LoRA / QLoRA / DoRA
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
@@ -61,6 +64,7 @@ Run `rustmlx <subcommand> --help` or `rustmlx help <subcommand>` for full subcom
 fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
     match cmd {
         "generate" | "gen" | "run" => generate::run_cli(rest),
+        "serve" | "server" | "llama-server" => serve::run_cli(rest),
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
         "dpo-train" | "dpo_train" | "dpo" => dpo_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),

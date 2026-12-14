@@ -45,6 +45,7 @@ mod layout;
 pub mod random;
 pub mod rope;
 pub mod safetensors;
+pub mod serve;
 mod sha256;
 pub mod steer;
 pub mod tokenizer;
