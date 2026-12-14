@@ -9,6 +9,17 @@ IA³, DPO / SimPO / ORPO preference adapters, and full-parameter checkpoints**; 
 stats; exports HF safetensors or `llama-quantize`-exact GGUFs; evaluates perplexity/KLD; and runs
 orthogonal Procrustes residual-stream steering.
 
+## Size
+
+`rustmlx` is a single 4.9 MB binary (zero third-party crates).
+It includes inference, HF → GGUF conversion + quantize, `imatrix`, and full LoRA / QLoRA / DoRA / DPO training + merge.
+
+For comparison on the same machine:
+- `llama.cpp` native runtime ≈ 36 MB (plus OpenSSL)
+- A Python stack that can do the same conversion + PEFT/TRL fine-tuning ≈ 3–6+ GB
+
+The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation (instead of pre-baked `.metallib` permutations), and a single shared engine for inference and training.
+
 ## Install and quick start
 
 Requires Apple silicon (macOS + Metal) and stable Rust. Zero external crates.
@@ -460,23 +471,23 @@ recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when
 
 | API Function / Type | Default / Behaviour | When to use |
 |---|---|---|
-| `Device::Gpu` / `Device::Cpu`, `array.on(dev)` | Explicit device; zero-copy unified-memory transfer | Run on `Device::Gpu`; switch tensors/tests to `Device::Cpu` for bit-exact reference checks. |
-| `rustmlx::verify_fp_contract()` / `device_info()` | Probes FTZ, RNE, FMA, owned `exp`/`log`, buffer caps | Call at startup to log GPU caps and confirm hardware contract compliance. |
-| `rustmlx::eval(&[&a])` / `eval_with(roots, opts)` | Lazy DAG eval with MSL fusion (`fuse: true` default) | Materialise lazy arrays at step boundaries; set `fuse: false` to benchmark unfused dispatches. |
-| `alloc::set_max_cached_bytes(bytes)` / `clear_cache()` | Default idle pool cap `min(4 GiB, RAM / 16)` | Raise on heavy multi-chunk prefills; call `clear_cache()` between sequential model loads. |
-| `alloc::live_bytes()`, `peak_bytes()`, `reset_peak()` | Page-accurate unified-memory accounting | Call `reset_peak()` before a loop and `peak_bytes()` after for live high-water marks. |
-| `alloc::set_kernel_profile(true)` / `kernel_profile()` | Metal GPU timestamps (`gpu_seconds()`, `dispatches()`) | Profile kernel bottlenecks without Xcode (drains `(class, count, gpu_secs)` sorted by GPU time). |
-| `fusion_cache_stats()` / `plan_cache_stats()` | Metal pipeline & execution-plan cache counters | Confirm steady-state steps hit cached plans (`0` recompiles/step after warmup). |
+| `Device::Gpu` / `Device::Cpu`, `array.on(dev)` | Explicit device; zero-copy unified memory | Run on `Device::Gpu`; use `Device::Cpu` for bit-exact reference checks. |
+| `rustmlx::verify_fp_contract()` / `device_info()` | Probes FTZ, RNE, FMA, owned `exp`/`log`, caps | Startup hardware cap & FP contract check. |
+| `rustmlx::eval(&[&a])` / `eval_with(roots, opts)` | Lazy DAG eval with MSL fusion (`fuse: true`) | Materialise lazy arrays at step boundaries (`fuse: false` for unfused benches). |
+| `alloc::set_max_cached_bytes(bytes)` / `clear_cache()` | Idle pool cap `min(4 GiB, RAM / 16)` | Raise on heavy prefills; `clear_cache()` between sequential model loads. |
+| `alloc::live_bytes()`, `peak_bytes()`, `reset_peak()` | Page-accurate unified-memory accounting | `reset_peak()` before a loop and `peak_bytes()` after for live high-water marks. |
+| `alloc::set_kernel_profile(true)` / `kernel_profile()` | Metal GPU timestamps (`gpu_seconds()`, `dispatches()`) | Profile kernel bottlenecks without Xcode (`(class, count, gpu_secs)`). |
+| `fusion_cache_stats()` / `plan_cache_stats()` | Pipeline & execution-plan cache counters | Confirm steady-state steps hit cached plans (`0` recompiles/step). |
 
 ---
 
 ## Guides & specifications
 
-- [Inference & long context](docs/inference.md) — loading safetensors and GGUF, KV cache modes, memory limits, troubleshooting
-- [LoRA, QLoRA & merging](docs/lora.md) — ordinary `bf16` LoRA vs QLoRA, choosing `r`/`alpha`/targets, batching, `lora_merge`, full dense fine-tuning
-- [Unsloth and PEFT interop](docs/unsloth.md) & [PEFT technical reference](docs/LORA_INTEROP.md) — exchanging adapters and merged checkpoints with Hugging Face `peft` and Unsloth
-- [Mixture of experts](docs/moe.md) — MoE safetensors (`switch_mlp`, v5 `gate_up_proj`, HF `experts.{0..E}`) and GGUF loading, routing, and MoE LoRA / QLoRA
-- [Hybrid linear attention](docs/LINEAR_ATTENTION.md) — Qwen3.5 `GatedDeltaNet` recurrence, memory checkpointing, and LoRA backward
+- [Inference & long context](docs/inference.md) — safetensors & GGUF loading, KV cache modes, memory limits
+- [LoRA, QLoRA & merging](docs/lora.md) — `bf16` LoRA vs QLoRA, DoRA, LoRA+, IA³, DPO, `lora-merge`, full fine-tuning
+- [Unsloth & PEFT interop](docs/unsloth.md) & [PEFT technical reference](docs/LORA_INTEROP.md) — exchanging adapters and merged checkpoints with HF `peft` and Unsloth
+- [Mixture of experts](docs/moe.md) — MoE safetensors & GGUF loading, routing, and MoE LoRA / QLoRA
+- [Hybrid linear attention](docs/LINEAR_ATTENTION.md) — Qwen3.5 `GatedDeltaNet` recurrence, checkpointing, and LoRA backward
 - [Quantising models](docs/quantize-guide.md), [Quantiser research](docs/QUANTIZE.md) & [Safetensors -> GGUF](docs/QUANTIZE_SAFETENSORS.md) — `rustmlx imatrix` and `llama-quantize`-identical GGUF encoding
 - [Residual-stream steering](docs/STEER_RESULTS.md) — orthogonal Procrustes alignment experiments, scaling curves, and latency
 - [Output quality vs llama.cpp](docs/EVAL.md) — perplexity and KL-divergence methodology and measurements
