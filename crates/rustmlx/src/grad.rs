@@ -302,7 +302,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             };
             vec![Some(gx)]
         }
-        Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation => vec![None; inputs.len()],
+        Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation | Prim::QsaSelect(_) => vec![None; inputs.len()],
         Prim::GatedDeltaRule => crate::linear::grad::vjp(inputs, g)?,
         Prim::GatedDeltaRuleVjp => return Err(Error::Unsupported("second-order gradient of the gated delta rule".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),

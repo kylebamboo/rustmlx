@@ -184,7 +184,7 @@ impl QsaIndexer {
                     .cloned()
                     .ok_or_else(|| Error::Internal("missing cached QSA pool buffer".into()))?
             };
-            let view = if t_q == 1 && pool_buf.shape()[2] <= crate::moe::MAX_EXPERTS {
+            let view = if t_q == 1 {
                 pool_buf.clone()
             } else {
                 pool_buf.try_slice(2, 0, n_pool)?
@@ -261,7 +261,7 @@ impl QsaIndexer {
             return Err(Error::InvalidArgument("QsaIndexer requires positive B and T".into()));
         }
         self.check_params()?;
-        let (r, dev) = (self.kpool, cur.device());
+        let r = self.kpool;
         let (t_k, b_top) = (offset + t_q, self.top_k / r);
         let n_pool = t_k / r;
         if n_pool > MAX_EXACT_F32_POOLS {
@@ -286,110 +286,18 @@ impl QsaIndexer {
         };
 
         let s_vis = self.head_scores(cur, &k_pool, cos_q, sin_q, mm)?;
-        let pool_width = k_pool.shape()[2];
-        let s_masked = if (offset + 1) / r >= n_pool && pool_width == n_pool {
-            s_vis
-        } else {
-            let mut vis_u32 = vec![0u32; t_q * pool_width];
-            for i in 0..t_q {
-                for bl in 0..((offset + i + 1) / r).min(n_pool) {
-                    vis_u32[i * pool_width + bl] = 1;
-                }
-            }
-            let vis_cond = Array::from_indices(&vis_u32, &[1, t_q, pool_width], dev)?
-                .try_broadcast_to(&[b, t_q, pool_width])?;
-            let nan_b = Array::scalar(f32::NAN, dev)?.try_broadcast_to(&[b, t_q, pool_width])?;
-            Array::try_where(&vis_cond, &s_vis, &nan_b)?
-        };
-        let top_blocks = if pool_width <= crate::moe::MAX_EXPERTS {
-            s_masked.try_top_k(b_top)?
-        } else {
-            let neg_keyed = s_masked.try_neg()?;
-            let top_unsorted = neg_keyed.try_argsort(-1)?.try_slice(2, 0, b_top)?;
-            let pool_ids_f32: Vec<f32> = (0..pool_width).map(|bl| bl as f32).collect();
-            let pool_f32 = Array::from_slice(&pool_ids_f32, &[1, 1, pool_width], dev)?
-                .try_broadcast_to(&[b, t_q, pool_width])?;
-            let asc_perm = pool_f32.try_gather_last(&top_unsorted)?.try_argsort(-1)?;
-            top_unsorted.try_gather_last(&asc_perm)?
-        };
-
-        let block_keys: Vec<u32> = (0..(n_pool * r) as u32).collect();
-        let block_tbl = Array::from_indices(&block_keys, &[n_pool, r], dev)?;
-        let expanded = block_tbl
-            .try_take_rows(&top_blocks)?
-            .try_reshape(&[b, t_q, b_top * r])?;
-
-        if t_q == 1 {
-            let tail_start = n_pool * r;
-            let tail_len = t_k - tail_start;
-            let key_idx = if tail_len == 0 {
-                expanded
-            } else {
-                let tail: Vec<u32> = (tail_start..t_k).map(|j| j as u32).collect();
-                let tail_arr = Array::from_indices(&tail, &[1, 1, tail_len], dev)?
-                    .try_broadcast_to(&[b, 1, tail_len])?;
-                Array::try_concatenate(&[&expanded, &tail_arr], 2)?
-            };
-            let max_keys = b_top * r + tail_len;
-            let counts = Array::from_indices(&vec![max_keys as u32; b], &[b, 1], dev)?;
-            return Ok((
-                QsaSelection::Gathered { key_idx, counts, row_counts: vec![max_keys], max_keys },
-                next_k,
-                next_pool,
-            ));
-        }
-
         let mut row_counts = Vec::with_capacity(t_q);
         let mut max_keys = b_top * r;
         for i in 0..t_q {
-            let p = offset + i;
-            let nv = ((p + 1) / r).min(n_pool);
+            let p1 = offset + i + 1;
+            let nv = (p1 / r).min(n_pool);
             let kb = nv.min(b_top);
-            let m_i = kb * r + ((p + 1) - nv * r);
+            let m_i = kb * r + (p1 - nv * r);
             row_counts.push(m_i);
             max_keys = max_keys.max(m_i);
         }
-        let extra = max_keys - b_top * r;
-        let base_idx = if extra == 0 {
-            expanded
-        } else {
-            let z = Array::from_indices(&[0], &[1, 1, 1], dev)?.try_broadcast_to(&[b, t_q, extra])?;
-            Array::try_concatenate(&[&expanded, &z], 2)?
-        };
-
-        let mut ov_cond = vec![0u32; t_q * max_keys];
-        let mut ov_val = vec![0u32; t_q * max_keys];
-        let mut any_ov = false;
-        for (i, &m_i) in row_counts.iter().enumerate() {
-            let p = offset + i;
-            let nv = ((p + 1) / r).min(n_pool);
-            let kb = nv.min(b_top);
-            let tail_len = (p + 1) - nv * r;
-            for t in 0..tail_len {
-                let col = kb * r + t;
-                ov_cond[i * max_keys + col] = 1;
-                ov_val[i * max_keys + col] = (nv * r + t) as u32;
-                any_ov = true;
-            }
-            for col in m_i..max_keys {
-                ov_cond[i * max_keys + col] = 1;
-                ov_val[i * max_keys + col] = 0;
-                any_ov = true;
-            }
-        }
-        let key_idx = if any_ov {
-            let cond_a = Array::from_indices(&ov_cond, &[1, t_q, max_keys], dev)?
-                .try_broadcast_to(&[b, t_q, max_keys])?;
-            let val_a = Array::from_indices(&ov_val, &[1, t_q, max_keys], dev)?
-                .try_broadcast_to(&[b, t_q, max_keys])?;
-            Array::try_where(&cond_a, &val_a, &base_idx)?
-        } else {
-            base_idx
-        };
-        let counts_u32: Vec<u32> = (0..b)
-            .flat_map(|_| row_counts.iter().map(|&c| c as u32))
-            .collect();
-        let counts = Array::from_indices(&counts_u32, &[b, t_q], dev)?;
+        let (key_idx, counts) =
+            super::qsa_select::try_qsa_select(&s_vis, offset, n_pool, r, b_top, max_keys)?;
         Ok((QsaSelection::Gathered { key_idx, counts, row_counts, max_keys }, next_k, next_pool))
     }
 

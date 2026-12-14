@@ -155,3 +155,58 @@ template <typename T>
 RX_INSTANTIATE("cumsum_rows_f32", cumsum_rows, RxF32)
 RX_INSTANTIATE("cumsum_rows_f16", cumsum_rows, RxF16)
 RX_INSTANTIATE("cumsum_rows_bf16", cumsum_rows, RxBF16)
+
+// ---- shared threadgroup bitonic sort & exclusive prefix scan (moe_topk / qsa_select) --------
+
+static inline uint rx_next_pow2(uint x) {
+    if (x <= 1u) return 1u;
+    uint v = x - 1u;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1u;
+}
+
+// In-threadgroup bitonic sort of `(keys[0..npow2), idx[0..npow2))` ascending by `(key, idx)`
+// across `RX_TG` (256) threads (`npow2` a power of two `<= 4096`; caller populates `keys`/`idx`
+// and runs `threadgroup_barrier` beforehand; ends after a `threadgroup_barrier`).
+static inline void rx_bitonic_u32_u16(threadgroup uint* keys, threadgroup ushort* idx, uint npow2, uint tid) {
+    for (uint k = 2u; k <= npow2; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            for (uint q = tid; q < npow2 / 2u; q += RX_TG) {
+                const uint i = ((q & ~(j - 1u)) << 1) | (q & (j - 1u));
+                const uint l = i | j;
+                const uint ka = keys[i], kb = keys[l];
+                const ushort ia = idx[i], ib = idx[l];
+                const bool asc = (i & k) == 0u;
+                const bool swap = asc ? ((ka > kb) || (ka == kb && ia > ib))
+                                      : ((ka < kb) || (ka == kb && ia < ib));
+                if (swap) {
+                    keys[i] = kb;
+                    keys[l] = ka;
+                    idx[i] = ib;
+                    idx[l] = ia;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// 256-thread (`RX_TG`) exclusive prefix sum of `val`, also setting `tg_total` to the sum over
+// all `RX_TG` threads (`sg_sums` has `RX_TG / RX_SIMD` = 8 `uint`s).
+static inline uint rx_tg_excl_scan_u32(uint val, uint lane, uint sg, threadgroup uint* sg_sums, thread uint& tg_total) {
+    const uint s_excl = simd_prefix_exclusive_sum(val);
+    if (lane == RX_SIMD - 1u) {
+        sg_sums[sg] = s_excl + val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint sg_val = lane < (RX_TG / RX_SIMD) ? sg_sums[lane] : 0u;
+    const uint sg_pref = simd_prefix_exclusive_sum(sg_val);
+    const uint base = simd_shuffle(sg_pref, ushort(sg));
+    tg_total = simd_shuffle(sg_pref + sg_val, ushort((RX_TG / RX_SIMD) - 1u));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return base + s_excl;
+}

@@ -1,21 +1,163 @@
-// Indirect-indexed QSA sparse GQA attention (docs/FP_CONTRACT_QWEN4.md §3.5).
+// Indirect-indexed QSA sparse GQA attention & on-device block selection
+// (docs/FP_CONTRACT_QWEN4.md §3.4–3.5).
 // Equal, op for op and 0-ULP bit for bit, to `sparse_gqa_attention_gathered` over compacted
 // ascending selected key indices `key_idx` [B, Tq, max_keys] and per-query counts `counts` [B, Tq],
-// without materialising `[Tq, max_keys, D]` `TakeRows` K/V copies.
-// Shares each gathered K/V row read across up to 8 GQA query heads (`g0 .. g0 + gc`, `gc <= 8`).
+// without materialising `[Tq, max_keys, D]` `TakeRows` K/V copies or host selection masks.
+
+// Must match `kernels::QsaSelectParams::to_bytes`.
+struct RxQsaSelectParams {
+    uint b, tq, pool_width, n_pool, offset, r, b_top, max_keys;
+};
+
+// Fast single-dispatch QSA block top-k + ascending block->key expansion + tail append when
+// `P.n_pool <= RX_MOE_MAX_E` (4096 complete blocks = `T_k <= 16,387` at `r = 4`).
+// One threadgroup (`RX_TG` = 256 threads) per `(b, i)` query row (`B * Tq` threadgroups).
+// Writes `out[0 .. B*Tq]` = `counts[b, i]` and `out[B*Tq .. B*Tq*(1 + max_keys)]` = `key_idx`.
+[[kernel]] void qsa_select_small(device const float*         s_vis [[buffer(0)]],
+                                 device uint*                out   [[buffer(1)]],
+                                 constant RxQsaSelectParams& P     [[buffer(2)]],
+                                 uint row  [[threadgroup_position_in_grid]],
+                                 uint tid  [[thread_position_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint keys[RX_MOE_MAX_E];
+    threadgroup ushort idx[RX_MOE_MAX_E];
+    threadgroup uint sg_sums[RX_TG / RX_SIMD];
+    const uint bt = P.b * P.tq;
+    if (row >= bt) return;
+    const uint i = row % P.tq;
+    const uint p1 = P.offset + i + 1u;
+    const uint nv = min(p1 / P.r, P.n_pool);
+    const uint kb = min(nv, P.b_top);
+    const uint tail_start = nv * P.r;
+    const uint tail_len = p1 - tail_start;
+    const uint m_i = kb * P.r + tail_len;
+    if (tid == 0u) {
+        out[row] = m_i;
+    }
+    device uint* idx_out = out + ulong(bt) + ulong(row) * P.max_keys;
+    if (kb == nv) {
+        for (uint col = tid; col < P.max_keys; col += RX_TG) {
+            idx_out[col] = col < m_i ? col : 0u;
+        }
+        return;
+    }
+    const uint npow2 = rx_next_pow2(nv);
+    device const float* s_row = s_vis + ulong(row) * P.pool_width;
+    for (uint bl = tid; bl < npow2; bl += RX_TG) {
+        keys[bl] = bl < nv ? rx_desc_key(s_row[bl]) : 0xffffffffu;
+        idx[bl] = bl < nv ? ushort(bl) : ushort(0xffffu);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rx_bitonic_u32_u16(keys, idx, npow2, tid);
+    for (uint bl = tid; bl < nv; bl += RX_TG) keys[bl] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint u = tid; u < kb; u += RX_TG) keys[idx[u]] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint blk_pos = 0u;
+    for (uint base = 0u; base < nv; base += RX_TG) {
+        const uint bl = base + tid;
+        const uint flag = bl < nv ? keys[bl] : 0u;
+        uint chunk_sum = 0u;
+        const uint pos = rx_tg_excl_scan_u32(flag, lane, sg, sg_sums, chunk_sum);
+        if (flag != 0u) {
+            const uint dst = (blk_pos + pos) * P.r;
+            const uint src = bl * P.r;
+            for (uint sub = 0u; sub < P.r; ++sub) {
+                idx_out[dst + sub] = src + sub;
+            }
+        }
+        blk_pos += chunk_sum;
+    }
+    for (uint col = kb * P.r + tid; col < P.max_keys; col += RX_TG) {
+        const uint t = col - kb * P.r;
+        idx_out[col] = t < tail_len ? (tail_start + t) : 0u;
+    }
+}
+
+// On-device large-pool path (`P.n_pool > 4096`, up to `2^24` blocks) via global 64-bit bitonic sort.
+[[kernel]] void qsa_select_init_keys(device const float*         s_vis [[buffer(0)]],
+                                     device ulong*               keys  [[buffer(1)]],
+                                     constant RxQsaSelectParams& P     [[buffer(2)]],
+                                     constant uint&              npow2 [[buffer(3)]],
+                                     constant uint&              total [[buffer(4)]],
+                                     uint g [[thread_position_in_grid]]) {
+    if (g >= total) return;
+    const uint row = g / npow2;
+    const uint bl = g % npow2;
+    const uint i = row % P.tq;
+    const uint nv = min((P.offset + i + 1u) / P.r, P.n_pool);
+    keys[g] = bl < nv
+        ? ((ulong(rx_desc_key(s_vis[ulong(row) * P.pool_width + bl])) << 32) | ulong(bl))
+        : ~ulong(0);
+}
+
+[[kernel]] void qsa_select_rekey_asc(device const ulong*         keys     [[buffer(0)]],
+                                     device ulong*               asc_keys [[buffer(1)]],
+                                     constant RxQsaSelectParams& P        [[buffer(2)]],
+                                     constant uint&              npow2    [[buffer(3)]],
+                                     constant uint&              b_pow2   [[buffer(4)]],
+                                     constant uint&              total_b  [[buffer(5)]],
+                                     uint g [[thread_position_in_grid]]) {
+    if (g >= total_b) return;
+    const uint row = g / b_pow2;
+    const uint u = g % b_pow2;
+    const uint i = row % P.tq;
+    const uint nv = min((P.offset + i + 1u) / P.r, P.n_pool);
+    const uint kb = min(nv, P.b_top);
+    asc_keys[g] = (kb < nv && u < kb) ? ulong(uint(keys[ulong(row) * npow2 + u])) : ~ulong(0);
+}
+
+[[kernel]] void qsa_select_emit_large(device const ulong*         asc_keys  [[buffer(0)]],
+                                      device uint*                out       [[buffer(1)]],
+                                      constant RxQsaSelectParams& P         [[buffer(2)]],
+                                      constant uint&              b_pow2    [[buffer(3)]],
+                                      constant uint&              total_out [[buffer(4)]],
+                                      uint g [[thread_position_in_grid]]) {
+    if (g >= total_out) return;
+    const uint bt = P.b * P.tq;
+    const uint stride_out = 1u + P.max_keys;
+    const uint row = g / stride_out;
+    const uint slot = g % stride_out;
+    const uint i = row % P.tq;
+    const uint p1 = P.offset + i + 1u;
+    const uint nv = min(p1 / P.r, P.n_pool);
+    const uint kb = min(nv, P.b_top);
+    const uint tail_start = nv * P.r;
+    const uint tail_len = p1 - tail_start;
+    const uint m_i = kb * P.r + tail_len;
+    if (slot == 0u) {
+        out[row] = m_i;
+        return;
+    }
+    const uint col = slot - 1u;
+    device uint* idx_out = out + ulong(bt) + ulong(row) * P.max_keys;
+    if (kb == nv) {
+        idx_out[col] = col < m_i ? col : 0u;
+    } else if (col < kb * P.r) {
+        const uint u = col / P.r;
+        const uint sub = col % P.r;
+        const uint bl = uint(asc_keys[ulong(row) * b_pow2 + u]);
+        idx_out[col] = bl * P.r + sub;
+    } else if (col < m_i) {
+        idx_out[col] = tail_start + (col - kb * P.r);
+    } else {
+        idx_out[col] = 0u;
+    }
+}
 
 // Must match `kernels::QsaAttnParams::to_bytes`.
 struct RxQsaAttnParams {
     uint b, h, hkv, tq, max_keys, cap, d;
     uint kv_bs, kv_hs; // elements between batches and KV heads in K/V
     uint q_i0, q_c;    // query chunk start `i0` and count `c` in this scratch pass
-    uint g0, gc;       // GQA head-group slice `g0 .. g0 + gc` (`1 <= gc <= 8`)
+    uint g0, gc;       // GQA head-group slice base `g0` and slice width `gc` (`1 <= gc <= 8`)
     float scale;       // already rounded to T on the host
 };
 
 // Stage 1: S[((b * H + h) * q_c + il) * max_keys + m] = R_T(R_T(dot(q, K[idx])) * scale)
-// for `0 <= m < counts[b, i]`, sharing each `K[idx]` load across `gc <= 8` query heads.
-// Dispatched as `(ceil(max_keys / RX_TG), B * Hkv * q_c)` threadgroups of `RX_TG` (256) threads.
+// for `0 <= m < counts[b, i]`, sharing each `K[idx]` load across `gc_cur <= 8` query heads.
+// Dispatched as 3-D `(ceil(max_keys / RX_TG), B * Hkv * q_c, ceil(G / gc))` threadgroups of `RX_TG`.
 template <typename T, typename KV>
 [[kernel]] void qsa_scores(device const typename T::bits*  Q       [[buffer(0)]],
                            device const typename KV::bits* K       [[buffer(1)]],
@@ -23,9 +165,13 @@ template <typename T, typename KV>
                            device const uint*              counts  [[buffer(3)]],
                            device typename T::bits*        S       [[buffer(4)]],
                            constant RxQsaAttnParams&       P       [[buffer(5)]],
-                           uint2 tg [[threadgroup_position_in_grid]],
-                           uint2 lt [[thread_position_in_threadgroup]]) {
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint3 lt [[thread_position_in_threadgroup]]) {
     threadgroup typename T::bits qs[8][256];
+    const uint G = P.h / P.hkv;
+    const uint g_base = P.g0 + tg.z * P.gc;
+    if (g_base >= G) return;
+    const uint gc_cur = min(P.gc, G - g_base);
     const uint tid = lt.x;
     const uint m = tg.x * RX_TG + tid;
     const uint q_grp = tg.y;
@@ -34,10 +180,9 @@ template <typename T, typename KV>
     const uint hk = bhk % P.hkv;
     const uint b = bhk / P.hkv;
     const uint i = P.q_i0 + il;
-    const uint G = P.h / P.hkv;
 
-    for (uint g = 0; g < P.gc; ++g) {
-        const uint h = hk * G + P.g0 + g;
+    for (uint g = 0u; g < gc_cur; ++g) {
+        const uint h = hk * G + g_base + g;
         device const typename T::bits* q_ptr = Q + ((ulong(b) * P.h + h) * P.tq + i) * P.d;
         for (uint dd = tid; dd < P.d; dd += RX_TG) {
             qs[g][dd] = q_ptr[dd];
@@ -49,24 +194,24 @@ template <typename T, typename KV>
     if (m >= cnt) return;
     const uint idx = key_idx[(ulong(b) * P.tq + i) * P.max_keys + m];
     if (idx >= P.cap) {
-        for (uint g = 0; g < P.gc; ++g) {
-            const uint h = hk * G + P.g0 + g;
+        for (uint g = 0u; g < gc_cur; ++g) {
+            const uint h = hk * G + g_base + g;
             S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(as_type<float>(CANONICAL_NAN_F32));
         }
         return;
     }
     device const typename KV::bits* k_ptr = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(idx) * P.d;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint dd = 0; dd < P.d; ++dd) {
+    for (uint dd = 0u; dd < P.d; ++dd) {
         const float kv = KV::load(k_ptr[dd]);
-        for (uint g = 0; g < P.gc; ++g) {
+        for (uint g = 0u; g < gc_cur; ++g) {
             acc[g] = fma(T::load(qs[g][dd]), kv, acc[g]);
         }
     }
-    for (uint g = 0; g < P.gc; ++g) {
+    for (uint g = 0u; g < gc_cur; ++g) {
         float s = rx_round<T>(acc[g]);
         s = rx_round<T>(s * P.scale);
-        const uint h = hk * G + P.g0 + g;
+        const uint h = hk * G + g_base + g;
         S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys + m] = T::store(s);
     }
 }
@@ -97,8 +242,12 @@ template <typename T>
     for (uint j = t; j < cnt; j += RX_TG) s_row[j] = T::store(rx_exp(T::load(s_row[j]) - m) / s);
 }
 
-// Stage 3: O[b, h, i, dd] = dot_chain(m = 0..cnt-1, p[m], V[idx[m], dd]), sharing each
-// gathered `V[idx[m], dd]` read across `gc <= 8` GQA query heads. Grid `(d, B * Hkv * q_c)`.
+// Stage 3: O[b, h, i, dd] = dot_chain(m = 0..cnt-1, p[m], V[idx[m], dd]).
+// 32-lane single-simdgroup (`MTLSize(RX_SIMD, 1, 1)`) over 3-D threadgroup grid
+// `(ceil(d / 32), B * Hkv * q_c, ceil(G / gc))`: coalesces `key_idx` and `S` across 32 keys
+// via `simd_shuffle`, coalesces `V[idx, dd_base .. dd_base + 32]` into one cache line per key,
+// and expands decode occupancy from 2 TGs to >= 128 TGs while preserving exact `m = 0..cnt-1`
+// `dot_chain` order (`0-ULP`).
 template <typename T, typename KV>
 [[kernel]] void qsa_pv(device const typename T::bits*  S       [[buffer(0)]],
                        device const typename KV::bits* V       [[buffer(1)]],
@@ -106,56 +255,64 @@ template <typename T, typename KV>
                        device const uint*              counts  [[buffer(3)]],
                        device typename T::bits*        O       [[buffer(4)]],
                        constant RxQsaAttnParams&       P       [[buffer(5)]],
-                       uint3 gid [[thread_position_in_grid]]) {
-    const uint dd = gid.x, q_grp = gid.y;
-    if (dd >= P.d || q_grp >= P.b * P.hkv * P.q_c) return;
+                       uint3 tg   [[threadgroup_position_in_grid]],
+                       uint  lane [[thread_index_in_simdgroup]]) {
+    const uint dd = tg.x * RX_SIMD + lane;
+    const uint q_grp = tg.y;
+    const uint G = P.h / P.hkv;
+    const uint g_base = P.g0 + tg.z * P.gc;
+    if (q_grp >= P.b * P.hkv * P.q_c || g_base >= G) return;
+    const uint gc_cur = min(P.gc, G - g_base);
     const uint il = q_grp % P.q_c;
     const uint bhk = q_grp / P.q_c;
     const uint hk = bhk % P.hkv;
     const uint b = bhk / P.hkv;
     const uint i = P.q_i0 + il;
-    const uint G = P.h / P.hkv;
     const uint cnt = min(counts[ulong(b) * P.tq + i], P.max_keys);
-    if (cnt == 0) {
-        for (uint g = 0; g < P.gc; ++g) {
-            const uint h = hk * G + P.g0 + g;
-            O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(as_type<float>(CANONICAL_NAN_F32));
+    if (cnt == 0u) {
+        if (dd < P.d) {
+            for (uint g = 0u; g < gc_cur; ++g) {
+                const uint h = hk * G + g_base + g;
+                O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(as_type<float>(CANONICAL_NAN_F32));
+            }
         }
         return;
     }
     device const uint* idx_row = key_idx + (ulong(b) * P.tq + i) * P.max_keys;
-    device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + dd;
+    device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
     const ulong p_stride = ulong(P.q_c) * P.max_keys;
-    device const typename T::bits* p0 = S + ((ulong(b) * P.h + hk * G + P.g0) * P.q_c + il) * P.max_keys;
+    device const typename T::bits* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_keys;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint m = 0;
-    for (; m + 16u <= cnt; m += 16u) {
-        uint idx_u[16];
-        float vv_u[16];
-        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
-            idx_u[u] = idx_row[m + u];
+    for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
+        const uint m_lane = m0 + lane;
+        const uint idx_lane = m_lane < cnt ? idx_row[m_lane] : 0u;
+        float p_lane[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (m_lane < cnt) {
+            for (uint g = 0u; g < gc_cur; ++g) {
+                p_lane[g] = T::load(p0[ulong(g) * p_stride + m_lane]);
+            }
         }
-        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
-            const uint idx = idx_u[u];
-            vv_u[u] = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d]) : as_type<float>(CANONICAL_NAN_F32);
-        }
-        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
-            const float vv = vv_u[u];
-            for (uint g = 0; g < P.gc; ++g) {
-                acc[g] = fma(T::load(p0[ulong(g) * p_stride + m + u]), vv, acc[g]);
+        const uint chunk = min(uint(RX_SIMD), cnt - m0);
+        for (uint u = 0u; u < chunk; ++u) {
+            const uint idx = simd_shuffle(idx_lane, ushort(u));
+            float p_u[8];
+            for (uint g = 0u; g < gc_cur; ++g) {
+                p_u[g] = simd_shuffle(p_lane[g], ushort(u));
+            }
+            if (dd < P.d) {
+                const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
+                                             : as_type<float>(CANONICAL_NAN_F32);
+                for (uint g = 0u; g < gc_cur; ++g) {
+                    acc[g] = fma(p_u[g], vv, acc[g]);
+                }
             }
         }
     }
-    for (; m < cnt; ++m) {
-        const uint idx = idx_row[m];
-        const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d]) : as_type<float>(CANONICAL_NAN_F32);
-        for (uint g = 0; g < P.gc; ++g) {
-            acc[g] = fma(T::load(p0[ulong(g) * p_stride + m]), vv, acc[g]);
+    if (dd < P.d) {
+        for (uint g = 0u; g < gc_cur; ++g) {
+            const uint h = hk * G + g_base + g;
+            O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc[g]);
         }
-    }
-    for (uint g = 0; g < P.gc; ++g) {
-        const uint h = hk * G + P.g0 + g;
-        O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc[g]);
     }
 }
 
@@ -181,5 +338,15 @@ kernel void qsa_attn_params_layout(constant RxQsaAttnParams& P [[buffer(0)]],
         y[1] = P.b; y[2] = P.h; y[3] = P.hkv; y[4] = P.tq; y[5] = P.max_keys; y[6] = P.cap; y[7] = P.d;
         y[8] = P.kv_bs; y[9] = P.kv_hs; y[10] = P.q_i0; y[11] = P.q_c; y[12] = P.g0; y[13] = P.gc;
         y[14] = as_type<uint>(P.scale);
+    }
+}
+
+kernel void qsa_select_params_layout(constant RxQsaSelectParams& P [[buffer(0)]],
+                                     device uint*                y [[buffer(1)]],
+                                     uint i [[thread_position_in_grid]]) {
+    if (i == 0) {
+        y[0] = uint(sizeof(RxQsaSelectParams));
+        y[1] = P.b; y[2] = P.tq; y[3] = P.pool_width; y[4] = P.n_pool;
+        y[5] = P.offset; y[6] = P.r; y[7] = P.b_top; y[8] = P.max_keys;
     }
 }

@@ -51,6 +51,7 @@ pub(crate) use attention::{
     ATTN_CHUNK_ROWS, PV_TILE_FORCE, decode_cap as attention_decode_cap,
     decode_pass_rows as attention_decode_pass_rows, scratch_bound as attention_scratch_bound,
 };
+pub(crate) use argsort::encode_bitonic_u64;
 use cpu::{bits_of, run_cpu};
 use gpu::encode_gpu;
 pub(crate) use order::Positions;

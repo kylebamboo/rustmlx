@@ -25,25 +25,39 @@ static inline uint rx_desc_key(float x) {
     return rx_sort_key(as_type<float>(as_type<uint>(x) ^ 0x80000000u)); // key of -x (sign flip)
 }
 
-// One threadgroup (RX_TG threads) per row, over the row's keys (written by the caller, then a
-// barrier): rank of e = entries before it; selected if rank < K; its output slot = selected
-// entries with a lower index. Writes the K indices to y[0..K).
-static inline void rx_topk_keys(threadgroup const uint* keys, threadgroup uchar* sel, uint E, uint K, uint tid, device uint* y) {
-    for (uint e = tid; e < E; e += RX_TG) {
-        const uint ke = keys[e];
-        uint rank = 0;
-        for (uint j = 0; j < E; ++j) {
-            const uint kj = keys[j];
-            rank += (kj < ke || (kj == ke && j < e)) ? 1u : 0u;
+// One threadgroup (RX_TG threads) per row: O(E log^2 E) bitonic sort of `(keys[e], e)` over
+// `npow2 <= RX_MOE_MAX_E`, followed by ascending-index compaction via `rx_tg_excl_scan_u32`.
+// Caller writes `keys[0..E)` before calling (no barrier required beforehand).
+static inline void rx_topk_keys(threadgroup uint* keys, threadgroup ushort* idx, threadgroup uint* sg_sums,
+                                uint E, uint K, uint tid, uint lane, uint sg, device uint* y) {
+    if (E == 0u || K == 0u) return;
+    if (K >= E) {
+        for (uint e = tid; e < E; e += RX_TG) y[e] = e;
+        return;
+    }
+    const uint npow2 = rx_next_pow2(E);
+    for (uint e = tid; e < npow2; e += RX_TG) {
+        if (e < E) {
+            idx[e] = ushort(e);
+        } else {
+            keys[e] = 0xffffffffu;
+            idx[e] = ushort(0xffffu);
         }
-        sel[e] = rank < K ? 1 : 0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < E; e += RX_TG) {
-        if (sel[e] == 0) continue;
-        uint pos = 0;
-        for (uint j = 0; j < e; ++j) pos += sel[j];
-        y[pos] = e;
+    rx_bitonic_u32_u16(keys, idx, npow2, tid);
+    for (uint e = tid; e < E; e += RX_TG) keys[e] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = tid; r < K; r += RX_TG) keys[idx[r]] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint out_off = 0u;
+    for (uint base = 0u; base < E; base += RX_TG) {
+        const uint e = base + tid;
+        const uint flag = e < E ? keys[e] : 0u;
+        uint chunk_sum = 0u;
+        const uint pos = rx_tg_excl_scan_u32(flag, lane, sg, sg_sums, chunk_sum);
+        if (flag != 0u) y[out_off + pos] = e;
+        out_off += chunk_sum;
     }
 }
 
@@ -53,13 +67,15 @@ template <typename T>
                          constant uint&                 E [[buffer(2)]],
                          constant uint&                 K [[buffer(3)]],
                          constant uint&             x_off [[buffer(4)]],
-                         uint row [[threadgroup_position_in_grid]],
-                         uint tid [[thread_position_in_threadgroup]]) {
+                         uint row  [[threadgroup_position_in_grid]],
+                         uint tid  [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint keys[RX_MOE_MAX_E];
-    threadgroup uchar sel[RX_MOE_MAX_E];
+    threadgroup ushort idx[RX_MOE_MAX_E];
+    threadgroup uint sg_sums[RX_TG / RX_SIMD];
     for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(T::load(x[x_off + ulong(row) * E + e]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    rx_topk_keys(keys, sel, E, K, tid, y + ulong(row) * K);
+    rx_topk_keys(keys, idx, sg_sums, E, K, tid, lane, sg, y + ulong(row) * K);
 }
 
 // ---- fused routing (FP_CONTRACT.md "Mixture of experts", steps 2-4) -------------------------
@@ -93,13 +109,13 @@ template <typename T>
                                uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[RX_TG / RX_SIMD];
     threadgroup uint keys[RX_MOE_MAX_E];
-    threadgroup uchar sel[RX_MOE_MAX_E];
+    threadgroup ushort idx[RX_MOE_MAX_E];
+    threadgroup uint sg_sums[RX_TG / RX_SIMD];
     device const typename T::bits* xr = x + x_off + ulong(row) * E;
     float m, s;
     rx_route_softmax<T>(xr, E, tid, lane, sg, partial, m, s);
     for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(RxF32::load(RxF32::store(rx_exp(T::load(xr[e]) - m) / s)));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    rx_topk_keys(keys, sel, E, K, tid, y + ulong(row) * K);
+    rx_topk_keys(keys, idx, sg_sums, E, K, tid, lane, sg, y + ulong(row) * K);
 }
 
 template <typename T, typename W>

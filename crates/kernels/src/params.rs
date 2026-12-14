@@ -347,3 +347,35 @@ impl QsaAttnParams {
         b
     }
 }
+
+/// On-device QSA top-k block selection, block->key expansion, and tail append constants.
+/// Mirrors `RxQsaSelectParams` in `qsa_attention.metal` (`docs/FP_CONTRACT_QWEN4.md` §3.4).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct QsaSelectParams {
+    pub b: u32,
+    pub tq: u32,
+    pub pool_width: u32,
+    pub n_pool: u32,
+    pub offset: u32,
+    pub r: u32,
+    pub b_top: u32,
+    pub max_keys: u32,
+}
+
+impl QsaSelectParams {
+    pub const MSL_SIZE: usize = 32;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[
+                self.b,
+                self.tq,
+                self.pool_width,
+                self.n_pool,
+                self.offset,
+                self.r,
+                self.b_top,
+                self.max_keys,
+            ])
+            .0
+    }
+}

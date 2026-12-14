@@ -12,7 +12,7 @@ mod generated;
 mod params;
 pub mod probe;
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, QsaAttnParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, QsaAttnParams, QsaSelectParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 
@@ -500,6 +500,14 @@ mod tests {
         assert_eq!(
             echo(&ctx, "qsa_attn_params_layout", &qsa.to_bytes(), 14),
             vec![QsaAttnParams::MSL_SIZE as u32, 1, 16, 2, 2048, 2051, 4096, 256, 8192, 4096, 7, 9, 0, 8, 0.0625f32.to_bits()]
+        );
+        let qsel = QsaSelectParams {
+            b: 2, tq: 4, pool_width: 4096, n_pool: 3650, offset: 14599, r: 4, b_top: 512, max_keys: 2051,
+        };
+        assert_eq!(qsel.to_bytes().len(), QsaSelectParams::MSL_SIZE);
+        assert_eq!(
+            echo(&ctx, "qsa_select_params_layout", &qsel.to_bytes(), 8),
+            vec![QsaSelectParams::MSL_SIZE as u32, 2, 4, 4096, 3650, 14599, 4, 512, 2051]
         );
     }
 

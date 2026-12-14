@@ -101,11 +101,13 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      `b_0 < b_1 < ... < b_{kb(p) - 1} < nv(p)` (bit-flushed descending value order, `-0 == +0`, ties to
      lower block index `b`, `NaN` last; invisible blocks `b >= nv(p)` are masked to `NaN` so every visible
      block precedes every invisible block).
-     - **Static schedule rule:** when `N_pool <= 4096` (`MAX_EXPERTS`, i.e., `T_k <= 16,384` for `r = 4`),
-       block selection runs in a single `Prim::TopK { k: B_top }` dispatch (`moe_topk`, which ranks by
-       `(rx_desc_key(s_masked[b]), b)` and writes the `B_top` indices directly in ascending block order);
-       above `N_pool = 4096`, it falls back to `argsort(-s_masked)` + ascending block reorder with 0-ULP
-       identical block indices.
+     - **Static schedule rule (`Prim::QsaSelect`):** block top-k, ascending block->key expansion,
+       and causal tail append run entirely on-device (`qsa_attention.metal`) with zero host mask or
+       index-table uploads. When `N_pool <= 4096` (`MAX_EXPERTS`, i.e., `T_k <= 16,387` for `r = 4`),
+       `qsa_select_small` runs in a single threadgroup dispatch (`O(nv log^2 nv)` in-threadgroup
+       bitonic sort + `rx_tg_excl_scan_u32` compaction, shared with `moe_topk`); above `N_pool = 4096`,
+       `qsa_select_init_keys` + global 64-bit bitonic sort + `qsa_select_rekey_asc` + `qsa_select_emit_large`
+       produces 0-ULP identical `(counts, key_idx)` tensors up to `2^24` blocks.
    - Expanding each selected block `b_u` to `[b_u*r, b_u*r + 1, ..., b_u*r + r - 1]` and appending the
      incomplete causal tail `[nv(p)*r ..= p]` yields the **compacted strictly ascending key list**
      `J(p) = [j_0 < j_1 < ... < j_{M(p) - 1}]` of length `M(p) = kb(p)*r + ((p + 1) - nv(p)*r) <= K_budget + r - 1`.
@@ -123,9 +125,10 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      `probs = softmax(scores[0..M(p)])`, `out = dot_chain(M(p), probs, V_{J(p)})`, gated by
      `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
    - **Static schedule rule (`Prim::QsaAttention`):** in cached inference (`head_dim <= 256`), indirect
-     indexed QSA attention (`qsa_attention.metal`, `qsa_scores` -> `qsa_softmax` -> `qsa_pv`, sharing each
-     `K`/`V` row load across up to 8 GQA query heads without materialising `TakeRows` copies) computes the
-     exact compacted `0..M(p)` chains above directly; in uncached forward (`value_and_grad` / training),
+     indexed QSA attention (`qsa_attention.metal`, 3-D `qsa_scores` -> `qsa_softmax` -> 32-lane
+     `simd_shuffle` `qsa_pv`, adaptively slicing `G = H / Hkv` across `tg.z` to keep `>= 64` score TGs
+     and `>= 128` PV TGs without materialising `TakeRows` copies) computes the exact compacted `0..M(p)`
+     chains above directly in 3 dispatches per query pass; in uncached forward (`value_and_grad` / training),
      tiled `sparse_gqa_attention_gathered` pads trailing slots `M(p) .. M_tile_max` with `scores = -inf`
      (`exp(-inf - max) = +0.0`) and `V = -0.0`. Because `+0.0` is the exact IEEE-754 RNE identity for
      `>= +0.0` `softmax` tree lanes and `(+0.0) * (-0.0) = -0.0` is the universal IEEE-754 RNE additive

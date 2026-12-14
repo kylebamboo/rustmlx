@@ -621,4 +621,5 @@ fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
     }
 }
 
+mod qsa_select;
 mod split_gguf;

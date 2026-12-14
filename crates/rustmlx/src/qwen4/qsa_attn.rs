@@ -11,8 +11,27 @@ use std::sync::Arc;
 
 /// Maximum head dimension `D` accepted by `qsa_scores`'s `qs[8][256]` threadgroup cache.
 pub(crate) const QSA_ATTN_MAX_D: usize = 256;
-/// Maximum GQA query heads per KV head (`G = H / Hkv`) processed per `qsa_scores` / `qsa_pv` pass.
+/// Maximum GQA query heads per KV head (`G = H / Hkv`) processed per `qsa_scores` / `qsa_pv` TG slice.
 const QSA_GROUP_SLICE: usize = 8;
+/// Threads per 32-lane single-simdgroup `qsa_pv` threadgroup (`RX_SIMD`).
+const QSA_PV_SIMD: usize = 32;
+/// Minimum total threadgroups targeted by `qsa_scores` (saturates an 80-core Apple M3 Ultra at `Tq = 1`).
+const QSA_SCORES_MIN_TGS: usize = 64;
+/// Minimum total threadgroups targeted by 32-lane `qsa_pv` (expands `Tq = 1` decode from 2 TGs to 128 TGs).
+const QSA_PV_MIN_TGS: usize = 128;
+
+/// Static GQA head-slice width (`1..=8`) for 3-D `qsa_scores` / `qsa_pv` dispatches: chooses the
+/// widest `gc` (maximising K/V cache-line reuse across query heads) whose 3-D grid launches at
+/// least `min_tgs` threadgroups across the GPU.
+pub(crate) fn choose_qsa_gc(xy_tgs: usize, g_total: usize, min_tgs: usize) -> usize {
+    let cap = g_total.clamp(1, QSA_GROUP_SLICE);
+    for gc in [8usize, 4, 2, 1] {
+        if gc <= cap && xy_tgs.saturating_mul(g_total.div_ceil(gc)) >= min_tgs {
+            return gc;
+        }
+    }
+    1
+}
 
 fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")))
@@ -201,7 +220,8 @@ pub(crate) fn encode_gpu(
     let g_total = h / hkv;
     let es_q = dt.size();
     let es_kv = kv_dt.size();
-    let pv_w = d.min(p_pv.max_total_threads_per_threadgroup()).max(1);
+    let key_tiles = max_keys.div_ceil(THREADGROUP);
+    let d_tiles = d.div_ceil(QSA_PV_SIMD);
     let mut dispatches = 0usize;
 
     let mut i0 = 0usize;
@@ -211,28 +231,24 @@ pub(crate) fn encode_gpu(
         params.q_c = qc as u32;
         let q_groups = b * hkv * qc;
 
-        let mut g0 = 0usize;
+        let scores_gc = choose_qsa_gc(key_tiles.saturating_mul(q_groups), g_total, QSA_SCORES_MIN_TGS);
         params.kv_bs = kbs32;
         params.kv_hs = khs32;
-        while g0 < g_total {
-            let gc = QSA_GROUP_SLICE.min(g_total - g0);
-            params.g0 = g0 as u32;
-            params.gc = gc as u32;
-            let pbytes = params.to_bytes();
-            enc.set_pipeline(&p_scores);
-            enc.set_buffer(0, ins[0].buffer(), q.offset() * es_q);
-            enc.set_buffer(1, ins[1].buffer(), k.offset() * es_kv);
-            enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
-            enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
-            enc.set_buffer(4, sc.buffer(), 0);
-            enc.set_bytes(5, &pbytes);
-            enc.dispatch_threadgroups(
-                MTLSize::new(max_keys.div_ceil(THREADGROUP), q_groups, 1),
-                MTLSize::new(THREADGROUP, 1, 1),
-            );
-            dispatches += 1;
-            g0 += gc;
-        }
+        params.g0 = 0;
+        params.gc = scores_gc as u32;
+        let pbytes = params.to_bytes();
+        enc.set_pipeline(&p_scores);
+        enc.set_buffer(0, ins[0].buffer(), q.offset() * es_q);
+        enc.set_buffer(1, ins[1].buffer(), k.offset() * es_kv);
+        enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
+        enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
+        enc.set_buffer(4, sc.buffer(), 0);
+        enc.set_bytes(5, &pbytes);
+        enc.dispatch_threadgroups(
+            MTLSize::new(key_tiles, q_groups, g_total.div_ceil(scores_gc)),
+            MTLSize::new(THREADGROUP, 1, 1),
+        );
+        dispatches += 1;
 
         params.g0 = 0;
         params.gc = 0;
@@ -244,25 +260,24 @@ pub(crate) fn encode_gpu(
         enc.dispatch_threadgroups(MTLSize::x(b * h * qc), MTLSize::x(THREADGROUP));
         dispatches += 1;
 
-        let mut g0 = 0usize;
+        let pv_gc = choose_qsa_gc(d_tiles.saturating_mul(q_groups), g_total, QSA_PV_MIN_TGS);
         params.kv_bs = vbs32;
         params.kv_hs = vhs32;
-        while g0 < g_total {
-            let gc = QSA_GROUP_SLICE.min(g_total - g0);
-            params.g0 = g0 as u32;
-            params.gc = gc as u32;
-            let pbytes = params.to_bytes();
-            enc.set_pipeline(&p_pv);
-            enc.set_buffer(0, sc.buffer(), 0);
-            enc.set_buffer(1, ins[2].buffer(), v.offset() * es_kv);
-            enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
-            enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
-            enc.set_buffer(4, out.buffer(), 0);
-            enc.set_bytes(5, &pbytes);
-            enc.dispatch_threads(MTLSize::new(d, q_groups, 1), MTLSize::new(pv_w, 1, 1));
-            dispatches += 1;
-            g0 += gc;
-        }
+        params.g0 = 0;
+        params.gc = pv_gc as u32;
+        let pbytes_pv = params.to_bytes();
+        enc.set_pipeline(&p_pv);
+        enc.set_buffer(0, sc.buffer(), 0);
+        enc.set_buffer(1, ins[2].buffer(), v.offset() * es_kv);
+        enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
+        enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
+        enc.set_buffer(4, out.buffer(), 0);
+        enc.set_bytes(5, &pbytes_pv);
+        enc.dispatch_threadgroups(
+            MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
+            MTLSize::new(QSA_PV_SIMD, 1, 1),
+        );
+        dispatches += 1;
 
         i0 += qc;
     }
@@ -345,4 +360,30 @@ pub(crate) fn run_cpu(
             .collect()
     })?;
     Ok(rows.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QSA_PV_MIN_TGS, QSA_SCORES_MIN_TGS, choose_qsa_gc};
+
+    #[test]
+    fn choose_qsa_gc_expands_decode_occupancy_and_reuses_heads_in_mtp_and_prefill() {
+        // Qwen4-35B-A3B (`H = 16, Hkv = 2 -> G = 8`, `D = 256 -> d_tiles = 8`, `max_keys = 2051 -> key_tiles = 9`):
+        // - Single-token decode (`Tq = 1 -> q_groups = 2`):
+        //   `qsa_scores` has `xy = 9 * 2 = 18` -> chooses `gc = 2` (`72` TGs >= 64).
+        //   `qsa_pv` has `xy = 8 * 2 = 16` -> chooses `gc = 1` (`128` TGs >= 128).
+        assert_eq!(choose_qsa_gc(9 * 2, 8, QSA_SCORES_MIN_TGS), 2);
+        assert_eq!(choose_qsa_gc(8 * 2, 8, QSA_PV_MIN_TGS), 1);
+        // - MTP verify (`Tq = 4 -> q_groups = 8`):
+        //   `qsa_scores` has `xy = 9 * 8 = 72` -> chooses `gc = 8` (`72` TGs >= 64).
+        //   `qsa_pv` has `xy = 8 * 8 = 64` -> chooses `gc = 4` (`128` TGs >= 128).
+        assert_eq!(choose_qsa_gc(9 * 8, 8, QSA_SCORES_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(8 * 8, 8, QSA_PV_MIN_TGS), 4);
+        // - Prefill (`Tq >= 8 -> q_groups >= 16`): full 8-head K/V reuse on both kernels.
+        assert_eq!(choose_qsa_gc(9 * 16, 8, QSA_SCORES_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(8 * 16, 8, QSA_PV_MIN_TGS), 8);
+        // - Non-power-of-two GQA (`G = 10`, `G = 1`): bounded to `1..=8`.
+        assert_eq!(choose_qsa_gc(9 * 16, 10, QSA_SCORES_MIN_TGS), 8);
+        assert_eq!(choose_qsa_gc(8 * 2, 1, QSA_PV_MIN_TGS), 1);
+    }
 }

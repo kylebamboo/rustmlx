@@ -451,6 +451,9 @@ pub(super) fn encode_gpu(
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::QsaSelect(params) => {
+            dispatches = crate::qwen4::encode_qsa_select_gpu((ctx, enc), &params, inputs, ins, out, scratch)?;
+        }
         Prim::QsaAttention { scale_bits } => {
             dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;
         }

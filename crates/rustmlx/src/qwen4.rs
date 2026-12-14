@@ -12,10 +12,12 @@ mod mtp;
 mod ple;
 mod qsa;
 mod qsa_attn;
+mod qsa_select;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use ple::*;
 pub use qsa::*;
 pub(crate) use qsa_attn::{encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
+pub(crate) use qsa_select::{encode_gpu as encode_qsa_select_gpu, run_cpu as run_qsa_select_cpu};
 
 /// Qwen4 (`qwen4exp`) architecture hyper-parameters beyond `nn::Config`.
 #[derive(Clone, Debug, PartialEq, Eq)]
