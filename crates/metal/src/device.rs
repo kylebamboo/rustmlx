@@ -105,44 +105,73 @@ impl Device {
         Ok(Buffer(buf))
     }
 
-    /// Compile MSL source. On failure the error carries the compiler log.
+    /// Compile MSL source. Bounds concurrent `MTLCompilerService` XPC calls to prevent daemon
+    /// memory resets under heavy multi-threaded test suites, retrying once on transient XPC drops.
     pub fn new_library_with_source(&self, source: &str, opts: &CompileOptions) -> Result<Library> {
-        autorelease_pool(|| {
-            let src = objc::nsstring(source).ok_or(Error::ObjectCreation("NSString"))?;
-            let mut err: id = NIL;
-            // SAFETY: live MTLDevice, NSString and MTLCompileOptions; `err` is a valid
-            // out-pointer for an autoreleased NSError, read inside this pool.
-            let p = unsafe {
-                msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
-                    src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id)
+        for attempt in 0..2 {
+            let res = {
+                let _permit = CompilePermit::acquire();
+                autorelease_pool(|| {
+                    let src = objc::nsstring(source).ok_or(Error::ObjectCreation("NSString"))?;
+                    let mut err: id = NIL;
+                    // SAFETY: live MTLDevice, NSString and MTLCompileOptions; `err` is a valid
+                    // out-pointer for an autoreleased NSError, read inside this pool.
+                    let p = unsafe {
+                        msg!(id; self.as_ptr(), "newLibraryWithSource:options:error:",
+                            src.as_ptr() => id, opts.as_ptr() => id, &mut err as *mut id => *mut id)
+                    };
+                    // SAFETY: +1 or nil per the method's naming convention.
+                    match unsafe { Id::from_owned(p) } {
+                        Some(l) => Ok(Library(l)),
+                        // SAFETY: `err` is nil or the NSError Metal stored.
+                        None => Err(Error::ShaderCompile { log: unsafe { nserror_description(err) } }),
+                    }
+                })
             };
-            // SAFETY: +1 or nil per the method's naming convention.
-            match unsafe { Id::from_owned(p) } {
-                Some(l) => Ok(Library(l)),
-                // SAFETY: `err` is nil or the NSError Metal stored.
-                None => Err(Error::ShaderCompile { log: unsafe { nserror_description(err) } }),
+            match res {
+                Err(Error::ShaderCompile { ref log })
+                    if attempt == 0 && log.contains("XPC_ERROR_CONNECTION_INTERRUPTED") =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
             }
-        })
+        }
+        Err(Error::ObjectCreation("MTLLibrary"))
     }
 
     pub fn new_compute_pipeline(&self, f: &Function) -> Result<ComputePipeline> {
-        autorelease_pool(|| {
-            let mut err: id = NIL;
-            // SAFETY: live MTLDevice and MTLFunction; `err` is a valid out-pointer.
-            let p = unsafe {
-                msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
-                    f.as_ptr() => id, &mut err as *mut id => *mut id)
+        for attempt in 0..2 {
+            let res = {
+                let _permit = CompilePermit::acquire();
+                autorelease_pool(|| {
+                    let mut err: id = NIL;
+                    // SAFETY: live MTLDevice and MTLFunction; `err` is a valid out-pointer.
+                    let p = unsafe {
+                        msg!(id; self.as_ptr(), "newComputePipelineStateWithFunction:error:",
+                            f.as_ptr() => id, &mut err as *mut id => *mut id)
+                    };
+                    // SAFETY: +1 or nil.
+                    match unsafe { Id::from_owned(p) } {
+                        Some(ps) => Ok(ComputePipeline(ps)),
+                        None => Err(Error::PipelineCreation {
+                            function: f.name(),
+                            // SAFETY: `err` is nil or the NSError Metal stored.
+                            message: unsafe { nserror_description(err) },
+                        }),
+                    }
+                })
             };
-            // SAFETY: +1 or nil.
-            match unsafe { Id::from_owned(p) } {
-                Some(ps) => Ok(ComputePipeline(ps)),
-                None => Err(Error::PipelineCreation {
-                    function: f.name(),
-                    // SAFETY: `err` is nil or the NSError Metal stored.
-                    message: unsafe { nserror_description(err) },
-                }),
+            match res {
+                Err(Error::PipelineCreation { ref message, .. })
+                    if attempt == 0 && message.contains("XPC_ERROR_CONNECTION_INTERRUPTED") =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
             }
-        })
+        }
+        Err(Error::ObjectCreation("MTLComputePipelineState"))
     }
 
     /// Create (or load from `existing_path` if present) a `MTLBinaryArchive`.
@@ -313,4 +342,35 @@ pub struct ResourceOptions(usize);
 impl ResourceOptions {
     /// Shared storage, default CPU cache mode, default (tracked) hazard tracking.
     pub const SHARED: ResourceOptions = ResourceOptions(0);
+}
+
+const MAX_CONCURRENT_COMPILES: usize = 4;
+
+struct CompilePermit;
+
+impl CompilePermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = compile_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_COMPILES {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for CompilePermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = compile_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
+fn compile_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
 }

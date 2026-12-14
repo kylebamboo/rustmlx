@@ -432,11 +432,12 @@ Moved to [PERFORMANCE.md](PERFORMANCE.md#performance-analysis-t2-safe-optimisati
 
 ## Portability: M1 to M5
 Every measured FP fact (flush-to-zero with tininess before rounding, correctly rounded
-`sqrt`/`rsqrt`, the conversion behaviour) is a property of the hardware, established on an M3
-Ultra. Claim support only for chips that have a committed baseline.
-- Run `scripts/fp-baseline.sh [--tests]` on one machine per family: M1/M2 (Apple7/8), M4
-  (Apple9), M5 (Apple10). A rented cloud Mac for an hour is enough. Commit the
-  `docs/fp-baselines/*.txt` it writes.
+`sqrt`/`rsqrt`, the conversion behaviour) is a property of the hardware, established and verified
+with zero mismatches on **Apple M3 Ultra** (`macOS 27.2.1`) and **Apple M4 Pro** (`macOS 27.0.1`,
+`docs/fp-baselines/Apple-M4-Pro__macos-27.0.1-26A434.txt`). Claim support only for chips that have
+a committed baseline.
+- Run `fpcheck --full` (or `scripts/fp-baseline.sh [--tests]`) on one machine per remaining family:
+  M1/M2 (Apple7/8) and M5 (Apple10). Commit the `docs/fp-baselines/*.txt` it writes.
 - If a chip diverges, `reference::ops` stays the single source of truth and that chip's
   kernels emulate it, as the before-rounding flush already is. The contract is never forked
   per chip.

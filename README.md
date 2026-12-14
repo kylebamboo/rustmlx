@@ -24,7 +24,7 @@ The difference comes from purpose-built pure-Rust components, runtime Metal shad
 
 ## Install and quick start
 
-Requires Apple silicon (macOS + Metal) and stable Rust. Zero external crates.
+Requires Apple silicon (macOS + Metal; FP contract hardware-verified on M3 & M4 in [`docs/fp-baselines/`](docs/fp-baselines)) and stable Rust. Zero external crates.
 
 ```sh
 git clone https://github.com/kylebamboo/rustmlx.git && cd rustmlx

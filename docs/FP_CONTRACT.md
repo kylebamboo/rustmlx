@@ -1,7 +1,7 @@
 # Floating-point contract
 
 This document is the single source of truth: `reference::ops` implements it, and every kernel must match
-the reference built on those primitives. Every rule below was **measured** on Apple M3 Ultra, macOS 27.2.1, by the tests named alongside it.
+the reference built on those primitives. Every rule below was **measured** on Apple M3 Ultra (macOS 27.2.1) and verified bit-identical on Apple M4 Pro (macOS 27.0.1, `docs/fp-baselines/`), by the tests named alongside it.
 If any of those tests fail after an OS, Xcode or hardware change, the bit-exactness
 guarantees are void until this document has been re-checked.
 
@@ -10,7 +10,7 @@ guarantees are void until this document has been re-checked.
 | Tier | Guarantee | Status |
 |---|---|---|
 | T0 | Same input, chip and OS → same bits on every run | required for every kernel |
-| T1 | Same bits across Apple GPU generations and macOS updates | goal; verified by re-running the suite on each machine and OS |
+| T1 | Same bits across Apple GPU generations and macOS updates | verified on M3 Ultra & M4 Pro (`docs/fp-baselines/`); re-run `fpcheck --full` on each new chip/OS |
 | **T2** | GPU output == `reference` crate output, bit for bit | **the contract for every kernel** |
 
 ## Compilation (enforced by `CompileOptions::bit_exact()` + `msl/prelude.metal`)

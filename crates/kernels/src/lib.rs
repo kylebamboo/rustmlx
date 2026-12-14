@@ -176,6 +176,7 @@ pub struct Context {
     /// The device's largest buffer in bytes (`maxBufferLength`), read once.
     pub max_buffer_length: usize,
     pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
+    unarchived_compile: Mutex<()>,
     /// Process-shared persistent `MTLBinaryArchive` cache (for `fold_mutant == 0`).
     binary_archive: Option<Arc<PipelineArchive>>,
     /// Generated (fused) kernels, compiled and failed (`generated`). Context-global.
@@ -209,7 +210,6 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
     "sort.metal",
     "moe.metal",
     "gguf_moe.metal",
-    "gguf_iq3.metal",
 ];
 
 impl Context {
@@ -255,6 +255,7 @@ impl Context {
             library,
             max_buffer_length,
             pipelines: Mutex::new(HashMap::new()),
+            unarchived_compile: Mutex::new(()),
             binary_archive,
             generated: Mutex::new(generated::Generated::default()),
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
@@ -284,6 +285,17 @@ impl Context {
             return Ok(p.clone());
         }
         drop(map);
+        let _serial = if self.binary_archive.is_none() {
+            let g = self.unarchived_compile.lock().unwrap_or_else(|e| e.into_inner());
+            let map2 = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = map2.get(name) {
+                return Ok(p.clone());
+            }
+            drop(map2);
+            Some(g)
+        } else {
+            None
+        };
         let p = Arc::new(self.device.new_compute_pipeline_with_archive(&self.library.function(name)?, self.binary_archive.as_deref())?);
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));

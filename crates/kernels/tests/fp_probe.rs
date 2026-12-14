@@ -32,7 +32,7 @@ const CONTRACT: &[&str] = &[
 ];
 
 /// The informational checks (`probe::INFORMATIONAL`): (name, measured result `ok()`, why the
-/// contract does not depend on it). Measured on the Apple M3 Ultra, macOS 27.2.
+/// contract does not depend on it). Measured on Apple M3 Ultra (macOS 27.2) & Apple M4 Pro (macOS 27.0).
 const INFORMATIONAL_EXPECTED: &[(&str, bool, &str)] = &[
     (
         "bfloat() == RNE(DAZ)",
