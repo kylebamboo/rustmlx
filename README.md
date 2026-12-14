@@ -171,3 +171,9 @@ Every subcommand runs via the single `rustmlx` binary (full flag tables, Rust AP
 - [Output quality vs llama.cpp](docs/EVAL.md) — perplexity and KL-divergence methodology and measurements
 - [The bit-exact contract](docs/contract.md) & [Full FP specification](docs/FP_CONTRACT.md) — T1–T3 floating-point rules and companion contracts
 - [Developing rustmlx](docs/developing.md), [Roadmap](docs/ROADMAP.md) & [Next plan](docs/PLAN_NEXT.md) — crate architecture, engineering rules, and benchmarks
+
+---
+
+## Acknowledgments
+
+- Thanks to **Paul H.** for contributing the Apple M4 ([`Apple-M4-Pro__macos-27.0.1-26A434.txt`](docs/fp-baselines/Apple-M4-Pro__macos-27.0.1-26A434.txt)) floating-point contract hardware baseline.
