@@ -16,11 +16,13 @@ use crate::fp::{f16_to_f32, f32_to_f16, flush};
 use crate::gguf::GgufFormat;
 use crate::ops::{add, div, fma, mul, round, sqrt, sub};
 
+mod q2_iq4;
 mod q3_legacy;
 mod weighted;
 #[cfg(test)]
 mod tests;
 
+pub use q2_iq4::{quantize_iq4_nl, quantize_iq4_xs, quantize_q2_k};
 pub use q3_legacy::{quantize_q3_k, quantize_q4_0, quantize_q5_1};
 use weighted::quantize_q45_k_weighted;
 
@@ -42,11 +44,17 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::Q6K => quantize_q6_k(row, weights),
         GgufFormat::Q5K => quantize_q5_k(row, weights),
         GgufFormat::Q3K => quantize_q3_k(row, weights),
+        GgufFormat::Q2K => quantize_q2_k(row, weights),
         GgufFormat::Q4_0 => quantize_q4_0(row, weights),
         GgufFormat::Q5_0 => quantize_q5_0(row, weights),
         GgufFormat::Q5_1 => quantize_q5_1(row, weights),
-        // the other formats can be read (dequantised) but not yet written
-        other => Err(format!("quantising to {} is not implemented (supported: Q8_0, Q4_0, Q5_0, Q5_1, Q3_K, Q4_K, Q5_K, Q6_K)", other.name())),
+        GgufFormat::IQ4NL => quantize_iq4_nl(row, weights),
+        GgufFormat::IQ4XS => quantize_iq4_xs(row, weights),
+        // the other formats (Q4_1) can be read (dequantised) but not yet written
+        other => Err(format!(
+            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS)",
+            other.name()
+        )),
     }
 }
 
@@ -176,13 +184,14 @@ pub fn quantize_q5_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
 
 // ---- Q4_K -----------------------------------------------------------------------------------
 
-/// llama.cpp `make_qkx2_quants` for n = 32, rdelta = 0.1, use_mad = false; Q4_K passes
-/// (nmax, rmin, nstep) = (15, -1, 20), Q5_K (31, -0.5, 15). Writes L, returns (scale, the_min).
-fn make_qkx2(x: &[f32], w: &[f32; 32], nmax: i32, rmin: f32, nstep: i32, l_out: &mut [u8]) -> (f32, f32) {
+/// llama.cpp `make_qkx2_quants` for `N` (`32` for Q4_K/Q5_K, `16` for Q2_K), `rdelta = 0.1`;
+/// Q2_K passes `(3, -0.5, 15, true)` (L1 `|diff|`), Q4_K `(15, -1, 20, false)`, Q5_K `(31, -0.5, 15, false)`.
+/// Writes `l_out[..N]`, returns `(scale, the_min)`.
+pub(super) fn make_qkx2<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, rmin: f32, nstep: i32, use_mad: bool, l_out: &mut [u8]) -> (f32, f32) {
     let (mut min, mut max) = (x[0], x[0]);
     let mut sum_w = w[0];
     let mut sum_x = mul(sum_w, x[0]);
-    for i in 1..32 {
+    for i in 1..N {
         if x[i] < min {
             min = x[i];
         }
@@ -196,7 +205,7 @@ fn make_qkx2(x: &[f32], w: &[f32; 32], nmax: i32, rmin: f32, nstep: i32, l_out: 
         min = 0.0;
     }
     if max == min {
-        l_out.fill(0);
+        l_out[..N].fill(0);
         return (0.0, -min);
     }
     // `min` is updated by the search below, and later candidates use the updated value
@@ -204,17 +213,18 @@ fn make_qkx2(x: &[f32], w: &[f32; 32], nmax: i32, rmin: f32, nstep: i32, l_out: 
     let iscale = div(nmax as f32, sub(max, min));
     let mut scale = div(1.0, iscale);
     let mut best = 0.0f32;
-    for i in 0..32 {
+    for i in 0..N {
         let l = quant(iscale, x[i], min);
         l_out[i] = l as u8;
         let diff = sub(fma(scale, l as f32, min), x[i]);
-        best = fma(w[i], mul(diff, diff), best);
+        let err_term = if use_mad { diff.abs() } else { mul(diff, diff) };
+        best = fma(w[i], err_term, best);
     }
-    let mut laux = [0u8; 32];
+    let mut laux = [0u8; N];
     for is in 0..=nstep {
         let iscale = div(add(fma(is as f32, TENTH, rmin), nmax as f32), sub(max, min));
         let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
-        for i in 0..32 {
+        for i in 0..N {
             let l = quant(iscale, x[i], min);
             laux[i] = l as u8;
             let lf = l as f32;
@@ -232,12 +242,13 @@ fn make_qkx2(x: &[f32], w: &[f32; 32], nmax: i32, rmin: f32, nstep: i32, l_out: 
                 this_scale = div(sum_xl, sum_l2);
             }
             let mut cur = 0.0f32;
-            for i in 0..32 {
+            for i in 0..N {
                 let diff = sub(fma(this_scale, laux[i] as f32, this_min), x[i]);
-                cur = fma(w[i], mul(diff, diff), cur);
+                let err_term = if use_mad { diff.abs() } else { mul(diff, diff) };
+                cur = fma(w[i], err_term, cur);
             }
             if cur < best {
-                l_out.copy_from_slice(&laux);
+                l_out[..N].copy_from_slice(&laux);
                 best = cur;
                 scale = this_scale;
                 min = this_min;
@@ -278,7 +289,7 @@ fn quantize_q45_k(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Resu
             let sum_x2 = xs.iter().fold(0.0f32, |s, &v| add(s, mul(v, v)));
             let av_x = sqrt(div(sum_x2, 32.0));
             let w: [f32; 32] = std::array::from_fn(|l| add(av_x, xs[l].abs()));
-            let (s, m) = make_qkx2(xs, &w, nmax, rmin, nstep, &mut big_l[32 * j..32 * j + 32]);
+            let (s, m) = make_qkx2(xs, &w, nmax, rmin, nstep, false, &mut big_l[32 * j..32 * j + 32]);
             if s.is_nan() || m.is_nan() {
                 return Err(format!("{}: block {b}: the scale search overflowed (input too large)", fmt.name()));
             }

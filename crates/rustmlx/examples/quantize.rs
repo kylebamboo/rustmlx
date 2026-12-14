@@ -43,7 +43,7 @@ usage:
   rustmlx quantize --type <TYPE> --input <model.gguf|hf-dir> --output <out.gguf> [OPTIONS]
 
 options:
-  --type TYPE              q4_k_m (q4_k) | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_0 | bf16 | f16 | f32 (required)
+  --type TYPE              q4_k_m (q4_k) | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q2_k (q2_k_m) | q2_k_s | q2_k_pure | iq4_nl | iq4_nl_pure | iq4_xs | iq4_xs_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_0 | bf16 | f16 | f32 (required)
   --input PATH             Dense/hybrid/MoE (.gguf or HF safetensors directory) input model (required)
   --output FILE.gguf       Output .gguf path (required; refuses in-place overwrite)
   --imatrix FILE           Optional rustmlx / llama-imatrix (.gguf or legacy .dat) importance matrix (quant types only)
@@ -62,7 +62,7 @@ pub fn run_cli(raw_args: Vec<String>) {
     }
     let usage = || -> ! {
         eprintln!(
-            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q5_1|q5_0|q4_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35] [--threads N]\n\
+            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35] [--threads N]\n\
              --name NAME: general.name for a directory input. Without it the name comes from the model card, \
              config.json `_name_or_path`, or the directory name as given (as convert_hf_to_gguf.py does: \
              `--input .` gives none; pass --name or the directory's real path)"

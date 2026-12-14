@@ -1,21 +1,14 @@
-//! Quantise a dense GGUF model (F32/F16/BF16 tensors) to Q8_0, Q4_K, Q6_K or a Q4_K_M mix,
-//! optionally with an importance matrix.
+//! Quantise a dense GGUF model (F32/F16/BF16 tensors) to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M, Q3_K_M/S,
+//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, or Q4_0, optionally with an importance matrix.
 //!
-//! The per-row encoder is `reference::gguf_quant` (pinned in docs/FP_CONTRACT.md, "GGUF
-//! quantisation (encoder)"). This module decides each tensor's output type the way
-//! `llama-quantize` (llama.cpp `src/llama-quant.cpp`) does, for the dense `llama`/`qwen2`/`qwen3`
-//! models rustmlx loads; docs/QUANTIZE.md lists the rules implemented and the ones refused. It
-//! copies the metadata (every key with its original type tag), sets `general.file_type` and
-//! `general.quantization_version` (and the `quantize.imatrix.*` keys with an imatrix) as
-//! llama-quantize does, and writes the tensors in llama-quantize's order (by layer, then name)
-//! with [`crate::gguf_write::GgufWriter`].
+//! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
+//! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, and `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`). Tensor-type
+//! selection (`plan` / `plan_with` in [`plan`]) mirrors `llama-quantize` (`src/llama-quant.cpp`),
+//! copies metadata with original type tags, sets `general.file_type`, `general.quantization_version`,
+//! and `quantize.imatrix.*` keys, and writes tensors in [`llama_order`] via
+//! [`crate::gguf_write::GgufWriter`].
 //!
-//! With an imatrix ([`QuantImatrix`]), each quantised tensor whose name has an entry is encoded
-//! with that entry's per-column weights ([`crate::imatrix::Imatrix::quant_weights`]) on every
-//! row, as `llama-quantize --imatrix` does; tensors without an entry are encoded without.
-//!
-//! Deterministic: the output bytes depend only on the input, the [`QuantType`] and the imatrix
-//! (the thread count only splits rows between workers; rows are independent).
+//! Deterministic: output bytes depend only on the input, [`QuantType`], and the imatrix.
 
 use crate::gguf::{GgmlType, Gguf, TensorInfo, Value};
 use crate::gguf_write::{GgufWriter, TensorSpec};
@@ -24,6 +17,9 @@ use crate::{Device, Error, Result};
 use reference::gguf::GgufFormat;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+mod plan;
+pub use plan::{llama_order, plan, plan_with};
 
 /// Target of a quantisation run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -36,38 +32,51 @@ pub enum QuantType {
     Q5_0,
     /// Every quantisable tensor Q5_1 (`llama-quantize ... Q5_1`).
     Q5_1,
+    /// Every quantisable tensor Q2_K, no mixing (`llama-quantize --pure ... Q2_K`).
+    Q2KPure,
+    /// llama.cpp's Q2_K_S mix (`ftype = 21`).
+    Q2KS,
+    /// llama.cpp's Q2_K mix (`ftype = 10`, `llama-quantize ... Q2_K`).
+    Q2K,
     /// Every quantisable tensor Q3_K, no mixing (`llama-quantize --pure ... Q3_K_M`).
     Q3K,
-    /// llama.cpp's Q3_K_S mix (`Q3_K` everywhere except `output.weight` / tied `token_embd.weight` -> `Q6_K`, plus `n_expert == 8` attention overrides).
+    /// llama.cpp's Q3_K_S mix.
     Q3KS,
     /// llama.cpp's Q3_K_M mix.
     Q3KM,
     /// Every quantisable tensor Q4_K, no mixing (`llama-quantize --pure ... Q4_K_M`).
     Q4K,
-    /// llama.cpp's Q4_K_M mix: Q4_K, with Q6_K for the output (or tied) embedding and for some
-    /// `attn_v` and `ffn_down` layers.
+    /// llama.cpp's Q4_K_M mix.
     Q4KM,
     /// Every quantisable tensor Q5_K, no mixing (`llama-quantize --pure ... Q5_K_M`).
     Q5K,
-    /// llama.cpp's Q5_K_S mix (`Q5_K` everywhere except `output.weight` / tied `token_embd.weight` -> `Q6_K`, plus `n_expert == 8` attention overrides).
+    /// llama.cpp's Q5_K_S mix.
     Q5KS,
-    /// llama.cpp's Q5_K_M mix: Q5_K, with Q6_K for the output (or tied) embedding and for
-    /// `use_more_bits` `attn_v` and `ffn_down` layers.
+    /// llama.cpp's Q5_K_M mix.
     Q5KM,
     /// Every quantisable tensor Q6_K (`llama-quantize ... Q6_K`).
     Q6K,
+    /// Every quantisable tensor IQ4_NL, no mixing (`llama-quantize --pure ... IQ4_NL`).
+    IQ4NLPure,
+    /// llama.cpp's IQ4_NL mix (`ftype = 25`).
+    IQ4NL,
+    /// Every quantisable tensor IQ4_XS, no mixing (`llama-quantize --pure ... IQ4_XS`).
+    IQ4XSPure,
+    /// llama.cpp's IQ4_XS mix (`ftype = 30`).
+    IQ4XS,
 }
 
 impl QuantType {
-    /// Parse `q8_0`, `q6_k`, `q5_k_m` (alias `q5_k`), `q5_k_s`, `q5_k_pure`, `q4_k_m` (alias
-    /// `q4_k`), `q4_k_pure`, `q3_k_m` (alias `q3_k`), `q3_k_s`, `q3_k_pure`, `q5_1`, `q5_0`, or
-    /// `q4_0`, case-insensitive.
+    /// Parse a quantisation target name, case-insensitive.
     pub fn parse(s: &str) -> Option<QuantType> {
         match s.to_ascii_lowercase().as_str() {
             "q8_0" => Some(QuantType::Q8_0),
             "q4_0" => Some(QuantType::Q4_0),
             "q5_0" => Some(QuantType::Q5_0),
             "q5_1" => Some(QuantType::Q5_1),
+            "q2_k_pure" => Some(QuantType::Q2KPure),
+            "q2_k_s" => Some(QuantType::Q2KS),
+            "q2_k" | "q2_k_m" => Some(QuantType::Q2K),
             "q3_k_pure" => Some(QuantType::Q3K),
             "q3_k_s" => Some(QuantType::Q3KS),
             "q3_k" | "q3_k_m" => Some(QuantType::Q3KM),
@@ -77,6 +86,10 @@ impl QuantType {
             "q5_k_s" => Some(QuantType::Q5KS),
             "q5_k" | "q5_k_m" => Some(QuantType::Q5KM),
             "q6_k" => Some(QuantType::Q6K),
+            "iq4_nl_pure" => Some(QuantType::IQ4NLPure),
+            "iq4_nl" => Some(QuantType::IQ4NL),
+            "iq4_xs_pure" => Some(QuantType::IQ4XSPure),
+            "iq4_xs" => Some(QuantType::IQ4XS),
             _ => None,
         }
     }
@@ -88,34 +101,55 @@ impl QuantType {
             QuantType::Q8_0 => 7,
             QuantType::Q5_0 => 8,
             QuantType::Q5_1 => 9,
+            QuantType::Q2KPure | QuantType::Q2K => 10,
             QuantType::Q3KS => 11,
             QuantType::Q3K | QuantType::Q3KM => 12,
             QuantType::Q4K | QuantType::Q4KM => 15,
             QuantType::Q5KS => 16,
             QuantType::Q5K | QuantType::Q5KM => 17,
             QuantType::Q6K => 18,
+            QuantType::Q2KS => 21,
+            QuantType::IQ4NLPure | QuantType::IQ4NL => 25,
+            QuantType::IQ4XSPure | QuantType::IQ4XS => 30,
         }
     }
 
-    fn base(self) -> GgmlType {
+    pub(super) fn base(self) -> GgmlType {
         match self {
             QuantType::Q8_0 => GgmlType::Q8_0,
             QuantType::Q4_0 => GgmlType::Q4_0,
             QuantType::Q5_0 => GgmlType::Q5_0,
             QuantType::Q5_1 => GgmlType::Q5_1,
+            QuantType::Q2KPure | QuantType::Q2KS | QuantType::Q2K => GgmlType::Q2_K,
             QuantType::Q3K | QuantType::Q3KS | QuantType::Q3KM => GgmlType::Q3_K,
             QuantType::Q4K | QuantType::Q4KM => GgmlType::Q4_K,
             QuantType::Q5K | QuantType::Q5KS | QuantType::Q5KM => GgmlType::Q5_K,
             QuantType::Q6K => GgmlType::Q6_K,
+            QuantType::IQ4NLPure | QuantType::IQ4NL => GgmlType::IQ4_NL,
+            QuantType::IQ4XSPure | QuantType::IQ4XS => GgmlType::IQ4_XS,
         }
     }
 
-    fn is_pure(self) -> bool {
-        matches!(self, QuantType::Q3K | QuantType::Q4K | QuantType::Q5K)
+    pub(super) fn is_pure(self) -> bool {
+        matches!(
+            self,
+            QuantType::Q2KPure | QuantType::Q3K | QuantType::Q4K | QuantType::Q5K | QuantType::IQ4NLPure | QuantType::IQ4XSPure
+        )
     }
 
-    fn is_k_mix(self) -> bool {
-        matches!(self, QuantType::Q3KS | QuantType::Q3KM | QuantType::Q4KM | QuantType::Q5KS | QuantType::Q5KM)
+    pub(super) fn is_k_mix(self) -> bool {
+        matches!(
+            self,
+            QuantType::Q2KS
+                | QuantType::Q2K
+                | QuantType::Q3KS
+                | QuantType::Q3KM
+                | QuantType::Q4KM
+                | QuantType::Q5KS
+                | QuantType::Q5KM
+                | QuantType::IQ4NL
+                | QuantType::IQ4XS
+        )
     }
 }
 
@@ -172,200 +206,6 @@ pub struct TensorReport {
     pub imatrix: bool,
 }
 
-/// llama.cpp's tensor categories (`tensor_get_category`), the subset its K-quant mixing rules use.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Category {
-    Output,
-    TokenEmbd,
-    AttnK,
-    AttnV, // attn_v, attn_qkv, attn_qkv_gate, attn_kv_b (`category_is_attn_v`)
-    AttnOut,
-    FfnDown,
-    Other,
-}
-
-fn category(name: &str) -> Category {
-    if name == "output.weight" {
-        Category::Output
-    } else if name == "token_embd.weight" || name == "per_layer_token_embd.weight" {
-        Category::TokenEmbd
-    } else if name.contains("attn_k.weight") {
-        Category::AttnK
-    } else if ["attn_qkv.weight", "attn_qkv_gate.weight", "attn_kv_b.weight", "attn_v.weight"].iter().any(|p| name.contains(p)) {
-        Category::AttnV
-    } else if name.contains("attn_output.weight") {
-        Category::AttnOut
-    } else if ["attn_q.weight", "ffn_up", "ffn_gate", "ffn_latent", "attn_gate.weight"].iter().any(|p| name.contains(p)) {
-        Category::Other // matched before ffn_down in llama.cpp, so e.g. "ffn_gate_down" is not ffn_down
-    } else if name.contains("ffn_down") {
-        Category::FfnDown
-    } else {
-        Category::Other
-    }
-}
-
-/// `ggml_n_dims`: 1 + the index of the last dimension > 1.
-fn n_dims(dims: &[usize]) -> usize {
-    dims.iter().rposition(|&d| d > 1).map_or(1, |i| i + 1)
-}
-
-/// llama.cpp `tensor_allows_quantization` for dense, hybrid (Qwen3.5), and MoE models.
-fn allows_quantization(t: &TensorInfo) -> bool {
-    let n = &t.name;
-    n_dims(&t.dims) >= 2
-        && n.ends_with("weight")
-        && !n.contains("_norm.weight")
-        && !n.contains("ffn_gate_inp.weight")
-        && !n.contains("ffn_gate_inp_shexp.weight")
-        && !n.contains("ffn_gate_tid2eid.weight")
-        && !n.contains("ssm_conv1d.weight")
-        && !n.contains("rope_freqs.weight")
-        && !n.contains("mm.a.code_embd")
-}
-
-/// llama.cpp `use_more_bits`.
-fn use_more_bits(i: usize, n: usize) -> bool {
-    i < n / 8 || i >= 7 * n / 8 || (i - n / 8) % 3 == 2 // i >= n/8 here: no negative %
-}
-
-/// The layer of `blk.N.` names (-1 otherwise), as llama.cpp's `weight_name_comparer` reads it.
-fn layer_of(name: &str) -> i64 {
-    name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(-1)
-}
-
-/// `tensor_type_fallback` for a row length the target's block size does not divide:
-/// Q6_K -> Q8_0, Q5_K -> Q5_1, Q4_K -> Q5_0, Q3_K -> Q4_0, F16 when the fallback
-/// does not fit either (or there is none, Q8_0).
-fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
-    let nx = t.dims[0];
-    if nx.is_multiple_of(ty.block_size()) {
-        return Ok(ty);
-    }
-    Ok(match ty {
-        GgmlType::Q6_K if nx.is_multiple_of(32) => GgmlType::Q8_0,
-        GgmlType::Q5_K if nx.is_multiple_of(32) => GgmlType::Q5_1,
-        GgmlType::Q4_K if nx.is_multiple_of(32) => GgmlType::Q5_0,
-        GgmlType::Q3_K if nx.is_multiple_of(32) => GgmlType::Q4_0,
-        // llama.cpp (installed build 1579b02, verified with llama-quantize): any other target whose
-        // row length does not fit its block falls back to F16 ("must use F16 due to unusual
-        // shape"), Q8_0 included
-        _ => GgmlType::F16,
-    })
-}
-
-/// The order in which llama-quantize visits and writes tensors: its `weights_map` order
-/// (`llama-model-loader.h` `weight_name_comparer`), by layer number (`blk.N.`; -1 for other
-/// names), then by name.
-pub fn llama_order(tensors: &[TensorInfo]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..tensors.len()).collect();
-    order.sort_by(|&a, &b| (layer_of(&tensors[a].name), &tensors[a].name).cmp(&(layer_of(&tensors[b].name), &tensors[b].name)));
-    order
-}
-
-/// The output type of every tensor of `g` (in file order), with llama.cpp's rules for `qt`.
-pub fn plan(g: &Gguf, qt: QuantType) -> Result<Vec<GgmlType>> {
-    let tensors = g.tensors();
-    let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
-    let n_layer = g.get(&format!("{arch}.block_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
-    let n_expert = g.get(&format!("{arch}.expert_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
-    if qt.is_k_mix() {
-        if n_layer == 0 {
-            return Err(Error::Format(format!("{qt:?} needs {arch}.block_count (its layer rules depend on it)")));
-        }
-        if !matches!(arch, "llama" | "llama4" | "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "qwen35" | "qwen35moe") {
-            return Err(Error::Unsupported(format!(
-                "K-quant mixing rules are implemented for llama, llama4, qwen2, qwen3, qwen2moe, qwen3moe, qwen35 and qwen35moe, not {arch:?}"
-            )));
-        }
-    }
-    // llama.cpp's LLM_TYPE_70B (llama-model.cpp): llama with 80 layers and GQA (80 layers
-    // without GQA is 65B), and qwen2 with 80 layers. Its Q4_K_M / Q3_K_M raises attn_v to Q5_K.
-    let heads = |k: &str| g.get(&format!("{arch}.attention.{k}")).and_then(Value::as_u64);
-    let gqa = heads("head_count_kv").is_some_and(|kv| Some(kv) != heads("head_count"));
-    let is_70b = n_layer == 80 && ((arch == "llama" && gqa) || arch == "qwen2");
-    let tied = !tensors.iter().any(|t| category(&t.name) == Category::Output);
-    let n_attn_v = tensors.iter().filter(|t| category(&t.name) == Category::AttnV).count();
-    // llama.cpp sets qs.n_ffn_down = hparams.n_layer; on MoE models (n_expert >= 2) its lambda
-    // indexes FfnDown rules by parsed `blk.N.` layer index against n_layer rather than a running
-    // counter (so both ffn_down_exps and ffn_down_shexp in blk.N see layer N / n_layer).
-    let ffn_idx = |name: &str, ctr: usize| -> Result<(usize, usize)> {
-        let total = if n_layer > 0 { n_layer } else { tensors.iter().filter(|t| category(&t.name) == Category::FfnDown).count() };
-        if n_expert >= 2 {
-            let l = layer_of(name);
-            let lu = usize::try_from(l).ok().filter(|&u| u < total).ok_or_else(|| {
-                Error::Format(format!("MoE ffn_down tensor {name:?} has layer {l} outside 0..{total}"))
-            })?;
-            Ok((lu, total))
-        } else {
-            Ok((ctr, total))
-        }
-    };
-    // llama-quantize visits tensors sorted by (layer, name): its attn_v/ffn_down counters follow that order
-    let order = llama_order(tensors);
-    let (mut i_attn_v, mut i_ffn_down) = (0usize, 0usize);
-    let mut out = vec![GgmlType::F32; tensors.len()];
-    for i in order {
-        let t = &tensors[i];
-        if !allows_quantization(t) {
-            out[i] = t.ty;
-            continue;
-        }
-        if t.ty.dtype().is_none() {
-            return Err(Error::Unsupported(format!("tensor {:?} is {}: dense F32/F16/BF16 input is required", t.name, t.ty.name())));
-        }
-        let mut ty = qt.base();
-        if !qt.is_pure() {
-            let c = category(&t.name);
-            if c == Category::Output || (c == Category::TokenEmbd && tied) {
-                if qt != QuantType::Q8_0 {
-                    ty = if !t.dims[0].is_multiple_of(GgmlType::Q6_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q6_K };
-                }
-            } else if n_expert == 8 && matches!(c, Category::AttnK | Category::AttnV) && qt != QuantType::Q8_0 {
-                // Mixtral-style 8-expert rule in llama_tensor_get_type_impl: attn_k/v -> Q8_0
-                if c == Category::AttnV {
-                    i_attn_v += 1;
-                }
-                ty = GgmlType::Q8_0;
-            } else if n_expert == 8 && c == Category::AttnOut && qt.is_k_mix() {
-                ty = GgmlType::Q5_K;
-            } else {
-                match (qt, c) {
-                    (QuantType::Q4KM | QuantType::Q5KM, Category::AttnV) => {
-                        if use_more_bits(i_attn_v, n_attn_v) {
-                            ty = GgmlType::Q6_K;
-                        } else if qt == QuantType::Q4KM && is_70b {
-                            ty = GgmlType::Q5_K;
-                        }
-                        i_attn_v += 1;
-                    }
-                    (QuantType::Q3KM, Category::AttnV) => {
-                        ty = if i_attn_v < 2 || is_70b { GgmlType::Q5_K } else { GgmlType::Q4_K };
-                        i_attn_v += 1;
-                    }
-                    (QuantType::Q3KM, Category::AttnOut) => {
-                        ty = GgmlType::Q4_K;
-                    }
-                    (QuantType::Q4KM | QuantType::Q5KM, Category::FfnDown) => {
-                        let (idx, total) = ffn_idx(&t.name, i_ffn_down)?;
-                        if use_more_bits(idx, total) {
-                            ty = GgmlType::Q6_K;
-                        }
-                        i_ffn_down += 1;
-                    }
-                    (QuantType::Q3KM, Category::FfnDown) => {
-                        let (idx, total) = ffn_idx(&t.name, i_ffn_down)?;
-                        ty = if idx < total / 16 { GgmlType::Q5_K } else { GgmlType::Q4_K };
-                        i_ffn_down += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        out[i] = fallback(t, ty)?;
-    }
-    Ok(out)
-}
-
 /// Metadata keys llama.cpp needs to load a llama/qwen model; refused if the input lacks one.
 fn check_required(g: &Gguf) -> Result<()> {
     let arch = g
@@ -384,12 +224,7 @@ fn check_required(g: &Gguf) -> Result<()> {
     Ok(())
 }
 
-/// The output metadata as llama-quantize builds it (`llama-quant.cpp` 3316-3343): the input's
-/// keys in order (each with its type tag), minus `split.*`; then `general.quantization_version`
-/// and `general.file_type` (ggml's `gguf_set_val_*` removes a key and appends it); then, with an
-/// imatrix of `n_entries` usable entries, `quantize.imatrix.file`, `quantize.imatrix.dataset`
-/// (if the imatrix names one), `quantize.imatrix.entries_count` and
-/// `quantize.imatrix.chunks_count` (if positive).
+/// The output metadata as llama-quantize builds it (`llama-quant.cpp` 3316-3343).
 pub fn out_metadata(input: &[(String, Value)], qt: QuantType, imatrix: Option<(&QuantImatrix, usize)>) -> Result<Vec<(String, Value)>> {
     let mut md: Vec<(String, Value)> = input.iter().filter(|(k, _)| !matches!(k.as_str(), "split.no" | "split.count" | "split.tensors.count")).cloned().collect();
     let mut set = |k: &str, v: Value| {
@@ -430,18 +265,19 @@ fn to_f32(ty: GgmlType, raw: &[u8]) -> Result<Vec<f32>> {
 }
 
 /// Encode `x` (rows of `k` values) as `ty`, splitting whole rows between `threads` workers.
-/// `weights` are per-column importance weights: either `k` values (2-D tensor) or `n_mat * k`
-/// values (3-D MoE tensor with `n_mat` expert matrices of `rows / n_mat` rows each), or `None`.
 pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option<&[f32]>) -> Result<Vec<u8>> {
     let fmt = match ty {
         GgmlType::Q8_0 => GgufFormat::Q8_0,
         GgmlType::Q4_0 => GgufFormat::Q4_0,
         GgmlType::Q5_0 => GgufFormat::Q5_0,
         GgmlType::Q5_1 => GgufFormat::Q5_1,
+        GgmlType::Q2_K => GgufFormat::Q2K,
         GgmlType::Q3_K => GgufFormat::Q3K,
         GgmlType::Q4_K => GgufFormat::Q4K,
         GgmlType::Q5_K => GgufFormat::Q5K,
         GgmlType::Q6_K => GgufFormat::Q6K,
+        GgmlType::IQ4_NL => GgufFormat::IQ4NL,
+        GgmlType::IQ4_XS => GgufFormat::IQ4XS,
         GgmlType::F16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect()),
         GgmlType::F32 => return Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
         t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),
@@ -490,9 +326,7 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
     Ok(out)
 }
 
-/// The importance weights llama-quantize uses for tensor `t`: the entry of that name, if its
-/// size is `ne0 * ne2 * ne3`; a size mismatch is an error, except for the token embedding,
-/// which is then quantised without weights (`llama-quant.cpp` 3662-3682).
+/// The importance weights llama-quantize uses for tensor `t`.
 fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) -> Result<Option<&'a [f32]>> {
     let Some(v) = values.get(&t.name) else { return Ok(None) };
     let want = t.dims[0] * t.dims.get(2).copied().unwrap_or(1) * t.dims.get(3).copied().unwrap_or(1);
@@ -505,8 +339,7 @@ fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) ->
     }
 }
 
-/// Quantise the GGUF at `input` into `output`, tensors (and the report) in [`llama_order`]. Tensors that stay in their type are copied
-/// byte for byte. On error, a partly written `output` is removed.
+/// Quantise the GGUF at `input` into `output`, tensors (and the report) in [`llama_order`].
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
     // never truncate the input (it is memory-mapped: a truncated mapping faults on read)
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
@@ -516,7 +349,7 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
     }
     let g = Gguf::open(input, Device::Cpu)?;
     check_required(&g)?;
-    let types = plan(&g, qt)?;
+    let types = plan_with(&g, qt, opts.imatrix.is_some())?;
     let values = match &opts.imatrix {
         Some(im) => {
             let v = im.imatrix.quant_weights();
@@ -528,7 +361,6 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
         None => BTreeMap::new(),
     };
     let md = out_metadata(&g.header().metadata, qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
-    // written in llama-quantize's order (sorted by layer, then name), whatever the input's
     let order = llama_order(g.tensors());
     let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: g.tensors()[i].name.clone(), ty: types[i], dims: g.tensors()[i].dims.clone() }).collect();
     let file = std::fs::File::create(output).map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
@@ -547,13 +379,21 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
                     Error::InvalidArgument(m) => Error::InvalidArgument(format!("tensor {:?}: {m}", t.name)),
                     e => e,
                 })?;
-                // weights only matter to the importance-weighted encoders (Q8_0 ignores weights)
                 (
                     d,
                     qw.is_some()
                         && matches!(
                             ty,
-                            GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1
+                            GgmlType::Q2_K
+                                | GgmlType::Q3_K
+                                | GgmlType::Q4_K
+                                | GgmlType::Q5_K
+                                | GgmlType::Q6_K
+                                | GgmlType::Q4_0
+                                | GgmlType::Q5_0
+                                | GgmlType::Q5_1
+                                | GgmlType::IQ4_NL
+                                | GgmlType::IQ4_XS
                         ),
                 )
             };
@@ -570,14 +410,12 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::plan::{Category, category, layer_of, n_dims, use_more_bits};
 
     #[test]
     fn use_more_bits_matches_llama_cpp() {
-        // n = 28 (Qwen3-0.6B): i < 3, i >= 24, or (i - 3) % 3 == 2
         let got: Vec<usize> = (0..28).filter(|&i| use_more_bits(i, 28)).collect();
         assert_eq!(got, [0, 1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27]);
-        // C's % on a negative left operand never matters: i < n/8 is already true there
         assert_eq!((0..8).filter(|&i| use_more_bits(i, 8)).collect::<Vec<_>>(), [0, 3, 6, 7]);
     }
 

@@ -25,18 +25,28 @@ extern void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q4_0_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q5_0_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q5_1_ref(const float *x, void *y, int64_t k);
+extern void quantize_row_q2_K_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q3_K_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q4_K_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q5_K_ref(const float *x, void *y, int64_t k);
 extern void quantize_row_q6_K_ref(const float *x, void *y, int64_t k);
+extern void quantize_row_iq4_xs_ref(const float *x, void *y, int64_t k);
 extern size_t quantize_q8_0(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q4_0(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q5_0(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q5_1(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
+extern size_t quantize_q2_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q3_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q4_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q5_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
 extern size_t quantize_q6_K(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
+extern size_t quantize_iq4_nl(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
+extern size_t quantize_iq4_xs(const float *src, void *dst, int64_t nrow, int64_t n_per_row, const float *qw);
+
+static void quantize_iq4_nl_plain(const float *x, void *y, int64_t k) {
+    // ggml_quantize_chunk calls quantize_iq4_nl(..., NULL) (ntry = 7), not quantize_row_iq4_nl_ref (ntry = -1)
+    quantize_iq4_nl(x, y, 1, k, NULL);
+}
 
 static float *read_f32(const char *path, long *n) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL;
@@ -69,10 +79,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "q4_0")) { bytes = n / 32 * 18; q = quantize_row_q4_0_ref; qw_fn = quantize_q4_0; }
     else if (!strcmp(argv[1], "q5_0")) { bytes = n / 32 * 22; q = quantize_row_q5_0_ref; qw_fn = quantize_q5_0; }
     else if (!strcmp(argv[1], "q5_1")) { bytes = n / 32 * 24; q = quantize_row_q5_1_ref; qw_fn = quantize_q5_1; }
+    else if (!strcmp(argv[1], "q2_K")) { bytes = n / 256 * 84; q = quantize_row_q2_K_ref; qw_fn = quantize_q2_K; }
     else if (!strcmp(argv[1], "q3_K")) { bytes = n / 256 * 110; q = quantize_row_q3_K_ref; qw_fn = quantize_q3_K; }
     else if (!strcmp(argv[1], "q4_K")) { bytes = n / 256 * 144; q = quantize_row_q4_K_ref; qw_fn = quantize_q4_K; }
     else if (!strcmp(argv[1], "q5_K")) { bytes = n / 256 * 176; q = quantize_row_q5_K_ref; qw_fn = quantize_q5_K; }
     else if (!strcmp(argv[1], "q6_K")) { bytes = n / 256 * 210; q = quantize_row_q6_K_ref; qw_fn = quantize_q6_K; }
+    else if (!strcmp(argv[1], "iq4_nl")) { bytes = n / 32 * 18; q = quantize_iq4_nl_plain; qw_fn = quantize_iq4_nl; }
+    else if (!strcmp(argv[1], "iq4_xs")) { bytes = n / 256 * 136; q = quantize_row_iq4_xs_ref; qw_fn = quantize_iq4_xs; }
     else return 2;
     void *y = calloc(1, bytes);
     if (argc == 4) {

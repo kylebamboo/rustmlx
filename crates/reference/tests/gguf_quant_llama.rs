@@ -89,7 +89,7 @@ fn encoder_bytes_are_pinned() {
 }
 
 /// Every type the encoder writes, with the harness's name for it.
-const TYPES: [(GgufFormat, &str); 8] = [
+const TYPES: [(GgufFormat, &str); 11] = [
     (GgufFormat::Q8_0, "q8_0"),
     (GgufFormat::Q4K, "q4_K"),
     (GgufFormat::Q6K, "q6_K"),
@@ -98,9 +98,12 @@ const TYPES: [(GgufFormat, &str); 8] = [
     (GgufFormat::Q4_0, "q4_0"),
     (GgufFormat::Q5_1, "q5_1"),
     (GgufFormat::Q3K, "q3_K"),
+    (GgufFormat::Q2K, "q2_K"),
+    (GgufFormat::IQ4NL, "iq4_nl"),
+    (GgufFormat::IQ4XS, "iq4_xs"),
 ];
 
-const PINNED: [(&str, u64); 8] = [
+const PINNED: [(&str, u64); 11] = [
     ("q8_0", 0xc537_c1cb_052c_bd8d),
     ("q4_K", 0x97e7_258a_c814_becd),
     ("q6_K", 0xd8e8_8326_1003_2378),
@@ -109,6 +112,9 @@ const PINNED: [(&str, u64); 8] = [
     ("q4_0", 0xe802_f30e_3694_210a),
     ("q5_1", 0xc49e_65ae_12e8_4dd6),
     ("q3_K", 0x99f3_17de_76d3_2853),
+    ("q2_K", 0x8e5f_88c1_fc35_8531),
+    ("iq4_nl", 0xa1e7_eb9e_cdf4_b9ee),
+    ("iq4_xs", 0xe1a4_7356_3664_b3ef),
 ];
 
 // ---- the weighted (imatrix) path ----------------------------------------------------------
@@ -151,7 +157,7 @@ fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
     std::fs::read(&fout).unwrap()
 }
 
-const WEIGHTED: [(GgufFormat, &str); 8] = TYPES;
+const WEIGHTED: [(GgufFormat, &str); 11] = TYPES;
 
 /// Our weighted encoding of `x` (rows of N_PER_ROW) with one row's weights `w`: row by row, as
 /// llama-quantize calls `quantize_<type>` (weighted Q5_0's `sigma2` is per row).
@@ -202,7 +208,7 @@ fn weighted_encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED_WEIGHTED);
 }
 
-const PINNED_WEIGHTED: [(&str, u64); 8] = [
+const PINNED_WEIGHTED: [(&str, u64); 11] = [
     ("q8_0", 0xede8_73c2_1f38_446c),
     ("q4_K", 0x8aaa_b407_8cd8_3ba6),
     ("q6_K", 0x8a69_b089_ee94_73be),
@@ -211,6 +217,9 @@ const PINNED_WEIGHTED: [(&str, u64); 8] = [
     ("q4_0", 0x3620_5a1a_5ab2_e2b2),
     ("q5_1", 0xe34e_ae9c_a2cb_01cb),
     ("q3_K", 0x2b0b_8039_043d_6c61),
+    ("q2_K", 0xc7dd_0831_ebfe_032d),
+    ("iq4_nl", 0x3fed_68b6_4de2_1403),
+    ("iq4_xs", 0xdc67_31e8_c608_d6ad),
 ];
 
 /// A stress corpus for llama.cpp's `make_qp_quants` (the weighted 6-bit scale codes): Q4_K

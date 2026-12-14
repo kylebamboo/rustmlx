@@ -7,16 +7,16 @@ use crate::ops::{add, div, fma, mul, sqrt, sub};
 
 // ---- Q4_K / Q5_K with importance weights (`quantize_row_q{4,5}_K_impl`) -------------------
 
-/// llama.cpp `make_qkx3_quants` for n = 32, rmin = -0.9, rdelta = 0.05, nstep = 36,
-/// use_mad = false, with explicit weights; nmax 15 (Q4_K) or 31 (Q5_K). Writes L, returns
-/// (scale, the_min).
-pub(super) fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -> (f32, f32) {
+/// llama.cpp `make_qkx3_quants` for `N` (`32` for Q4_K/Q5_K/Q5_1, `16` for Q2_K), rmin = -0.9,
+/// rdelta = 0.05, nstep = 36, use_mad = false, with explicit weights; nmax 3 (Q2_K), 15 (Q4_K)
+/// or 31 (Q5_K/Q5_1). Writes `l_out[..N]`, returns `(scale, the_min)`.
+pub(super) fn make_qkx3<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, l_out: &mut [u8]) -> (f32, f32) {
     const RMIN: f32 = -0.9;
     const RDELTA: f32 = 0.05;
     let (mut min, mut max) = (x[0], x[0]);
     let mut sum_w = w[0];
     let mut sum_x = mul(sum_w, x[0]);
-    for i in 1..32 {
+    for i in 1..N {
         if x[i] < min {
             min = x[i];
         }
@@ -30,24 +30,24 @@ pub(super) fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -
         min = 0.0;
     }
     if max <= min {
-        l_out.fill(0);
+        l_out[..N].fill(0);
         return (0.0, -min);
     }
     let iscale = div(nmax as f32, sub(max, min));
     let mut scale = div(1.0, iscale);
     let mut best = 0.0f32;
-    for i in 0..32 {
+    for i in 0..N {
         let l = nearest_int(mul(iscale, sub(x[i], min))).clamp(0, nmax);
         l_out[i] = l as u8;
         let diff = sub(fma(scale, l as f32, min), x[i]);
         best = fma(w[i], mul(diff, diff), best);
     }
-    let mut laux = [0u8; 32];
+    let mut laux = [0u8; N];
     for is in 0..=36 {
         // with the current `min`: an accepted candidate replaces it for the later ones
         let iscale = div(add(fma(is as f32, RDELTA, RMIN), nmax as f32), sub(max, min));
         let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
-        for i in 0..32 {
+        for i in 0..N {
             let v = mul(iscale, sub(x[i], min));
             let l = if v > 0.0 { nearest_int(if v < nmax as f32 { v } else { nmax as f32 }) } else { 0 };
             laux[i] = l as u8;
@@ -66,12 +66,12 @@ pub(super) fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -
                 this_scale = div(sum_xl, sum_l2);
             }
             let mut cur = 0.0f32;
-            for i in 0..32 {
+            for i in 0..N {
                 let diff = sub(fma(this_scale, laux[i] as f32, this_min), x[i]);
                 cur = fma(w[i], mul(diff, diff), cur);
             }
             if cur < best {
-                l_out.copy_from_slice(&laux);
+                l_out[..N].copy_from_slice(&laux);
                 best = cur;
                 scale = this_scale;
                 min = this_min;
@@ -81,24 +81,23 @@ pub(super) fn make_qkx3(x: &[f32], w: &[f32; 32], nmax: i32, l_out: &mut [u8]) -
     (scale, -min)
 }
 
-/// llama.cpp `make_qp_quants` for n = 8, nmax = 63: the weighted 6-bit codes of the Q4_K
-/// sub-block scales (or mins) `v` with weights `w`. Writes the codes as the C `uint8_t` stores
-/// them (low 8 bits), returns the super-block scale.
-fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
-    const NMAX: i32 = 63;
+/// llama.cpp `make_qp_quants` for `N` (`8` with `nmax = 63` for Q4_K/Q5_K, `16` with `nmax = 15`
+/// for Q2_K): the weighted codes of sub-block scales (or mins) `v` with weights `w`. Writes the
+/// codes as the C `uint8_t` stores them (low 8 bits), returns the super-block scale.
+pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> f32 {
     let max = v.iter().fold(0.0f32, |m, &x| cmax(m, x));
     if max < GROUP_MAX_EPS {
         l_out.fill(0);
         return 0.0;
     }
-    let mut iscale = div(NMAX as f32, max);
-    for j in 0..8 {
+    let mut iscale = div(nmax as f32, max);
+    for j in 0..N {
         l_out[j] = nearest_int(mul(iscale, v[j])) as u8;
     }
     // `x - scale*L` is fused as fma(-scale, L, x), with -scale computed as -1/iscale
     let ns = div(-1.0, iscale);
     let mut best = 0.0f32;
-    for j in 0..8 {
+    for j in 0..N {
         let e = fma(ns, l_out[j] as f32, v[j]);
         best = fma(mul(w[j], e), e, best);
     }
@@ -106,11 +105,11 @@ fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
         if is == 0 {
             continue;
         }
-        let iscale_is = div(fma(is as f32, TENTH, NMAX as f32), max);
+        let iscale_is = div(fma(is as f32, TENTH, nmax as f32), max);
         let ns = div(-1.0, iscale_is);
         let mut err = 0.0f32;
-        for j in 0..8 {
-            let l = nearest_int(mul(iscale_is, v[j])).min(NMAX);
+        for j in 0..N {
+            let l = nearest_int(mul(iscale_is, v[j])).min(nmax);
             let e = fma(ns, l as f32, v[j]);
             err = fma(mul(w[j], e), e, err);
         }
@@ -120,8 +119,8 @@ fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
         }
     }
     let (mut sumlx, mut suml2) = (0.0f32, 0.0f32);
-    for j in 0..8 {
-        let l = nearest_int(mul(iscale, v[j])).min(NMAX);
+    for j in 0..N {
+        let l = nearest_int(mul(iscale, v[j])).min(nmax);
         l_out[j] = l as u8;
         let lf = l as f32;
         sumlx = fma(mul(v[j], w[j]), lf, sumlx);
@@ -129,7 +128,7 @@ fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
     }
     for _ in 0..5 {
         let mut changed = false;
-        for j in 0..8 {
+        for j in 0..N {
             let lj = l_out[j] as f32;
             let slx = fma(-mul(v[j], w[j]), lj, sumlx);
             if slx <= 0.0 || slx.is_nan() {
@@ -139,7 +138,7 @@ fn make_qp(v: &[f32; 8], w: &[f32; 8], l_out: &mut [u8; 8]) -> f32 {
             if sl2 <= 0.0 || sl2.is_nan() {
                 continue;
             }
-            let n = nearest_int(div(mul(v[j], sl2), slx)).min(NMAX);
+            let n = nearest_int(div(mul(v[j], sl2), slx)).min(nmax);
             if n == l_out[j] as i32 {
                 continue;
             }
@@ -184,8 +183,8 @@ pub(super) fn quantize_q45_k_weighted(fmt: GgufFormat, x: &[f32], qw: &[f32]) ->
             (scales[j], mins[j]) = (s, m);
         }
         let (mut ls, mut lm) = ([0u8; 8], [0u8; 8]);
-        let d_block = make_qp(&scales, &sw, &mut ls);
-        let m_block = make_qp(&mins, &sw, &mut lm);
+        let d_block = make_qp(&scales, &sw, 63, &mut ls);
+        let m_block = make_qp(&mins, &sw, 63, &mut lm);
         if fmt == GgufFormat::Q5K {
             // quantize_row_q5_K_impl caps the codes (quantize_row_q4_K_impl does not)
             ls = ls.map(|l| l.min(63));
