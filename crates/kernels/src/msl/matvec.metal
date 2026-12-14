@@ -13,8 +13,10 @@
 // half of a double-buffered threadgroup tile (weights as stored bits, W[col][k]; x widened
 // exactly to f32, X[row][k], rows >= m zero) while the consumers run their R chains through
 // tile t in the other half, in k order, widening each weight at use, and stopping at K in a
-// partial last tile (no fma against padding). One barrier per tile: a half is rewritten only
-// after every consumer has passed the barrier that ends its use.
+// partial last tile (no fma against padding). Double-buffered tiles use two barriers per step:
+// one RAW barrier after producers stage tile t+1 (making it visible to consumers) and one WAR
+// barrier after consumers finish reading tile t (preventing fast producer simdgroups from
+// overwriting buffer `h` on step t+2 before slow consumer simdgroup 0 finishes step t).
 //
 // Measured on M3 Ultra (bf16, decode shapes; docs/ROADMAP.md "Performance analysis"): staging
 // coalesced tiles and dedicated producers mattered (with every thread both loading and
@@ -184,6 +186,7 @@ inline void rx_matvec_body_cfg(thread const ASrc& asrc,
         } else if (tid < Cf::C) {
             rx_mv_tile<T, Cf>(sm.W[h], sm.X[h], tid, min(uint(Cf::KT), K - k0), acc);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint c = col0 + tid;
     if (tid < Cf::C && c < P.n) {

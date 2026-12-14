@@ -322,6 +322,14 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::GatherMatmul if node.dtype() != inputs[0].dtype() => {
             return Err(Error::Unsupported("gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)".into()));
         }
+        Prim::MoeCombine => {
+            let (w, y) = (&inputs[0], &inputs[1]);
+            let (t, k, d) = (y.shape()[0], y.shape()[1], y.shape()[2]);
+            let g3 = g.try_reshape(&[t, 1, d])?;
+            let dw = g3.try_matmul(&y.try_transpose(&[0, 2, 1])?)?.try_reshape(&[t, k])?;
+            let dy = w.try_reshape(&[t, k, 1])?.try_matmul(&g3)?;
+            vec![Some(dw), Some(dy)]
+        }
         Prim::TopK { .. }
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }

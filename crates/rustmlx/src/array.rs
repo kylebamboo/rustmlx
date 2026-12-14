@@ -130,6 +130,9 @@ pub(crate) enum Prim {
     /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);
     /// inputs [x, idx, gate qs, gate meta, up qs, up meta].
     GatherGgufSwiGlu(reference::gguf::GgufFormat),
+    /// Multi-token MoE slot combine: `out[t, d] = sum_{j=0..k-1} w[t, j] * y[t, j, d]`;
+    /// inputs `[w [T, k], y [T, k, D]] -> [T, D]` (0-ULP identical to `matmul(w [T, 1, k], y)`).
+    MoeCombine,
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,

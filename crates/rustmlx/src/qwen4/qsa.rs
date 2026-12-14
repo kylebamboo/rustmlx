@@ -159,10 +159,11 @@ impl QsaIndexer {
             let keep_pool = if can_cache_pool { prev_pool_buf.cloned() } else { None };
             return Ok((None, next_k_buf, keep_pool));
         }
-        if let Some(cfg) = cache_cfg.filter(|_| can_cache_pool) {
+        let k_pool_slice = if let Some(cfg) = cache_cfg.filter(|_| can_cache_pool) {
             let prev_pool_n = prev_pool_buf
                 .filter(|p| p.shape()[0] == b)
                 .map_or(0, |p| (offset / r).min(p.shape()[2]));
+            let pool_cap = cfg.rows_at(t_k).div_ceil(r);
             let pool_buf = if n_pool > prev_pool_n {
                 let delta_blocks = self.pool_keys_range(
                     &k_store,
@@ -173,17 +174,24 @@ impl QsaIndexer {
                     rope_scaling,
                     rope_end,
                 )?;
-                let pool_target = cfg.rows_at(t_k).div_ceil(r);
-                append_kv_4d(prev_pool_buf, &delta_blocks, prev_pool_n, pool_target)?
+                // `append_kv_4d` zero-fills unused capacity slots `n_pool..pool_cap` whenever a
+                // fresh bucketed buffer is allocated (`prev_pool_buf` absent or grown), so
+                // `head_scores` can multiply against fixed-shape `[B, 1, pool_cap, head_dim]`
+                // during decode (`t_q == 1`) and hit the fusion plan cache on every token.
+                append_kv_4d(prev_pool_buf, &delta_blocks, prev_pool_n, pool_cap)?
             } else {
                 prev_pool_buf
                     .cloned()
                     .ok_or_else(|| Error::Internal("missing cached QSA pool buffer".into()))?
             };
-            let k_pool = pool_buf.try_slice(2, 0, n_pool)?;
-            Ok((Some(k_pool), next_k_buf, Some(pool_buf)))
+            let view = if t_q == 1 && pool_cap <= crate::moe::MAX_EXPERTS {
+                pool_buf.clone()
+            } else {
+                pool_buf.try_slice(2, 0, n_pool)?
+            };
+            return Ok((Some(view), next_k_buf, Some(pool_buf)));
         } else {
-            let k_pool = self.pool_keys_range(
+            self.pool_keys_range(
                 &k_store,
                 0,
                 n_pool,
@@ -191,9 +199,9 @@ impl QsaIndexer {
                 rope_theta,
                 rope_scaling,
                 rope_end,
-            )?;
-            Ok((Some(k_pool), next_k_buf, None))
-        }
+            )?
+        };
+        Ok((Some(k_pool_slice), next_k_buf, None))
     }
 
     fn head_scores(
@@ -278,28 +286,29 @@ impl QsaIndexer {
         };
 
         let s_vis = self.head_scores(cur, &k_pool, cos_q, sin_q, mm)?;
-        let s_masked = if (offset + 1) / r >= n_pool {
+        let pool_width = k_pool.shape()[2];
+        let s_masked = if (offset + 1) / r >= n_pool && pool_width == n_pool {
             s_vis
         } else {
-            let mut vis_u32 = vec![0u32; t_q * n_pool];
+            let mut vis_u32 = vec![0u32; t_q * pool_width];
             for i in 0..t_q {
                 for bl in 0..((offset + i + 1) / r).min(n_pool) {
-                    vis_u32[i * n_pool + bl] = 1;
+                    vis_u32[i * pool_width + bl] = 1;
                 }
             }
-            let vis_cond = Array::from_indices(&vis_u32, &[1, t_q, n_pool], dev)?
-                .try_broadcast_to(&[b, t_q, n_pool])?;
-            let nan_b = Array::scalar(f32::NAN, dev)?.try_broadcast_to(&[b, t_q, n_pool])?;
+            let vis_cond = Array::from_indices(&vis_u32, &[1, t_q, pool_width], dev)?
+                .try_broadcast_to(&[b, t_q, pool_width])?;
+            let nan_b = Array::scalar(f32::NAN, dev)?.try_broadcast_to(&[b, t_q, pool_width])?;
             Array::try_where(&vis_cond, &s_vis, &nan_b)?
         };
-        let top_blocks = if n_pool <= crate::moe::MAX_EXPERTS {
+        let top_blocks = if pool_width <= crate::moe::MAX_EXPERTS {
             s_masked.try_top_k(b_top)?
         } else {
             let neg_keyed = s_masked.try_neg()?;
             let top_unsorted = neg_keyed.try_argsort(-1)?.try_slice(2, 0, b_top)?;
-            let pool_ids_f32: Vec<f32> = (0..n_pool).map(|bl| bl as f32).collect();
-            let pool_f32 = Array::from_slice(&pool_ids_f32, &[1, 1, n_pool], dev)?
-                .try_broadcast_to(&[b, t_q, n_pool])?;
+            let pool_ids_f32: Vec<f32> = (0..pool_width).map(|bl| bl as f32).collect();
+            let pool_f32 = Array::from_slice(&pool_ids_f32, &[1, 1, pool_width], dev)?
+                .try_broadcast_to(&[b, t_q, pool_width])?;
             let asc_perm = pool_f32.try_gather_last(&top_unsorted)?.try_argsort(-1)?;
             top_unsorted.try_gather_last(&asc_perm)?
         };

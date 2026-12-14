@@ -21,6 +21,7 @@ pub(super) fn encode_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
     prefill_scratch: Option<(&Storage, &Storage)>,
+    dequant_scratch: Option<&Storage>,
     moe_bucket: crate::moe::MoeBucket<'_>,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
@@ -350,7 +351,7 @@ pub(super) fn encode_gpu(
             dispatches = attention::encode_fused((ctx, enc), &attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?, node, inputs, ins, out)?;
         }
         Prim::Dequantize { .. } | Prim::QMatmul { .. } | Prim::QMatmulT { .. } | Prim::GgufDequantize(_) | Prim::GgufMatmul(_) | Prim::GgufMatmulT(_) => {
-            dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out)?;
+            dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out, dequant_scratch)?;
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
@@ -425,7 +426,8 @@ pub(super) fn encode_gpu(
             enc.set_value(4, u(rows)?);
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
-        Prim::TopK { .. }
+        Prim::MoeCombine
+        | Prim::TopK { .. }
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul

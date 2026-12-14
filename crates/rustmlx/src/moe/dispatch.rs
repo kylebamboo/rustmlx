@@ -43,6 +43,21 @@ pub(crate) fn encode_gpu(
 ) -> Result<usize> {
     let dt = node.dtype();
     match prim {
+        Prim::MoeCombine => {
+            let (w, y) = (&inputs[0], &inputs[1]);
+            let (t, k, d) = (y.shape()[0], y.shape()[1], y.shape()[2]);
+            let total = t.checked_mul(d).ok_or_else(|| Error::Unsupported("moe_combine size overflow".into()))?;
+            u32_of(total, "moe_combine elements")?;
+            enc.set_pipeline(&*ctx.pipeline(&format!("moe_combine_{}", dt.name()))?);
+            enc.set_buffer(0, ins[0].buffer(), w.offset() * dt.size());
+            enc.set_buffer(1, ins[1].buffer(), y.offset() * dt.size());
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_value(3, u32_of(t, "moe_combine T")?);
+            enc.set_value(4, u32_of(k, "moe_combine k")?);
+            enc.set_value(5, u32_of(d, "moe_combine D")?);
+            enc.dispatch_threads(MTLSize::x(total.max(1)), MTLSize::x(THREADGROUP));
+            Ok(1)
+        }
         Prim::TopK { k } => {
             let x = &inputs[0];
             let e = x.shape()[x.ndim() - 1];
@@ -351,6 +366,22 @@ pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Resul
 pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {
     let odt = node.dtype();
     match prim {
+        Prim::MoeCombine => {
+            let (w, y) = (&inputs[0], &inputs[1]);
+            let (wb, yb) = (bits_of(&ins[0], w)?, bits_of(&ins[1], y)?);
+            let (t, k, d) = (y.shape()[0], y.shape()[1], y.shape()[2]);
+            let rows = par_map(t, |ti| -> Vec<u32> {
+                let w_off = w.offset() + ti * k;
+                let y_off = y.offset() + ti * k * d;
+                let w_row: Vec<f32> = (0..k).map(|j| odt.load(wb[w_off + j])).collect();
+                (0..d)
+                    .map(|dd| {
+                        odt.store(reference::linalg::dot_chain(k, |j| w_row[j], |j| odt.load(yb[y_off + j * d + dd])))
+                    })
+                    .collect()
+            })?;
+            Ok(rows.into_iter().flatten().collect())
+        }
         Prim::TopK { k } => {
             let x = &inputs[0];
             let xb = bits_of(&ins[0], x)?;

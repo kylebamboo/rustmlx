@@ -540,6 +540,31 @@ RX_INST_GATHER(f32, RxF32)
 RX_INST_GATHER(f16, RxF16)
 RX_INST_GATHER(bf16, RxBF16)
 
+// Coalesced multi-token MoE combine: Out[t, d] = R_T(sum_{j=0..k-1} fma(W[t, j], Y[t, j, d], acc))
+// from +0.0f (`Prim::MoeCombine` for `T > 4`, 0-ULP identical to `matmul(W [T, 1, k], Y [T, k, D])`).
+template <typename T>
+[[kernel]] void moe_combine(device const typename T::bits* W       [[buffer(0)]],
+                            device const typename T::bits* Y       [[buffer(1)]],
+                            device typename T::bits*       Out     [[buffer(2)]],
+                            constant uint&                 n_tok   [[buffer(3)]],
+                            constant uint&                 k_slots [[buffer(4)]],
+                            constant uint&                 d_dim   [[buffer(5)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_tok * d_dim) return;
+    const uint t = gid / d_dim, d = gid % d_dim;
+    device const typename T::bits* w_row = W + ulong(t) * k_slots;
+    device const typename T::bits* y_base = Y + ulong(t) * k_slots * d_dim + d;
+    float acc = 0.0f;
+    for (uint j = 0; j < k_slots; ++j) {
+        acc = fma(T::load(w_row[j]), T::load(y_base[ulong(j) * d_dim]), acc);
+    }
+    Out[gid] = T::store(acc);
+}
+
+RX_INSTANTIATE("moe_combine_f32", moe_combine, RxF32)
+RX_INSTANTIATE("moe_combine_f16", moe_combine, RxF16)
+RX_INSTANTIATE("moe_combine_bf16", moe_combine, RxBF16)
+
 kernel void gather_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) y[0] = uint(sizeof(RxGatherParams));
 }

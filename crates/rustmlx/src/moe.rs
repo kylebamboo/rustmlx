@@ -35,8 +35,12 @@ pub const MAX_EXPERTS: usize = 4096;
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
-/// (`RxMmSmall`) instead of 64-row ones. Bit-identical either way.
-pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 48;
+/// (`RxMmSmall`) instead of 64-row ones (`RxMmBig`). Measured on M3 Ultra (`Qwen4-35B-A3B`
+/// `E = 256, k = 8` at `M = 2048` -> `64` avg rows/expert): `96` keeps 256-expert `M = 2048`
+/// chunks on `32 x 64` tiles (halving tail-tile padding waste and doubling active threadgroups)
+/// while `E = 3, M = 320` (`106.7` avg rows/expert) and dense-expert batches take `64 x 64`.
+/// Bit-identical either way.
+pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 96;
 
 /// Buffer slots a single-projection gathered-matmul dispatch binds (x, idx, weight planes,
 /// output, params, bucket scratch): a constant, whatever the number of experts (fused
@@ -334,9 +338,22 @@ fn route_weights_ops(logits: &Array, idx: &Array, norm: bool, dt: Dtype) -> Resu
 }
 
 /// `matmul(w [T, 1, k], y [T, k, D])` -> [T, D]: per output one FMA chain over the slots in
-/// ascending expert id from +0, rounded once.
+/// ascending expert id from +0, rounded once. Uses coalesced `Prim::MoeCombine` for multi-token
+/// prefill (`T > 4`), keeping `Prim::Matmul` for decode (`T <= 4`) so fused `matvec` heads and
+/// decode dispatch counts remain identical.
 pub fn combine(w: &Array, y: &Array) -> Result<Array> {
+    if y.ndim() != 3 || w.ndim() != 2 {
+        return Err(invalid(format!("moe::combine expects w [T, k] and y [T, k, D], got {:?} and {:?}", w.shape(), y.shape())));
+    }
     let (t, k, d) = (y.shape()[0], y.shape()[1], y.shape()[2]);
+    if w.shape() != [t, k] || w.dtype() != y.dtype() || w.device() != y.device() || !y.dtype().is_float() {
+        return w.try_reshape(&[t, 1, k])?.try_matmul(y)?.try_reshape(&[t, d]);
+    }
+    if t > 4 && t.checked_mul(d).and_then(|n| u32::try_from(n).ok()).is_some() && u32::try_from(k).is_ok() {
+        let wc = w.try_contiguous()?;
+        let yc = y.try_contiguous()?;
+        return Array::op(Prim::MoeCombine, y.dtype(), vec![t, d], y.device(), vec![wc, yc]);
+    }
     w.try_reshape(&[t, 1, k])?.try_matmul(y)?.try_reshape(&[t, d])
 }
 

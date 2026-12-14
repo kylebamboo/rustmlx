@@ -287,6 +287,9 @@ pub(super) struct GpuBatch {
     /// Resident `(scores, bound)` buffers reused across exact-attention prefill nodes in this eval.
     /// Declared after `inflight` so unwinding drops/waits all in-flight command buffers first.
     pub(super) prefill_scratch: Option<(Arc<Storage>, Arc<Storage>)>,
+    /// Transient `[N, K]` f32 weight scratch (`<= 128 MiB`) reused across multi-row `GgufMatmul`
+    /// projections within this eval (`0 B` persistent dequant cache).
+    pub(super) dequant_scratch: Option<Arc<Storage>>,
     /// Shared `moe_bucket` outputs keyed by `(idx_storage, idx_offset, rows, experts, bm)`.
     pub(super) moe_buckets: Vec<MoeBucketCacheEntry>,
     /// Bytes and dispatches since the last flush (open and in flight).
@@ -303,6 +306,7 @@ impl GpuBatch {
             open_dispatches: 0,
             inflight: vec![],
             prefill_scratch: None,
+            dequant_scratch: None,
             moe_buckets: vec![],
             bytes: 0,
             dispatches: 0,

@@ -306,7 +306,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let rows = n.checked_div(m).unwrap_or(0);
             reference::index::gather_last(&xb[x.offset()..x.offset() + rows * nx], nx, &ib[ix.offset()..ix.offset() + n], m, odt)
         }
-        Prim::TopK { .. }
+        Prim::MoeCombine
+        | Prim::TopK { .. }
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul

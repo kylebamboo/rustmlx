@@ -128,7 +128,25 @@ template <typename T, typename KV>
     const ulong p_stride = ulong(P.q_c) * P.max_keys;
     device const typename T::bits* p0 = S + ((ulong(b) * P.h + hk * G + P.g0) * P.q_c + il) * P.max_keys;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint m = 0; m < cnt; ++m) {
+    uint m = 0;
+    for (; m + 16u <= cnt; m += 16u) {
+        uint idx_u[16];
+        float vv_u[16];
+        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
+            idx_u[u] = idx_row[m + u];
+        }
+        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
+            const uint idx = idx_u[u];
+            vv_u[u] = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d]) : as_type<float>(CANONICAL_NAN_F32);
+        }
+        _Pragma("unroll") for (uint u = 0; u < 16u; ++u) {
+            const float vv = vv_u[u];
+            for (uint g = 0; g < P.gc; ++g) {
+                acc[g] = fma(T::load(p0[ulong(g) * p_stride + m + u]), vv, acc[g]);
+            }
+        }
+    }
+    for (; m < cnt; ++m) {
         const uint idx = idx_row[m];
         const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d]) : as_type<float>(CANONICAL_NAN_F32);
         for (uint g = 0; g < P.gc; ++g) {

@@ -305,42 +305,67 @@ template <typename T, typename F>
     y[i] = T::store(rx_gguf_at<T, F>(QS, M, i / K, i % K, K));
 }
 
+// Fast 16-element-per-thread f32 dequantiser (`K % 16 == 0`) for transient multi-row prefill
+// scratch before `seg_matmul_f32`: calls `F::seg` once per 16-element sub-segment instead of
+// `F::meta` per element, writing 0-ULP identical `RxF32` bits.
+template <typename F>
+[[kernel]] void gguf_dequantize_seg16_f32(device const uint* QS     [[buffer(0)]],
+                                          device const uint* MT     [[buffer(1)]],
+                                          device uint*       Y      [[buffer(2)]],
+                                          constant uint&     n_rows [[buffer(3)]],
+                                          constant uint&     K      [[buffer(4)]],
+                                          uint s [[thread_position_in_grid]]) {
+    const uint sp_row = K / 16u;
+    if (s >= n_rows * sp_row) return;
+    const uint col = s / sp_row, k0 = (s % sp_row) * 16u;
+    const typename F::Meta m = F::seg(MT, col, k0, K);
+    const ulong wi = ulong(col) * (K / F::PER) + k0 / F::PER;
+    const ulong yo = ulong(col) * K + k0;
+    _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
+        const uint w = QS[wi + jj];
+        const typename F::Meta mw = F::word(m, jj);
+        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
+            Y[yo + jj * F::PER + e] = RxF32::store(F::deq(w, e, mw));
+        }
+    }
+}
+
 // Dequantising B-tile loader for the tiled matmul core (prefill): B[k][n] = w[n, k] for a
 // BK x BN tile, BK = 16, so a column's k tile is one 16-element segment (K is a multiple of
-// the block size, so k tiles are always full). Thread t takes column t % BN (a simdgroup
-// covers 32 consecutive columns: conflict-free tile stores) and words [sub * WTH, + WTH)
-// of its segment, sub = t / BN; it loads the segment's parameters once (F::seg) and
-// dequantises each word to the f32 value F::deq(w, e, word parameters) (not rounded to T).
+// the block size, so k tiles are always full). Each of the first BN threads (tid < BN) takes
+// one column `col = col0 + tid`, loads its WPT = 16 / PER consecutive words and segment
+// parameters once (`F::seg`, zero duplicate metadata reads across threads), and writes
+// conflict-free column `tid` in threadgroup SRAM.
 template <typename T, typename C, typename F>
 struct RxGgufTile {
     enum : uint {
         PER = F::PER,
-        WPT = C::BK / PER,                     // words per column per tile
-        TPC = C::NT / C::BN,                   // threads per column
-        WTH = (WPT + TPC - 1u) / TPC,          // words per thread
+        WPT = C::BK / PER,
     };
-    static_assert(C::BK == 16u && C::NT % C::BN == 0u, "a column's k tile is one 16-element segment");
+    static_assert(C::BK == 16u && C::NT >= C::BN && 16u % F::PER == 0u,
+                  "each of the first BN threads stages one column's 16-element segment");
     typedef typename F::Meta Meta;
     device const uint* QS;
     device const uint* MT;
     uint n_lim, K;
     uint c0; // first stored row (the gathered kernels: expert e's rows start at e * N)
-    uint w[WTH];
+    uint w[WPT];
     Meta m;
 
     void fetch(uint col0, uint k0, uint tid) thread {
-        const uint col = col0 + tid % C::BN, w0 = (tid / C::BN) * WTH;
-        const bool ok = col < n_lim && w0 < WPT;
-        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER + w0;
-        _Pragma("unroll") for (uint jj = 0; jj < WTH; ++jj) w[jj] = ok && w0 + jj < WPT ? QS[wi + jj] : 0u;
+        const uint col = col0 + tid;
+        const bool ok = tid < C::BN && col < n_lim;
+        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER;
+        _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
         if (ok) { m = F::seg(MT, c0 + col, k0, K); } else { m = F::none(); }
     }
     void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
-        const uint o = tid % C::BN, w0 = (tid / C::BN) * WTH;
-        _Pragma("unroll") for (uint jj = 0; jj < WTH; ++jj) {
-            if (WPT % (TPC * WTH) != 0 && w0 + jj >= WPT) break;
-            _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
-                S[(w0 + jj) * PER + e][o] = F::deq(w[jj], e, F::word(m, w0 + jj));
+        if (tid < C::BN) {
+            _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) {
+                const Meta mw = F::word(m, jj);
+                _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
+                    S[jj * PER + e][tid] = F::deq(w[jj], e, mw);
+                }
             }
         }
     }
@@ -474,6 +499,22 @@ template <typename T, typename F>
     RX_INSTANTIATE("gguf_qmatmul_t_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmBig, false)         \
     RX_INSTANTIATE("gguf_qmatmul_t_small_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmSmall, true)  \
     RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)
+
+#define RX_INST_GGUF_SEG16(FN, F) \
+    RX_INSTANTIATE("gguf_dequantize_seg16_" #FN "_f32", gguf_dequantize_seg16_f32, F)
+
+RX_INST_GGUF_SEG16(q8_0, RxGgufQ8_0)
+RX_INST_GGUF_SEG16(q4_k, RxGgufQ4K)
+RX_INST_GGUF_SEG16(q6_k, RxGgufQ6K)
+RX_INST_GGUF_SEG16(q5_k, RxGgufQ5K)
+RX_INST_GGUF_SEG16(q3_k, RxGgufQ3K)
+RX_INST_GGUF_SEG16(q2_k, RxGgufQ2K)
+RX_INST_GGUF_SEG16(q4_0, RxGgufQ4_0)
+RX_INST_GGUF_SEG16(q4_1, RxGgufQ4_1)
+RX_INST_GGUF_SEG16(q5_0, RxGgufQ5L<false>)
+RX_INST_GGUF_SEG16(q5_1, RxGgufQ5L<true>)
+RX_INST_GGUF_SEG16(iq4_nl, RxGgufIQ4NL)
+RX_INST_GGUF_SEG16(iq4_xs, RxGgufIQ4XS)
 
 RX_INST_GGUF(q8_0, RxGgufQ8_0, f32, RxF32)
 RX_INST_GGUF(q8_0, RxGgufQ8_0, f16, RxF16)

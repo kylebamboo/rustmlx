@@ -243,6 +243,24 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                     }
                     _ => None,
                 };
+                let dequant = match quant::gguf_prefill_dequant_bytes(prim, &node, &inputs) {
+                    Some(want_deq) if node.size() > 0 => {
+                        let need_deq = crate::alloc::bucket(want_deq);
+                        if let Some(sc) = &batch.dequant_scratch
+                            && sc.buffer().len() < need_deq
+                        {
+                            if batch.binds(sc) {
+                                flush(&mut batch, &mut resolved)?;
+                            }
+                            batch.dequant_scratch = None;
+                        }
+                        if batch.dequant_scratch.is_none() {
+                            batch.dequant_scratch = Some(Arc::new(Storage::alloc(want_deq)?));
+                        }
+                        batch.dequant_scratch.clone()
+                    }
+                    _ => None,
+                };
                 // Bucketed MoE prefill gathers (`gate`, `up`, `down`, and MoE backward VJPs) over
                 // the same `idx` tensor share one deterministic `moe_bucket` dispatch + buffer.
                 let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &inputs)? } else { None } {
@@ -275,6 +293,9 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                         writes.push(&**sc);
                         writes.push(&**bd);
                     }
+                    if let Some(sc) = &dequant {
+                        writes.push(&**sc);
+                    }
                     let mb_arg = match &moe_bucket {
                         Some((sc, true)) => {
                             writes.push(&**sc);
@@ -289,7 +310,8 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                     open.order(&reads, &writes)?;
                     let enc = open.node_encoder()?;
                     let res_refs = resident.as_ref().map(|(sc, bd)| (&**sc, &**bd));
-                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, mb_arg, &mut batch.keep_alive)?;
+                    let deq_ref = dequant.as_deref();
+                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, deq_ref, mb_arg, &mut batch.keep_alive)?;
                     let k = enc.dispatch_count();
                     if k != claimed {
                         return Err(Error::Internal(format!("{prim:?}: encoded {k} dispatches but reported {claimed}")));
@@ -309,6 +331,9 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
                 if let Some((sc, bd)) = resident {
                     batch.keep_alive.push(sc);
                     batch.keep_alive.push(bd);
+                }
+                if let Some(sc) = dequant {
+                    batch.keep_alive.push(sc);
                 }
                 if let Some((sc, _)) = moe_bucket {
                     batch.keep_alive.push(sc);

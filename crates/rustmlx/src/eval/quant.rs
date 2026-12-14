@@ -22,6 +22,52 @@ pub(super) const QMV_MAX_ROWS: usize = 4;
 /// (`RxMmSmall`, more threadgroups; same bits).
 pub(super) const QMM_SMALL_MAX_M: usize = 192;
 
+/// Rows (`M * batch`) above which `Prim::GgufMatmul` (`F32` input/output, `[N, K]` f32 weight
+/// `<= 128 MiB`) transiently dequantises one projection at a time into `GpuBatch::dequant_scratch`
+/// via `gguf_dequantize_seg16_<fmt>_f32` and runs `seg_matmul_f32`.
+///
+/// Measured on M3 Ultra (`Qwen4-35B-A3B` `UD-Q6_K_XL` `Q8_0` dense projections, `323` nodes):
+/// because `Q8_0` (`1.0625 B/elem`) is 3.76x smaller in DRAM than an `[N, K]` `f32` buffer (`4 B/elem`),
+/// writing + re-reading `[N, K]` `f32` only beats `RxGgufTile`'s single-read `Q8_0` streaming once
+/// `M` exceeds ~`4096` (`64` 64-row `M`-tiles, where `64 * 1.0625 = 68 B` > `4 + 64 * 4` amortized
+/// with `vec4` `float4` loads vs scalar `QS` loads, or on heavier K/IQ super-block formats at large
+/// `M`). Setting `GGUF_PREFILL_DEQUANT_MIN_M = 4096` keeps `M <= 4096` on zero-scratch `gguf_qmatmul`
+/// (with `RxGgufTile` deduplicated `F::seg` + contiguous `[1, T, K] -> [T, K]` batch collapse).
+pub(crate) const GGUF_PREFILL_DEQUANT_MIN_M: usize = 4096;
+
+/// Maximum transient `[N, K]` f32 weight scratch (`128 MiB`, half of `BATCH_MAX_BYTES`; `0 B`
+/// persistent dequant cache).
+pub(crate) const GGUF_PREFILL_DEQUANT_CAP: usize = 128 << 20;
+
+/// Scratch bytes `[N, K]` (`f32`) when `prim` qualifies for transient prefill dequant + `seg_matmul_f32`.
+pub(crate) fn gguf_prefill_dequant_bytes(prim: Prim, node: &Array, inputs: &[Array]) -> Option<usize> {
+    let Prim::GgufMatmul(fmt) = prim else {
+        return None;
+    };
+    if node.dtype() != Dtype::F32 || inputs.first()?.dtype() != Dtype::F32 {
+        return None;
+    }
+    let x = &inputs[0];
+    let nd = x.ndim();
+    if nd < 2 {
+        return None;
+    }
+    let k = x.shape()[nd - 1];
+    let total_rows = x.shape()[..nd - 1].iter().try_fold(1usize, |a, &d| a.checked_mul(d))?;
+    if total_rows <= GGUF_PREFILL_DEQUANT_MIN_M {
+        return None;
+    }
+    let wq = inputs.get(1)?;
+    let n = wq.shape()[0];
+    let wk = wq.shape()[1].checked_mul(fmt.per_word())?;
+    if wk == 0 || !wk.is_multiple_of(16) || wk != k {
+        return None;
+    }
+    u32::try_from(n.checked_mul(k / 16)?).ok()?;
+    let bytes = n.checked_mul(k)?.checked_mul(4)?;
+    (bytes > 0 && bytes <= GGUF_PREFILL_DEQUANT_CAP).then_some(bytes)
+}
+
 /// Rows (`M`) up to which transposed backward `qmatmul_t` / `gguf_qmatmul_t` uses `32 x 64`
 /// tiles (`RxMmSmall`, `PF = true`) instead of `64 x 64` (`RxMmBig`, `PF = false`). Both compute
 /// identical bits (one `SEG = 0` FMA chain over `n = 0..N` on `R_T(dequant(W))`,
@@ -101,6 +147,7 @@ pub(super) fn encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
+    dequant_scratch: Option<&Storage>,
 ) -> Result<usize> {
     let n = node.size();
     let shape = node.shape();
@@ -170,7 +217,42 @@ pub(super) fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::GgufMatmul(fmt) => {
-            let p = qmatmul_params(&inputs[0], &inputs[1])?;
+            let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
+            // Collapse contiguous leading batch axes into `p.m` so `[1, T, K]` / `[B, T, K]`
+            // projections share full `64 x 64` `M`-tiles instead of launching `B` separate slices.
+            if p.batch > 1
+                && p.m > 0
+                && p.a_bs == (p.m as i64) * p.a_rs
+                && let Some(flat_m) = p.batch.checked_mul(p.m)
+            {
+                p.m = flat_m;
+                p.batch = 1;
+                p.a_bs = 0;
+            }
+            if let Some(deq) = dequant_scratch {
+                let n_segs = (p.n as usize) * (p.k as usize / 16);
+                enc.set_pipeline(&*ctx.pipeline(&format!("gguf_dequantize_seg16_{}_f32", fmt.name()))?);
+                for j in 1..3 {
+                    enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+                }
+                enc.set_buffer(2, deq.buffer(), 0);
+                enc.set_value(3, p.n);
+                enc.set_value(4, p.k);
+                enc.dispatch_threads(MTLSize::x(n_segs), MTLSize::x(THREADGROUP));
+
+                p.b_rs = 1;
+                p.b_cs = p.k as i64;
+                p.b_bs = 0;
+                p.b_off = 0;
+                let pso = ctx.pipeline("seg_matmul_f32")?;
+                enc.set_pipeline(&pso);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                enc.set_buffer(1, deq.buffer(), 0);
+                enc.set_buffer(2, out.buffer(), 0);
+                enc.set_bytes(3, &p.to_bytes());
+                super::matmul::dispatch_seg(enc, &p, false, pso.max_total_threads_per_threadgroup())?;
+                return Ok(2);
+            }
             let rows = p.m as usize * p.batch as usize;
             let matvec = rows <= QMV_MAX_ROWS;
             let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
@@ -299,6 +381,43 @@ mod tests {
         assert_eq!(QMM_T_SMALL_MAX_M, 192);
         for (m, want) in [(0, true), (1, true), (32, true), (192, true), (193, false), (256, false), (512, false)] {
             assert_eq!(is_qmm_t_small(m), want, "m={m}");
+        }
+    }
+
+    /// Locks the static `GGUF_PREFILL_DEQUANT_MIN_M` / `GGUF_PREFILL_DEQUANT_CAP` crossover rule
+    /// and verifies 0-ULP `GPU == CPU` bit-identity across `M = 4096` (`gguf_qmatmul`) and
+    /// `M = 4112` (`gguf_dequantize_seg16_<fmt>_f32` + `seg_matmul_f32`).
+    #[test]
+    fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
+        use crate::gguf::GgmlType;
+        use crate::{Device, GgufFormat, GgufWeight};
+        assert_eq!(GGUF_PREFILL_DEQUANT_MIN_M, 4096);
+        assert_eq!(GGUF_PREFILL_DEQUANT_CAP, 128 << 20);
+        let (n, k) = (16usize, 256usize);
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 1.25).collect();
+        for (fmt, ty) in [
+            (GgufFormat::Q8_0, GgmlType::Q8_0),
+            (GgufFormat::Q4K, GgmlType::Q4_K),
+            (GgufFormat::Q6K, GgmlType::Q6_K),
+            (GgufFormat::Q2K, GgmlType::Q2_K),
+            (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
+        ] {
+            let raw = crate::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
+            let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+            let wc = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
+            for m in [4096usize, 4112] {
+                let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.071).cos() * 0.9).collect();
+                for shape in [vec![m, k], vec![2, m / 2, k]] {
+                    let xg = Array::from_slice(&x_vals, &shape, Device::Gpu).unwrap();
+                    let xc = Array::from_slice(&x_vals, &shape, Device::Cpu).unwrap();
+                    let yg = xg.try_gguf_matmul(&wg).unwrap();
+                    if let Some((p, ins)) = yg.pending() {
+                        assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins).is_some(), m > 4096);
+                    }
+                    let yc = xc.try_gguf_matmul(&wc).unwrap();
+                    assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");
+                }
+            }
         }
     }
 }
