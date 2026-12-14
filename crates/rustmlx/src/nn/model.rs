@@ -393,8 +393,14 @@ impl LlamaModel {
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
+        let cap_steps = cache.as_deref().is_some_and(|c| c.capture_spec_steps && t > 1);
         let mut new_kv = Vec::with_capacity(n);
         let mut new_lin = Vec::with_capacity(n);
+        let mut spec_lin: Vec<Vec<Option<crate::linear::LinearState>>> = if cap_steps {
+            (0..t - 1).map(|_| Vec::with_capacity(n)).collect()
+        } else {
+            Vec::new()
+        };
         steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {
@@ -406,9 +412,12 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, self.matmul_impl)?;
+                    let (y, st, step_sts) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.matmul_impl, cap_steps)?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
+                    for (dst, sl) in spec_lin.iter_mut().zip(step_sts) {
+                        dst.push(Some(sl));
+                    }
                     x = add(&x, &y)?;
                     x = add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?;
                     x = steer::hook(&self.steer, i, x, offset, end as usize)?;
@@ -444,6 +453,9 @@ impl LlamaModel {
                     let (o, kv) = cache.attend(i, &q, &k, &v, scale, self.attn_impl)?;
                     new_kv.push(Some(kv));
                     new_lin.push(None);
+                    for dst in &mut spec_lin {
+                        dst.push(None);
+                    }
                     o
                 }
             };
@@ -459,7 +471,7 @@ impl LlamaModel {
             x = steer::hook(&self.steer, i, x, offset, end as usize)?;
         }
         if let Some(cache) = cache {
-            cache.commit(new_kv, new_lin, t);
+            cache.commit_spec(new_kv, new_lin, t, spec_lin);
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }

@@ -477,13 +477,15 @@ fn utf8_multibyte_asts() -> Vec<Ast> {
         s.insert_range(lo, hi);
         Ast::Bytes(s)
     };
+    let mut e3_norm = ByteSet::EMPTY;
+    e3_norm.insert_range(0xe1, 0xec);
+    e3_norm.insert_range(0xee, 0xef);
     let cont = || range(0x80, 0xbf);
     vec![
         Ast::Seq(vec![range(0xc2, 0xdf), cont()]),
         Ast::Seq(vec![Ast::Bytes(ByteSet::singleton(0xe0)), range(0xa0, 0xbf), cont()]),
-        Ast::Seq(vec![range(0xe1, 0xec), cont(), cont()]),
+        Ast::Seq(vec![Ast::Bytes(e3_norm), cont(), cont()]),
         Ast::Seq(vec![Ast::Bytes(ByteSet::singleton(0xed)), range(0x80, 0x9f), cont()]),
-        Ast::Seq(vec![range(0xee, 0xef), cont(), cont()]),
         Ast::Seq(vec![Ast::Bytes(ByteSet::singleton(0xf0)), range(0x90, 0xbf), cont(), cont()]),
         Ast::Seq(vec![range(0xf1, 0xf3), cont(), cont(), cont()]),
         Ast::Seq(vec![Ast::Bytes(ByteSet::singleton(0xf4)), range(0x80, 0x8f), cont(), cont()]),
@@ -650,11 +652,5 @@ pub fn compile_gbnf(src: &str) -> Result<Grammar> {
         };
     }
     let root_entry = comp.rule_entries["root"];
-    let g = Grammar {
-        ops: comp.ops,
-        root_entry,
-    };
-    // Validate initial epsilon closure (rejects left-recursive cycles upfront!).
-    let _ = g.start_state()?;
-    Ok(g)
+    Grammar::new(comp.ops, root_entry)
 }

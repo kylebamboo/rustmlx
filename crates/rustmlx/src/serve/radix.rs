@@ -68,6 +68,7 @@ pub(super) struct ActiveJob {
     pub(super) shared_anchor_at: Option<usize>,
     pub(super) prompt_anchor_at: Option<usize>,
     pub(super) next_logits: Option<Array>,
+    pub(super) pending_token: Option<u32>,
     pub(super) sampler: SamplerState,
     pub(super) completion_tokens: usize,
     pub(super) decoder: TokenStreamDecoder,
@@ -370,22 +371,27 @@ pub(super) fn step_slot(
         act.next_logits = Some(logits);
     }
 
-    let logits = act
-        .next_logits
-        .take()
-        .ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-    if let Some(gs) = act.grammar_session.as_mut() {
-        gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-    }
-    let step_idx = act.completion_tokens;
-    let g_arg = match (act.grammar_session.as_mut(), vocab_trie) {
-        (Some(gs), Some(tr)) => Some((gs, tr)),
-        _ => None,
+    let sampled = if let Some(tok) = act.pending_token.take() {
+        tok
+    } else {
+        let logits = act
+            .next_logits
+            .take()
+            .ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
+        if let Some(gs) = act.grammar_session.as_mut() {
+            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
+        }
+        let step_idx = act.completion_tokens;
+        let g_arg = match (act.grammar_session.as_mut(), vocab_trie) {
+            (Some(gs), Some(tr)) => Some((gs, tr)),
+            _ => None,
+        };
+        let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
+        if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s)? {
+            return Ok(true);
+        }
+        s
     };
-    let sampled = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
-    if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, sampled)? {
-        return Ok(true);
-    }
 
     let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
 
@@ -479,11 +485,10 @@ pub(super) fn step_slot(
             return Ok(false);
         }
         let base_len = slot.cache.len();
-        let snap = slot.cache.snapshot_prefix()?;
         let mut verify_in = Vec::with_capacity(1 + draft.len());
         verify_in.push(sampled);
         verify_in.extend_from_slice(&draft);
-        let all_logits = model.forward(&verify_in, &mut slot.cache, false)?;
+        let all_logits = slot.cache.forward_speculative(model, &verify_in)?;
         let batch_hc = slot
             .cache
             .qwen4_last_res_hc
@@ -510,42 +515,34 @@ pub(super) fn step_slot(
                 act.job.seed,
                 act.completion_tokens,
             )?;
-            if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)? {
-                let _ = slot.cache.restore_prefix(&snap);
-                slot.cached_tokens.truncate(base_len);
-                ms.truncate(base_len.saturating_sub(1));
-                slot.mtp_last_hc = Some(prev_hc);
-                return Ok(true);
-            }
-            if v_tok != d_tok {
-                let mut committed = Vec::with_capacity(i + 2);
-                committed.extend_from_slice(&verify_in[..=i]);
-                committed.push(v_tok);
-                slot.cache.restore_prefix(&snap)?;
-                slot.cached_tokens.truncate(base_len);
-                let next = model.forward(&committed, &mut slot.cache, true)?;
-                let fix_hc = slot
-                    .cache
-                    .qwen4_last_res_hc
-                    .take()
-                    .ok_or_else(|| Error::Internal("Qwen4 MTP recovery missing res_hc".into()))?;
-                let mtp_in = fix_hc.try_slice(1, 0, i + 1)?;
-                let _ = mtp.forward_step(model, &mtp_in, &committed[1..], Some(ms), false)?;
-                let lhc = fix_hc.try_slice(1, i + 1, i + 2)?.try_contiguous()?;
+            let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
+            if done || v_tok != d_tok {
+                let keep = base_len + 1 + i;
+                slot.cache.truncate_speculative(keep)?;
+                slot.cached_tokens.truncate(keep);
+                if i > 0 {
+                    let mtp_in = batch_hc.try_slice(1, 0, i)?;
+                    let _ = mtp.forward_step(model, &mtp_in, &draft[..i], Some(ms), false)?;
+                }
+                let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
                 {
                     let mut roots = slot.cache.arrays();
-                    roots.extend(ms.arrays());
+                    if i > 0 {
+                        roots.extend(ms.arrays());
+                    }
                     roots.push(&lhc);
-                    roots.push(&next);
                     crate::eval(&roots)?;
                 }
                 slot.mtp_last_hc = Some(lhc);
-                slot.cached_tokens.extend_from_slice(&committed);
-                act.next_logits = Some(next);
+                if done {
+                    return Ok(true);
+                }
+                act.pending_token = Some(v_tok);
                 return Ok(false);
             }
             slot.cached_tokens.push(v_tok);
         }
+        slot.cache.clear_speculative();
         let n_d = draft.len();
         let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
         let _ = mtp.forward_step(model, &mtp_in, &draft, Some(ms), false)?;
@@ -610,14 +607,7 @@ pub(super) fn step_slot(
                     let keep = base_len + 1 + i;
                     slot.cache.truncate_stateless(keep)?;
                     slot.cached_tokens.truncate(keep);
-                    let next = model.forward(&[v_tok], &mut slot.cache, true)?;
-                    {
-                        let mut roots = slot.cache.arrays();
-                        roots.push(&next);
-                        crate::eval(&roots)?;
-                    }
-                    slot.cached_tokens.push(v_tok);
-                    act.next_logits = Some(next);
+                    act.pending_token = Some(v_tok);
                     return Ok(false);
                 }
                 slot.cached_tokens.push(v_tok);

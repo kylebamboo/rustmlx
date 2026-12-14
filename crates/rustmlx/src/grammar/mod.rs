@@ -2,6 +2,8 @@
 //! `Array::try_where` logit masking, and Rank 8 forced-token batched fast-forward
 //! (`docs/FP_CONTRACT_GRAMMAR_MASK.md`).
 
+mod dfa;
+mod dfa_arena;
 pub mod gbnf;
 pub mod json_schema;
 pub mod pda;
@@ -9,7 +11,7 @@ pub mod vocab_trie;
 
 pub use gbnf::compile_gbnf;
 pub use json_schema::{compile_json_object_grammar, compile_json_schema};
-pub use pda::{ByteSet, Grammar, GrammarPdaState};
+pub use pda::{ByteSet, ForcedProbe, Grammar, GrammarPdaState};
 pub use vocab_trie::VocabByteTrie;
 
 use crate::{Array, Dtype, Error, Result};
@@ -31,7 +33,7 @@ pub enum GrammarActivation {
     AfterAnswerTrigger(String),
 }
 
-/// Per-request stateful grammar session tracking lazy activation, current PDA beams, and
+/// Per-request stateful grammar session tracking lazy activation, current PDA state, and
 /// reusable `keep_u32` mask buffer.
 pub struct GrammarSession {
     pda: GrammarPdaState,
@@ -122,11 +124,11 @@ impl GrammarSession {
         }
     }
 
-    /// Compute the currently allowed token mask when `self.active`:
-    /// - Returns `Ok(None)` when dormant (`!self.active`).
+    /// Compute the currently allowed token mask when `self.gate_open`:
+    /// - Returns `Ok(None)` when dormant (`!self.gate_open`).
     /// - Fails closed (`Err(Error::InvalidArgument)`) if `allowed_count == 0`.
     /// - If `allowed_count == 1`, returns `Ok(Some(MaskStep::Forced(unique_tok)))` without
-    ///   allocating a GPU mask tensor!
+    ///   zeroing `keep_buf` or allocating a GPU mask tensor!
     /// - Otherwise applies `Array::try_where(&keep_u32, &logits_f32, &neg_inf)` (`0-ULP` sign- and
     ///   NaN-preserving per `docs/FP_CONTRACT_GRAMMAR_MASK.md` §1.2) and returns
     ///   `Ok(Some(MaskStep::Masked(masked_logits)))`.
@@ -138,6 +140,19 @@ impl GrammarSession {
             .shape()
             .last()
             .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
+        if self.active {
+            match self.pda.probe_forced_token(trie, vocab)? {
+                ForcedProbe::DeadEnd => {
+                    return Err(Error::InvalidArgument(
+                        "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
+                    ));
+                }
+                ForcedProbe::Forced(only_tok) => {
+                    return Ok(Some(MaskStep::Forced(only_tok)));
+                }
+                ForcedProbe::Multiple => {}
+            }
+        }
         if self.keep_buf.len() != vocab {
             self.keep_buf.resize(vocab, 0);
         }
@@ -219,24 +234,18 @@ impl GrammarSession {
     /// After `prev_sampled` has already been accepted into `self`, speculatively probe whether the
     /// PDA forces a unique next token `t_0` (and subsequent unique tokens `t_1, ...`), returning up
     /// to `max_tokens` (`<= MAX_FORCED_FAST_FORWARD`) forced tokens WITHOUT mutating `self.pda`
-    /// (the caller advances `self.accept_token` as each forced token is emitted).
+    /// or allocating any mask buffer.
     pub fn peek_forced_run(&self, trie: &VocabByteTrie, max_tokens: usize) -> Result<Vec<u32>> {
         if !self.active || max_tokens == 0 {
             return Ok(Vec::new());
         }
         let limit = max_tokens.min(MAX_FORCED_FAST_FORWARD);
         let mut probe = self.pda.clone();
-        let mut scratch = vec![0u32; trie.vocab_size];
         let mut run = Vec::new();
         for _ in 0..limit {
-            let (count, single) = probe.fill_allowed_mask(trie, &mut scratch)?;
-            if count != 1 {
-                break;
-            }
-            let Some(tok_id) = single else {
+            let ForcedProbe::Forced(tok_id) = probe.probe_forced_token(trie, trie.vocab_size)? else {
                 break;
             };
-            // Stop before EOS/stop tokens so normal EOS termination runs cleanly on single step.
             if trie.stop_ids.contains(&tok_id) {
                 break;
             }

@@ -477,29 +477,35 @@ impl Qwen4MtpHead {
             let mut accepted_total = 0usize;
             let mut proposed_total = 0usize;
             let draft_cap = draft_k.min(3);
+            let mut pending_tok: Option<u32> = None;
 
-            while out.len() < max_new {
-                let step = u32::try_from(out.len())
-                    .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-                {
-                    let mut roots = cache.arrays();
-                    roots.push(&next);
-                    crate::eval(&roots)?;
-                }
-                let tok = crate::random::sample_chain(&next, params, sampler, key.fold_in(step))?;
-                sampler.accept(tok);
-                out.push(tok);
-                on_token(tok);
-                if stop.contains(&tok) {
-                    break;
-                }
-                if out.len() >= max_new {
-                    let y = model.forward(&[tok], cache, true)?;
-                    let mut roots = cache.arrays();
-                    roots.push(&y);
-                    crate::eval(&roots)?;
-                    break;
-                }
+            while out.len() < max_new || pending_tok.is_some() {
+                let tok = if let Some(pt) = pending_tok.take() {
+                    pt
+                } else {
+                    let step = u32::try_from(out.len())
+                        .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+                    {
+                        let mut roots = cache.arrays();
+                        roots.push(&next);
+                        crate::eval(&roots)?;
+                    }
+                    let t = crate::random::sample_chain(&next, params, sampler, key.fold_in(step))?;
+                    sampler.accept(t);
+                    out.push(t);
+                    on_token(t);
+                    if stop.contains(&t) {
+                        break;
+                    }
+                    if out.len() >= max_new {
+                        let y = model.forward(&[t], cache, true)?;
+                        let mut roots = cache.arrays();
+                        roots.push(&y);
+                        crate::eval(&roots)?;
+                        break;
+                    }
+                    t
+                };
 
                 let rem = max_new - out.len();
                 let kd = draft_cap.min(rem);
@@ -527,11 +533,11 @@ impl Qwen4MtpHead {
                 }
 
                 proposed_total += draft.len();
-                let snap = cache.snapshot_prefix()?;
+                let base_len = cache.len();
                 let mut verify_in = Vec::with_capacity(1 + draft.len());
                 verify_in.push(tok);
                 verify_in.extend_from_slice(&draft);
-                let all_logits = model.forward(&verify_in, cache, false)?;
+                let all_logits = cache.forward_speculative(model, &verify_in)?;
                 let batch_hc = cache
                     .qwen4_last_res_hc
                     .take()
@@ -554,64 +560,53 @@ impl Qwen4MtpHead {
                     on_token(v_tok);
                     if v_tok == d_tok {
                         accepted_total += 1;
-                        if stop.contains(&v_tok) || out.len() >= max_new {
-                            if stop.contains(&v_tok) || i + 1 < draft.len() {
-                                let mut to_commit = verify_in[..=i].to_vec();
-                                if !stop.contains(&v_tok) {
-                                    to_commit.push(v_tok);
-                                }
-                                cache.restore_prefix(&snap)?;
-                                let y = model.forward(&to_commit, cache, true)?;
-                                let mut roots = cache.arrays();
-                                roots.push(&y);
-                                crate::eval(&roots)?;
-                            }
+                        if stop.contains(&v_tok) {
+                            cache.truncate_speculative(base_len + 1 + i)?;
+                            return Ok((out, accepted_total, proposed_total));
+                        }
+                        if out.len() >= max_new {
+                            cache.truncate_speculative(base_len + 2 + i)?;
                             return Ok((out, accepted_total, proposed_total));
                         }
                     } else {
                         mismatch = true;
-                        if stop.contains(&v_tok) || out.len() >= max_new {
-                            let mut to_commit = verify_in[..=i].to_vec();
-                            if !stop.contains(&v_tok) {
-                                to_commit.push(v_tok);
-                            }
-                            cache.restore_prefix(&snap)?;
-                            let y = model.forward(&to_commit, cache, true)?;
+                        cache.truncate_speculative(base_len + 1 + i)?;
+                        if stop.contains(&v_tok) {
+                            return Ok((out, accepted_total, proposed_total));
+                        }
+                        if out.len() >= max_new {
+                            let y = model.forward(&[v_tok], cache, true)?;
                             let mut roots = cache.arrays();
                             roots.push(&y);
                             crate::eval(&roots)?;
                             return Ok((out, accepted_total, proposed_total));
                         }
-                        let mut committed = Vec::with_capacity(i + 2);
-                        committed.extend_from_slice(&verify_in[..=i]);
-                        committed.push(v_tok);
-                        cache.restore_prefix(&snap)?;
-                        next = model.forward(&committed, cache, true)?;
-                        let fix_hc = cache
-                            .qwen4_last_res_hc
-                            .take()
-                            .ok_or_else(|| Error::Internal("Qwen4 recovery missing res_hc".into()))?;
-                        let mtp_hc_in = fix_hc.try_slice(1, 0, i + 1)?;
-                        let _ = self.forward_step(
-                            model,
-                            &mtp_hc_in,
-                            &committed[1..],
-                            Some(mtp_state),
-                            false,
-                        )?;
-                        last_hc = fix_hc.try_slice(1, i + 1, i + 2)?.try_contiguous()?;
+                        if i > 0 {
+                            let mtp_hc_in = batch_hc.try_slice(1, 0, i)?;
+                            let _ = self.forward_step(
+                                model,
+                                &mtp_hc_in,
+                                &draft[..i],
+                                Some(mtp_state),
+                                false,
+                            )?;
+                        }
+                        last_hc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
                         {
                             let mut roots = cache.arrays();
-                            roots.extend(mtp_state.arrays());
-                            roots.push(&next);
+                            if i > 0 {
+                                roots.extend(mtp_state.arrays());
+                            }
                             roots.push(&last_hc);
                             crate::eval(&roots)?;
                         }
+                        pending_tok = Some(v_tok);
                         break;
                     }
                 }
 
                 if !mismatch {
+                    cache.clear_speculative();
                     let n_d = draft.len();
                     let mtp_hc_in = batch_hc.try_slice(1, 0, n_d)?;
                     let _ = self.forward_step(model, &mtp_hc_in, &draft, Some(mtp_state), false)?;
@@ -627,6 +622,7 @@ impl Qwen4MtpHead {
             }
             Ok((out, accepted_total, proposed_total))
         })();
+        cache.clear_speculative();
         cache.qwen4_capture_res_hc = prev_capture;
         cache.qwen4_last_res_hc = None;
         run_res

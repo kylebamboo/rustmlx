@@ -58,6 +58,17 @@ pub(crate) struct KvPrefixSnapshot {
     inkling2_conv: Vec<Option<Array>>,
 }
 
+/// Intermediate per-position recurrent states captured during a `T = M` (`2 <= M <= 4`)
+/// speculative verification pass so a draft mismatch at index `i` truncates in O(1) without a
+/// second `model.forward` call.
+#[derive(Clone)]
+pub(crate) struct KvSpecSteps {
+    pub(crate) base_len: usize,
+    pub(crate) linear: Vec<super::NewLinear>,
+    pub(crate) qwen4_ple_conv: Vec<Vec<Option<Array>>>,
+    pub(crate) qwen4_prev_tokens: Vec<Vec<u32>>,
+}
+
 /// Shareable Copy-on-Write prefix entry for cross-slot radix/LRU prefix KV caching in `rustmlx serve`.
 /// Holds evaluated handles to the prefix's KV stores (`layers`, `qwen4_idx_*`) and recurrent state
 /// (`snap`). Restoring into another `KvCache` clones the `Array` handles in O(layers) without copying
@@ -229,6 +240,9 @@ impl KvCache {
         self.qwen4_ple_conv = ck.qwen4_ple_conv;
         self.qwen4_prev_tokens = ck.qwen4_prev_tokens;
         self.inkling2_conv = ck.inkling2_conv;
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
+        self.qwen4_last_res_hc = None;
         let idx_bases: Vec<Option<Option<Array>>> = self
             .qwen4_idx_k
             .iter()
@@ -289,6 +303,8 @@ impl KvCache {
         if restored.is_err() {
             self.poisoned = true;
         }
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
     }
 
     /// True when any layer holds non-positional recurrent/convolutional state (`GatedDeltaNet`,
@@ -336,7 +352,83 @@ impl KvCache {
             self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
         }
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
         self.len = prefix_len;
+        Ok(())
+    }
+
+    /// Drop any temporary intermediate step handles after a speculative batch is fully accepted.
+    pub(crate) fn clear_speculative(&mut self) {
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
+    }
+
+    /// Run `model.forward(tokens, self, false)` while capturing intermediate recurrent states for
+    /// `base_len + 1 .. base_len + tokens.len()` so [`KvCache::truncate_speculative`] can rewind
+    /// to any accepted prefix in O(1) without re-forwarding.
+    pub(crate) fn forward_speculative(
+        &mut self,
+        model: &crate::nn::LlamaModel,
+        tokens: &[u32],
+    ) -> Result<Array> {
+        self.spec_steps = None;
+        if let Some(c) = self.config.chunk()
+            && tokens.len() > c
+        {
+            return Err(Error::InvalidArgument(format!(
+                "forward_speculative batch ({}) exceeds prefill chunk ({c})",
+                tokens.len()
+            )));
+        }
+        self.capture_spec_steps =
+            tokens.len() > 1 && (model.config.hybrid.is_some() || model.qwen4.is_some());
+        let res = model.forward(tokens, self, false);
+        self.capture_spec_steps = false;
+        res
+    }
+
+    /// Truncate `self` in O(1) after a [`KvCache::forward_speculative`] pass to `keep`
+    /// (`base_len + 1 <= keep <= self.len`), restoring the exact recurrent state at `keep`.
+    pub(crate) fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
+        self.capture_spec_steps = false;
+        if !self.has_recurrent_state() {
+            self.spec_steps = None;
+            return self.truncate_stateless(keep);
+        }
+        self.verify_prefix_stores(keep)?;
+        if keep == self.len {
+            self.spec_steps = None;
+            crate::eval(&self.arrays())?;
+            return Ok(());
+        }
+        if self.inkling2_conv.iter().any(Option::is_some) {
+            return Err(Error::Unsupported(
+                "truncate_speculative is not supported on Inkling2 shortconv caches".into(),
+            ));
+        }
+        let steps = self.spec_steps.take().ok_or_else(|| {
+            Error::InvalidArgument(
+                "truncate_speculative requires a preceding forward_speculative capture".into(),
+            )
+        })?;
+        let Some(idx) = keep
+            .checked_sub(steps.base_len.saturating_add(1))
+            .filter(|&k| k < steps.linear.len())
+        else {
+            return Err(Error::InvalidArgument(format!(
+                "truncate_speculative target {keep} outside captured range {}..{}",
+                steps.base_len + 1,
+                self.len
+            )));
+        };
+        self.linear = steps.linear[idx].clone();
+        if !steps.qwen4_ple_conv.is_empty() {
+            self.qwen4_ple_conv = steps.qwen4_ple_conv[idx].clone();
+            self.qwen4_prev_tokens = steps.qwen4_prev_tokens[idx].clone();
+        }
+        self.len = keep;
+        crate::eval(&self.arrays())?;
         Ok(())
     }
 
@@ -373,6 +465,8 @@ impl KvCache {
         self.qwen4_ple_conv = snap.qwen4_ple_conv.clone();
         self.qwen4_prev_tokens = snap.qwen4_prev_tokens.clone();
         self.inkling2_conv = snap.inkling2_conv.clone();
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
         self.len = snap.len;
         Ok(())
     }
@@ -405,6 +499,8 @@ impl KvCache {
         self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
         self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
         self.inkling2_conv = shared.snap.inkling2_conv.clone();
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
         self.len = shared.snap.len;
         Ok(())
     }

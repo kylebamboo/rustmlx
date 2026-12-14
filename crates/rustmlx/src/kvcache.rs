@@ -247,6 +247,8 @@ pub struct KvCache {
     /// multi-stream residual `res_hc` (`[1, T, H_c, D]`) in `qwen4_last_res_hc` for MTP drafting.
     pub(crate) qwen4_capture_res_hc: bool,
     pub(crate) qwen4_last_res_hc: Option<Array>,
+    pub(crate) capture_spec_steps: bool,
+    pub(crate) spec_steps: Option<checkpoint::KvSpecSteps>,
     len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
@@ -266,6 +268,7 @@ pub(crate) struct KvGraphUndo {
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
     inkling2_conv: Vec<Option<Array>>,
+    spec_steps: Option<checkpoint::KvSpecSteps>,
     len: usize,
 }
 
@@ -283,6 +286,8 @@ impl KvCache {
             inkling2_conv: (0..layers).map(|_| None).collect(),
             qwen4_capture_res_hc: false,
             qwen4_last_res_hc: None,
+            capture_spec_steps: false,
+            spec_steps: None,
             len: 0,
             poisoned: false,
         }
@@ -343,7 +348,25 @@ impl KvCache {
             .chain(self.qwen4_idx_pool.iter().flatten())
             .chain(self.qwen4_ple_conv.iter().flatten());
         let ink = self.inkling2_conv.iter().flatten();
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).collect()
+        let spec_lin = self
+            .spec_steps
+            .iter()
+            .flat_map(|sp| sp.linear.iter().flatten().flatten())
+            .flat_map(|s| [&s.conv, &s.s]);
+        let spec_ple = self
+            .spec_steps
+            .iter()
+            .flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten());
+        self.layers
+            .iter()
+            .flatten()
+            .flat_map(|(k, v)| [k, v])
+            .chain(states)
+            .chain(q4)
+            .chain(ink)
+            .chain(spec_lin)
+            .chain(spec_ple)
+            .collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -354,8 +377,29 @@ impl KvCache {
     }
 
     pub(crate) fn commit(&mut self, new: NewKv, linear: NewLinear, t: usize) {
+        self.commit_spec(new, linear, t, Vec::new());
+    }
+
+    pub(crate) fn commit_spec(
+        &mut self,
+        new: NewKv,
+        linear: NewLinear,
+        t: usize,
+        spec_lin: Vec<NewLinear>,
+    ) {
+        let base_len = self.len;
         self.layers = new;
         self.linear = linear;
+        self.spec_steps = if !spec_lin.is_empty() {
+            Some(checkpoint::KvSpecSteps {
+                base_len,
+                linear: spec_lin,
+                qwen4_ple_conv: Vec::new(),
+                qwen4_prev_tokens: Vec::new(),
+            })
+        } else {
+            None
+        };
         self.len += t;
     }
 
@@ -369,7 +413,27 @@ impl KvCache {
         ple_conv: Vec<Option<Array>>,
         tokens: &[u32],
         ngram_hist: usize,
+        spec_lin: Vec<NewLinear>,
+        spec_ple: Vec<Vec<Option<Array>>>,
     ) {
+        let base_len = self.len;
+        let mut spec_prev_toks = Vec::new();
+        if !spec_lin.is_empty() {
+            spec_prev_toks.reserve(spec_lin.len());
+            for p in 1..=spec_lin.len() {
+                if ngram_hist > 0 {
+                    let mut v = Vec::with_capacity(self.qwen4_prev_tokens.len() + p);
+                    v.extend_from_slice(&self.qwen4_prev_tokens);
+                    v.extend_from_slice(&tokens[..p]);
+                    if v.len() > ngram_hist {
+                        v.drain(..v.len() - ngram_hist);
+                    }
+                    spec_prev_toks.push(v);
+                } else {
+                    spec_prev_toks.push(Vec::new());
+                }
+            }
+        }
         self.layers = new;
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
@@ -382,12 +446,23 @@ impl KvCache {
                 self.qwen4_prev_tokens.drain(..drop_n);
             }
         }
+        self.spec_steps = if !spec_lin.is_empty() {
+            Some(checkpoint::KvSpecSteps {
+                base_len,
+                linear: spec_lin,
+                qwen4_ple_conv: spec_ple,
+                qwen4_prev_tokens: spec_prev_toks,
+            })
+        } else {
+            None
+        };
         self.len += tokens.len();
     }
 
     pub(crate) fn commit_inkling2(&mut self, new: NewKv, conv: Vec<Option<Array>>, t: usize) {
         self.layers = new;
         self.inkling2_conv = conv;
+        self.spec_steps = None;
         self.len += t;
     }
 
@@ -403,6 +478,7 @@ impl KvCache {
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv: self.inkling2_conv.clone(),
+            spec_steps: self.spec_steps.clone(),
             len: self.len,
         }
     }
@@ -415,6 +491,7 @@ impl KvCache {
         self.qwen4_ple_conv = undo.qwen4_ple_conv;
         self.qwen4_prev_tokens = undo.qwen4_prev_tokens;
         self.inkling2_conv = undo.inkling2_conv;
+        self.spec_steps = undo.spec_steps;
         self.len = undo.len;
     }
 
@@ -454,6 +531,8 @@ impl KvCache {
             inkling2_conv,
             qwen4_capture_res_hc: self.qwen4_capture_res_hc,
             qwen4_last_res_hc: cp_opt(&self.qwen4_last_res_hc)?,
+            capture_spec_steps: false,
+            spec_steps: None,
             len: self.len,
             poisoned: self.poisoned,
         };

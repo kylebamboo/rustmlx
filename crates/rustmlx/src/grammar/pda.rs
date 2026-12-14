@@ -1,18 +1,23 @@
 //! Byte-level Pushdown Automaton (PDA) engine for GBNF and JSON Schema structured output
 //! decoding (`docs/FP_CONTRACT_GRAMMAR_MASK.md`).
 
+use super::dfa::{ACCEPT_ONLY_STATE, CompiledGrammar, DEAD_STATE, UNCOMPUTED};
 use super::vocab_trie::VocabByteTrie;
-use crate::{Error, Result};
+use crate::Result;
+use std::sync::Arc;
 
 /// Maximum nonterminal call-stack depth (`MAX_DEPTH = 64` per `docs/FP_CONTRACT_GRAMMAR_MASK.md` §4).
 pub const MAX_STACK_DEPTH: usize = 64;
 
-/// Maximum consecutive active `(rule, elem_idx, stack)` beams retained per step; exceeding this
-/// fails closed rather than silently dropping legal grammar branches.
-const MAX_ACTIVE_STACKS: usize = 512;
+/// Maximum concurrent active `(term_id, stack_id)` configurations retained per step; exceeding
+/// this fails closed rather than silently dropping legal grammar branches.
+pub(super) const MAX_ACTIVE_STACKS: usize = 512;
 
-/// 256-bit byte set supporting constant-time `contains(byte)` and range construction.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// Sentinel instruction pointer for an accepted root nonterminal.
+pub const ACCEPTED_PC: u32 = u32::MAX;
+
+/// 256-bit byte set supporting constant-time membership, union, and subset tests.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSet(pub [u64; 4]);
 
 impl ByteSet {
@@ -24,6 +29,12 @@ impl ByteSet {
         Self(w)
     }
 
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
     pub fn insert(&mut self, b: u8) {
         self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
     }
@@ -36,13 +47,36 @@ impl ByteSet {
         }
     }
 
-    pub fn invert(self) -> Self {
+    #[inline]
+    pub const fn invert(self) -> Self {
         Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
     }
 
     #[inline]
-    pub fn contains(&self, b: u8) -> bool {
+    pub const fn contains(&self, b: u8) -> bool {
         (self.0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+
+    #[inline]
+    pub fn union_with(&mut self, other: &Self) {
+        self.0[0] |= other.0[0];
+        self.0[1] |= other.0[1];
+        self.0[2] |= other.0[2];
+        self.0[3] |= other.0[3];
+    }
+
+    #[inline]
+    pub const fn is_subset_of(&self, sup: &Self) -> bool {
+        ((self.0[0] & !sup.0[0])
+            | (self.0[1] & !sup.0[1])
+            | (self.0[2] & !sup.0[2])
+            | (self.0[3] & !sup.0[3]))
+            == 0
+    }
+
+    #[inline]
+    pub const fn ascii_is_subset_of(&self, sup: &Self) -> bool {
+        ((self.0[0] & !sup.0[0]) | (self.0[1] & !sup.0[1])) == 0
     }
 }
 
@@ -51,7 +85,7 @@ impl ByteSet {
 pub enum PdaOp {
     /// Match one byte in `set`, then advance to `next` element.
     Bytes { set: ByteSet, next: u32 },
-    /// Push `ret_next` onto stack (if not `END_ELEM` tail-call optimization) and jump to `rule_entry`.
+    /// Push `ret_next` onto stack (if not `End` tail-call optimization) and jump to `rule_entry`.
     RuleRef { rule_entry: u32, ret_next: u32 },
     /// Epsilon branch to both `a` and `b`.
     Fork { a: u32, b: u32 },
@@ -61,192 +95,109 @@ pub enum PdaOp {
     End,
 }
 
-/// Compiled byte-level grammar shared immutably across requests/slots.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Compiled byte-level grammar shared across requests/slots with a memoised subset-DFA cache.
+#[derive(Clone)]
 pub struct Grammar {
-    pub ops: Vec<PdaOp>,
-    pub root_entry: u32,
+    pub(super) inner: Arc<CompiledGrammar>,
 }
 
-/// One deterministic PDA configuration `(pc, call_stack)`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PdaStack {
-    /// Current instruction pointer (`u32::MAX` = completed root rule, awaiting EOS).
-    pub pc: u32,
-    /// Return instruction pointers (bottom to top, `len <= MAX_STACK_DEPTH`).
-    pub stack: Vec<u32>,
+impl std::fmt::Debug for Grammar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grammar")
+            .field("ops_len", &self.inner.ops.len())
+            .field("root_entry", &self.inner.root_entry)
+            .finish()
+    }
 }
 
-pub const ACCEPTED_PC: u32 = u32::MAX;
+impl PartialEq for Grammar {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.root_entry == other.inner.root_entry
+                && self.inner.ops == other.inner.ops)
+    }
+}
 
-/// Active beam of epsilon-closed PDA states (`Bytes`-parked or `ACCEPTED_PC`).
+impl Eq for Grammar {}
+
+impl Grammar {
+    /// Compile and validate `ops` starting at `root_entry`.
+    pub fn new(ops: Vec<PdaOp>, root_entry: u32) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(CompiledGrammar::new(ops, root_entry)?),
+        })
+    }
+
+    #[inline]
+    pub fn ops(&self) -> &[PdaOp] {
+        &self.inner.ops
+    }
+
+    #[inline]
+    pub fn root_entry(&self) -> u32 {
+        self.inner.root_entry
+    }
+
+    /// Return the initial epsilon-closed [`GrammarPdaState`] positioned at `root_entry`.
+    pub fn start_state(&self) -> Result<GrammarPdaState> {
+        Ok(GrammarPdaState {
+            grammar: self.clone(),
+            state_id: self.inner.init_state_id,
+            accepting: self.inner.init_accepting,
+        })
+    }
+}
+
+/// Outcome of a zero-allocation singleton-token probe ([`GrammarPdaState::probe_forced_token`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ForcedProbe {
+    DeadEnd,
+    Forced(u32),
+    Multiple,
+}
+
+/// Active interned subset-DFA state of a [`Grammar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrammarPdaState {
     grammar: Grammar,
-    beams: Vec<PdaStack>,
-}
-
-impl Grammar {
-    /// Create an initial epsilon-closed [`GrammarPdaState`] positioned at `root_entry`.
-    pub fn start_state(&self) -> Result<GrammarPdaState> {
-        let mut st = GrammarPdaState {
-            grammar: self.clone(),
-            beams: Vec::new(),
-        };
-        let init = PdaStack {
-            pc: self.root_entry,
-            stack: Vec::new(),
-        };
-        st.beams = expand_epsilon(&self.ops, vec![init])?;
-        if st.beams.is_empty() {
-            return Err(Error::InvalidArgument(
-                "compiled grammar has no reachable initial byte or accept state".into(),
-            ));
-        }
-        Ok(st)
-    }
-}
-
-fn expand_epsilon(ops: &[PdaOp], seeds: Vec<PdaStack>) -> Result<Vec<PdaStack>> {
-    let mut parked = Vec::new();
-    let mut work = seeds;
-    let mut visited = Vec::<PdaStack>::new();
-    let mut steps = 0usize;
-
-    while let Some(cur) = work.pop() {
-        steps += 1;
-        if steps > 16_384 {
-            return Err(Error::InvalidArgument(
-                "grammar contains an unbounded left-recursive or epsilon cycle".into(),
-            ));
-        }
-        if cur.pc == ACCEPTED_PC {
-            if !parked.contains(&cur) {
-                parked.push(cur);
-            }
-            continue;
-        }
-        if visited.contains(&cur) {
-            continue;
-        }
-        visited.push(cur.clone());
-
-        match ops[cur.pc as usize] {
-            PdaOp::Bytes { .. } => {
-                if !parked.contains(&cur) {
-                    if parked.len() >= MAX_ACTIVE_STACKS {
-                        return Err(Error::Unsupported(format!(
-                            "grammar branching exceeds {MAX_ACTIVE_STACKS} concurrent PDA states"
-                        )));
-                    }
-                    parked.push(cur);
-                }
-            }
-            PdaOp::Jump { target } => {
-                work.push(PdaStack {
-                    pc: target,
-                    stack: cur.stack,
-                });
-            }
-            PdaOp::Fork { a, b } => {
-                work.push(PdaStack {
-                    pc: b,
-                    stack: cur.stack.clone(),
-                });
-                work.push(PdaStack {
-                    pc: a,
-                    stack: cur.stack,
-                });
-            }
-            PdaOp::RuleRef {
-                rule_entry,
-                ret_next,
-            } => {
-                // Tail-call optimization when `ret_next` immediately points to `PdaOp::End`.
-                let mut next_stack = cur.stack;
-                if !matches!(ops[ret_next as usize], PdaOp::End) {
-                    if next_stack.len() >= MAX_STACK_DEPTH {
-                        continue;
-                    }
-                    next_stack.push(ret_next);
-                }
-                work.push(PdaStack {
-                    pc: rule_entry,
-                    stack: next_stack,
-                });
-            }
-            PdaOp::End => {
-                let mut next_stack = cur.stack;
-                match next_stack.pop() {
-                    Some(ret) => work.push(PdaStack {
-                        pc: ret,
-                        stack: next_stack,
-                    }),
-                    None => work.push(PdaStack {
-                        pc: ACCEPTED_PC,
-                        stack: next_stack,
-                    }),
-                }
-            }
-        }
-    }
-    parked.sort();
-    parked.dedup();
-    Ok(parked)
-}
-
-fn step_beams_byte(ops: &[PdaOp], beams: &[PdaStack], byte: u8) -> Result<Vec<PdaStack>> {
-    let mut seeds = Vec::new();
-    for bm in beams {
-        if bm.pc == ACCEPTED_PC {
-            continue;
-        }
-        if let PdaOp::Bytes { set, next } = ops[bm.pc as usize]
-            && set.contains(byte)
-        {
-            seeds.push(PdaStack {
-                pc: next,
-                stack: bm.stack.clone(),
-            });
-        }
-    }
-    if seeds.is_empty() {
-        return Ok(Vec::new());
-    }
-    expand_epsilon(ops, seeds)
+    state_id: u32,
+    accepting: bool,
 }
 
 impl GrammarPdaState {
     /// Whether the root nonterminal can currently accept end-of-turn / EOS.
+    #[inline]
     pub fn is_accepting(&self) -> bool {
-        self.beams.iter().any(|b| b.pc == ACCEPTED_PC)
+        self.accepting
     }
 
     /// Advance the PDA by raw byte slice `bytes`, returning `None` if `bytes` is rejected.
     pub fn step_bytes(&self, bytes: &[u8]) -> Result<Option<Self>> {
-        let mut cur = self.beams.clone();
+        let cg = &*self.grammar.inner;
+        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = self.state_id;
         for &b in bytes {
-            cur = step_beams_byte(&self.grammar.ops, &cur, b)?;
-            if cur.is_empty() {
+            cur = cache.step_single_byte(cg, cur, b)?;
+            if cur == DEAD_STATE {
                 return Ok(None);
             }
         }
+        let accepting = cache.states[cur as usize].accepting;
         Ok(Some(Self {
             grammar: self.grammar.clone(),
-            beams: cur,
+            state_id: cur,
+            accepting,
         }))
     }
 
     /// Advance the PDA by one token ID `tok_id` using `trie`.
     pub fn step_token(&self, trie: &VocabByteTrie, tok_id: u32) -> Result<Option<Self>> {
         if trie.stop_ids.contains(&tok_id) {
-            return if self.is_accepting() {
+            return if self.accepting {
                 Ok(Some(Self {
                     grammar: self.grammar.clone(),
-                    beams: vec![PdaStack {
-                        pc: ACCEPTED_PC,
-                        stack: Vec::new(),
-                    }],
+                    state_id: ACCEPT_ONLY_STATE,
+                    accepting: true,
                 }))
             } else {
                 Ok(None)
@@ -259,7 +210,120 @@ impl GrammarPdaState {
         self.step_bytes(bytes)
     }
 
-    /// Populate `keep_u32` (`len == trie.vocab_size`, `1` for allowed, `0` for rejected) and return
+    /// Fast zero-allocation check returning whether `0`, `1` (`Forced(tok)`), or `>= 2` (`Multiple`)
+    /// vocabulary tokens `< vocab_limit` are allowed from `self`. Aborts immediately on the 2nd token.
+    pub fn probe_forced_token(
+        &self,
+        trie: &VocabByteTrie,
+        vocab_limit: usize,
+    ) -> Result<ForcedProbe> {
+        let mut found: Option<u32> = None;
+        fn record(found: &mut Option<u32>, vocab_limit: usize, tid: u32) -> bool {
+            if (tid as usize) < vocab_limit {
+                if found.is_some() {
+                    return true;
+                }
+                *found = Some(tid);
+            }
+            false
+        }
+
+        if self.accepting {
+            for &sid in &trie.stop_ids {
+                if record(&mut found, vocab_limit, sid) {
+                    return Ok(ForcedProbe::Multiple);
+                }
+            }
+        }
+
+        let cg = &*self.grammar.inner;
+        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.states[self.state_id as usize].has_terms {
+            return Ok(match found {
+                None => ForcedProbe::DeadEnd,
+                Some(t) => ForcedProbe::Forced(t),
+            });
+        }
+
+        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
+        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
+        local_dfs.clear();
+        local_dfs.push((0, self.state_id));
+
+        let res = (|| -> Result<ForcedProbe> {
+            while let Some((node_idx, sid)) = local_dfs.pop() {
+                let union = cache.states[sid as usize].union_bytes;
+                let edges = trie.edges_of(node_idx);
+                if edges.len() > 1 && !cache.states[sid as usize].row_ready {
+                    cache.ensure_full_row(cg, sid)?;
+                }
+                for edge in edges {
+                    if !union.contains(edge.byte) {
+                        continue;
+                    }
+                    let mut next_sid = cache.states[sid as usize].trans[edge.byte as usize];
+                    if next_sid == UNCOMPUTED {
+                        next_sid = cache.step_single_byte(cg, sid, edge.byte)?;
+                    }
+                    if next_sid == DEAD_STATE {
+                        continue;
+                    }
+                    let cn = &trie.nodes[edge.child as usize];
+                    if cn.edge_len == 0 {
+                        for &tid in trie.tokens_at(edge.child) {
+                            if record(&mut found, vocab_limit, tid) {
+                                return Ok(ForcedProbe::Multiple);
+                            }
+                        }
+                        continue;
+                    }
+                    if !cache.states[next_sid as usize].row_ready
+                        || !cache.states[next_sid as usize].utf8_checked
+                    {
+                        cache.ensure_full_row(cg, next_sid)?;
+                    }
+                    let nst = &cache.states[next_sid as usize];
+                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
+                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
+                            (cn.utf8_ok_mask & (1u8 << s)) != 0
+                                && cn.subtree_bytes.ascii_is_subset_of(asc)
+                        });
+                    if bulk {
+                        let sub = trie.subtree_tokens_of(edge.child);
+                        if all_in_bounds && found.is_some() && !sub.is_empty() {
+                            return Ok(ForcedProbe::Multiple);
+                        }
+                        if all_in_bounds && sub.len() >= 2 {
+                            return Ok(ForcedProbe::Multiple);
+                        }
+                        for &tid in sub {
+                            if record(&mut found, vocab_limit, tid) {
+                                return Ok(ForcedProbe::Multiple);
+                            }
+                        }
+                        continue;
+                    }
+                    for &tid in trie.tokens_at(edge.child) {
+                        if record(&mut found, vocab_limit, tid) {
+                            return Ok(ForcedProbe::Multiple);
+                        }
+                    }
+                    if nst.has_terms {
+                        local_dfs.push((edge.child, next_sid));
+                    }
+                }
+            }
+            Ok(match found {
+                None => ForcedProbe::DeadEnd,
+                Some(t) => ForcedProbe::Forced(t),
+            })
+        })();
+        local_dfs.clear();
+        cache.dfs_stack = local_dfs;
+        res
+    }
+
+    /// Populate `keep_u32` (`len <= trie.vocab_size`, `1` for allowed, `0` for rejected) and return
     /// `(allowed_count, unique_token_if_singleton)`.
     pub fn fill_allowed_mask(
         &self,
@@ -267,64 +331,130 @@ impl GrammarPdaState {
         keep_u32: &mut [u32],
     ) -> Result<(usize, Option<u32>)> {
         keep_u32.fill(0);
+        let vocab_limit = keep_u32.len();
+        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
         let mut count = 0usize;
         let mut single_tok = None;
 
-        if self.is_accepting() {
+        if self.accepting {
             for &sid in &trie.stop_ids {
-                if let Some(slot) = keep_u32.get_mut(sid as usize)
-                    && *slot == 0
-                {
-                    *slot = 1;
+                let idx = sid as usize;
+                if idx < vocab_limit && keep_u32[idx] == 0 {
+                    keep_u32[idx] = 1;
                     count += 1;
                     single_tok = if count == 1 { Some(sid) } else { None };
                 }
             }
         }
 
-        // Simultaneous DFS traversal of `(trie_node, pda_beams)`: prunes every dead byte branch at depth 1!
-        let mut stack: Vec<(u32, Vec<PdaStack>)> = Vec::new();
-        if self.beams.iter().any(|b| b.pc != ACCEPTED_PC) {
-            stack.push((0, self.beams.clone()));
+        let cg = &*self.grammar.inner;
+        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.states[self.state_id as usize].has_terms {
+            return Ok((count, single_tok));
         }
 
-        while let Some((node_idx, beams)) = stack.pop() {
-            // Union of all byte sets accepted at the current PDA beams so non-matching trie edges skip immediately.
-            let mut union_bytes = ByteSet::EMPTY;
-            for bm in &beams {
-                if bm.pc != ACCEPTED_PC
-                    && let PdaOp::Bytes { set, .. } = self.grammar.ops[bm.pc as usize]
-                {
-                    for w in 0..4 {
-                        union_bytes.0[w] |= set.0[w];
+        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
+        local_dfs.clear();
+        local_dfs.push((0, self.state_id));
+
+        let res = (|| -> Result<()> {
+            while let Some((node_idx, sid)) = local_dfs.pop() {
+                cache.ensure_full_row(cg, sid)?;
+                let union = cache.states[sid as usize].union_bytes;
+                let row = cache.states[sid as usize].trans;
+
+                for edge in trie.edges_of(node_idx) {
+                    if !union.contains(edge.byte) {
+                        continue;
                     }
-                }
-            }
-            for edge in trie.edges_of(node_idx) {
-                if !union_bytes.contains(edge.byte) {
-                    continue;
-                }
-                let next_beams = step_beams_byte(&self.grammar.ops, &beams, edge.byte)?;
-                if next_beams.is_empty() {
-                    continue;
-                }
-                for &tid in trie.tokens_at(edge.child) {
-                    if let Some(slot) = keep_u32.get_mut(tid as usize)
-                        && *slot == 0
+                    let next_sid = row[edge.byte as usize];
+                    if next_sid == DEAD_STATE {
+                        continue;
+                    }
+                    let cn = &trie.nodes[edge.child as usize];
+                    if cn.edge_len == 0 {
+                        mark_slice(
+                            trie.tokens_at(edge.child),
+                            keep_u32,
+                            all_in_bounds,
+                            &mut count,
+                            &mut single_tok,
+                        );
+                        continue;
+                    }
+                    if !cache.states[next_sid as usize].row_ready
+                        || !cache.states[next_sid as usize].utf8_checked
                     {
-                        *slot = 1;
-                        count += 1;
-                        single_tok = if count == 1 { Some(tid) } else { None };
+                        cache.ensure_full_row(cg, next_sid)?;
+                    }
+                    let nst = &cache.states[next_sid as usize];
+                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
+                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
+                            (cn.utf8_ok_mask & (1u8 << s)) != 0
+                                && cn.subtree_bytes.ascii_is_subset_of(asc)
+                        });
+                    if bulk {
+                        mark_slice(
+                            trie.subtree_tokens_of(edge.child),
+                            keep_u32,
+                            all_in_bounds,
+                            &mut count,
+                            &mut single_tok,
+                        );
+                        continue;
+                    }
+                    mark_slice(
+                        trie.tokens_at(edge.child),
+                        keep_u32,
+                        all_in_bounds,
+                        &mut count,
+                        &mut single_tok,
+                    );
+                    if nst.has_terms {
+                        local_dfs.push((edge.child, next_sid));
                     }
                 }
-                if !trie.edges_of(edge.child).is_empty()
-                    && next_beams.iter().any(|b| b.pc != ACCEPTED_PC)
-                {
-                    stack.push((edge.child, next_beams));
-                }
+            }
+            Ok(())
+        })();
+        local_dfs.clear();
+        cache.dfs_stack = local_dfs;
+        res?;
+        Ok((count, single_tok))
+    }
+}
+
+#[inline]
+fn mark_slice(
+    toks: &[u32],
+    keep_u32: &mut [u32],
+    all_in_bounds: bool,
+    count: &mut usize,
+    single_tok: &mut Option<u32>,
+) {
+    if toks.is_empty() {
+        return;
+    }
+    if all_in_bounds {
+        let prev = *count;
+        *count = prev + toks.len();
+        if prev == 0 && toks.len() == 1 {
+            *single_tok = Some(toks[0]);
+        } else {
+            *single_tok = None;
+        }
+        for &tid in toks {
+            keep_u32[tid as usize] = 1;
+        }
+    } else {
+        let limit = keep_u32.len();
+        for &tid in toks {
+            let idx = tid as usize;
+            if idx < limit {
+                keep_u32[idx] = 1;
+                *count += 1;
+                *single_tok = if *count == 1 { Some(tid) } else { None };
             }
         }
-
-        Ok((count, single_tok))
     }
 }

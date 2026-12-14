@@ -503,3 +503,83 @@ fn serve_schema_constrained_json_tool_calls_and_anthropic_messages_api() {
     handle.shutdown();
     server_thread.join().unwrap();
 }
+
+#[test]
+fn json_object_and_utf8_subtree_bulk_accept_match_bruteforce_oracle_bit_for_bit() {
+    use rustmlx::grammar::{ForcedProbe, compile_json_object_grammar};
+
+    let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
+    let extra_words = [
+        " revenue",
+        " operating_income",
+        " \"disallow_inner_quote",
+        " \\bad_escape",
+        " café",
+        " 日本語テスト",
+        " 🚀✨",
+        "\n  \"key\": ",
+        "12345.67",
+        "true",
+    ];
+    for w in extra_words {
+        let enc: String = w.bytes().map(gpt2_byte_char).collect();
+        tokens.push(enc);
+    }
+    tokens.push("<|im_end|>".into());
+    let eos_id = (tokens.len() - 1) as u32;
+    let mut types = vec![1i32; tokens.len() - 1];
+    types.push(3);
+    let nv = tokens.len();
+
+    let h = Header {
+        version: 3,
+        alignment: 32,
+        metadata: vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(eos_id)),
+        ],
+        tensors: vec![],
+        data_start: 32,
+    };
+    let tok = Tokenizer::from_gguf_header(&h).unwrap();
+    let trie = VocabByteTrie::build(&tok, &[eos_id], nv).unwrap();
+    let g = compile_json_object_grammar().unwrap();
+    let mut st = g.start_state().unwrap();
+
+    // Walk through structural JSON, inside ASCII/UTF-8 strings, partial UTF-8 bytes, escapes, and end-of-object:
+    let trace: &[u8] = "{\"title\":\"10-K café 🚀 \\u0041\",\"val\":42}".as_bytes();
+    let mut mask = vec![0u32; nv];
+    for step_idx in 0..=trace.len() {
+        let (cnt, single) = st.fill_allowed_mask(&trie, &mut mask).unwrap();
+        let probe = st.probe_forced_token(&trie, nv).unwrap();
+        let mut oracle_mask = vec![0u32; nv];
+        let mut oracle_cnt = 0usize;
+        let mut oracle_single = None;
+        for id in 0..nv as u32 {
+            if st.step_token(&trie, id).unwrap().is_some() {
+                oracle_mask[id as usize] = 1;
+                oracle_cnt += 1;
+                oracle_single = if oracle_cnt == 1 { Some(id) } else { None };
+            }
+        }
+        assert_eq!(
+            mask, oracle_mask,
+            "fill_allowed_mask mismatch vs per-token step_token oracle at byte offset {step_idx}"
+        );
+        assert_eq!((cnt, single), (oracle_cnt, oracle_single));
+        let want_probe = match oracle_cnt {
+            0 => ForcedProbe::DeadEnd,
+            1 => ForcedProbe::Forced(oracle_single.unwrap()),
+            _ => ForcedProbe::Multiple,
+        };
+        assert_eq!(probe, want_probe, "probe_forced_token mismatch at offset {step_idx}");
+        if step_idx < trace.len() {
+            st = st.step_bytes(&trace[step_idx..step_idx + 1]).unwrap().unwrap();
+        }
+    }
+    assert!(st.is_accepting());
+}

@@ -427,6 +427,7 @@ pub fn run_engine_loop(
                     shared_anchor_at,
                     prompt_anchor_at,
                     next_logits: None,
+                    pending_token: None,
                     sampler,
                     completion_tokens: 0,
                     decoder,

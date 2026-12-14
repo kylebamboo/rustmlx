@@ -205,11 +205,22 @@ pub(crate) fn forward_hidden(
         _ => None,
     };
 
+    let cap_steps = cache.as_deref().is_some_and(|ca| ca.capture_spec_steps && t > 1);
     let mut new_kv = Vec::with_capacity(n);
     let mut new_lin = Vec::with_capacity(n);
     let mut new_idx_k = Vec::with_capacity(n);
     let mut new_idx_pool = Vec::with_capacity(n);
     let mut new_ple_conv = Vec::with_capacity(n);
+    let mut spec_lin: Vec<Vec<Option<crate::linear::LinearState>>> = if cap_steps {
+        (0..t - 1).map(|_| Vec::with_capacity(n)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut spec_ple: Vec<Vec<Option<Array>>> = if cap_steps {
+        (0..t - 1).map(|_| Vec::with_capacity(n)).collect()
+    } else {
+        Vec::new()
+    };
 
     for (i, (layer, ql)) in model.layers.iter().zip(&q4.layers).enumerate() {
         let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
@@ -218,11 +229,17 @@ pub(crate) fn forward_hidden(
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let prev_c = cache.as_deref().and_then(|ca| ca.qwen4_ple_conv.get(i).and_then(Option::as_ref));
-            let (r1, next_c) = ple.forward_with(&res_hc, pe, prev_c, model.matmul_impl)?;
+            let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.matmul_impl, cap_steps)?;
             res_hc = r1;
             new_ple_conv.push(Some(next_c));
+            for (dst, sc) in spec_ple.iter_mut().zip(step_cs) {
+                dst.push(Some(sc));
+            }
         } else {
             new_ple_conv.push(None);
+            for dst in &mut spec_ple {
+                dst.push(None);
+            }
         }
 
         let (h_attn, inj_attn) = ql.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
@@ -232,11 +249,14 @@ pub(crate) fn forward_hidden(
             Mixer::Linear(la) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i)).cloned();
                 let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                let (y, st) = la.forward_adapted_with(&h_attn, prev.as_ref(), &ads, model.matmul_impl)?;
+                let (y, st, step_sts) = la.forward_adapted_spec(&h_attn, prev.as_ref(), &ads, model.matmul_impl, cap_steps)?;
                 new_kv.push(None);
                 new_lin.push(Some(st));
                 new_idx_k.push(None);
                 new_idx_pool.push(None);
+                for (dst, sl) in spec_lin.iter_mut().zip(step_sts) {
+                    dst.push(Some(sl));
+                }
                 y
             }
             Mixer::Attention(a) => {
@@ -305,6 +325,9 @@ pub(crate) fn forward_hidden(
                         };
                         new_kv.push(Some((kb, vb)));
                         new_lin.push(None);
+                        for dst in &mut spec_lin {
+                            dst.push(None);
+                        }
                         out
                     }
                 };
@@ -332,7 +355,17 @@ pub(crate) fn forward_hidden(
             ca.qwen4_last_res_hc = Some(res_hc);
         }
         let hist_toks = q4.config.ple.as_ref().map_or(0, |p| p.ngram_size.saturating_sub(1));
-        ca.commit_qwen4(new_kv, new_lin, new_idx_k, new_idx_pool, new_ple_conv, tokens, hist_toks);
+        ca.commit_qwen4(
+            new_kv,
+            new_lin,
+            new_idx_k,
+            new_idx_pool,
+            new_ple_conv,
+            tokens,
+            hist_toks,
+            spec_lin,
+            spec_ple,
+        );
     }
     head_out.try_reshape(&[b * t, c.hidden_size])
 }

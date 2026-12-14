@@ -474,6 +474,18 @@ impl GatedDeltaNet {
         lora: &[Option<&crate::lora::LoraLayer>; 5],
         mm: crate::MatmulImpl,
     ) -> Result<(Array, LinearState)> {
+        self.forward_adapted_spec(h, state, lora, mm, false)
+            .map(|(o, st, _)| (o, st))
+    }
+
+    pub(crate) fn forward_adapted_spec(
+        &self,
+        h: &Array,
+        state: Option<&LinearState>,
+        lora: &[Option<&crate::lora::LoraLayer>; 5],
+        mm: crate::MatmulImpl,
+        capture_steps: bool,
+    ) -> Result<(Array, LinearState, Vec<LinearState>)> {
         let cfg = &self.cfg;
         let (b, t) = (h.shape()[0], h.shape()[1]);
         let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
@@ -504,9 +516,8 @@ impl GatedDeltaNet {
         let beta = sigmoid_f32(&bl.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_astype(Dtype::F32)?;
         let x = al.try_astype(Dtype::F32)?.try_binary(&self.dt_bias, BinaryOp::Add)?;
         let alpha = self.neg_a.try_binary(&softplus_f32(&x)?, BinaryOp::Mul)?.try_exp()?;
-        let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, &st.s)?;
-        // a multi-token call's buffer also holds T rows of y: keep only a copy of the state
-        let s1 = if t > 1 { s1.try_copy()? } else { s1 };
+        let (s1, y, step_states) =
+            spec::gdr_with_steps(&xp, kk, &q, &k, &v, &alpha, &beta, &st.s, t, capture_steps)?;
         let o = y.try_astype(dt)?;
         let ones = if self.ones.dtype() == dt { self.ones.clone() } else { Array::scalar(1.0, o.device())?.try_astype(dt)?.try_broadcast_to(&[dv])? };
         let n = o.try_rms_norm(&ones, self.eps)?;
@@ -530,7 +541,7 @@ impl GatedDeltaNet {
         let out = self.out.forward_with(&gt.try_reshape(&[b, t, nv])?, mm)?;
         // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
         let [out] = crate::lora::adapt_all(vec![out], &g_flat, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
-        Ok((out, LinearState { conv: conv_next, s: s1 }))
+        Ok((out, LinearState { conv: conv_next, s: s1 }, step_states))
     }
 }
 
@@ -592,6 +603,9 @@ pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<us
 /// inputs of its logits; left pending they would pin each layer's conv input and `[S | y]`).
 pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Result<()> {
     let mut roots = cache.arrays();
+    if let Some(ref hc) = cache.qwen4_last_res_hc {
+        roots.push(hc);
+    }
     roots.push(y);
     crate::eval(&roots)
 }
@@ -644,35 +658,8 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
     }
 }
 
-/// The linear layers' recurrent states for `kv_estimate`: (stored, checkpoint, transient) bytes,
-/// or `None` without linear layers. Stored: per layer the conv window (K-1 rows of C channels in
-/// `dt`) and S (Hv·Dv·Dk f32), whatever the context. Checkpoint: the stored states again, held by
-/// a chunked call (one longer than the chunk) until it ends. Transient, an upper bound for one
-/// multi-token call (the prompt, or a chunk): every layer's `[S | y]` buffer and its state copy.
-pub(crate) fn state_estimate(m: &crate::nn::LlamaModel, dt: Dtype, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> Option<(usize, usize, usize)> {
-    // the longest multi-token call: the prompt, or (MultiTurn) a later call of up to
-    // context - prompt tokens; a chunk bounds either
-    let call = if usage == crate::kvcache::KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
-    let t = config.chunk().map_or(call, |c| c.min(call)).max(1);
-    let (mut stored, mut transient) = (0usize, 0usize);
-    for l in &m.layers {
-        if let crate::nn::Mixer::Linear(la) = &l.mixer {
-            let c = &la.cfg;
-            // each state is its own buffer, rounded up to a page as allocated
-            let s = c.num_v_heads * c.v_head_dim * c.k_head_dim * 4;
-            let conv = c.conv_kernel.saturating_sub(1).saturating_mul(c.conv_dim()).saturating_mul(dt.size());
-            let bucket = crate::alloc::bucket;
-            // after a decode step S shares its buffer with that step's output row
-            stored = stored.saturating_add(bucket(conv).saturating_add(bucket(s + c.num_v_heads * c.v_head_dim * 4)));
-            let packed = s.saturating_add(t.saturating_mul(c.num_v_heads * c.v_head_dim * 4));
-            transient = transient.saturating_add(bucket(packed).saturating_add(bucket(s)));
-        }
-    }
-    // every later multi-token call (`MultiTurn`), chunked or not, holds the pre-call states for
-    // its rollback; the first call starts from none, and decode steps take no checkpoint
-    let later = usage == crate::kvcache::KvUse::MultiTurn;
-    (stored > 0).then_some((stored, if later { stored } else { 0 }, if t > 1 { transient } else { 0 }))
-}
+mod spec;
+pub(crate) use spec::state_estimate;
 
 pub mod grad;
 

@@ -510,7 +510,7 @@ fn wrap_schema_in_tags(
 ) -> Result<Grammar> {
     // Validate `schema` with fail-closed `compile_json_schema` first!
     let inner = compile_json_schema(schema)?;
-    let mut ops = inner.ops;
+    let mut ops = inner.ops().to_vec();
     let mut cur_next = ops.len() as u32;
     ops.push(crate::grammar::pda::PdaOp::End);
     for &b in close_tag.as_bytes().iter().rev() {
@@ -523,7 +523,7 @@ fn wrap_schema_in_tags(
     }
     let call_id = ops.len() as u32;
     ops.push(crate::grammar::pda::PdaOp::RuleRef {
-        rule_entry: inner.root_entry,
+        rule_entry: inner.root_entry(),
         ret_next: cur_next,
     });
     cur_next = call_id;
@@ -545,9 +545,7 @@ fn wrap_schema_in_tags(
     } else {
         cur_next
     };
-    let g = Grammar { ops, root_entry };
-    let _ = g.start_state()?;
-    Ok(g)
+    Grammar::new(ops, root_entry)
 }
 
 mod parser;

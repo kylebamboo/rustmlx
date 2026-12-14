@@ -184,7 +184,7 @@ impl QsaIndexer {
                     .cloned()
                     .ok_or_else(|| Error::Internal("missing cached QSA pool buffer".into()))?
             };
-            let view = if t_q == 1 && pool_cap <= crate::moe::MAX_EXPERTS {
+            let view = if t_q == 1 && pool_buf.shape()[2] <= crate::moe::MAX_EXPERTS {
                 pool_buf.clone()
             } else {
                 pool_buf.try_slice(2, 0, n_pool)?

@@ -377,6 +377,18 @@ impl PleLayer {
         prev_conv: Option<&Array>,
         mm: crate::MatmulImpl,
     ) -> Result<(Array, Array)> {
+        self.forward_with_spec(res_hc, ple_emb, prev_conv, mm, false)
+            .map(|(r, h, _)| (r, h))
+    }
+
+    pub(crate) fn forward_with_spec(
+        &self,
+        res_hc: &Array,
+        ple_emb: &Array,
+        prev_conv: Option<&Array>,
+        mm: crate::MatmulImpl,
+        capture_steps: bool,
+    ) -> Result<(Array, Array, Vec<Array>)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "PleLayer expects [B, T, Hc, D], got {:?}",
@@ -437,7 +449,19 @@ impl PleLayer {
         } else {
             padded.try_slice(1, t, t + hist)?.try_copy()?
         };
+        let mut step_hists = Vec::new();
+        if capture_steps && t > 1 {
+            step_hists.reserve(t - 1);
+            for p in 1..t {
+                let sh = if hist == 0 {
+                    next_hist.clone()
+                } else {
+                    padded.try_slice(1, p, p + hist)?.try_copy()?
+                };
+                step_hists.push(sh);
+            }
+        }
         let delta = gated.try_binary(&conv_out, BinaryOp::Add)?;
-        Ok((res_hc.try_binary(&delta, BinaryOp::Add)?, next_hist))
+        Ok((res_hc.try_binary(&delta, BinaryOp::Add)?, next_hist, step_hists))
     }
 }
