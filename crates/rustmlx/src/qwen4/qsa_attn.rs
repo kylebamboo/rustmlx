@@ -1,0 +1,348 @@
+//! Indirect-indexed QSA sparse GQA attention (`Prim::QsaAttention`, `docs/FP_CONTRACT_QWEN4.md` §3.5):
+//! Metal GPU dispatch (`qsa_attention.metal`) and bit-exact CPU reference twin.
+
+use crate::alloc::Storage;
+use crate::array::{Array, Prim};
+use crate::layout::{Win, kv_head_stride, span};
+use crate::{Dtype, Error, Result};
+use kernels::metal::MTLSize;
+use kernels::{QsaAttnParams, THREADGROUP};
+use std::sync::Arc;
+
+/// Maximum head dimension `D` accepted by `qsa_scores`'s `qs[8][256]` threadgroup cache.
+pub(crate) const QSA_ATTN_MAX_D: usize = 256;
+/// Maximum GQA query heads per KV head (`G = H / Hkv`) processed per `qsa_scores` / `qsa_pv` pass.
+const QSA_GROUP_SLICE: usize = 8;
+
+fn u32_of(v: usize, what: &str) -> Result<u32> {
+    u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")))
+}
+
+fn bits_of(s: &Storage, a: &Array) -> Result<Win<u32>> {
+    let (lo, hi) = span(a.shape(), a.strides(), a.offset());
+    let len = hi - lo;
+    Ok(Win::new(
+        match a.dtype().size() {
+            4 => s.buffer().to_vec::<u32>(lo, len)?,
+            2 => s.buffer().to_vec::<u16>(lo, len)?.into_iter().map(u32::from).collect(),
+            1 => s.buffer().to_vec::<u8>(lo, len)?.into_iter().map(u32::from).collect(),
+            n => return Err(Error::Internal(format!("unsupported element size {n}"))),
+        },
+        lo,
+    ))
+}
+
+fn ensure_head_strided(a: &Array) -> Result<(Array, usize)> {
+    if let Some(hs) = kv_head_stride(a.shape(), a.strides()) {
+        Ok((a.clone(), hs))
+    } else {
+        let c = a.try_contiguous()?;
+        let hs = kv_head_stride(c.shape(), c.strides())
+            .ok_or_else(|| Error::Internal("contiguous KV store failed kv_head_stride".into()))?;
+        Ok((c, hs))
+    }
+}
+
+/// Construct an indirect-indexed [`Prim::QsaAttention`] node over `q` (`[B, H, Tq, D]`),
+/// `k_store` / `v_store` (`[B, Hkv, cap, D]`), `key_idx` (`[B, Tq, max_keys]` `U32`), and
+/// `counts` (`[B, Tq]` `U32`).
+pub(crate) fn try_qsa_attention(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    scale: f32,
+    key_idx: &Array,
+    counts: &Array,
+) -> Result<Array> {
+    let (&[b, h, tq, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
+        return Err(Error::InvalidArgument(format!(
+            "qsa_attention expects 4-D Q/K/V, got Q {:?}, K {:?}",
+            q.shape(),
+            k_store.shape()
+        )));
+    };
+    let &[bi, tqi, max_keys] = key_idx.shape() else {
+        return Err(Error::InvalidArgument(format!(
+            "qsa_attention expects 3-D key_idx, got {:?}",
+            key_idx.shape()
+        )));
+    };
+    if bk != b
+        || dk != d
+        || v_store.shape() != [b, hkv, cap, d]
+        || bi != b
+        || tqi != tq
+        || counts.shape() != [b, tq]
+        || h == 0
+        || hkv == 0
+        || !h.is_multiple_of(hkv)
+        || d == 0
+        || d > QSA_ATTN_MAX_D
+        || max_keys == 0
+    {
+        return Err(Error::InvalidArgument(format!(
+            "qsa_attention shape mismatch: Q {:?}, K {:?}, V {:?}, key_idx {:?}, counts {:?}",
+            q.shape(),
+            k_store.shape(),
+            v_store.shape(),
+            key_idx.shape(),
+            counts.shape()
+        )));
+    }
+    let dev = q.device();
+    if k_store.device() != dev || v_store.device() != dev || key_idx.device() != dev || counts.device() != dev {
+        return Err(Error::InvalidArgument("qsa_attention inputs must share one device".into()));
+    }
+    if key_idx.dtype() != Dtype::U32 || counts.dtype() != Dtype::U32 {
+        return Err(Error::InvalidArgument("qsa_attention key_idx and counts must be U32".into()));
+    }
+    let dt = q.dtype();
+    let kv_dt = k_store.dtype();
+    if v_store.dtype() != kv_dt
+        || !matches!(
+            (dt, kv_dt),
+            (Dtype::F32, Dtype::F32 | Dtype::F16 | Dtype::BF16)
+                | (Dtype::F16, Dtype::F16)
+                | (Dtype::BF16, Dtype::BF16)
+        )
+    {
+        return Err(Error::InvalidArgument(format!(
+            "qsa_attention unsupported dtype pair Q={dt:?}, K={kv_dt:?}, V={:?}",
+            v_store.dtype()
+        )));
+    }
+    let qc = q.try_contiguous()?;
+    let (kc, _) = ensure_head_strided(k_store)?;
+    let (vc, _) = ensure_head_strided(v_store)?;
+    let ic = key_idx.try_contiguous()?;
+    let cc = counts.try_contiguous()?;
+    Array::op(
+        Prim::QsaAttention { scale_bits: scale.to_bits() },
+        dt,
+        vec![b, h, tq, d],
+        dev,
+        vec![qc, kc, vc, ic, cc],
+    )
+}
+
+/// GPU Metal encoder for [`Prim::QsaAttention`].
+pub(crate) fn encode_gpu(
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
+    scale_bits: u32,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
+    let dt = node.dtype();
+    let (q, k, v, key_idx, counts) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[4]);
+    let &[b, h, tq, d] = q.shape() else {
+        return Err(Error::Internal("QsaAttention Q is not 4-D".into()));
+    };
+    let &[_, hkv, cap, _] = k.shape() else {
+        return Err(Error::Internal("QsaAttention K is not 4-D".into()));
+    };
+    let max_keys = key_idx.shape()[2];
+    let khs = kv_head_stride(k.shape(), k.strides())
+        .ok_or_else(|| Error::Internal("QsaAttention K is not head-strided".into()))?;
+    let vhs = kv_head_stride(v.shape(), v.strides())
+        .ok_or_else(|| Error::Internal("QsaAttention V is not head-strided".into()))?;
+    let kbs = hkv
+        .checked_mul(khs)
+        .ok_or_else(|| Error::Unsupported("QsaAttention K batch stride overflow".into()))?;
+    let vbs = hkv
+        .checked_mul(vhs)
+        .ok_or_else(|| Error::Unsupported("QsaAttention V batch stride overflow".into()))?;
+    let (kbs32, khs32) = (u32_of(kbs, "QSA K batch stride")?, u32_of(khs, "QSA K head stride")?);
+    let (vbs32, vhs32) = (u32_of(vbs, "QSA V batch stride")?, u32_of(vhs, "QSA V head stride")?);
+    kernels::row_len(max_keys)?;
+
+    // Bound score scratch `[B * H * q_c, max_keys]` under `attention_decode_cap`.
+    let per_query_bytes = b
+        .checked_mul(h)
+        .and_then(|bh| bh.checked_mul(max_keys))
+        .and_then(|e| e.checked_mul(dt.size()))
+        .ok_or_else(|| Error::Unsupported("QsaAttention score scratch overflow".into()))?;
+    let decode_cap = crate::eval::attention_decode_cap(ctx.max_buffer_length);
+    let max_qc = (decode_cap / per_query_bytes.max(1)).clamp(1, tq.max(1));
+    let sc_bytes = per_query_bytes
+        .checked_mul(max_qc)
+        .ok_or_else(|| Error::Unsupported("QsaAttention score scratch overflow".into()))?;
+    let sc = Arc::new(Storage::alloc(sc_bytes)?);
+
+    let kv_dt = k.dtype();
+    let suffix = if kv_dt == dt {
+        dt.name().to_string()
+    } else {
+        format!("{}_kv{}", dt.name(), kv_dt.name())
+    };
+    let p_scores = ctx.pipeline(&format!("qsa_scores_{suffix}"))?;
+    let p_softmax = ctx.pipeline(&format!("qsa_softmax_{}", dt.name()))?;
+    let p_pv = ctx.pipeline(&format!("qsa_pv_{suffix}"))?;
+
+    let mut params = QsaAttnParams {
+        b: u32_of(b, "QSA batch")?,
+        h: u32_of(h, "QSA heads")?,
+        hkv: u32_of(hkv, "QSA kv heads")?,
+        tq: u32_of(tq, "QSA query tokens")?,
+        max_keys: u32_of(max_keys, "QSA max_keys")?,
+        cap: u32_of(cap, "QSA KV cap")?,
+        d: u32_of(d, "QSA head_dim")?,
+        kv_bs: kbs32,
+        kv_hs: khs32,
+        q_i0: 0,
+        q_c: 0,
+        g0: 0,
+        gc: 0,
+        scale: dt.load(dt.store(f32::from_bits(scale_bits))),
+    };
+
+    let g_total = h / hkv;
+    let es_q = dt.size();
+    let es_kv = kv_dt.size();
+    let pv_w = d.min(p_pv.max_total_threads_per_threadgroup()).max(1);
+    let mut dispatches = 0usize;
+
+    let mut i0 = 0usize;
+    while i0 < tq {
+        let qc = max_qc.min(tq - i0);
+        params.q_i0 = i0 as u32;
+        params.q_c = qc as u32;
+        let q_groups = b * hkv * qc;
+
+        let mut g0 = 0usize;
+        params.kv_bs = kbs32;
+        params.kv_hs = khs32;
+        while g0 < g_total {
+            let gc = QSA_GROUP_SLICE.min(g_total - g0);
+            params.g0 = g0 as u32;
+            params.gc = gc as u32;
+            let pbytes = params.to_bytes();
+            enc.set_pipeline(&p_scores);
+            enc.set_buffer(0, ins[0].buffer(), q.offset() * es_q);
+            enc.set_buffer(1, ins[1].buffer(), k.offset() * es_kv);
+            enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
+            enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
+            enc.set_buffer(4, sc.buffer(), 0);
+            enc.set_bytes(5, &pbytes);
+            enc.dispatch_threadgroups(
+                MTLSize::new(max_keys.div_ceil(THREADGROUP), q_groups, 1),
+                MTLSize::new(THREADGROUP, 1, 1),
+            );
+            dispatches += 1;
+            g0 += gc;
+        }
+
+        params.g0 = 0;
+        params.gc = 0;
+        let pbytes_sm = params.to_bytes();
+        enc.set_pipeline(&p_softmax);
+        enc.set_buffer(0, sc.buffer(), 0);
+        enc.set_buffer(1, ins[4].buffer(), counts.offset() * 4);
+        enc.set_bytes(2, &pbytes_sm);
+        enc.dispatch_threadgroups(MTLSize::x(b * h * qc), MTLSize::x(THREADGROUP));
+        dispatches += 1;
+
+        let mut g0 = 0usize;
+        params.kv_bs = vbs32;
+        params.kv_hs = vhs32;
+        while g0 < g_total {
+            let gc = QSA_GROUP_SLICE.min(g_total - g0);
+            params.g0 = g0 as u32;
+            params.gc = gc as u32;
+            let pbytes = params.to_bytes();
+            enc.set_pipeline(&p_pv);
+            enc.set_buffer(0, sc.buffer(), 0);
+            enc.set_buffer(1, ins[2].buffer(), v.offset() * es_kv);
+            enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
+            enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
+            enc.set_buffer(4, out.buffer(), 0);
+            enc.set_bytes(5, &pbytes);
+            enc.dispatch_threads(MTLSize::new(d, q_groups, 1), MTLSize::new(pv_w, 1, 1));
+            dispatches += 1;
+            g0 += gc;
+        }
+
+        i0 += qc;
+    }
+
+    scratch.push(sc);
+    Ok(dispatches)
+}
+
+/// Pure-Rust `reference`-crate CPU twin of [`Prim::QsaAttention`].
+pub(crate) fn run_cpu(
+    scale_bits: u32,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+) -> Result<Vec<u32>> {
+    let odt = node.dtype();
+    let (q, k, v, key_idx, counts) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[4]);
+    let &[b, h, tq, d] = q.shape() else {
+        return Err(Error::Internal("QsaAttention Q is not 4-D".into()));
+    };
+    let &[_, hkv, cap, _] = k.shape() else {
+        return Err(Error::Internal("QsaAttention K is not 4-D".into()));
+    };
+    let max_keys = key_idx.shape()[2];
+    kernels::row_len(max_keys)?;
+    let khs = kv_head_stride(k.shape(), k.strides())
+        .ok_or_else(|| Error::Internal("QsaAttention K is not head-strided".into()))?;
+    let vhs = kv_head_stride(v.shape(), v.strides())
+        .ok_or_else(|| Error::Internal("QsaAttention V is not head-strided".into()))?;
+    let qb = bits_of(&ins[0], q)?;
+    let kb = bits_of(&ins[1], k)?;
+    let vb = bits_of(&ins[2], v)?;
+    let ib = bits_of(&ins[3], key_idx)?;
+    let cb = bits_of(&ins[4], counts)?;
+    let kv_dt = k.dtype();
+    let scale_t = odt.load(odt.store(f32::from_bits(scale_bits)));
+    let round = |x: f32| odt.load(odt.store(x));
+    let g_total = h / hkv;
+    let nan_bits = odt.canonical_nan().unwrap_or(0);
+
+    let rows = crate::moe::par_map(b * h * tq, |row| -> Vec<u32> {
+        let i = row % tq;
+        let hh = (row / tq) % h;
+        let bb = row / (tq * h);
+        let hk = hh / g_total;
+        let cnt = (cb[counts.offset() + bb * tq + i] as usize).min(max_keys);
+        if cnt == 0 {
+            return vec![nan_bits; d];
+        }
+        let q_base = q.offset() + row * d;
+        let k_head_base = k.offset() + (bb * hkv + hk) * khs;
+        let v_head_base = v.offset() + (bb * hkv + hk) * vhs;
+        let idx_base = key_idx.offset() + (bb * tq + i) * max_keys;
+
+        let q_vec: Vec<f32> = (0..d).map(|dd| odt.load(qb[q_base + dd])).collect();
+        let scores: Vec<f32> = (0..cnt)
+            .map(|m| {
+                let idx = ib[idx_base + m] as usize;
+                if idx >= cap {
+                    return f32::NAN;
+                }
+                let k_off = k_head_base + idx * d;
+                let dot = round(reference::linalg::dot_chain(d, |dd| q_vec[dd], |dd| kv_dt.load(kb[k_off + dd])));
+                round(reference::ops::mul(dot, scale_t))
+            })
+            .collect();
+        let probs: Vec<f32> = reference::norm::softmax_row(&scores).into_iter().map(round).collect();
+        (0..d)
+            .map(|dd| {
+                let acc = reference::linalg::dot_chain(
+                    cnt,
+                    |m| probs[m],
+                    |m| {
+                        let idx = ib[idx_base + m] as usize;
+                        if idx < cap { kv_dt.load(vb[v_head_base + idx * d + dd]) } else { f32::NAN }
+                    },
+                );
+                odt.store(acc)
+            })
+            .collect()
+    })?;
+    Ok(rows.into_iter().flatten().collect())
+}

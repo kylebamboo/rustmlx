@@ -21,9 +21,11 @@ pub enum QsaSelection {
     /// `N_pool <= B_top`: every visible key `0..=offset + i` is selected in contiguous causal order.
     AllCausal,
     /// `N_pool > B_top`: `key_idx` (`[B, T_q, max_keys]` `U32`) holds query `i`'s `row_counts[i]`
-    /// ascending selected key indices in slots `0..row_counts[i]` (`0` in trailing padded slots).
+    /// ascending selected key indices in slots `0..row_counts[i]` (`0` in trailing padded slots),
+    /// and `counts` (`[B, T_q]` `U32`) holds `row_counts[i]` on device for [`Prim::QsaAttention`].
     Gathered {
         key_idx: Array,
+        counts: Array,
         row_counts: Vec<usize>,
         max_keys: usize,
     },
@@ -276,9 +278,8 @@ impl QsaIndexer {
         };
 
         let s_vis = self.head_scores(cur, &k_pool, cos_q, sin_q, mm)?;
-        let neg_s = s_vis.try_neg()?;
-        let neg_keyed = if (offset + 1) / r >= n_pool {
-            neg_s
+        let s_masked = if (offset + 1) / r >= n_pool {
+            s_vis
         } else {
             let mut vis_u32 = vec![0u32; t_q * n_pool];
             for i in 0..t_q {
@@ -289,15 +290,19 @@ impl QsaIndexer {
             let vis_cond = Array::from_indices(&vis_u32, &[1, t_q, n_pool], dev)?
                 .try_broadcast_to(&[b, t_q, n_pool])?;
             let nan_b = Array::scalar(f32::NAN, dev)?.try_broadcast_to(&[b, t_q, n_pool])?;
-            Array::try_where(&vis_cond, &neg_s, &nan_b)?
+            Array::try_where(&vis_cond, &s_vis, &nan_b)?
         };
-
-        let top_unsorted = neg_keyed.try_argsort(-1)?.try_slice(2, 0, b_top)?;
-        let pool_ids_f32: Vec<f32> = (0..n_pool).map(|bl| bl as f32).collect();
-        let pool_f32 = Array::from_slice(&pool_ids_f32, &[1, 1, n_pool], dev)?
-            .try_broadcast_to(&[b, t_q, n_pool])?;
-        let asc_perm = pool_f32.try_gather_last(&top_unsorted)?.try_argsort(-1)?;
-        let top_blocks = top_unsorted.try_gather_last(&asc_perm)?;
+        let top_blocks = if n_pool <= crate::moe::MAX_EXPERTS {
+            s_masked.try_top_k(b_top)?
+        } else {
+            let neg_keyed = s_masked.try_neg()?;
+            let top_unsorted = neg_keyed.try_argsort(-1)?.try_slice(2, 0, b_top)?;
+            let pool_ids_f32: Vec<f32> = (0..n_pool).map(|bl| bl as f32).collect();
+            let pool_f32 = Array::from_slice(&pool_ids_f32, &[1, 1, n_pool], dev)?
+                .try_broadcast_to(&[b, t_q, n_pool])?;
+            let asc_perm = pool_f32.try_gather_last(&top_unsorted)?.try_argsort(-1)?;
+            top_unsorted.try_gather_last(&asc_perm)?
+        };
 
         let block_keys: Vec<u32> = (0..(n_pool * r) as u32).collect();
         let block_tbl = Array::from_indices(&block_keys, &[n_pool, r], dev)?;
@@ -317,8 +322,9 @@ impl QsaIndexer {
                 Array::try_concatenate(&[&expanded, &tail_arr], 2)?
             };
             let max_keys = b_top * r + tail_len;
+            let counts = Array::from_indices(&vec![max_keys as u32; b], &[b, 1], dev)?;
             return Ok((
-                QsaSelection::Gathered { key_idx, row_counts: vec![max_keys], max_keys },
+                QsaSelection::Gathered { key_idx, counts, row_counts: vec![max_keys], max_keys },
                 next_k,
                 next_pool,
             ));
@@ -371,7 +377,11 @@ impl QsaIndexer {
         } else {
             base_idx
         };
-        Ok((QsaSelection::Gathered { key_idx, row_counts, max_keys }, next_k, next_pool))
+        let counts_u32: Vec<u32> = (0..b)
+            .flat_map(|_| row_counts.iter().map(|&c| c as u32))
+            .collect();
+        let counts = Array::from_indices(&counts_u32, &[b, t_q], dev)?;
+        Ok((QsaSelection::Gathered { key_idx, counts, row_counts, max_keys }, next_k, next_pool))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -456,7 +466,7 @@ impl QsaIndexer {
                     .try_broadcast_to(&[b, t_q, t_k])?;
                 Ok((mask, next_k))
             }
-            QsaSelection::Gathered { key_idx, row_counts, max_keys } => {
+            QsaSelection::Gathered { key_idx, row_counts, max_keys, .. } => {
                 let mut valid = vec![0.0f32; t_q * max_keys];
                 for (i, &cnt) in row_counts.iter().enumerate() {
                     for v in valid[i * max_keys..i * max_keys + cnt].iter_mut() {
@@ -484,10 +494,39 @@ impl QsaIndexer {
     }
 }
 
+/// Cached inference sparse GQA attention: uses indirect-indexed [`Prim::QsaAttention`] (zero
+/// `TakeRows` K/V copies, 3 dispatches per QSA layer) whenever `head_dim <= 256`, falling back to
+/// [`sparse_gqa_attention_gathered`] otherwise.
+pub fn sparse_gqa_attention_cached(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    t_k: usize,
+    scale: f32,
+    sel: &QsaSelection,
+    offset: u32,
+) -> Result<Array> {
+    if let QsaSelection::Gathered { key_idx, counts, .. } = sel
+        && q.shape().get(3).is_some_and(|&d| d > 0 && d <= super::qsa_attn::QSA_ATTN_MAX_D)
+    {
+        let (&[b, h, _, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
+            return Err(Error::InvalidArgument("sparse_gqa_attention_cached expects 4-D Q/K/V".into()));
+        };
+        if bk != b || dk != d || v_store.shape() != [b, hkv, cap, d] || cap < t_k {
+            return Err(Error::InvalidArgument("sparse_gqa_attention_cached shape mismatch".into()));
+        }
+        let ks = if cap == t_k { k_store.clone() } else { k_store.try_slice(2, 0, t_k)? };
+        let vs = if cap == t_k { v_store.clone() } else { v_store.try_slice(2, 0, t_k)? };
+        let _ = h;
+        return super::qsa_attn::try_qsa_attention(q, &ks, &vs, scale, key_idx, counts);
+    }
+    sparse_gqa_attention_gathered(q, k_store, v_store, t_k, scale, sel, offset)
+}
+
 /// Gathered sparse GQA softmax attention over [`QsaSelection`] (docs/FP_CONTRACT_QWEN4.md §3.5).
 /// `k_store` and `v_store` have shape `[B, H_kv, cap, D]` (`cap >= t_k`) in either `q.dtype()` or
 /// a 16-bit KV-cache store dtype (`bf16`/`f16`), and only the `<= K_budget + r - 1` selected rows
-/// per query are gathered and widened.
+/// per query are gathered and widened. Differentiable via `value_and_grad`.
 pub fn sparse_gqa_attention_gathered(
     q: &Array,
     k_store: &Array,
@@ -518,7 +557,7 @@ pub fn sparse_gqa_attention_gathered(
             let vs = v_store.try_slice(2, 0, t_k)?;
             AttnImpl::Exact.attend(q, &ks, &vs, scale, AttnMask::Causal { offset, window: 0 })
         }
-        QsaSelection::Gathered { key_idx, row_counts, max_keys } => {
+        QsaSelection::Gathered { key_idx, row_counts, max_keys, .. } => {
             if key_idx.shape() != [b, tq, *max_keys] || row_counts.len() != tq {
                 return Err(Error::InvalidArgument("QsaSelection::Gathered shape mismatch".into()));
             }

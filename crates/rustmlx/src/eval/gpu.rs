@@ -449,6 +449,9 @@ pub(super) fn encode_gpu(
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::QsaAttention { scale_bits } => {
+            dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)

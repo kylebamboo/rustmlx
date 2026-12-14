@@ -99,8 +99,13 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
    - For query `i` (`p = offset + i`), `kb(p) = min(nv(p), B_top)` visible complete blocks are selected:
      `top_vis = top_k(s_vis[b_seq, i, 0..nv(p)], kb(p))` in **strictly ascending block order**
      `b_0 < b_1 < ... < b_{kb(p) - 1} < nv(p)` (bit-flushed descending value order, `-0 == +0`, ties to
-     lower block index `b`, `NaN` last; implemented without host readback via `argsort` with invisible
-     blocks `b >= nv(p)` keyed as `NaN` so every visible block precedes every invisible block).
+     lower block index `b`, `NaN` last; invisible blocks `b >= nv(p)` are masked to `NaN` so every visible
+     block precedes every invisible block).
+     - **Static schedule rule:** when `N_pool <= 4096` (`MAX_EXPERTS`, i.e., `T_k <= 16,384` for `r = 4`),
+       block selection runs in a single `Prim::TopK { k: B_top }` dispatch (`moe_topk`, which ranks by
+       `(rx_desc_key(s_masked[b]), b)` and writes the `B_top` indices directly in ascending block order);
+       above `N_pool = 4096`, it falls back to `argsort(-s_masked)` + ascending block reorder with 0-ULP
+       identical block indices.
    - Expanding each selected block `b_u` to `[b_u*r, b_u*r + 1, ..., b_u*r + r - 1]` and appending the
      incomplete causal tail `[nv(p)*r ..= p]` yields the **compacted strictly ascending key list**
      `J(p) = [j_0 < j_1 < ... < j_{M(p) - 1}]` of length `M(p) = kb(p)*r + ((p + 1) - nv(p)*r) <= K_budget + r - 1`.
@@ -117,12 +122,15 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      `scores_m = R_dt(dot_chain(head_dim, q_p, K_{j_m})) * R_dt(1.0 / sqrt(head_dim))`,
      `probs = softmax(scores[0..M(p)])`, `out = dot_chain(M(p), probs, V_{J(p)})`, gated by
      `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
-   - In multi-query tiles (`T_q > 1`) where `M(p) < M_tile_max`, trailing slots `M(p) .. M_tile_max` are
-     filled with `scores = -inf` (`exp(-inf - max) = +0.0`) and `V = -0.0`; because `+0.0` is the exact
-     IEEE-754 RNE identity for `>= +0.0` `softmax` tree lanes and `(+0.0) * (-0.0) = -0.0` is the universal
-     IEEE-754 RNE additive identity (`(-0.0) + acc == acc` even when FTZ underflow yields `acc = -0.0`),
-     tiled multi-query prefill, uncached full forward, and single-token decode (`M_tile_max == M(p)`)
-     are 0-ULP bit-identical.
+   - **Static schedule rule (`Prim::QsaAttention`):** in cached inference (`head_dim <= 256`), indirect
+     indexed QSA attention (`qsa_attention.metal`, `qsa_scores` -> `qsa_softmax` -> `qsa_pv`, sharing each
+     `K`/`V` row load across up to 8 GQA query heads without materialising `TakeRows` copies) computes the
+     exact compacted `0..M(p)` chains above directly; in uncached forward (`value_and_grad` / training),
+     tiled `sparse_gqa_attention_gathered` pads trailing slots `M(p) .. M_tile_max` with `scores = -inf`
+     (`exp(-inf - max) = +0.0`) and `V = -0.0`. Because `+0.0` is the exact IEEE-754 RNE identity for
+     `>= +0.0` `softmax` tree lanes and `(+0.0) * (-0.0) = -0.0` is the universal IEEE-754 RNE additive
+     identity (`(-0.0) + acc == acc`), `Prim::QsaAttention`, tiled multi-query prefill, uncached full
+     forward, and single-token decode are 0-ULP bit-identical.
 
 ---
 

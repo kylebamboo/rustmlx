@@ -302,3 +302,48 @@ impl GdrParams {
         Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.b, self.t, self.hk, self.hv, self.dk, self.dv]).0
     }
 }
+
+/// Indirect-indexed QSA sparse GQA attention constants. Mirrors `RxQsaAttnParams` in
+/// `qsa_attention.metal` (`docs/FP_CONTRACT_QWEN4.md` §3.5).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct QsaAttnParams {
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub max_keys: u32,
+    pub cap: u32,
+    pub d: u32,
+    pub kv_bs: u32,
+    pub kv_hs: u32,
+    pub q_i0: u32,
+    pub q_c: u32,
+    pub g0: u32,
+    pub gc: u32,
+    pub scale: f32,
+}
+
+impl QsaAttnParams {
+    pub const MSL_SIZE: usize = 56;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[
+                self.b,
+                self.h,
+                self.hkv,
+                self.tq,
+                self.max_keys,
+                self.cap,
+                self.d,
+                self.kv_bs,
+                self.kv_hs,
+                self.q_i0,
+                self.q_c,
+                self.g0,
+                self.gc,
+            ])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        b
+    }
+}

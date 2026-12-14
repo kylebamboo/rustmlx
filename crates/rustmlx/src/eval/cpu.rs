@@ -321,6 +321,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
+        Prim::QsaAttention { scale_bits } => crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

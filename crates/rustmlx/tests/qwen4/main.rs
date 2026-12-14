@@ -494,7 +494,9 @@ fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
                 .select_keys_with(&x5, None, None, Some(&cfg), 0, &c5, &s5, rotary, theta, &scaling, 5, rustmlx::MatmulImpl::Exact)
                 .unwrap();
             assert!(pbuf.is_some(), "pool cache must be populated once n_pool >= 1");
-            let o5 = rustmlx::qwen4::sparse_gqa_attention_gathered(&q_full.slice(2, 0, 5), &k_full, &v_full, 5, scale, &sel5, 0).unwrap();
+            let o5 = rustmlx::qwen4::sparse_gqa_attention_cached(&q_full.slice(2, 0, 5), &k_full, &v_full, 5, scale, &sel5, 0).unwrap();
+            let o5_g = rustmlx::qwen4::sparse_gqa_attention_gathered(&q_full.slice(2, 0, 5), &k_full, &v_full, 5, scale, &sel5, 0).unwrap();
+            assert_eq!(bits(&o5), bits(&o5_g), "Prim::QsaAttention != gathered on prefill(5) ({dev:?}, {kv_dt:?})");
             let mut step_per_head: Vec<Vec<u32>> = (0..h).map(|hh| bits(&o5.slice(1, hh, hh + 1))).collect();
 
             for pos in 5..t {
@@ -518,7 +520,7 @@ fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
                     .unwrap();
                 kbuf = kb;
                 pbuf = pb;
-                let op = rustmlx::qwen4::sparse_gqa_attention_gathered(
+                let op = rustmlx::qwen4::sparse_gqa_attention_cached(
                     &q_full.slice(2, pos, pos + 1),
                     &k_full,
                     &v_full,
@@ -557,11 +559,65 @@ fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
         let v_nz = Array::from_slice(&[0.0f32, 0.0, -1.0e-20, 0.0, 9.0, 0.0], &[1, 1, 3, 2], dev).unwrap();
         let sel_padded = rustmlx::qwen4::QsaSelection::Gathered {
             key_idx: Array::from_indices(&[0u32, 1, 0, 0, 1, 2], &[1, 2, 3], dev).unwrap(),
+            counts: Array::from_indices(&[2u32, 3], &[1, 2], dev).unwrap(),
             row_counts: vec![2, 3],
             max_keys: 3,
         };
         let out_padded = rustmlx::qwen4::sparse_gqa_attention_gathered(&q_nz, &k_nz, &v_nz, 3, 1.0, &sel_padded, 0).unwrap();
+        let out_cached = rustmlx::qwen4::sparse_gqa_attention_cached(&q_nz, &k_nz, &v_nz, 3, 1.0, &sel_padded, 0).unwrap();
         assert_eq!(bits(&out_padded)[0], (-0.0f32).to_bits(), "padded slot flipped -0.0 -> +0.0 on {dev:?}");
+        assert_eq!(bits(&out_cached), bits(&out_padded), "Prim::QsaAttention != gathered on -0.0 case ({dev:?})");
+    }
+
+    // Multi-slice GQA group (`G = 10 > 8`, `B = 2`, `BF16` & `F16` activations) GPU == CPU == gathered!
+    {
+        let (b2, h2, hkv2, tq2, tk2, d2) = (2usize, 20usize, 2usize, 5usize, 9usize, 16usize);
+        let mut rng2 = Rng(0x4141_9999);
+        let qv2 = rng2.vec(b2 * h2 * tq2 * d2, 1.1);
+        let kv2 = rng2.vec(b2 * hkv2 * tk2 * d2, 1.1);
+        let vv2 = rng2.vec(b2 * hkv2 * tk2 * d2, 1.1);
+        let idx_raw: Vec<u32> = (0..(b2 * tq2))
+            .flat_map(|r| {
+                let base = (r % 4) as u32;
+                [base, base + 2, base + 4, 0]
+            })
+            .collect();
+        let cnt_raw: Vec<u32> = (0..(b2 * tq2)).map(|r| if r % 2 == 0 { 3 } else { 4 }).collect();
+        let row_cnts: Vec<usize> = cnt_raw[..tq2].iter().map(|&c| c as usize).collect();
+        // Make batch 0 and batch 1 share `row_counts` (`sparse_gqa_attention_gathered` contract: query `i` count is batch-uniform)
+        let cnt_uniform: Vec<u32> = (0..b2).flat_map(|_| row_cnts.iter().map(|&c| c as u32)).collect();
+        let mut idx_uniform = idx_raw.clone();
+        for bi in 0..b2 {
+            for qi in 0..tq2 {
+                if row_cnts[qi] == 4 {
+                    idx_uniform[(bi * tq2 + qi) * 4 + 3] = ((qi % 4) + 5) as u32;
+                }
+            }
+        }
+        for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+            let run = |dev: Device, cached: bool| -> Vec<u32> {
+                let q = Array::from_slice(&qv2, &[b2, h2, tq2, d2], dev).unwrap().astype(dt);
+                let k = Array::from_slice(&kv2, &[b2, hkv2, tk2, d2], dev).unwrap().astype(dt);
+                let v = Array::from_slice(&vv2, &[b2, hkv2, tk2, d2], dev).unwrap().astype(dt);
+                let sel = rustmlx::qwen4::QsaSelection::Gathered {
+                    key_idx: Array::from_indices(&idx_uniform, &[b2, tq2, 4], dev).unwrap(),
+                    counts: Array::from_indices(&cnt_uniform, &[b2, tq2], dev).unwrap(),
+                    row_counts: row_cnts.clone(),
+                    max_keys: 4,
+                };
+                let out = if cached {
+                    rustmlx::qwen4::sparse_gqa_attention_cached(&q, &k, &v, tk2, 0.25, &sel, 0).unwrap()
+                } else {
+                    rustmlx::qwen4::sparse_gqa_attention_gathered(&q, &k, &v, tk2, 0.25, &sel, 0).unwrap()
+                };
+                bits(&out)
+            };
+            let g_cached = run(Device::Gpu, true);
+            let c_cached = run(Device::Cpu, true);
+            let g_gath = run(Device::Gpu, false);
+            assert_eq!(g_cached, c_cached, "Prim::QsaAttention GPU != CPU for {dt:?} (G=10, B=2)");
+            assert_eq!(g_cached, g_gath, "Prim::QsaAttention != gathered for {dt:?} (G=10, B=2)");
+        }
     }
 }
 

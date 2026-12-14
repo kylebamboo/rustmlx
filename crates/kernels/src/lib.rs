@@ -12,7 +12,7 @@ mod generated;
 mod params;
 pub mod probe;
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, QsaAttnParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 
@@ -39,6 +39,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
+    ("qsa_attention.metal", include_str!("msl/qsa_attention.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 
@@ -464,6 +465,15 @@ mod tests {
         let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
         assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
+        let qsa = QsaAttnParams {
+            b: 1, h: 16, hkv: 2, tq: 2048, max_keys: 2051, cap: 4096, d: 256,
+            kv_bs: 8192, kv_hs: 4096, q_i0: 7, q_c: 9, g0: 0, gc: 8, scale: 0.0625,
+        };
+        assert_eq!(qsa.to_bytes().len(), QsaAttnParams::MSL_SIZE);
+        assert_eq!(
+            echo(&ctx, "qsa_attn_params_layout", &qsa.to_bytes(), 14),
+            vec![QsaAttnParams::MSL_SIZE as u32, 1, 16, 2, 2048, 2051, 4096, 256, 8192, 4096, 7, 9, 0, 8, 0.0625f32.to_bits()]
+        );
     }
 
     #[test]

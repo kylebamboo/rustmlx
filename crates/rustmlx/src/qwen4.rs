@@ -10,8 +10,10 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 mod ple;
 mod qsa;
+mod qsa_attn;
 pub use ple::*;
 pub use qsa::*;
+pub(crate) use qsa_attn::{encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
 
 /// Qwen4 (`qwen4exp`) architecture hyper-parameters beyond `nn::Config`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,7 +290,7 @@ pub(crate) fn forward_hidden(
                         let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                         let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
                         let out = match &sel {
-                            Some(sm) => sparse_gqa_attention_gathered(&q, &kb, &vb, need, scale, sm, off32)?,
+                            Some(sm) => sparse_gqa_attention_cached(&q, &kb, &vb, need, scale, sm, off32)?,
                             None => AttnImpl::Exact.attend(
                                 &q,
                                 &kb.try_slice(2, 0, need)?,
@@ -391,9 +393,16 @@ pub(crate) fn adjust_kv_estimate(
         }
     }
     if max_sel_keys > 0 && context > 0 {
-        let g_kv = 2usize.saturating_mul(bucket(tile_q.saturating_mul(max_sel_keys).saturating_mul(c.head_dim).saturating_mul(dt.size())));
-        let g_scores = 2usize.saturating_mul(bucket(c.num_heads.saturating_mul(tile_q).saturating_mul(max_sel_keys).saturating_mul(dt.size())));
-        let qsa_scratch = max_idx_scores.saturating_add(g_kv).saturating_add(g_scores);
+        let decode_cap = crate::context().map_or(128 << 20, |ctx| crate::eval::attention_decode_cap(ctx.max_buffer_length));
+        let full_scores = bucket(c.num_heads.saturating_mul(t_call).saturating_mul(max_sel_keys).saturating_mul(dt.size()));
+        let qsa_scores = if c.head_dim <= qsa_attn::QSA_ATTN_MAX_D {
+            full_scores.min(decode_cap)
+        } else {
+            let g_kv = 2usize.saturating_mul(bucket(tile_q.saturating_mul(max_sel_keys).saturating_mul(c.head_dim).saturating_mul(dt.size())));
+            let g_sc = 2usize.saturating_mul(bucket(c.num_heads.saturating_mul(tile_q).saturating_mul(max_sel_keys).saturating_mul(dt.size())));
+            g_kv.saturating_add(g_sc)
+        };
+        let qsa_scratch = max_idx_scores.saturating_add(qsa_scores);
         if qsa_scratch > est.attention_scratch_bytes {
             est.attention_scratch_bytes = qsa_scratch;
         }

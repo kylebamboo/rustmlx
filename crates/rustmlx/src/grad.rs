@@ -337,7 +337,12 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             let need_w = inputs.get(2).is_some_and(|a| active.contains(&a.ptr_id()));
             crate::moe::vjp(prim, inputs, g, need_x, need_w)?
         }
-        Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
+        Prim::KvQuantize(_)
+        | Prim::KvDequantize(_)
+        | Prim::KvAttention { .. }
+        | Prim::KvSoftmaxDots { .. }
+        | Prim::KvPvFix { .. }
+        | Prim::QsaAttention { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }
         Prim::Where => {

@@ -153,6 +153,9 @@ pub(crate) enum Prim {
     /// [B, Hkv, nu, D]]: o, with every zero or NaN element recomputed as the chain over the
     /// visible columns only.
     KvPvFix { offset: u32, layout: reference::kvcache::Layout, shift: u32, tq: u32 },
+    /// Qwen4 indirect-indexed sparse GQA attention (`docs/FP_CONTRACT_QWEN4.md` §3.5);
+    /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], key_idx U32 [B, Tq, max_keys], counts U32 [B, Tq]]`.
+    QsaAttention { scale_bits: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }
