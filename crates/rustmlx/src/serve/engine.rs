@@ -183,6 +183,8 @@ pub fn run_engine_loop(
     let allow_prefix_reuse = kv_cfg.window.is_none()
         && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
     let allow_spec_lookup = allow_prefix_reuse;
+    let is_recurrent_model =
+        model.config.hybrid.is_some() || model.qwen4.is_some() || model.inkling2.is_some();
     let mut radix = RadixPrefixCache::new(sched.num_slots);
     let mut clock: u64 = 0;
     let mut slots: Vec<EngineSlot> = (0..sched.num_slots)
@@ -193,6 +195,7 @@ pub fn run_engine_loop(
                 cached_tokens: Vec::new(),
                 system_anchor: None,
                 shared_anchor: None,
+                prompt_anchor: None,
                 last_used: 0,
                 active: None,
             })
@@ -249,6 +252,7 @@ pub fn run_engine_loop(
                             slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
                             slot.system_anchor = None;
                             slot.shared_anchor = None;
+                            slot.prompt_anchor = None;
                             rn
                         }
                         Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
@@ -281,6 +285,13 @@ pub fn run_engine_loop(
                     && Some(prev_lcp) != sys_anchor_at)
                     .then_some(prev_lcp);
                 let shared_anchor_at = explicit_at.or(learned_at);
+                let prompt_anchor_at = (allow_prefix_reuse
+                    && job.cache_prompt
+                    && is_recurrent_model
+                    && max_reuse > reused
+                    && Some(max_reuse) != sys_anchor_at
+                    && Some(max_reuse) != shared_anchor_at)
+                    .then_some(max_reuse);
 
                 let req_id = job.req_id;
                 let prompt_len = job.prompt_tokens.len();
@@ -317,6 +328,7 @@ pub fn run_engine_loop(
                     prefill_pos: reused,
                     sys_anchor_at,
                     shared_anchor_at,
+                    prompt_anchor_at,
                     next_logits: None,
                     sampler,
                     completion_tokens: 0,
@@ -388,6 +400,7 @@ pub fn run_engine_loop(
                     slot.cached_tokens.clear();
                     slot.system_anchor = None;
                     slot.shared_anchor = None;
+                    slot.prompt_anchor = None;
                     sched.update_slot(slot.id, false, None, 0, 0);
                 }
             }

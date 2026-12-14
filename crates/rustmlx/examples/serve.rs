@@ -25,7 +25,7 @@ server & slot options:
   -p, --port PORT                  Bind TCP port (default: 8080; 0 = ephemeral)
   -np, --slots N                   Concurrent KV cache slots sharing the loaded model (default: 2)
   -c, --ctx-size N                 Max context tokens (prompt + completion) per slot (default: 32768)
-  --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 512)
+  --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
   --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
   --api-key KEY                    Optional Bearer API key required on HTTP requests

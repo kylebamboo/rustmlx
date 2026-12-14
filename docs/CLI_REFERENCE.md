@@ -92,7 +92,7 @@ let out = model.generate_sampled_in(&mut cache, &prompt_ids, 256, &eos_ids, &sam
   ```
 - **`rustmlx serve`** (`server`, `llama-server`; `examples/serve.rs`, `rustmlx::serve`) runs a zero-crate multi-slot OpenAI- & `llama-server`-compatible HTTP/SSE daemon sharing one `mmap`ed model in unified memory across `--slots N` (`-np N`, default `2`) cooperative KV caches — with cross-slot Copy-on-Write Radix KV prefix caching (`system` messages, content-part `"cache_control": {"type": "ephemeral"}`, explicit `"cache_prefix_tokens": N`, `"cache_prompt": true|false`, and automatic LCP learning across slots), lossless Prompt-Lookup speculative verification (`M = K + 1 <= 4`, `0 B` extra VRAM), `<think>` / Muse / Gemma / Inkling `reasoning_content` splitting, the full extended JSON sampler chain (`min_p`, `top_n_sigma`, `typical_p`, `xtc_*`, `dry_*`, `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `mirostat: 2`), and `--api-key` auth:
   ```sh
-  rustmlx serve --host 127.0.0.1 --port 8090 --slots 2 --ctx-size 32768 --prefill-chunk 512 --alias my-model model.gguf
+  rustmlx serve --host 127.0.0.1 --port 8090 --slots 2 --ctx-size 32768 --prefill-chunk 2048 --alias my-model model.gguf
   ```
   Exposes `POST /v1/chat/completions` & `POST /v1/completions` (`/completion`; `stream: true` SSE & `stream: false` JSON, reporting `usage.prompt_tokens_details.cached_tokens`), `GET /v1/models`, `GET /health`, `GET /props`, and `GET /slots`; accepts all `generate` KV/attention/adapter flags (`--adapter`, `--attn`, `--matmul`, `--kv-dtype`, `--kv-quant`, `--kv-window`, `--kv-sinks`, `--f32-residual`, `--reasoning-format deepseek|none`).
 

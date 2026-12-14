@@ -56,7 +56,7 @@ impl Default for ServeConfig {
             port: 8080,
             slots: 2,
             ctx_size: 32768,
-            prefill_chunk: 512,
+            prefill_chunk: 2048,
             default_max_tokens: 512,
             alias: "rustmlx".into(),
             api_key: None,

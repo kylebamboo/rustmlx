@@ -669,18 +669,19 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
         (cached, content)
     };
 
-    // 1. Prime `system_anchor` on Request 1, then hit it on independent Request 2 (different user body).
-    let (c1, _) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one"}]}"#);
+    // 1. Prime Request 1 (`system_anchor` + automatic `prompt_anchor` at `prompt_len - 1`), verify
+    //    same-prompt retry reuses `prompt_len - 1` (`> c2`), then hit `system_anchor` on Request 2.
+    let (c1, out1) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one long body"}]}"#);
     assert_eq!(c1, 0);
+    let (c1_retry, out1_retry) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one long body"}]}"#);
+    assert_eq!(out1_retry, out1, "hybrid prompt_anchor retry diverged");
     let (c2, out2_reused) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
-    assert!(c2 > 10, "expected hybrid system_anchor reuse > 10 tokens, got {c2}");
+    assert!(c2 > 10 && c1_retry > c2 + 15, "expected prompt_anchor retry ({c1_retry}) > system_anchor ({c2}) > 10");
     let (c2_cold, out2_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
     assert_eq!(c2_cold, 0);
     assert_eq!(out2_reused, out2_cold, "hybrid system_anchor rewind diverged from cold cache");
 
-    // 2. Explicit `cache_control` on a shared 10-K preamble block inside `user` content:
-    //    Request A captures `shared_anchor` at the end of the filing preamble; Request B immediately
-    //    reuses BOTH the system prompt AND the filing preamble on the very next request!
+    // 2. Explicit `cache_control` on a shared 10-K preamble block inside `user` content.
     let _ = run_chat(
         r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":[{"type":"text","text":"Item 7 MD&A Consolidated Revenue 2026: ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Q1?"}]}]}"#,
     );
@@ -693,10 +694,7 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
     );
     assert_eq!(out_cc_reused, out_cc_cold, "hybrid cache_control shared_anchor diverged from cold cache");
 
-    // 3. Automatic LCP learning without `cache_control`:
-    //    Switch to a NEW system prompt ("System rubric v2", invalidating v1 anchors), then send 3
-    //    independent requests sharing a 30-char filing prefix inside `user`. Request 2 hits `system_anchor`
-    //    and learns `shared_anchor`; Request 3 hits `shared_anchor` automatically!
+    // 3. Automatic LCP learning without `cache_control` under a new system prompt ("System rubric v2").
     let (l1, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask A"}]}"#);
     assert_eq!(l1, 0, "new system prompt must not reuse stale v1 anchor");
     let (l2, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask B"}]}"#);

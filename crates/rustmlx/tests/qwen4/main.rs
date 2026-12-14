@@ -203,17 +203,49 @@ fn ple_ngram_hash_sliced_mmap_and_dilated_conv_gpu_cpu_bit_exact() {
     let fresh_9 = reference::qwen4::ple_ngram_rows(&[], &[9], 1, ngram, h_per, eos, &pc.layer_multipliers, &pc.head_offsets, &pc.head_vocab_sizes);
     assert_eq!(after_eos, fresh_9.as_slice(), "EOS must cut PLE N-gram context");
 
-    // Write a mapped Q8_0 file (cols = 32 so Q8_0 32-element blocks fit) and verify PleTable::from_mapped_file
-    let pc32 = PleConfig { head_dim: 32, heads_per_ngram: 1, ngram_size: 2, head_offsets: vec![0], head_vocab_sizes: vec![64], ..pc.clone() };
+    // Write a mapped Q8_0 file (cols = 64 = 2 Q8_0 blocks) and verify both single-thread (< 64 rows)
+    // and 16-thread parallel (>= 64 rows) PleTable::from_mapped_file against repack + dequant_f32!
+    let pc64 = PleConfig {
+        head_dim: 64,
+        heads_per_ngram: 2,
+        ngram_size: 2,
+        head_offsets: vec![0, 32],
+        head_vocab_sizes: vec![32, 32],
+        ..pc.clone()
+    };
     let mut rng = Rng(0x4141_0003);
-    let tbl_f32 = rng.vec(64 * 32, 1.5);
-    let q8_bytes = rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &tbl_f32, 32, 1, None).unwrap();
+    let tbl_f32 = rng.vec(64 * 64, 1.5);
+    let q8_bytes = rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &tbl_f32, 64, 1, None).unwrap();
     let tmp_q8 = std::env::temp_dir().join(format!("rustmlx-ple-q8-{}.bin", std::process::id()));
     std::fs::write(&tmp_q8, &q8_bytes).unwrap();
-    let mapped_tbl = PleTable::from_mapped_file(&tmp_q8, 0, 64, 32, GgmlType::Q8_0, Some(0.5)).unwrap();
-    let g_gpu = mapped_tbl.gather(&[], &seq, 1, &pc32, Dtype::F32, Device::Gpu).unwrap();
-    let g_cpu = mapped_tbl.gather(&[], &seq, 1, &pc32, Dtype::F32, Device::Cpu).unwrap();
+    let mapped_tbl = PleTable::from_mapped_file(&tmp_q8, 0, 64, 64, GgmlType::Q8_0, Some(0.5)).unwrap();
+    let g_gpu = mapped_tbl.gather(&[], &seq, 1, &pc64, Dtype::F32, Device::Gpu).unwrap();
+    let g_cpu = mapped_tbl.gather(&[], &seq, 1, &pc64, Dtype::F32, Device::Cpu).unwrap();
     assert_eq!(bits(&g_gpu), bits(&g_cpu));
+    let long_seq: Vec<u32> = (0..96u32).map(|i| (i * 7 + 3) % 31).collect(); // 96 * 2 = 192 >= 64 rows (parallel path)
+    let g_par = mapped_tbl.gather(&[], &long_seq, 1, &pc64, Dtype::F32, Device::Gpu).unwrap();
+    let par_ids = reference::qwen4::ple_ngram_rows(
+        &[],
+        &long_seq,
+        1,
+        pc64.ngram_size,
+        pc64.heads_per_ngram,
+        pc64.eos_token_id,
+        &pc64.layer_multipliers,
+        &pc64.head_offsets,
+        &pc64.head_vocab_sizes,
+    );
+    let planes = reference::gguf::repack(rustmlx::GgufFormat::Q8_0, &q8_bytes, 64, 64).unwrap();
+    let planes_ref = &planes;
+    let oracle_bits: Vec<u32> = par_ids
+        .iter()
+        .flat_map(|&r| {
+            (0..64).map(move |c| {
+                reference::ops::mul(reference::gguf::dequant_f32(rustmlx::GgufFormat::Q8_0, planes_ref, 64, r, c), 0.5).to_bits()
+            })
+        })
+        .collect();
+    assert_eq!(bits(&g_par), oracle_bits, "parallel Q8_0 PleTable::gather != repack + dequant_f32 oracle");
     std::fs::remove_file(&tmp_q8).ok();
 
     // PleLayer forward + dilated causal conv (dilation = 3, kernel = 4 -> hist = 9 rows):
