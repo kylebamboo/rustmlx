@@ -3,7 +3,7 @@
 //! label (`alloc::kernel_profile`); with tracing also on (`alloc::set_kernel_trace`), it is
 //! recorded in dispatch order with a detailed label (`alloc::kernel_trace`).
 
-use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, QMM_SMALL_MAX_M, QMV_MAX_ROWS, Resolved, flush, is_qmm_t_small};
+use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, Resolved, flush, is_qmm_t_small};
 use crate::array::{Array, Prim};
 use kernels::metal::Result;
 use std::sync::atomic::Ordering::Relaxed;
@@ -67,17 +67,7 @@ pub(super) fn region_detail(label: &str, members: &[Array], prims: &[Prim]) -> O
 /// Kernel-class label of a GPU node (profile mode).
 pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, inputs: &[Array]) -> String {
     match prim {
-        Prim::QMatmul { .. } => {
-            let x = &inputs[0];
-            let rows: usize = x.shape()[..x.ndim().saturating_sub(1)].iter().product();
-            if rows <= QMV_MAX_ROWS {
-                "qmatvec".into()
-            } else if x.shape()[x.ndim() - 2] <= QMM_SMALL_MAX_M {
-                "qmatmul(small)".into()
-            } else {
-                "qmatmul".into()
-            }
-        }
+        Prim::QMatmul { .. } => super::quant::affine_profile_label(&inputs[0], &inputs[1]).into(),
         Prim::QMatmulT { .. } | Prim::GgufMatmulT(_) => {
             let g = &inputs[0];
             if is_qmm_t_small(g.shape()[g.ndim() - 2]) { "qmatmul_t(small)".into() } else { "qmatmul_t".into() }

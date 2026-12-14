@@ -48,11 +48,22 @@ fn fused_qmatmul_equals_unfused_and_dequantize_matches_oracle() {
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
         for bits in [4u32, 8] {
             for group in [32usize, 64, 128] {
-                // m <= 4 uses the matrix-vector kernel: partial last chunk (K = 96 or 160
+                // m <= 16 uses the matrix-vector family (mr1 / mr2): partial last chunk (K = 96 or 160
                 // with group 32), N not a multiple of 32, several rows
-                // K < 256, = 256, a multiple (1024) and not (640, 800); M = 4 and 5 (decode /
+                // K < 256, = 256, a multiple (1024) and not (640, 800); M = 16 and 17 (decode /
                 // prefill boundary)
-                for &(m, k, n) in &[(1usize, 128usize, 70usize), (33, 256, 1), (5, 128, 33), (1, 96, 40), (3, 160, 65), (4, 640, 33), (5, 640, 33), (1, 1024, 3), (4, 800, 9)] {
+                for &(m, k, n) in &[
+                    (1usize, 128usize, 70usize),
+                    (33, 256, 1),
+                    (5, 128, 33),
+                    (1, 96, 40),
+                    (3, 160, 65),
+                    (4, 640, 33),
+                    (16, 640, 33),
+                    (17, 640, 33),
+                    (1, 1024, 3),
+                    (4, 800, 9),
+                ] {
                     if k % group != 0 {
                         continue;
                     }
@@ -150,7 +161,7 @@ fn quant_argument_errors() {
 #[test]
 fn tiled_qmatmul_edges_both_configurations() {
     let mut r = Rng::new(83);
-    let cases = [(5usize, 32usize, 65usize), (31, 96, 31), (33, 32, 130), (64, 96, 65), (65, 32, 64), (192, 64, 33), (193, 96, 65), (257, 32, 31), (5, 4096, 31), (193, 4096, 7), (70, 576, 40), (200, 1312, 17)];
+    let cases = [(17usize, 32usize, 65usize), (31, 96, 31), (33, 32, 130), (64, 96, 65), (65, 32, 64), (192, 64, 33), (193, 96, 65), (257, 32, 31), (17, 4096, 31), (193, 4096, 7), (70, 576, 40), (200, 1312, 17)];
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
         for bits in [4u32, 8] {
             for group in [32usize, 64] {

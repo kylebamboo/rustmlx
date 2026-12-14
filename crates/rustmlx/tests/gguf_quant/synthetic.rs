@@ -222,10 +222,10 @@ fn gguf_matmul_equals_unfused_on_both_streams() {
     let mut r = Rng::new(9002);
     for (fmt, ks) in formats() {
         for &k in ks {
-            // n not a multiple of 32; m <= 4 is the matvec, m > 4 the tiled core (32x64 tiles up
-            // to m = 192, 64x64 above: at the largest k only, to bound the test time)
+            // n not a multiple of 32; m <= 16 is the matvec family (mr1 / mr2 / mr4), m > 16 the
+            // tiled core (32x64 tiles up to m = 192, 64x64 above: at the largest k only)
             let big = if k == ks[ks.len() - 1] { &[(200usize, 70usize)][..] } else { &[] };
-            for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (4, 40), (5, 40), (33, 65)].iter().chain(big) {
+            for &(m, n) in [(1usize, 70usize), (3, 33), (4, 1), (4, 40), (16, 40), (17, 40), (33, 65)].iter().chain(big) {
                 for adv in [false, true] {
                     let raw = blocks(fmt, &mut r, n * k / fmt.block_elems(), adv);
                     let wv = decode_f32(fmt, &raw, k);
@@ -259,7 +259,7 @@ fn gguf_matmul_batched_and_strided_inputs() {
             check_def(&fused, &Array::from_slice(&x, &shape, Device::Gpu).unwrap(), fmt, &raw, n, Dtype::F32, &format!("{fmt:?} {shape:?}"));
         }
         // x as a transposed view (column stride != 1), decode and prefill row counts
-        for m in [2usize, 9] {
+        for m in [2usize, 9, 17] {
             let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
             let fused = on_both(|d| Array::from_slice(&x, &[k, m], d).unwrap().t().gguf_matmul(&w.on(d)));
             check_def(&fused, &Array::from_slice(&x, &[k, m], Device::Gpu).unwrap().t(), fmt, &raw, n, Dtype::F32, &format!("{fmt:?} transposed m={m}"));

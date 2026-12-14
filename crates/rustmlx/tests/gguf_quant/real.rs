@@ -140,7 +140,7 @@ fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(Gg
                 continue;
             }
             // decode matvec and a tiled prefill == the contract's unfused graph, bit for bit
-            for m in [1usize, 4, 8] {
+            for m in [1usize, 4, 17] {
                 let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
                 for dt in [Dtype::F32, Dtype::BF16] {
                     let fused = on_both(|d| Array::from_slice(&x, &[m, k], d).unwrap().astype(dt).gguf_matmul(&w.on(d)));

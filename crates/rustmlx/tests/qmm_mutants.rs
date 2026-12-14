@@ -99,7 +99,7 @@ enum Consumer {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Sched {
-    /// rows <= 4 (MoE: <= 32): `rx_qmv_row`
+    /// rows <= 16 (MoE: <= 32): `rx_qmv_row` / `rx_qmv_mr`
     Decode,
     /// more rows: `rx_mm_tiles` with segments
     Prefill,
@@ -256,9 +256,11 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
     let mut v = vec![];
     for &k in ks {
         for dt in [Dtype::F32, Dtype::BF16] {
-            // decode: 2 rows (matrix-vector); prefill: 40 rows (32x64 tiles), plus at K = 1024 in f32
-            // 200 rows (64x64 tiles; MoE: 320 rows, over GATHER_SMALL_ROWS_PER_EXPERT per expert)
+            // decode: 1 row (`rx_qmv_row`) and 3 rows (`rx_qmv_mr` MR=2 with partial tail) for
+            // dense quantised consumers (2 rows for MoE/DenseSeg); prefill: 40 rows (32x64 tiles),
+            // plus at K = 1024 in f32 200 rows (64x64 tiles; MoE: 320 rows)
             let row_counts: &[usize] = match sched {
+                Decode if matches!(consumer, Affine | Q8_0 | Q4K | Q6K) => &[1, 3],
                 Decode => &[2],
                 Prefill if k == 1024 && dt == Dtype::F32 => {
                     if matches!(consumer, Moe | GgufMoe | DenseSegMoe) {
@@ -271,6 +273,11 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
             };
             for &m in row_counts {
                 v.push(case(consumer, &mut r, m, n, k, dt));
+            }
+            // Wide-N GGUF decode case (`n = 4616`, `m = 13`: `145 * 4 = 580 >= 576`) so
+            // `gguf_qmatvec_mr4` (including its partial tail row & column TG) is exercised by all 6 mutants.
+            if sched == Decode && consumer == Q8_0 && k == 2560 && dt == Dtype::BF16 {
+                v.push(case(consumer, &mut r, 13, 4616, k, dt));
             }
         }
     }
@@ -632,9 +639,12 @@ fn matrix_covers_the_family_and_every_cell() {
     let known: &[(&str, &[Consumer], &[Sched])] = &[
         ("quantized_matmul", &[Affine], &[Decode, Prefill]),
         ("qmatvec", &[Affine], &[Decode]),
+        ("qmatvec_mr2", &[Affine], &[Decode]),
         ("qmatmul", &[Affine], &[Prefill]),
         ("gguf_matmul", &[Q8_0, Q4K, Q6K], &[Decode, Prefill]),
         ("gguf_qmatvec", &[Q8_0, Q4K, Q6K], &[Decode]),
+        ("gguf_qmatvec_mr2", &[Q8_0, Q4K, Q6K], &[Decode]),
+        ("gguf_qmatvec_mr4", &[Q8_0, Q4K, Q6K], &[Decode]),
         ("gguf_qmatmul", &[Q8_0, Q4K, Q6K], &[Prefill]),
         ("gather_qmatmul", &[Moe], &[Decode, Prefill]),
         ("gather_qmatvec", &[Moe], &[Decode]),
@@ -644,6 +654,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("gather_gguf_qmatmul", &[GgufMoe], &[Prefill]),
         ("gather_gguf_qmatvec_swiglu", &[GgufMoe], &[Decode]),
         ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Decode]),
+        ("rx_qmv_mr", &[Affine, Q8_0, Q4K, Q6K], &[Decode]),
         ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Prefill]),
     ];
     let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/fp-contract/quant.md")).unwrap();

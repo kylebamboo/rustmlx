@@ -492,13 +492,29 @@ template <typename T, typename F>
     rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
+template <typename T, typename F, uint MR, uint XSTAGE>
+[[kernel]] void gguf_qmatvec_mr(device const typename T::bits* A  [[buffer(0)]],
+                                device const uint*             QS [[buffer(1)]],
+                                device const uint*             MT [[buffer(2)]],
+                                device typename T::bits*       Y  [[buffer(3)]],
+                                constant RxMatmulParams&       P  [[buffer(4)]],
+                                uint3 tg  [[threadgroup_position_in_grid]],
+                                uint3 lt  [[thread_position_in_threadgroup]],
+                                uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvMrSmem<MR, XSTAGE> sm;
+    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
+    rx_qmv_mr<T, RxQmvGguf<T, F>, MR, XSTAGE>(A, P, src, Y, tg.y * MR, P.m * P.batch, tg.x * 32u, lt.x, tpg.x / 32u, sm);
+}
+
 #define RX_INST_GGUF(FN, F, TN, T)                                                              \
     RX_INSTANTIATE("gguf_dequantize_" #FN "_" #TN, gguf_dequantize, T, F)                       \
     RX_INSTANTIATE("gguf_qmatmul_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmBig, false)             \
     RX_INSTANTIATE("gguf_qmatmul_small_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmSmall, true)      \
     RX_INSTANTIATE("gguf_qmatmul_t_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmBig, false)         \
     RX_INSTANTIATE("gguf_qmatmul_t_small_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmSmall, true)  \
-    RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)
+    RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)                             \
+    RX_INSTANTIATE("gguf_qmatvec_mr2_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 2, 256)              \
+    RX_INSTANTIATE("gguf_qmatvec_mr4_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 4, 128)
 
 #define RX_INST_GGUF_SEG16(FN, F) \
     RX_INSTANTIATE("gguf_dequantize_seg16_" #FN "_f32", gguf_dequantize_seg16_f32, F)

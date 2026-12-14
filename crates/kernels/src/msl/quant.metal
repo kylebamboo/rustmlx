@@ -188,6 +188,13 @@ struct RxQmvSmem {
     float part[RX_QMV_SG_MAX][32];
     alignas(16) float xs[RX_QMV_SG_MAX][RX_QSEG]; // each simdgroup's x segment, widened to f32 (float4 reads)
 };
+template <uint MR, uint XSTAGE>
+struct RxQmvMrSmem {
+    // Disjoint phases share one 16 KiB allocation (MR=2: XSTAGE=256; MR=4: XSTAGE=128):
+    // per-simdgroup x window during segment accumulation, then per-simdgroup partials (cols 0..31)
+    // across all MR rows during the single-barrier fold.
+    alignas(16) float buf[RX_QMV_SG_MAX][MR][XSTAGE];
+};
 
 // Affine word source: a sub-block's words share one scale and bias (RX_QMV_SUB divides GROUP).
 template <typename T, uint BITS, uint GROUP>
@@ -247,6 +254,35 @@ static inline float rx_qmv_seg(threadgroup const float* xs, thread const Src& sr
     return acc;
 }
 
+template <typename T>
+static inline void rx_qmv_fold_part(float p, thread float& tot, uint sg, uint lane, uint nsg, uint nseg, uint s0,
+                                    threadgroup float (&part)[RX_QMV_SG_MAX][32]) {
+    part[sg][lane] = p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint ns = min(nsg, nseg - s0);
+#if RX_MUTANT == 0 // the definition (the mutants below are test-only: docs/MUTATION.md)
+        for (uint j = 0; j < ns; ++j) tot = tot + part[j][lane];
+#elif RX_MUTANT == 1 // fold reversed (within the round)
+        for (uint j = ns; j > 0u; --j) tot = tot + part[j - 1u][lane];
+#elif RX_MUTANT == 2 // pairwise: tot + (p_2i + p_2i+1)
+        for (uint j = 0; j < ns; j += 2u) tot = tot + (j + 1u < ns ? part[j][lane] + part[j + 1u][lane] : part[j][lane]);
+#elif RX_MUTANT == 3 // segment 1 dropped
+        for (uint j = 0; j < ns; ++j) tot = s0 + j == 1u ? tot : tot + part[j][lane];
+#elif RX_MUTANT == 4 // segments 1 and 2 swapped (when both exist)
+        for (uint j = 0; j < ns; ++j) {
+            const uint s = s0 + j, t = nseg < 3u ? s : s == 1u ? 2u : s == 2u ? 1u : s;
+            tot = tot + part[t - s0][lane];
+        }
+#elif RX_MUTANT == 5 // the running fold rounded to T at every step
+        for (uint j = 0; j < ns; ++j) tot = T::load(T::store(tot + part[j][lane]));
+#elif RX_MUTANT == 6 // (the chain mutant above; the fold as defined)
+        for (uint j = 0; j < ns; ++j) tot = tot + part[j][lane];
+#endif
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // The schedule shared by `qmatvec`, `gguf_qmatvec` and the gathered (mixture-of-experts)
 // `gather_qmatvec`: one output row. The row of x at `a_base` (k stride a_cs) against the
 // N x K weight matrix of `src`; outputs C[c_base + col] for the 32 columns from n0.
@@ -286,32 +322,154 @@ static inline void rx_qmv_rows(device const typename T::bits* A, long a_base, lo
             }
         }
         _Pragma("unroll") for (uint q = 0; q < NS; ++q) {
-        const float p = pp[q];
-        thread float& tot = tots[q];
-        sm.part[sg][lane] = p;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            const uint ns = min(nsg, nseg - s0);
-#if RX_MUTANT == 0 // the definition (the mutants below are test-only: docs/MUTATION.md)
-            for (uint j = 0; j < ns; ++j) tot = tot + sm.part[j][lane];
-#elif RX_MUTANT == 1 // fold reversed (within the round)
-            for (uint j = ns; j > 0u; --j) tot = tot + sm.part[j - 1u][lane];
-#elif RX_MUTANT == 2 // pairwise: tot + (p_2i + p_2i+1)
-            for (uint j = 0; j < ns; j += 2u) tot = tot + (j + 1u < ns ? sm.part[j][lane] + sm.part[j + 1u][lane] : sm.part[j][lane]);
-#elif RX_MUTANT == 3 // segment 1 dropped
-            for (uint j = 0; j < ns; ++j) tot = s0 + j == 1u ? tot : tot + sm.part[j][lane];
-#elif RX_MUTANT == 4 // segments 1 and 2 swapped (when both exist)
+            rx_qmv_fold_part<T>(pp[q], tots[q], sg, lane, nsg, nseg, s0, sm.part);
+        }
+    }
+}
+
+// Multi-row segment chain (`MR` activation rows sharing one packed weight read + dequant per lane).
+template <typename T, typename Src, uint MR, uint XSTAGE>
+static inline void rx_qmv_seg_mr(device const typename T::bits* A, thread const long (&a_base)[MR], long a_cs,
+                                 uint mr_valid, uint lane, threadgroup float (&xs)[MR][XSTAGE],
+                                 thread const Src& src, bool live, uint col, uint k0, uint len,
+                                 thread float (&acc)[MR]) {
+    constexpr uint PER = Src::PER, JPL = Src::JPL, U = RX_QMV_UNROLL, SUB = RX_QMV_SUB;
+    static_assert(XSTAGE >= 32u && XSTAGE % (U * SUB) == 0u && JPL * PER == SUB && PER % 4u == 0u,
+                  "XSTAGE is a multiple of U * SUB (64 floats) of whole float4s");
+    typedef typename Src::Meta Meta;
+    for (uint s_off = 0; s_off < len; s_off += XSTAGE) {
+        const uint wlen = min(len - s_off, XSTAGE);
+        _Pragma("unroll") for (uint r = 0; r < MR; ++r) {
+            const bool r_ok = r < mr_valid;
+            _Pragma("unroll") for (uint i = 0; i < XSTAGE / 32u; ++i) {
+                const uint e = i * 32u + lane;
+                xs[r][e] = (r_ok && e < wlen) ? T::load(A[a_base[r] + long(k0 + s_off + e) * a_cs]) : 0.0f;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {
+            uint e0 = 0;
+            for (; e0 + U * SUB <= wlen; e0 += U * SUB) {
+                uint w[U][JPL];
+                Meta m[U];
+                _Pragma("unroll") for (uint u = 0; u < U; ++u) src.load(w[u], m[u], col, k0 + s_off + e0 + u * SUB, true);
+                _Pragma("unroll") for (uint u = 0; u < U; ++u)
+                    _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj)
+                        _Pragma("unroll") for (uint e = 0; e < PER; e += 4u) {
+                            const float w0 = src.deq(w[u][jj], jj, e, m[u]);
+                            const float w1 = src.deq(w[u][jj], jj, e + 1u, m[u]);
+                            const float w2 = src.deq(w[u][jj], jj, e + 2u, m[u]);
+                            const float w3 = src.deq(w[u][jj], jj, e + 3u, m[u]);
+                            const uint x_off = e0 + u * SUB + jj * PER + e;
+                            _Pragma("unroll") for (uint r = 0; r < MR; ++r) {
+                                const float4 xv = *(threadgroup const float4*)&xs[r][x_off];
+                                acc[r] = fma(xv.x, w0, acc[r]);
+                                acc[r] = fma(xv.y, w1, acc[r]);
+                                acc[r] = fma(xv.z, w2, acc[r]);
+                                acc[r] = fma(xv.w, w3, acc[r]);
+                            }
+                        }
+            }
+            for (; e0 < wlen; e0 += SUB) {
+                uint w[JPL];
+                Meta m;
+                src.load(w, m, col, k0 + s_off + e0, true);
+                _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj)
+                    _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
+                        const float wv = src.deq(w[jj], jj, e, m);
+                        const uint x_off = e0 + jj * PER + e;
+                        _Pragma("unroll") for (uint r = 0; r < MR; ++r) {
+                            acc[r] = fma(xs[r][x_off], wv, acc[r]);
+                        }
+                    }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <typename T, uint MR, uint XSTAGE>
+static inline void rx_qmv_fold_mr(thread const float (&pp)[MR], thread float (&tots)[MR], uint mr_valid,
+                                  uint sg, uint lane, uint nsg, uint nseg, uint s0,
+                                  threadgroup float (&part)[RX_QMV_SG_MAX][MR][XSTAGE]) {
+    _Pragma("unroll") for (uint r = 0; r < MR; ++r) part[sg][r][lane] = pp[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint ns = min(nsg, nseg - s0);
+        for (uint r = 0; r < mr_valid; ++r) {
+#if RX_MUTANT == 0
+            for (uint j = 0; j < ns; ++j) tots[r] = tots[r] + part[j][r][lane];
+#elif RX_MUTANT == 1
+            for (uint j = ns; j > 0u; --j) tots[r] = tots[r] + part[j - 1u][r][lane];
+#elif RX_MUTANT == 2
+            for (uint j = 0; j < ns; j += 2u) tots[r] = tots[r] + (j + 1u < ns ? part[j][r][lane] + part[j + 1u][r][lane] : part[j][r][lane]);
+#elif RX_MUTANT == 3
+            for (uint j = 0; j < ns; ++j) tots[r] = s0 + j == 1u ? tots[r] : tots[r] + part[j][r][lane];
+#elif RX_MUTANT == 4
             for (uint j = 0; j < ns; ++j) {
                 const uint s = s0 + j, t = nseg < 3u ? s : s == 1u ? 2u : s == 2u ? 1u : s;
-                tot = tot + sm.part[t - s0][lane];
+                tots[r] = tots[r] + part[t - s0][r][lane];
             }
-#elif RX_MUTANT == 5 // the running fold rounded to T at every step
-            for (uint j = 0; j < ns; ++j) tot = T::load(T::store(tot + sm.part[j][lane]));
-#elif RX_MUTANT == 6 // (the chain mutant above; the fold as defined)
-            for (uint j = 0; j < ns; ++j) tot = tot + sm.part[j][lane];
+#elif RX_MUTANT == 5
+            for (uint j = 0; j < ns; ++j) tots[r] = T::load(T::store(tots[r] + part[j][r][lane]));
+#elif RX_MUTANT == 6
+            for (uint j = 0; j < ns; ++j) tots[r] = tots[r] + part[j][r][lane];
 #endif
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Multi-row matrix-vector schedule (`MR = 2` or `4`): processes rows `[r0, min(r0 + MR, total_rows))`
+// reading packed weights once across all `mr_valid` rows (`docs/fp-contract/quant.md`).
+template <typename T, typename Src, uint MR, uint XSTAGE>
+static inline void rx_qmv_mr(device const typename T::bits* A, constant RxMatmulParams& P, thread const Src& src,
+                             device typename T::bits* C, uint r0, uint total_rows, uint n0, uint tid, uint nsg,
+                             threadgroup RxQmvMrSmem<MR, XSTAGE>& sm) {
+    const uint lane = tid % 32u, sg = tid / 32u, col = n0 + lane;
+    const uint N = P.n, K = P.k;
+    const bool live = col < N;
+    const uint nseg = (K + RX_QSEG - 1u) / RX_QSEG;
+    const uint mr_valid = r0 < total_rows ? min(MR, total_rows - r0) : 0u;
+    if (mr_valid == 0u) return;
+    long a_base[MR];
+    _Pragma("unroll") for (uint r = 0; r < MR; ++r) {
+        if (r < mr_valid) {
+            const uint row = r0 + r, bz = row / P.m, i = row % P.m;
+            a_base[r] = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
+        } else {
+            a_base[r] = 0;
+        }
+    }
+    float tots[MR];
+    _Pragma("unroll") for (uint r = 0; r < MR; ++r) tots[r] = -0.0f;
+#if RX_MUTANT == 6
+    float carry[MR];
+    _Pragma("unroll") for (uint r = 0; r < MR; ++r) carry[r] = 0.0f;
+#endif
+    for (uint s0 = 0; s0 < nseg; s0 += nsg) {
+        const uint s = s0 + sg;
+        float pp[MR];
+        _Pragma("unroll") for (uint r = 0; r < MR; ++r) pp[r] = 0.0f;
+        if (s < nseg) {
+            const uint k0 = s * RX_QSEG, len = min(K - k0, RX_QSEG);
+#if RX_MUTANT == 6
+            _Pragma("unroll") for (uint r = 0; r < MR; ++r) pp[r] = carry[r];
+            rx_qmv_seg_mr<T, Src, MR, XSTAGE>(A, a_base, P.a_cs, mr_valid, lane, sm.buf[sg], src, live, col, k0, len, pp);
+            if (live) {
+                _Pragma("unroll") for (uint r = 0; r < MR; ++r) carry[r] = pp[r];
+            } else {
+                _Pragma("unroll") for (uint r = 0; r < MR; ++r) pp[r] = 0.0f;
+            }
+#else
+            rx_qmv_seg_mr<T, Src, MR, XSTAGE>(A, a_base, P.a_cs, mr_valid, lane, sm.buf[sg], src, live, col, k0, len, pp);
+#endif
+        }
+        rx_qmv_fold_mr<T, MR, XSTAGE>(pp, tots, mr_valid, sg, lane, nsg, nseg, s0, sm.buf);
+    }
+    if (tid < 32u && live) {
+        for (uint r = 0; r < mr_valid; ++r) {
+            C[ulong(r0 + r) * N + col] = T::store(tots[r]);
         }
     }
 }
@@ -353,11 +511,27 @@ template <typename T, uint BITS, uint GROUP>
     rx_qmatvec_row<T, BITS, GROUP>(A, a_base, P.a_cs, WQ, S, Bz, P.n, P.k, C, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
+template <typename T, uint BITS, uint GROUP, uint MR, uint XSTAGE>
+[[kernel]] void qmatvec_mr(device const typename T::bits* A  [[buffer(0)]],
+                           device const uint*             WQ [[buffer(1)]],
+                           device const typename T::bits* S  [[buffer(2)]],
+                           device const typename T::bits* Bz [[buffer(3)]],
+                           device typename T::bits*       C  [[buffer(4)]],
+                           constant RxMatmulParams&       P  [[buffer(5)]],
+                           uint3 tg  [[threadgroup_position_in_grid]],
+                           uint3 lt  [[thread_position_in_threadgroup]],
+                           uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvMrSmem<MR, XSTAGE> sm;
+    const RxQmvAffine<T, BITS, GROUP> src{WQ, S, Bz, P.k};
+    rx_qmv_mr<T, RxQmvAffine<T, BITS, GROUP>, MR, XSTAGE>(A, P, src, C, tg.y * MR, P.m * P.batch, tg.x * 32u, lt.x, tpg.x / 32u, sm);
+}
+
 #define RX_INST_QMM(TN, T, BITS, GROUP)                                                               \
     RX_INSTANTIATE("qmatmul" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmBig, false)       \
     RX_INSTANTIATE("qmatmul_small" #BITS "_" #GROUP "_" #TN, qmatmul, T, BITS, GROUP, RxMmSmall, true) \
     RX_INSTANTIATE("qmatmul_t" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmBig, false)   \
-    RX_INSTANTIATE("qmatmul_t_small" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmSmall, true)
+    RX_INSTANTIATE("qmatmul_t_small" #BITS "_" #GROUP "_" #TN, qmatmul_t, T, BITS, GROUP, RxMmSmall, true) \
+    RX_INSTANTIATE("qmatvec_mr2_" #BITS "_" #GROUP "_" #TN, qmatvec_mr, T, BITS, GROUP, 2, 256)
 #define RX_INST_QUANT(TN, T)                                    \
     RX_INSTANTIATE("dequantize_" #TN, dequantize, T)            \
     RX_INST_QMM(TN, T, 4, 32)                                   \

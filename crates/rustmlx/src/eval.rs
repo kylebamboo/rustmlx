@@ -60,7 +60,6 @@ use plan::{ReadyRegion, RegionRun, RegionSpec};
 pub(crate) use plan::clear_plan_cache;
 pub use plan::{plan_cache_stats, plan_cache_thread_stats};
 use profile::{profile_flush, profile_on};
-use quant::{QMM_SMALL_MAX_M, QMV_MAX_ROWS};
 pub(crate) use quant::{is_qmm_t_small, qmv_threads};
 use region::run_region;
 pub(crate) use schedule::{

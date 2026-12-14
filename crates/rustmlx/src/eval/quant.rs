@@ -15,12 +15,105 @@ use std::sync::Arc;
 const QMV_SG_MAX: usize = 8;
 
 /// Rows (`batch * M`) up to which forward `quantized_matmul` / `gguf_matmul` uses the
-/// matrix-vector kernel (same bits).
-pub(super) const QMV_MAX_ROWS: usize = 4;
+/// matrix-vector family (`rx_qmv_row` / `rx_qmv_mr`, 0-ULP identical bits to tiled `rx_mm_tiles`).
+///
+/// Measured on M3 Ultra across 8 SLC-busting shapes (16-24 distinct layer buffers or full `lm_head`):
+/// - GGUF `Q8_0 [2048, 4096]`: `M=16` `mr2` 92.9 vs `small` 497.8 us (5.36x);
+/// - GGUF `Q8_0 / Q6_K / Q4_K [6144, 2048]`: `M=16` `mr4` 116.3 / 146.1 / 119.3 vs `small` 248.8 / 257.0 / 248.5 us;
+/// - GGUF `Q8_0 [18432, 2048]`: `M=16` `mr4` 286.5 vs `small` 460.6 us;
+/// - GGUF `Q8_0 [248320, 2048]`: `M=16` `mr4` 3588.0 vs `small` 4525.2 us (`M=20`: 4486.0 vs 4471.9 us crossover);
+/// - MLX 4-bit BF16 `[6144, 2560]` & `[151936, 2560]`: `M=16` `mr2` 141.0 vs 257.5 us & 3169.4 vs 3581.1 us (`M=20`: 3855.5 vs 3686.0 us crossover).
+pub(super) const QMV_MAX_ROWS: usize = 16;
+
+/// Minimum 32-column threadgroups (`ceil(N / 32)`) required to switch from `Mr1` (`2 * ceil(N/32)`
+/// TGs) to `Mr2` (`ceil(N/32)` TGs) at `rows == 2` so all 80 M3 Ultra GPU cores stay occupied
+/// (`[2048, 4096]` `64` groups: `Mr1` 28.1 vs `Mr2` 32.2 us; `[6144, 2048]` `192` groups:
+/// `Mr2` 31.8-37.8 vs `Mr1` 35.3-47.8 us; `[248320, 2048]` `7760` groups: `Mr2` 718.4 vs `Mr1` 1367.2 us).
+pub(crate) const QMV_MR2_MIN_COL_GROUPS_AT_M2: usize = 160;
+
+/// Minimum total threadgroups (`ceil(N / 32) * ceil(rows / 4)`) required for GGUF `3 <= rows <= 16`
+/// to switch from `Mr2` (`XSTAGE = 256`) to `Mr4` (`XSTAGE = 128`):
+/// - `[2048, 4096]` (`64 * 4 = 256 < 576`): `Mr2` beats `Mr4` across `M = 3..16` (32.7-92.9 vs 40.6-93.5 us);
+/// - `[6144, 2048]` (`192` col groups): `Mr2` wins `M = 3..8` (`M=4`: 46.1-54.3 vs 48.0-61.6 us;
+///   `M=6`: 59.7-75.1 vs 70.8-87.6 us), while `Mr4` wins from `M = 12..16` (`192 * 3 = 576 >= 576`:
+///   116.3-146.1 vs 118.8-161.1 us);
+/// - `[18432, 2048]` (`576 >= 576`) & `[248320, 2048]` (`7760 >= 576`): `Mr4` wins `M = 3..16`
+///   (`M=4` `[248320, 2048]`: `Mr4` 927.8 vs `Mr2` 1407.9 vs `Mr1` 2723.1 us, 2.94x speedup).
+pub(crate) const QMV_MR4_MIN_TGS: usize = 576;
 
 /// Rows (`M`) up to which tiled forward `quantized_matmul` / `gguf_matmul` uses `32 x 64` tiles
 /// (`RxMmSmall`, more threadgroups; same bits).
 pub(super) const QMM_SMALL_MAX_M: usize = 192;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QmmSchedule {
+    Mr1,
+    Mr2,
+    Mr4,
+    TiledSmall,
+    TiledBig,
+}
+
+/// Static kernel selection for forward MLX affine `Prim::QMatmul` (0-ULP identical bits).
+pub(crate) const fn affine_qmm_schedule(rows: usize, m: usize, n: usize) -> QmmSchedule {
+    let col_groups = n.div_ceil(32);
+    if rows <= 1 || (rows == 2 && col_groups < QMV_MR2_MIN_COL_GROUPS_AT_M2) {
+        QmmSchedule::Mr1
+    } else if rows <= QMV_MAX_ROWS {
+        QmmSchedule::Mr2
+    } else if m <= QMM_SMALL_MAX_M {
+        QmmSchedule::TiledSmall
+    } else {
+        QmmSchedule::TiledBig
+    }
+}
+
+/// Static kernel selection for forward `Prim::GgufMatmul` when not using transient prefill dequant
+/// (0-ULP identical bits).
+pub(crate) const fn gguf_qmm_schedule(rows: usize, m: usize, n: usize) -> QmmSchedule {
+    let col_groups = n.div_ceil(32);
+    if rows <= 1 || (rows == 2 && col_groups < QMV_MR2_MIN_COL_GROUPS_AT_M2) {
+        QmmSchedule::Mr1
+    } else if rows <= QMV_MAX_ROWS {
+        if rows >= 3 && col_groups * rows.div_ceil(4) >= QMV_MR4_MIN_TGS {
+            QmmSchedule::Mr4
+        } else {
+            QmmSchedule::Mr2
+        }
+    } else if m <= QMM_SMALL_MAX_M {
+        QmmSchedule::TiledSmall
+    } else {
+        QmmSchedule::TiledBig
+    }
+}
+
+/// Collapses contiguous leading batch axes into `p.m` so `[1, T, K]` / `[B, T, K]` projections
+/// share full multi-row / tiled M-blocks instead of launching `B` separate slices.
+fn collapse_contiguous_batch(p: &mut MatmulParams) {
+    if p.batch > 1
+        && p.m > 0
+        && p.a_bs == (p.m as i64) * p.a_rs
+        && let Some(flat_m) = p.batch.checked_mul(p.m)
+    {
+        p.m = flat_m;
+        p.batch = 1;
+        p.a_bs = 0;
+    }
+}
+
+/// Profile label for `Prim::QMatmul`, matching `encode_gpu`'s collapsed-batch schedule.
+pub(super) fn affine_profile_label(x: &Array, wq: &Array) -> &'static str {
+    let Ok(mut p) = qmatmul_params(x, wq) else {
+        return "qmatmul";
+    };
+    collapse_contiguous_batch(&mut p);
+    let rows = p.m as usize * p.batch as usize;
+    match affine_qmm_schedule(rows, p.m as usize, p.n as usize) {
+        QmmSchedule::Mr1 | QmmSchedule::Mr2 | QmmSchedule::Mr4 => "qmatvec",
+        QmmSchedule::TiledSmall => "qmatmul(small)",
+        QmmSchedule::TiledBig => "qmatmul",
+    }
+}
 
 /// Rows (`M * batch`) above which `Prim::GgufMatmul` (`F32` input/output, `[N, K]` f32 weight
 /// `<= 128 MiB`) transiently dequantises one projection at a time into `GpuBatch::dequant_scratch`
@@ -89,17 +182,27 @@ pub(crate) fn qmv_threads(k: usize) -> usize {
 }
 
 /// The grid of a quantised matmul family node: matrix-vector (`32` output columns x one
-/// simdgroup per K segment, a threadgroup per row), or `32`- or `64`-row tiles.
-fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, matvec: bool, small: bool) {
+/// simdgroup per K segment, a threadgroup per `1`, `2`, or `4` rows), or `32`- or `64`-row tiles.
+fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, sched: QmmSchedule) {
     let (n, m, b) = (p.n as usize, p.m as usize, p.batch as usize);
-    if matvec {
-        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
-    } else if small {
-        let groups = MTLSize::new(n.div_ceil(MatmulParams::SMALL_TILE_N), m.div_ceil(MatmulParams::SMALL_TILE_M), b);
-        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
-    } else {
-        let groups = MTLSize::new(n.div_ceil(MatmulParams::TILE_N), m.div_ceil(MatmulParams::TILE_M), b);
-        enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+    match sched {
+        QmmSchedule::Mr1 => {
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
+        }
+        QmmSchedule::Mr2 => {
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows.div_ceil(2), 1), MTLSize::x(qmv_threads(p.k as usize)));
+        }
+        QmmSchedule::Mr4 => {
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows.div_ceil(4), 1), MTLSize::x(qmv_threads(p.k as usize)));
+        }
+        QmmSchedule::TiledSmall => {
+            let groups = MTLSize::new(n.div_ceil(MatmulParams::SMALL_TILE_N), m.div_ceil(MatmulParams::SMALL_TILE_M), b);
+            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y, 1));
+        }
+        QmmSchedule::TiledBig => {
+            let groups = MTLSize::new(n.div_ceil(MatmulParams::TILE_N), m.div_ceil(MatmulParams::TILE_M), b);
+            enc.dispatch_threadgroups(groups, MTLSize::new(MatmulParams::THREADS_X, MatmulParams::THREADS_Y, 1));
+        }
     }
 }
 
@@ -168,14 +271,16 @@ pub(super) fn encode_gpu(
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
         Prim::QMatmul { group, bits } => {
-            let p = qmatmul_params(&inputs[0], &inputs[1])?;
+            let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
+            collapse_contiguous_batch(&mut p);
             let rows = p.m as usize * p.batch as usize;
-            let matvec = rows <= QMV_MAX_ROWS;
-            let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
-            let kernel = match () {
-                _ if matvec => format!("qmatvec{bits}_{group}"),
-                _ if small => format!("qmatmul_small{bits}_{group}"),
-                _ => format!("qmatmul{bits}_{group}"),
+            let sched = affine_qmm_schedule(rows, p.m as usize, p.n as usize);
+            let kernel = match sched {
+                QmmSchedule::Mr1 => format!("qmatvec{bits}_{group}"),
+                QmmSchedule::Mr2 => format!("qmatvec_mr2_{bits}_{group}"),
+                QmmSchedule::Mr4 => return Err(Error::Internal("affine qmatvec_mr4 is not instantiated".into())),
+                QmmSchedule::TiledSmall => format!("qmatmul_small{bits}_{group}"),
+                QmmSchedule::TiledBig => format!("qmatmul{bits}_{group}"),
             };
             enc.set_pipeline(&*ctx.pipeline(&format!("{kernel}_{}", node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
@@ -184,9 +289,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
-            enc.set_value(6, group);
-            enc.set_value(7, bits);
-            dispatch_qmm(enc, &p, rows, matvec, small);
+            dispatch_qmm(enc, &p, rows, sched);
         }
         Prim::QMatmulT { group, bits } => {
             let k_cols = inputs[2].shape()[1] * group as usize;
@@ -201,7 +304,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
-            dispatch_qmm(enc, &p, rows, false, small);
+            dispatch_qmm(enc, &p, rows, if small { QmmSchedule::TiledSmall } else { QmmSchedule::TiledBig });
         }
         Prim::GgufDequantize(fmt) => {
             let u = |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("gguf dequantize size beyond 2^32-1".into()));
@@ -218,17 +321,7 @@ pub(super) fn encode_gpu(
         }
         Prim::GgufMatmul(fmt) => {
             let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
-            // Collapse contiguous leading batch axes into `p.m` so `[1, T, K]` / `[B, T, K]`
-            // projections share full `64 x 64` `M`-tiles instead of launching `B` separate slices.
-            if p.batch > 1
-                && p.m > 0
-                && p.a_bs == (p.m as i64) * p.a_rs
-                && let Some(flat_m) = p.batch.checked_mul(p.m)
-            {
-                p.m = flat_m;
-                p.batch = 1;
-                p.a_bs = 0;
-            }
+            collapse_contiguous_batch(&mut p);
             if let Some(deq) = dequant_scratch {
                 let n_segs = (p.n as usize) * (p.k as usize / 16);
                 enc.set_pipeline(&*ctx.pipeline(&format!("gguf_dequantize_seg16_{}_f32", fmt.name()))?);
@@ -254,12 +347,13 @@ pub(super) fn encode_gpu(
                 return Ok(2);
             }
             let rows = p.m as usize * p.batch as usize;
-            let matvec = rows <= QMV_MAX_ROWS;
-            let small = !matvec && p.m as usize <= QMM_SMALL_MAX_M;
-            let kind = match () {
-                _ if matvec => "qmatvec",
-                _ if small => "qmatmul_small",
-                _ => "qmatmul",
+            let sched = gguf_qmm_schedule(rows, p.m as usize, p.n as usize);
+            let kind = match sched {
+                QmmSchedule::Mr1 => "qmatvec",
+                QmmSchedule::Mr2 => "qmatvec_mr2",
+                QmmSchedule::Mr4 => "qmatvec_mr4",
+                QmmSchedule::TiledSmall => "qmatmul_small",
+                QmmSchedule::TiledBig => "qmatmul",
             };
             enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
@@ -268,7 +362,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            dispatch_qmm(enc, &p, rows, matvec, small);
+            dispatch_qmm(enc, &p, rows, sched);
         }
         Prim::GgufMatmulT(fmt) => {
             let k_cols = inputs[1].shape()[1] * fmt.per_word();
@@ -283,7 +377,7 @@ pub(super) fn encode_gpu(
             }
             enc.set_buffer(3, out.buffer(), 0);
             enc.set_bytes(4, &p.to_bytes());
-            dispatch_qmm(enc, &p, rows, false, small);
+            dispatch_qmm(enc, &p, rows, if small { QmmSchedule::TiledSmall } else { QmmSchedule::TiledBig });
         }
         p => return Err(Error::Internal(format!("{p:?} is not a quant prim"))),
     }
@@ -418,6 +512,91 @@ mod tests {
                     assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");
                 }
             }
+        }
+    }
+
+    /// Locks the M3 Ultra measured `QMV_MAX_ROWS` / `Mr1` / `Mr2` / `Mr4` / `TiledSmall` / `TiledBig`
+    /// forward quantised matmul dispatch rules and verifies 0-ULP `GPU == CPU` parity across every
+    /// schedule boundary (`Mr1`, `Mr2`, `Mr4`, `TiledSmall`, strided views, and batched inputs).
+    #[test]
+    fn qmv_multi_row_schedule_rules_and_zero_ulp_parity() {
+        use crate::gguf::GgmlType;
+        use crate::{Device, GgufFormat, GgufWeight, quantize};
+        assert_eq!(QMV_MAX_ROWS, 16);
+        assert_eq!(QMV_MR2_MIN_COL_GROUPS_AT_M2, 160);
+        assert_eq!(QMV_MR4_MIN_TGS, 576);
+        assert_eq!(QMM_SMALL_MAX_M, 192);
+
+        // Narrow N = 2048 (64 col groups < 160): M=1,2 -> Mr1; M=3..16 -> Mr2; M=17..192 -> TiledSmall; M=193 -> TiledBig
+        assert_eq!(gguf_qmm_schedule(1, 1, 2048), QmmSchedule::Mr1);
+        assert_eq!(gguf_qmm_schedule(2, 2, 2048), QmmSchedule::Mr1);
+        assert_eq!(gguf_qmm_schedule(3, 3, 2048), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(16, 16, 2048), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(17, 17, 2048), QmmSchedule::TiledSmall);
+        assert_eq!(gguf_qmm_schedule(192, 192, 2048), QmmSchedule::TiledSmall);
+        assert_eq!(gguf_qmm_schedule(193, 193, 2048), QmmSchedule::TiledBig);
+
+        // Mid N = 6144 (192 col groups >= 160): M=1 -> Mr1; M=2..8 -> Mr2; M=9..16 (192 * 3 = 576) -> Mr4
+        assert_eq!(gguf_qmm_schedule(1, 1, 6144), QmmSchedule::Mr1);
+        assert_eq!(gguf_qmm_schedule(2, 2, 6144), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(4, 4, 6144), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(8, 8, 6144), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(9, 9, 6144), QmmSchedule::Mr4);
+        assert_eq!(gguf_qmm_schedule(16, 16, 6144), QmmSchedule::Mr4);
+
+        // Wide N = 18432 (576 col groups) & 248320 (lm_head): M=1 -> Mr1; M=2 -> Mr2; M=3..16 -> Mr4
+        for n in [18432usize, 248320] {
+            assert_eq!(gguf_qmm_schedule(1, 1, n), QmmSchedule::Mr1);
+            assert_eq!(gguf_qmm_schedule(2, 2, n), QmmSchedule::Mr2);
+            assert_eq!(gguf_qmm_schedule(3, 3, n), QmmSchedule::Mr4);
+            assert_eq!(gguf_qmm_schedule(4, 4, n), QmmSchedule::Mr4);
+            assert_eq!(gguf_qmm_schedule(16, 16, n), QmmSchedule::Mr4);
+            assert_eq!(gguf_qmm_schedule(17, 17, n), QmmSchedule::TiledSmall);
+        }
+
+        // Affine: M=1 (or M=2, narrow N) -> Mr1; M=2..16 -> Mr2; M=17..192 -> TiledSmall; M>192 -> TiledBig
+        assert_eq!(affine_qmm_schedule(2, 2, 2048), QmmSchedule::Mr1);
+        assert_eq!(affine_qmm_schedule(2, 2, 6144), QmmSchedule::Mr2);
+        assert_eq!(affine_qmm_schedule(4, 4, 151936), QmmSchedule::Mr2);
+        assert_eq!(affine_qmm_schedule(16, 16, 6144), QmmSchedule::Mr2);
+        assert_eq!(affine_qmm_schedule(17, 17, 6144), QmmSchedule::TiledSmall);
+
+        // 0-ULP GPU == CPU parity across Mr4 (n = 4616, m = 13 -> 145 * 4 = 580 >= 576, partial tail TG),
+        // Mr2 (n = 4616, m = 2; n = 70, m = 5), Mr1 (m = 1), and TiledSmall (m = 17).
+        let (n, k) = (4616usize, 288usize); // 9 blocks of 32 (non-multiple of 256 -> tail segment!)
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.093).sin() * 0.75).collect();
+        let raw = crate::gguf_quantize::encode(GgmlType::Q8_0, &w_f32, k, 1, None).unwrap();
+        let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
+        let wc = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Cpu).unwrap();
+        let x_all: Vec<f32> = (0..17 * k).map(|i| ((i as f32) * 0.057).cos() * 1.1).collect();
+        let full_c = Array::from_slice(&x_all, &[17, k], Device::Cpu).unwrap().try_gguf_matmul(&wc).unwrap().to_bits().unwrap();
+        for m in [1usize, 2, 13, 16, 17] {
+            let yg = Array::from_slice(&x_all[..m * k], &[m, k], Device::Gpu).unwrap().try_gguf_matmul(&wg).unwrap().to_bits().unwrap();
+            assert_eq!(&yg[..], &full_c[..m * n], "GGUF Q8_0 schedule parity failed at m={m}");
+        }
+
+        // Affine BF16 parity across Mr1 (m=1), Mr2 (m=2, 3, 15, 16, plus strided [2, 3, K]), and TiledSmall (m=17)
+        let (na, ka) = (5120usize, 320usize); // 160 col groups, non-256 multiple K
+        let wa = Array::from_slice(&(0..na * ka).map(|i| ((i as f32) * 0.041).sin()).collect::<Vec<_>>(), &[na, ka], Device::Gpu)
+            .unwrap()
+            .astype(Dtype::BF16);
+        let (wq, sc, bi) = quantize(&wa, 64, 4).unwrap();
+        let (wqc, scc, bic) = (wq.on(Device::Cpu), sc.on(Device::Cpu), bi.on(Device::Cpu));
+        let xa_vals: Vec<f32> = (0..17 * ka).map(|i| ((i as f32) * 0.063).cos()).collect();
+        let xa_full_c = Array::from_slice(&xa_vals, &[17, ka], Device::Cpu)
+            .unwrap()
+            .astype(Dtype::BF16)
+            .quantized_matmul(&wqc, &scc, &bic, 64, 4)
+            .to_bits()
+            .unwrap();
+        for m in [1usize, 2, 3, 15, 16, 17] {
+            let yg = Array::from_slice(&xa_vals[..m * ka], &[m, ka], Device::Gpu)
+                .unwrap()
+                .astype(Dtype::BF16)
+                .quantized_matmul(&wq, &sc, &bi, 64, 4)
+                .to_bits()
+                .unwrap();
+            assert_eq!(&yg[..], &xa_full_c[..m * na], "Affine BF16 schedule parity failed at m={m}");
         }
     }
 }

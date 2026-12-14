@@ -203,7 +203,11 @@ fn deepseek_qwen_order_rounding_and_config_mutations_fail() {
     let b_v: Vec<f32> = (0..n_out * r).map(|_| rng.uniform(-0.02, 0.02)).collect();
     // Compile each fold-mutant Metal library once instead of recompiling M2..=M6 per row-count.
     let mutant_ctxs: Vec<(u32, Context)> = (1u32..=6).map(|m| (m, Context::new_fold_mutant(m).unwrap())).collect();
-    for (rows, live_mutants) in [(2usize, &[1u32, 2, 3, 4, 5, 6][..]), (16usize, &[2u32, 3, 4, 5, 6][..])] {
+    for (rows, live_mutants) in [
+        (2usize, &[1u32, 2, 3, 4, 5, 6][..]),
+        (16usize, &[1u32, 2, 3, 4, 5, 6][..]),
+        (20usize, &[2u32, 3, 4, 5, 6][..]),
+    ] {
         let x_v = build_x(rows);
         let run_def = |dev: Device| {
             let w = Array::from_slice(&w_host, &[n_out, k], dev).unwrap().astype(Dtype::BF16);

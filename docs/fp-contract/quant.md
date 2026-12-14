@@ -5,9 +5,9 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
 **A documented definition change (v2).** It applies to every matmul over quantised weights:
-`quantized_matmul` (MLX affine; `qmatvec`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
-`gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
-`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (decode matrix-vector and prefill tiles alike). Outputs differ from earlier versions: for
+`quantized_matmul` (MLX affine; `qmatvec`, `qmatvec_mr2`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
+`gguf_qmatvec_mr2`, `gguf_qmatvec_mr4`, `gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
+`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (`rx_qmv_row` single-row matrix-vector, `rx_qmv_mr` multi-row matrix-vector, and `rx_mm_tiles` prefill tiles alike). Outputs differ from earlier versions: for
 bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
 embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
 `matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
@@ -42,8 +42,9 @@ So `y = R_T(fold_s chain_s(load(x_k), dequant_f32(w_k)))`, and for K ≤ 256 `y 
 chain with f32 weights.
 
 - **One definition for every row count.** The bits of an output depend only on its own x row and weight
-  row: never on M, the batch, the number of rows in the call, the kernel chosen (matrix-vector for rows ≤ 4,
-  tiled above; the gathered decode schedule up to 32 rows) or its tile shape. Hence cached decode ==
+  row: never on M, the batch, the number of rows in the call, the kernel chosen (single-row matrix-vector
+  for 1 row, multi-row matrix-vector `rx_qmv_mr` up to `QMV_MAX_ROWS`, tiled above; the gathered decode
+  schedule up to 32 rows) or its tile shape. Hence cached decode ==
   prefill, a batched (or padded) row == the same row alone, and training (prefill-shaped) computes the
   same function as inference.
 - **The unfused graph.** `y = astype(fold_s(matmul(f32(x)[.., seg s], dequant_f32(W)[:, seg s].T)), T)` with
@@ -52,7 +53,12 @@ chain with f32 weights.
 - **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
   atomics, and dense matmul stays one chain per output.
 - **Kernels** (each a schedule of the definition above):
-  - matrix-vector (`rx_qmv_row`: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_rows` runs it for two weight matrices over one staged x, each its own chains and fold): one lane per
+  - matrix-vector (`rx_qmv_row` for 1 row: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_rows`
+    runs it for two weight matrices over one staged x; `rx_qmv_mr<MR, XSTAGE>` for `MR = 2` (`XSTAGE = 256`:
+    `qmatvec_mr2`, `gguf_qmatvec_mr2`) and `MR = 4` (`XSTAGE = 128`: `gguf_qmatvec_mr4`), staging `XSTAGE`-float
+    windows of `MR` x rows per simdgroup in a shared 16 KiB threadgroup buffer so each packed weight word is loaded
+    and dequantised once across up to `MR` rows while accumulating each row's `S = 256` segment chain and
+    single-barrier left fold in exact segment order): one lane per
     (output column, segment); 32 lanes of a simdgroup take 32 columns of the same segment, the simdgroups
     of a threadgroup take consecutive segments; each lane loads, dequantises and chains its own segment;
     the partials go through threadgroup memory and one lane per column folds them in segment order
@@ -70,7 +76,7 @@ chain with f32 weights.
   mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
   1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
 - Evidence: `rustmlx/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
-  == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 4 and 5,
+  == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 16 and 17,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
   (cached decode == prefill, batched == single). Mutants caught: the merge-step kill matrix
   (`tests/qmm_mutants.rs`, docs/MUTATION.md); S changed on one side, the dequantised weight rounded to T
@@ -213,7 +219,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   - The output dtype R is chosen by the caller (f32, f16, bf16). For `gguf_matmul` it is x's dtype.
 - **Matmul.** `gguf_matmul(x, W)` is defined by "Quantised matmul family" above: the f32 values of the
   formulas here (no R) in 256-element segment chains folded in order, then one store in x's dtype. The
-  decode kernel (rows ≤ 4) and the tiled prefill kernel are two schedules of the same definition. (Before
+  decode matrix-vector kernels (`rows <= QMV_MAX_ROWS`) and the tiled prefill kernel are schedules of the same definition. (Before
   v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
