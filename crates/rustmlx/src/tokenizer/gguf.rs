@@ -5,7 +5,10 @@
 //! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), Llama 3
 //! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary),
 //! Llama 4 (`llama4`; llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` splitter), or Inkling 2
-//! (`inkling2`; `LLAMA_VOCAB_PRE_TYPE_GPT4O` with `ignore_merges = true` and no default BOS).
+//! (`inkling2`; `LLAMA_VOCAB_PRE_TYPE_GPT4O` with `ignore_merges = true` and no default BOS);
+//! `tokenizer.ggml.model = "llama"` (score-based SentencePiece BPE, `LLAMA_VOCAB_TYPE_SPM`);
+//! `tokenizer.ggml.model = "gemma4"` (`LLAMA_VOCAB_PRE_TYPE_GEMMA4` SPM-BPE); and
+//! `tokenizer.ggml.model = "bert"` / `"wpm"` (WordPiece).
 //! Everything else is refused. The semantics follow llama.cpp, the format's reference,
 //! where it differs from Hugging Face `tokenizers`:
 //! - no normalisation (HF's Qwen tokenizers apply NFC; llama.cpp does not);
@@ -131,6 +134,7 @@ impl Tokenizer {
         let add_bos = match get("tokenizer.ggml.add_bos_token") {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
+                _ if model == "llama" => true,
                 Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p)) => false,
                 Some(p) if model == "gemma4" && GEMMA4_PRES.contains(&p) => false,
                 Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
@@ -149,6 +153,7 @@ impl Tokenizer {
         // inkling2 sets special_bos_id = LLAMA_TOKEN_NULL when no valid id is given)
         let bos = match id.filter(|&i| (i as usize) < n) {
             Some(i) => i,
+            None if model == "llama" => 1,
             None if pre.is_some_and(|p| INKLING2_PRES.contains(&p) || GEMMA4_PRES.contains(&p)) => return Ok(None),
             None if model == "gpt2" => 11,
             None => return Err(unsupported(format!("no usable tokenizer.ggml.bos_token_id, and llama.cpp's default for model {model:?} is not modelled"))),
@@ -176,23 +181,31 @@ impl Tokenizer {
         };
         let model = string("tokenizer.ggml.model")?.ok_or_else(|| ferr("missing tokenizer.ggml.model"))?;
         let is_gemma4 = model == "gemma4";
-        if model != "gpt2" && !is_gemma4 {
-            return Err(unsupported(format!("model {model:?} (supported: \"gpt2\" byte-level BPE and \"gemma4\" SPM-BPE)")));
+        let is_llama_spm = model == "llama";
+        if model != "gpt2" && !is_gemma4 && !is_llama_spm {
+            return Err(unsupported(format!(
+                "model {model:?} (supported: \"gpt2\" byte-level BPE, \"llama\" SentencePiece BPE, \"gemma4\" SPM-BPE, and \"bert\"/\"wpm\" WordPiece)"
+            )));
         }
-        let pre = match string("tokenizer.ggml.pre")? {
-            Some(p) => p,
-            None if is_gemma4 => "gemma4",
-            None => return Err(unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)")),
-        };
-        let (pattern, ignore_merges, use_spm_bpe) = match pre {
-            _ if !is_gemma4 && QWEN2_PRES.contains(&pre) => (Some(Pattern::Qwen), false, false),
-            "qwen35" if !is_gemma4 => (Some(Pattern::Qwen35), false, false),
-            "qwen4" if !is_gemma4 => (Some(Pattern::Qwen35), true, false),
-            _ if !is_gemma4 && LLAMA3_PRES.contains(&pre) => (Some(Pattern::Llama3), true, false),
-            _ if !is_gemma4 && LLAMA4_PRES.contains(&pre) => (Some(Pattern::Gpt4o), false, false),
-            _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
-            _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
-            _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2, gemma4)"))),
+        let (pattern, ignore_merges, use_spm_bpe) = if is_llama_spm {
+            let _ = string("tokenizer.ggml.pre")?; // validate string type if present; ignored by LLAMA_VOCAB_TYPE_SPM
+            (None, false, true)
+        } else {
+            let pre = match string("tokenizer.ggml.pre")? {
+                Some(p) => p,
+                None if is_gemma4 => "gemma4",
+                None => return Err(unsupported("no tokenizer.ggml.pre (llama.cpp's \"default\" pre-tokenizer is not supported)")),
+            };
+            match pre {
+                _ if !is_gemma4 && QWEN2_PRES.contains(&pre) => (Some(Pattern::Qwen), false, false),
+                "qwen35" if !is_gemma4 => (Some(Pattern::Qwen35), false, false),
+                "qwen4" if !is_gemma4 => (Some(Pattern::Qwen35), true, false),
+                _ if !is_gemma4 && LLAMA3_PRES.contains(&pre) => (Some(Pattern::Llama3), true, false),
+                _ if !is_gemma4 && LLAMA4_PRES.contains(&pre) => (Some(Pattern::Gpt4o), false, false),
+                _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
+                _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
+                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2, gemma4)"))),
+            }
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
         let name = string("general.name")?.unwrap_or("").to_lowercase();
@@ -232,10 +245,18 @@ impl Tokenizer {
             }
         };
         let bos = Tokenizer::gguf_bos(h)?;
-        let eos = in_vocab(id_key("tokenizer.ggml.eos_token_id")?).unwrap_or(11);
+        let eos = in_vocab(id_key("tokenizer.ggml.eos_token_id")?).unwrap_or(if is_llama_spm { 2 } else { 11 });
         let add_eos = flag("tokenizer.ggml.add_eos_token", false)?;
         if add_eos && eos as usize >= n {
             return Err(ferr("EOS token id outside the vocabulary"));
+        }
+        if is_llama_spm {
+            if flag("tokenizer.ggml.remove_extra_whitespaces", false)? {
+                return Err(unsupported("tokenizer.ggml.remove_extra_whitespaces = true is not modelled"));
+            }
+            if flag("tokenizer.ggml.clean_spaces", false)? {
+                return Err(unsupported("tokenizer.ggml.clean_spaces = true on SentencePiece is not modelled"));
+            }
         }
 
         // special (partitioned) and control (skipped on decode) tokens
@@ -277,11 +298,31 @@ impl Tokenizer {
             }
         }
 
-        // merges: "left right", split at the first space after the first byte
-        let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
-        let (merges, spm_bpe) = if use_spm_bpe {
+        // merges ("gpt2"/"gemma4") or scores ("llama" LLAMA_VOCAB_TYPE_SPM)
+        let (merges, spm_bpe) = if is_llama_spm {
+            let add_space_prefix = flag("tokenizer.ggml.add_space_prefix", true)?;
+            let scores: Vec<f32> = match get("tokenizer.ggml.scores") {
+                None => vec![0.0f32; n],
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| ferr("tokenizer.ggml.scores must be an array"))?;
+                    if let Some(s) = arr.as_f32s() {
+                        s.to_vec()
+                    } else if let Some(s) = arr.as_i32s() {
+                        s.iter().map(|&x| x as f32).collect()
+                    } else {
+                        return Err(ferr("tokenizer.ggml.scores must be an array of f32"));
+                    }
+                }
+            };
+            (
+                HashMap::new(),
+                Some(super::spm_bpe::SpmBpe::from_gguf_llama(tokens, &types, &vocab, scores, add_space_prefix)?),
+            )
+        } else if use_spm_bpe {
+            let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
             (HashMap::new(), Some(super::spm_bpe::SpmBpe::from_gguf(tokens, &types, &vocab, merge_list)?))
         } else {
+            let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
             let mut merges = HashMap::with_capacity(merge_list.len());
             for (rank, m) in merge_list.iter().enumerate() {
                 let pos = m.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|p| p + 1).ok_or_else(|| ferr(format!("merge {m:?} has no space")))?;

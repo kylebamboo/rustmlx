@@ -137,9 +137,9 @@ Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-ri
 
 MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quantize`: [fp-contract/quant.md](fp-contract/quant.md).
 
-## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`, `gguf_iq3.metal`)
+## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`, `gguf_iq2.metal`, `gguf_iq2s.metal`, `gguf_iq3.metal`)
 
-Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, and `IQ3_S`: [fp-contract/quant.md](fp-contract/quant.md).
+Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, and `IQ2_S`: [fp-contract/quant.md](fp-contract/quant.md).
 
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 

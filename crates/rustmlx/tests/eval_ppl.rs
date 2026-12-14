@@ -199,7 +199,7 @@ fn ppl_mode_tokenises_as_llama_perplexity() {
 }
 
 /// KL mode and `--tokens-from` take the tokens from a file: the model's vocabulary need not be
-/// one we can tokenise (here SentencePiece, which `Tokenizer::from_gguf` refuses); only the BOS
+/// one we can tokenise (here Unigram `"t5"`, which `Tokenizer::from_gguf` refuses); only the BOS
 /// rule is read.
 #[test]
 fn file_token_modes_do_not_build_the_tokenizer() {
@@ -207,7 +207,7 @@ fn file_token_modes_do_not_build_the_tokenizer() {
     let tokens: Vec<String> = (0..n_vocab).map(|i| format!("t{i}")).collect();
     let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let vocab = vec![
-        ("tokenizer.ggml.model", Md::Str("llama".into())),
+        ("tokenizer.ggml.model", Md::Str("t5".into())),
         ("tokenizer.ggml.tokens", strs(&tokens)),
         ("tokenizer.ggml.add_bos_token", Md::Bool(true)),
         ("tokenizer.ggml.bos_token_id", Md::U32(1)),

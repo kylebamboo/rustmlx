@@ -286,6 +286,74 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
                 }
             }
         }
+        GgufFormat::IQ2XXS => {
+            // Literal transcription of llama.cpp dequantize_row_iq2_xxs (ggml-quants.c:2341).
+            for b in raw.chunks(66) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let qs = &b[2..66];
+                for ib32 in 0..8 {
+                    let aux0 = &qs[8 * ib32..8 * ib32 + 4];
+                    let aux1 = u32::from_le_bytes(qs[8 * ib32 + 4..8 * ib32 + 8].try_into().unwrap());
+                    let db = d * (0.5 + (aux1 >> 28) as f64) * 0.25;
+                    for (l, &g_idx) in aux0.iter().enumerate() {
+                        let grid = reference::gguf::IQ2XXS_GRID[g_idx as usize].to_le_bytes();
+                        let s7 = ((aux1 >> (7 * l)) & 127) as u8;
+                        let signs = s7 | (((s7.count_ones() as u8) & 1) << 7);
+                        for (j, &gv) in grid.iter().enumerate() {
+                            out.push(db * gv as f64 * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 });
+                        }
+                    }
+                }
+            }
+        }
+        GgufFormat::IQ2XS => {
+            // Literal transcription of llama.cpp dequantize_row_iq2_xs (ggml-quants.c:2369).
+            for b in raw.chunks(74) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let qs = &b[2..66];
+                let scales = &b[66..74];
+                for ib32 in 0..8 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f64) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f64) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let q16 = u16::from_le_bytes([qs[8 * ib32 + 2 * l], qs[8 * ib32 + 2 * l + 1]]);
+                        let grid = reference::gguf::IQ2XS_GRID[(q16 & 511) as usize].to_le_bytes();
+                        let s7 = (q16 >> 9) as u8;
+                        let signs = s7 | (((s7.count_ones() as u8) & 1) << 7);
+                        for (j, &gv) in grid.iter().enumerate() {
+                            out.push(db[l / 2] * gv as f64 * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 });
+                        }
+                    }
+                }
+            }
+        }
+        GgufFormat::IQ2S => {
+            // Literal transcription of llama.cpp dequantize_row_iq2_s (ggml-quants.c:2396).
+            for b in raw.chunks(82) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                let mut qs = &b[2..34];
+                let mut signs = &b[34..66];
+                let qh = &b[66..74];
+                let scales = &b[74..82];
+                for ib32 in 0..8 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f64) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f64) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let idx = (qs[l] as usize) | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                        let grid = reference::gguf::IQ2S_GRID[idx].to_le_bytes();
+                        for (j, &gv) in grid.iter().enumerate() {
+                            out.push(db[l / 2] * gv as f64 * if (signs[l] & (1 << j)) != 0 { -1.0 } else { 1.0 });
+                        }
+                    }
+                    qs = &qs[4..];
+                    signs = &signs[4..];
+                }
+            }
+        }
     }
     assert!(out.len().is_multiple_of(k));
     out.into_iter().map(|v| dt.store(v as f32)).collect()

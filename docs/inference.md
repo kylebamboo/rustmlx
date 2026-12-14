@@ -6,9 +6,9 @@
   Weights may be dense (f32/f16/bf16) or MLX affine-quantised (4/8-bit).
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
 - **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
-  `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
-  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, so standard `_K_M`, `_K_S`, `IQ3_*`/`IQ4_*` and legacy files load. Each
-  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1/IQ2, TQ, MXFP4) is
+  `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
+  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
+  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1_S/IQ1_M, TQ, MXFP4, NVFP4) is
   refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
   Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustmlx::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).

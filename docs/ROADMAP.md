@@ -148,9 +148,12 @@ Done:
   | IQ4_XS | supported | 4.25; 4.25 | 92 us |
   | IQ3_S | supported | 3.5; 3.4375 | — (D4-lattice 512-grid + 13-bit scales) |
   | IQ3_XXS | supported | 3.125; 3.0625 | — (D4-lattice 256-grid + `ksigns_iq2xs`) |
+  | IQ2_S | supported | 2.625; 2.5625 | — (E8-lattice 1024-grid + 10-bit indices & 8-bit signs) |
+  | IQ2_XS | supported | 2.375; 2.3125 | — (E8-lattice 512-grid + `ksigns_iq2xs`) |
+  | IQ2_XXS | supported | 2.25; 2.0625 | — (E8-lattice 256-grid + `ksigns_iq2xs`) |
   | F32, F16, BF16 | supported (dense) | | MLX affine 4-bit 80 us, 8-bit 104 us |
-  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S | `Unsupported` | | |
-  | TQ1_0, TQ2_0, MXFP4 | `Unsupported` | | |
+  | IQ1_S, IQ1_M | `Unsupported` | | |
+  | TQ1_0, TQ2_0, MXFP4, NVFP4 | `Unsupported` | | |
   | Q8_1, Q8_K | `Unsupported` (llama.cpp-internal activation types; not found in model files) | | |
   | I8, I16, I32, I64, F64 | `Unsupported` as weights | | |
 
@@ -159,17 +162,11 @@ Done:
   interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
 
 Left:
-- The remaining GGUF types: the IQ1/IQ2 grid types (lookup tables of 256-2048 entries plus
-  sign tables; `IQ3_XXS` and `IQ3_S` are now supported), TQ1_0/TQ2_0 (ternary) and
-  MXFP4 (E8M0 scale, E2M1 values). Faster decode for Q5_K (its matvec re-parses the 6-bit
+- The remaining GGUF types: `IQ1_S`/`IQ1_M` (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` are now supported), TQ1_0/TQ2_0 (ternary) and
+  MXFP4/NVFP4. Faster decode for Q5_K (its matvec re-parses the 6-bit
   scales per word; slower than Q6_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits
   unchanged).
-- First-use compile cost: each new fusion pattern compiles the whole kernel library (about
-  0.4 s, or more on a cold Metal cache). Generated kernels should compile against a small
-  header instead.
-- Llama-3 RoPE frequency factors and yarn/linear scaling. Other architectures. SentencePiece
-  (`llama`) and other pre-tokenizers. llama-tokenize adds EOS only for models that add BOS,
-  so `add_eos_token` is covered by unit tests only.
+- Additional pre-tokenizers beyond `"gpt2"` (`qwen2`, `qwen35`, `qwen4`, `llama3`, `llama4`, `inkling2`), `"llama"` SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece.
 - Agreement of logits with llama.cpp on a real model, reported as a measured bound.
 
 ### LoRA / QLoRA (item 2)
@@ -485,22 +482,6 @@ None of this needs async runtimes (no Tokio) or external crates.
 - **Python/C bindings (done in `crates/capi`; [capi.md](capi.md)):** synchronous C11 ABI and
   zero-dep Python `ctypes` bindings are shipped; async wrappers, if wanted, sit outside the core library.
 
-## Much later: tensor parallelism
+## Much later: multi-machine tensor parallelism
 
-Start only after the single-device inference path works end to end (bf16/quantised matmul,
-attention, safetensors, tokenizer, full model), and only once there is a concrete
-multi-device target. A Mac exposes one GPU (an M3 Ultra's two dies appear as one
-`MTLDevice`), so "multi-device" means several machines, e.g. over Thunderbolt or Ethernet
-with `std::net` (still zero dependencies).
-
-- **Sharded weights:** column- and row-parallel linear layers and per-head attention
-  shards, loaded zero-copy per rank.
-- **Local compute stays T2:** each rank's matmul and attention are the existing
-  single-device kernels, unchanged.
-- **Deterministic all-reduce:** a new primitive whose reduction order (e.g. a fixed binary
-  tree in rank order) is specified in `reference`. Results must not depend on message
-  arrival order: buffer the contributions, then reduce in the specified order. The bits
-  must equal the single-device reference whenever the sharding preserves the per-output
-  operation order. Otherwise the sharded order is the spec, and that must be documented.
-- **Same model:** the lazy graph plus explicit `eval`. Communication is a graph node, not
-  hidden global state.
+Multi-machine sharded inference notes (`std::net` deterministic fixed-tree all-reduce preserving T2) are archived in [roadmap-history.md](roadmap-history.md#much-later-tensor-parallelism).

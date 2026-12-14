@@ -131,7 +131,7 @@ impl VocabByteTrie {
                 continue;
             }
             let skip_special = !in_band_tool_ids.contains(&u);
-            let Ok(bytes) = tok.decode_bytes(&[u], skip_special) else {
+            let Ok(bytes) = tok.token_piece_bytes(u, skip_special) else {
                 continue;
             };
             if bytes.is_empty() {

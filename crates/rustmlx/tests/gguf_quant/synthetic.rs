@@ -197,6 +197,71 @@ fn known_blocks_of_the_other_formats() {
     // e = 1: bit 1 of 0x5a is 1 -> -0.25
     assert_eq!((iq3s(0), iq3s(1)), (0.25, -0.25));
     check_block(GgufFormat::IQ3S, &raw, iq3s);
+
+    // IQ2_XXS: d = 0.5 (0x3800); per ib32: aux0 bytes = [ib*4 + l], aux1 = ((ib * 2) << 28) | 4 x s7.
+    let mut raw = vec![0x00, 0x38];
+    for ib in 0..8u32 {
+        for l in 0..4u32 {
+            raw.push((ib * 4 + l) as u8);
+        }
+        let aux1 = ((ib * 2) << 28) | s7s[0] | (s7s[1] << 7) | (s7s[2] << 14) | (s7s[3] << 21);
+        raw.extend(aux1.to_le_bytes());
+    }
+    let iq2xxs = |e: usize| {
+        let ib = e / 32;
+        let l = (e % 32) / 8;
+        let db = 0.5 * (0.5 + (ib * 2) as f64) * 0.25;
+        let mag = reference::gguf::IQ2XXS_GRID[ib * 4 + l].to_le_bytes()[e % 8] as f64;
+        let sign = if (signs8[l] >> (e % 8)) & 1 != 0 { -1.0 } else { 1.0 };
+        db * mag * sign
+    };
+    // e = 0: db = 0.5 * 0.5 * 0.25 = 0.0625, grid[0][0] = 8 -> +0.5; e = 15 (l = 1, bit 7 parity = 1) -> neg
+    assert!(iq2xxs(0) == 0.5 && iq2xxs(8) < 0.0 && iq2xxs(15) < 0.0 && iq2xxs(31) < 0.0);
+    check_block(GgufFormat::IQ2XXS, &raw, iq2xxs);
+
+    // IQ2_XS: d = 0.5 (0x3800); 32 x u16 packing 9-bit idx = (g * 13) & 511 and 7-bit s7 = s7s[g % 4];
+    // scales[ib] = (2*ib) | (((2*ib + 1) & 0xf) << 4).
+    let mut raw = vec![0x00, 0x38];
+    for g in 0..32u16 {
+        let q16 = ((g * 13) & 511) | ((s7s[(g as usize) % 4] as u16) << 9);
+        raw.extend(q16.to_le_bytes());
+    }
+    for ib in 0..8u8 {
+        raw.push(((2 * ib) & 0xf) | (((2 * ib + 1) & 0xf) << 4));
+    }
+    let iq2xs = |e: usize| {
+        let s16 = e / 16;
+        let g = e / 8;
+        let db = 0.5 * (0.5 + (s16 & 0xf) as f64) * 0.25;
+        let mag = reference::gguf::IQ2XS_GRID[(g * 13) & 511].to_le_bytes()[e % 8] as f64;
+        let sign = if (signs8[g % 4] >> (e % 8)) & 1 != 0 { -1.0 } else { 1.0 };
+        db * mag * sign
+    };
+    assert!(iq2xs(0) == 0.5 && iq2xs(8) < 0.0 && iq2xs(15) < 0.0);
+    check_block(GgufFormat::IQ2XS, &raw, iq2xs);
+
+    // IQ2_S: d = 0.5 (0x3800); qs[g] = g*7 (low 8 bits), signs[g] = 0xa5, qh[ib] = 0xe4 (group l gets high2 = l),
+    // scales[ib] = (2*ib) | (((2*ib + 1) & 0xf) << 4).
+    let mut raw = vec![0x00, 0x38];
+    raw.extend((0..32u8).map(|g| g.wrapping_mul(7)));
+    raw.extend([0xa5u8; 32]);
+    raw.extend([0xe4u8; 8]);
+    for ib in 0..8u8 {
+        raw.push(((2 * ib) & 0xf) | (((2 * ib + 1) & 0xf) << 4));
+    }
+    let iq2s = |e: usize| {
+        let s16 = e / 16;
+        let g = e / 8;
+        let l = g % 4;
+        let db = 0.5 * (0.5 + (s16 & 0xf) as f64) * 0.25;
+        let idx = ((g as u8).wrapping_mul(7) as usize) | (l << 8);
+        let mag = reference::gguf::IQ2S_GRID[idx].to_le_bytes()[e % 8] as f64;
+        let sign = if (0xa5u8 >> (e % 8)) & 1 != 0 { -1.0 } else { 1.0 };
+        db * mag * sign
+    };
+    // e = 0: bit 0 of 0xa5 is 1 -> -0.5; e = 1: bit 1 of 0xa5 is 0 -> > 0
+    assert!(iq2s(0) == -0.5 && iq2s(1) > 0.0);
+    check_block(GgufFormat::IQ2S, &raw, iq2s);
 }
 
 #[test]
@@ -358,6 +423,9 @@ fn iq3_matches_pinned_llama_cpp_dequantize() {
     for (fmt, seed, want_hash) in [
         (GgufFormat::IQ3XXS, 0x0193_0001u64, 0xc231_2a7a_3c51_c829u64),
         (GgufFormat::IQ3S, 0x0193_0002u64, 0x1f13_e28e_a306_969au64),
+        (GgufFormat::IQ2XXS, 0x0192_0001u64, 0x24d2_0de6_60de_e06au64),
+        (GgufFormat::IQ2XS, 0x0192_0002u64, 0x807a_bb89_5c20_40dcu64),
+        (GgufFormat::IQ2S, 0x0192_0003u64, 0x2c42_9bcf_3784_6bc3u64),
     ] {
         let raw = make_corpus(64, fmt.block_bytes(), seed);
         let w = GgufWeight::from_blocks(&raw, fmt, &[64, 256], Device::Gpu).unwrap();

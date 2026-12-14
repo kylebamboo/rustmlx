@@ -145,8 +145,8 @@ fn gguf_tokenizer_metadata() {
     assert_eq!(t2.decode(&ids, false).unwrap(), "ab<s1><unk>AB", "keep special");
     // refusals
     let mut v = ok.clone();
-    v[0].1 = Md::Str("llama".into());
-    assert!(matches!(tok_of(&v), Err(Error::Unsupported(_))), "SentencePiece");
+    v[0].1 = Md::Str("t5".into());
+    assert!(matches!(tok_of(&v), Err(Error::Unsupported(_))), "Unigram t5");
     let mut v = ok.clone();
     v[1].1 = Md::Str("gpt-4o".into());
     assert!(matches!(tok_of(&v), Err(Error::Unsupported(_))), "unknown pre-tokenizer");
@@ -287,4 +287,137 @@ fn real_qwen4_split_gguf_tokenizer_and_config() {
     let q4 = mc.qwen4.as_ref().unwrap();
     assert_eq!((q4.hc_count, q4.hc_low_rank, q4.indexer_top_k), (4, 256, 2048));
     assert_eq!(q4.ple.as_ref().unwrap().layer, 1);
+}
+
+#[test]
+fn llama_spm_gguf_tokenizer_score_merges_byte_fallback_and_roundtrip() {
+    let mut tokens: Vec<String> = vec!["<unk>".into(), "<s>".into(), "</s>".into()];
+    let mut types: Vec<i32> = vec![2, 3, 3];
+    let mut scores: Vec<f32> = vec![0.0, 0.0, 0.0];
+    // <0x00>..<0xFF> byte-fallback tokens (`TYPE_BYTE = 6`)
+    for b in 0..=255u8 {
+        tokens.push(format!("<0x{b:02X}>"));
+        types.push(6);
+        scores.push(0.0);
+    }
+    let mut add_tok = |s: &str, score: f32, ty: i32| -> u32 {
+        let id = tokens.len() as u32;
+        tokens.push(s.into());
+        types.push(ty);
+        scores.push(score);
+        id
+    };
+    let sp = add_tok("\u{2581}", -100.0, 1);
+    let _h = add_tok("H", -90.0, 1);
+    let _e = add_tok("e", -90.0, 1);
+    let _l = add_tok("l", -90.0, 1);
+    let _o = add_tok("o", -90.0, 1);
+    let _w = add_tok("w", -90.0, 1);
+    let _r = add_tok("r", -90.0, 1);
+    let _d = add_tok("d", -90.0, 1);
+    let a = add_tok("a", -90.0, 1);
+    let b = add_tok("b", -90.0, 1);
+    let c = add_tok("c", -90.0, 1);
+    let _sp_h = add_tok("\u{2581}H", -20.0, 1);
+    let _he = add_tok("He", -15.0, 1);
+    let _ll = add_tok("ll", -12.0, 1);
+    let _sp_he = add_tok("\u{2581}He", -10.0, 1);
+    let _llo = add_tok("llo", -8.0, 1);
+    let sp_hello = add_tok("\u{2581}Hello", -2.0, 1);
+    let _sp_w = add_tok("\u{2581}w", -20.0, 1);
+    let _or = add_tok("or", -18.0, 1);
+    let _ld = add_tok("ld", -17.0, 1);
+    let _sp_wor = add_tok("\u{2581}wor", -9.0, 1);
+    let sp_world = add_tok("\u{2581}world", -3.0, 1);
+    // Score-order proof on "abc" (`add_space_prefix = false` check too, and after `▁` where `▁a` has low score):
+    // "ab" has lower score (-5.0) than "bc" (-1.0), so SPM MUST merge "bc" first -> ["▁a", "bc"] (or ["a", "bc"]).
+    let sp_a = add_tok("\u{2581}a", -50.0, 1);
+    let _ab = add_tok("ab", -5.0, 1);
+    let bc = add_tok("bc", -1.0, 1);
+    // Equal-score tie-break (`-0.0` vs `+0.0` canonicalized equal -> leftmost wins): on "aa" + "a" -> ["aa", "a"]
+    let aa = add_tok("aa", -0.0, 1);
+    let inst_open = add_tok("[INST]", 0.0, 4); // user-defined special token
+
+    let tok_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let make_kvs = |extra: &[(&'static str, Md)], sc: &[f32]| -> Vec<(&'static str, Md)> {
+        let mut kvs = vec![
+            ("tokenizer.ggml.model", Md::Str("llama".into())),
+            ("tokenizer.ggml.tokens", strs(&tok_refs)),
+            ("tokenizer.ggml.token_type", Md::Arr(5, types.iter().map(|&t| Md::I32(t)).collect())),
+            ("tokenizer.ggml.scores", Md::Arr(6, sc.iter().map(|&s| Md::F32(s)).collect())),
+        ];
+        kvs.extend_from_slice(extra);
+        kvs
+    };
+    let build_tok = |kvs: &[(&str, Md)]| Tokenizer::from_gguf_header(&gguf::parse_header(&build(kvs, &[], 32)).unwrap());
+
+    let tok = build_tok(&make_kvs(&[], &scores)).unwrap();
+    // Default BOS = 1 (`add_bos_token` defaults to true on "llama", ignoring any `pre` tag),
+    // and `"</s>"` (ID 2) is registered as a special stop token (`default_stop_token_ids`).
+    assert_eq!(tok.adds_bos(), Some(1));
+    assert!(tok.is_special_token(2));
+    assert_eq!(rustmlx::serve::chat::default_stop_token_ids(&tok), vec![2]);
+    let tok_pre_ignored = build_tok(&make_kvs(&[("tokenizer.ggml.pre", Md::Str("gemma4".into()))], &scores)).unwrap();
+    assert_eq!(tok_pre_ignored.adds_bos(), Some(1));
+    // Contrast with Gemma 4, where `"</s>"` is demoted to a normal token (`!is_special_token`)
+    // and excluded from `default_stop_token_ids`.
+    let gemma_tok = build_tok(&[
+        ("tokenizer.ggml.model", Md::Str("gemma4".into())),
+        ("tokenizer.ggml.tokens", strs(&["<unk>", "<bos>", "<eos>", "</s>", "<turn|>", "<|tool_response>"])),
+        ("tokenizer.ggml.token_type", Md::Arr(5, [2, 3, 3, 1, 3, 3].into_iter().map(Md::I32).collect())),
+        ("tokenizer.ggml.merges", strs(&[])),
+    ])
+    .unwrap();
+    assert!(!gemma_tok.is_special_token(3));
+    assert!(!rustmlx::serve::chat::default_stop_token_ids(&gemma_tok).contains(&3));
+    assert_eq!(tok.encode("", false).unwrap(), Vec::<u32>::new());
+    assert_eq!(tok.encode("", true).unwrap(), vec![1]);
+
+    // Score-ordered BPE + dummy space prefix + detokenize round-trip
+    assert_eq!(tok.encode("Hello world", false).unwrap(), vec![sp_hello, sp_world]);
+    assert_eq!(tok.encode("Hello world", true).unwrap(), vec![1, sp_hello, sp_world]);
+    assert_eq!(tok.decode(&[sp_hello, sp_world], false).unwrap(), "Hello world");
+    assert_eq!(tok.decode(&[1, sp_hello, sp_world], true).unwrap(), "Hello world");
+    assert_eq!(tok.decode(&[1, sp_hello, sp_world], false).unwrap(), "<s> Hello world");
+    // Leading space in input produces an extra `▁` that survives the single dummy-prefix strip
+    assert_eq!(tok.encode(" Hello", false).unwrap(), vec![sp, sp_hello]);
+    assert_eq!(tok.decode(&tok.encode(" Hello", false).unwrap(), false).unwrap(), " Hello");
+    // `token_piece_bytes` preserves the raw piece space (`b" Hello"`) for grammar byte tries & DRY breakers
+    assert_eq!(tok.token_piece_bytes(sp_hello, true).unwrap(), b" Hello");
+
+    // Higher score at right position (`bc` = -1.0 > `ab` = -5.0 > `▁a` = -50.0) merges `bc` BEFORE `ab` or `▁a`!
+    // Trace on "▁abc": candidates ("▁a"=-50, "ab"=-5, "bc"=-1) -> pop "bc" -> ("▁", "a", "bc") -> pop "▁a" -> ["▁a", "bc"]!
+    assert_eq!(tok.encode("abc", false).unwrap(), vec![sp_a, bc]);
+
+    // Special token resets `is_prev_special`: plain text after `[INST]` also gets `▁` prepended (`llama-vocab.cpp:2981`)
+    assert_eq!(tok.encode("[INST]Hello", false).unwrap(), vec![inst_open, sp_hello]);
+
+    // Multi-byte UTF-8 `<0xXX>` fallback round-trip (`🦙` = F0 9F A6 99)
+    let llama_emoji = tok.encode("Hello 🦙", false).unwrap();
+    assert_eq!(llama_emoji, vec![sp_hello, sp, 3 + 0xF0, 3 + 0x9F, 3 + 0xA6, 3 + 0x99]);
+    assert_eq!(tok.decode(&llama_emoji, true).unwrap(), "Hello 🦙");
+
+    // `add_space_prefix = false` + `add_eos_token = true` (default EOS = 2) + `-0.0` vs `+0.0` leftmost tie-break
+    let tok_no_pfx = build_tok(&make_kvs(
+        &[
+            ("tokenizer.ggml.add_space_prefix", Md::Bool(false)),
+            ("tokenizer.ggml.add_eos_token", Md::Bool(true)),
+        ],
+        &scores,
+    ))
+    .unwrap();
+    assert_eq!(tok_no_pfx.encode("abc", true).unwrap(), vec![1, a, bc, 2]);
+    assert_eq!(tok_no_pfx.encode("aaa", false).unwrap(), vec![aa, a]);
+    assert_eq!(tok_no_pfx.encode("bbb", false).unwrap(), vec![b, b, b]);
+    assert_eq!(tok_no_pfx.encode("c", false).unwrap(), vec![c]);
+
+    // Fail-closed refusals: NaN score, wrong score length, and unmodelled `remove_extra_whitespaces = true`
+    let mut bad_nan = scores.clone();
+    bad_nan[0] = f32::NAN;
+    assert!(matches!(build_tok(&make_kvs(&[], &bad_nan)), Err(Error::Format(_))));
+    assert!(matches!(build_tok(&make_kvs(&[], &scores[..scores.len() - 1])), Err(Error::Format(_))));
+    assert!(matches!(
+        build_tok(&make_kvs(&[("tokenizer.ggml.remove_extra_whitespaces", Md::Bool(true))], &scores)),
+        Err(Error::Unsupported(_))
+    ));
 }

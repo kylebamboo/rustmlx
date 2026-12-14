@@ -163,3 +163,12 @@ GPU and the CPU.
   - Expert LoRA/QLoRA (`--targets attn+experts` / `attn+shared-expert`) and bucketed `GatherMatmulDw` backward landed ([FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)).
   - Still out of scope: router auxiliary load-balancing loss training.
 
+## Much later: tensor parallelism
+
+Start only once there is a concrete multi-machine target (an M3 Ultra's two dies appear as one `MTLDevice`, so multi-device means several Macs over Thunderbolt or Ethernet via `std::net`, zero dependencies):
+
+- **Sharded weights:** column- and row-parallel linear layers and per-head attention shards, loaded zero-copy per rank.
+- **Local compute stays T2:** each rank's matmul and attention are the existing single-device kernels, unchanged.
+- **Deterministic all-reduce:** a primitive whose reduction order (fixed binary tree in rank order) is specified in `reference`, independent of packet arrival order.
+- **Same model:** lazy graph plus explicit `eval`; communication is a graph node, not hidden global state.
+

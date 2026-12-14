@@ -314,7 +314,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     }
     let ids = tok.encode(&text, add_special)?;
-    let stop: Vec<u32> = [
+    let mut stop: Vec<u32> = [
         "<|im_end|>",
         "<|endoftext|>",
         "<|eot_id|>",
@@ -331,6 +331,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     .iter()
     .filter_map(|s| tok.token_to_id(s))
     .collect();
+    if let Some(id) = tok.token_to_id("</s>").filter(|&id| tok.is_special_token(id))
+        && !stop.contains(&id)
+    {
+        stop.push(id);
+    }
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;

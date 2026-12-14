@@ -40,7 +40,7 @@ pub fn dry_breakers_from_tokenizer(tok: &Tokenizer, breakers: &[String]) -> Resu
         return Ok(out);
     }
     for id in 0..v as u32 {
-        let Ok(bytes) = tok.decode_bytes(&[id], true) else {
+        let Ok(bytes) = tok.token_piece_bytes(id, true) else {
             continue;
         };
         if bytes.is_empty() {

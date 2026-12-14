@@ -338,7 +338,7 @@ fn unsupported_models_are_clear_errors() {
     assert!(matches!(with(&[("qwen3.attention.head_count_kv", Md::U32(3))], "kv3").model_config(), Err(Error::Format(_))));
     assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
     assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
-    // an unsupported quantised type (IQ2_XXS): a clear Unsupported naming it, not a misread
+    // an unsupported quantised type (IQ1_S): a clear Unsupported naming it, not a misread
     let g = gguf::parse_header(&bytes).unwrap();
     let mut tensors: Vec<T> = g
         .tensors
@@ -346,10 +346,10 @@ fn unsupported_models_are_clear_errors() {
         .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
         .collect();
     let q = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_up.weight").unwrap();
-    q.ty = GgmlType::IQ2_XXS;
+    q.ty = GgmlType::IQ1_S;
     q.dims = vec![256, 1];
-    q.data = vec![0; 66];
-    let p = tmp("iq2_xxs.gguf");
+    q.data = vec![0; 50];
+    let p = tmp("iq1_s.gguf");
     let refs: Vec<(String, Md)> = g
         .metadata
         .iter()
@@ -366,7 +366,7 @@ fn unsupported_models_are_clear_errors() {
     let refs: Vec<(&str, Md)> = refs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
     match Gguf::open(&p, Device::Gpu).unwrap().load_model() {
-        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("IQ2_XXS") && m.contains("Q5_K"), "{m}"),
+        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("IQ1_S") && m.contains("Q5_K"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("quantised tensor accepted"),
     }

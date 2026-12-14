@@ -37,6 +37,8 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("moe_grad.metal", include_str!("msl/moe_grad.metal")),
     ("gguf_moe.metal", include_str!("msl/gguf_moe.metal")),
     ("gguf_iq3.metal", include_str!("msl/gguf_iq3.metal")),
+    ("gguf_iq2.metal", include_str!("msl/gguf_iq2.metal")),
+    ("gguf_iq2s.metal", include_str!("msl/gguf_iq2s.metal")),
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),

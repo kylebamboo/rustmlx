@@ -147,6 +147,9 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     bytes, as Q4_0): element `j < 16` is the low nibble of `qs[j]`, element `j + 16` its high nibble.
     **Q5_0** (22 bytes: `d`, `qh[4]`, `qs[16]`), **Q5_1** (24 bytes: `d`, `m`, `qh[4]`, `qs[16]`): the same
     nibbles, plus the fifth bit of element `e` = bit `e` of `qh` read as a LE u32.
+  - **IQ2_XXS**: QK = 256, 66 bytes: `d` (f16), `qs[64]` (8 sub-blocks `ib32` of 32 weights, each 8 bytes = two LE u32 words `aux0`, `aux1`). Bytes `l` (`0..4`) of `aux0` are four 8-bit indices into `iq2xxs_grid[256]` (each `u64` packs eight positive magnitudes from `{8, 25, 43}` in LE byte order); bits 28..31 of `aux1` hold the 4-bit sub-block scale `sc`, and bits `7l .. 7l+6` (`l` in `0..4`) hold the low 7 sign bits `s7` of 8 weights, parity-completed to `signs8 = s7 | ((popcount(s7) & 1) << 7)` (`ksigns_iq2xs[s7]`).
+  - **IQ2_XS**: QK = 256, 74 bytes: `d` (f16), `qs[64]` (32 LE u16 words `q16`, one per 8 weights: bits `0..8` are a 9-bit index into `iq2xs_grid[512]`, bits `9..15` are 7-bit `s7` completed via `ksigns_iq2xs`), `scales[8]` (one byte per 32 weights: low nibble = 4-bit scale of the first 16 weights, high nibble = 4-bit scale of the second 16 weights). Each `u64` entry of `iq2xs_grid[512]` packs eight positive magnitudes from `{8, 25, 43}` in LE byte order.
+  - **IQ2_S**: QK = 256, 82 bytes: `d` (f16), `qs[32]` (low 8 bits of 32 10-bit indices into `iq2s_grid[1024]`, one per 8 weights), `signs[32]` (explicit 8-bit sign masks, one byte per 8 weights), `qh[8]` (one byte per 32 weights: bits `2l .. 2l+1` are bits `8..9` of group `4·ib32 + l`'s 10-bit grid index), `scales[8]` (as `IQ2_XS`, 4-bit scale per 16 weights). Each `u64` entry of `iq2s_grid[1024]` packs eight positive magnitudes from `{8, 25, 43}` in LE byte order.
   - **IQ3_XXS**: QK = 256, 98 bytes: `d` (f16), `qs[64]` (64 8-bit grid indices into `iq3xxs_grid[256]`, one per
     4 weights), `scales_and_signs[32]` (8 LE u32 words `aux32`, one per 32-weight sub-block). Bits 28..31 of
     `aux32` hold the 4-bit sub-block scale `l_s`, and bits `7l .. 7l+6` (l in 0..4) hold the low 7 sign bits `s7`
@@ -176,6 +179,9 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   - Q2_K: `dl = mul(d, u→f32(sc & 0xF))`, `ml = mul(dmin, u→f32(sc >> 4))`, `w = R(sub(mul(dl, u→f32(q)), ml))`.
   - Q4_0: `w = R(mul(i→f32(q - 8), d))`; Q5_0: `w = R(mul(i→f32(q - 16), d))` (llama.cpp: `x0*d`).
   - Q4_1, Q5_1: `w = R(add(mul(u→f32(q), d), m))` (llama.cpp: `x0*d + m`; an add, and `m` is the f16 min itself).
+  - IQ2_XXS, IQ2_XS, IQ2_S: `db = mul(mul(d, add(0.5, u→f32(sc))), 0.25)` (`sc` per 32 weights in `IQ2_XXS`, per 16 weights in `IQ2_XS` / `IQ2_S`),
+    `w = R(mul(mul(db, u→f32(grid_byte)), neg ? -1.0 : 1.0))` (llama.cpp: `db = d * (0.5f + sc) * 0.25f`,
+    `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ3_XXS: `db = mul(mul(d, add(0.5, u→f32(aux32 >> 28))), 0.5)`,
     `w = R(mul(mul(db, u→f32(grid8)), neg ? -1.0 : 1.0))` (llama.cpp: `db = d * (0.5f + (aux32 >> 28)) * 0.5f`,
     `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
@@ -209,6 +215,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
       never subnormal). A contracted `fma(q, d, m)` (clang contracts `x0*d + m` on arm64 by default) is
       therefore an equivalent form; `sub(mul(q, d), -m)` is identical too. Not equivalent: rounding `q·d`
       to f16 first, or adding `m` before scaling.
+    - IQ2_XXS, IQ2_XS, IQ2_S: `0.5 + sc` = `(1 + 2·sc) · 0.5` ≤ 5 bits (`> 0`), `* 0.25` shifts exponent by `-2`, grid magnitudes `g` ∈ `{8, 25, 43}` (≤ 6 bits, `> 0`), so `db·g` needs ≤ 11 + 5 + 6 = 22 ≤ 24 significant bits, **exact in f32**; minimum nonzero `|db| ≥ 2^-27` and `|w| ≥ 2^-24` (both normal in f32, FTZ never fires), and `inf · 0` never occurs even for `d = ±inf`; R is the only rounding.
     - IQ3_XXS, IQ3_S: `0.5 + (aux32 >> 28)` = `(1 + 2·l_s) · 0.5` ≤ 5 bits (`> 0`), `1 + 2·sc` ≤ 5 bits (`> 0`),
       grid magnitudes `g` ∈ `{4..62}` (≤ 6 bits, `> 0`) or `{1..15}` (≤ 4 bits, `> 0`), so `db·g` needs ≤ 20 / 19
       significant bits, **exact in f32**; every nonzero value has `|w| ≥ 2^-24` (never subnormal), and because all
@@ -237,7 +244,13 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   Q5_0: `d` (zero-extended), then `qh` (24 bytes against GGUF's 22: 6.0 against 5.5 bpw). Q5_1: `d | m << 16`,
   `qh` (24). Q2_K: 2-bit `qs`; meta `d | dmin << 16` and `scales` as four LE words (84). Q3_K: 2-bit `qs`;
   meta `d` (zero-extended), `scales` as three LE words, 8 `hmask` words (112 against 110: 3.5 against 3.4375
-  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ3_XXS: `qs` as 16 LE words (`PER` 16,
+  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ2_XXS: `qs` as 16 words (`PER` 16,
+  each packing two 8-bit grid indices in bits `0..15` and two 7-bit `s7` sign groups in bits `16..29`); meta `d`
+  (zero-extended) and one LE word packing the eight 4-bit scales (72 against 66: 2.25 against 2.0625 bpw). IQ2_XS:
+  `qs` as 16 verbatim LE words (`PER` 16, two `q16` groups per word); meta `d` (zero-extended) and 2 LE `scales`
+  words (76 against 74: 2.375 against 2.3125 bpw). IQ2_S: `qs` as 16 words (`PER` 16, two `low8` index bytes in
+  bits `0..15` and two `signs` bytes in bits `16..31`); meta `d` (zero-extended), 2 LE `qh` words, and 2 LE `scales`
+  words (84 against 82: 2.625 against 2.5625 bpw). IQ3_XXS: `qs` as 16 LE words (`PER` 16,
   4 grid bytes per word); meta `d` (zero-extended) and 8 `aux32` words (100 against 98: 3.125 against 3.0625 bpw).
   IQ3_S: `qs` as 16 LE words (`PER` 16); meta `d` (zero-extended), `scales` as one LE word, 2 `qh` words, 8 `signs`
   words (112 against 110: 3.5 against 3.4375 bpw). IQ4_XS: `d | scales_h << 16`,

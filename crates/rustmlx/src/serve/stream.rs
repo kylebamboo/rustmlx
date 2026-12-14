@@ -7,7 +7,7 @@ use crate::tokenizer::Tokenizer;
 
 /// All standard end-of-turn / EOS stop token IDs present in `tok`.
 pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
-    [
+    let mut stops: Vec<u32> = [
         "<|im_end|>",
         "<|endoftext|>",
         "<|eot_id|>",
@@ -24,7 +24,15 @@ pub fn default_stop_token_ids(tok: &Tokenizer) -> Vec<u32> {
     ]
     .iter()
     .filter_map(|s| tok.token_to_id(s))
-    .collect()
+    .collect();
+    // SentencePiece `"llama"` models (Llama 2, Mistral, Mixtral) use `"</s>"` as their sole EOS
+    // control token, whereas Gemma 4 demotes `"</s>"` to a normal token (`!is_special_token`).
+    if let Some(id) = tok.token_to_id("</s>").filter(|&id| tok.is_special_token(id))
+        && !stops.contains(&id)
+    {
+        stops.push(id);
+    }
+    stops
 }
 
 const IN_BAND_SPECIAL_TAGS: &[&str] = &[

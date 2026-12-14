@@ -64,7 +64,7 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
         G::Q5K => &[(0, false), (2, false)],
         G::Q3K => &[(108, false)],
         G::Q2K => &[(80, false), (82, false)],
-        G::Q4_0 | G::Q5_0 | G::IQ4NL | G::IQ4XS | G::IQ3XXS | G::IQ3S => &[(0, false)],
+        G::Q4_0 | G::Q5_0 | G::IQ4NL | G::IQ4XS | G::IQ3XXS | G::IQ3S | G::IQ2XXS | G::IQ2XS | G::IQ2S => &[(0, false)],
         G::Q4_1 | G::Q5_1 => &[(0, false), (2, true)],
         other => unreachable!("{other:?}"),
     };
