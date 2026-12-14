@@ -125,9 +125,10 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      `probs = softmax(scores[0..M(p)])`, `out = dot_chain(M(p), probs, V_{J(p)})`, gated by
      `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
    - **Static schedule rule (`Prim::QsaAttention`):** in cached inference (`head_dim <= 256`), indirect
-     indexed QSA attention (`qsa_attention.metal`, 3-D `qsa_scores` -> `qsa_softmax` -> 32-lane
-     `simd_shuffle` `qsa_pv`, adaptively slicing `G = H / Hkv` across `tg.z` to keep `>= 64` score TGs
-     and `>= 128` PV TGs without materialising `TakeRows` copies) computes the exact compacted `0..M(p)`
+     indexed QSA attention (`qsa_attention.metal`: 3-D `qsa_scores` with simdgroup-coalesced `kt[8][32][17]`
+     16-column K-sector staging -> `qsa_softmax` -> 32-lane `simd_shuffle` `qsa_pv` with 16-way unrolled V
+     prefetching, adaptively slicing `G = H / Hkv` across `tg.z` to keep `>= 64` score TGs and `>= 512`
+     32-lane PV TGs without materialising `TakeRows` copies) computes the exact compacted `0..M(p)`
      chains above directly in 3 dispatches per query pass; in uncached forward (`value_and_grad` / training),
      tiled `sparse_gqa_attention_gathered` pads trailing slots `M(p) .. M_tile_max` with `scores = -inf`
      (`exp(-inf - max) = +0.0`) and `V = -0.0`. Because `+0.0` is the exact IEEE-754 RNE identity for
@@ -202,9 +203,15 @@ Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-dec
    - `draft_logits = lm_head(h_mtp)` (`[B, T, V]`, sharing the main decoder's `output.weight` / tied embeddings).
 4. **0-ULP Lossless Speculative Verification:**
    - Every operation in steps 1–3 is a fixed composition of Tier T2 primitives (`Device::Gpu == Device::Cpu` 0-ULP).
-   - During generation (`rustmlx serve`, `generate --mtp`, `bench-decode --mtp`), MTP draft tokens
-     $[d_1, \dots, d_K]$ are verified in one batched main-decoder call `model.forward(&[t_L, d_1, ...], &mut cache, false)`
-     using the exact target sampler (`sample_chain` + active `GrammarSession`) at each row $i$ and
-     O(1) `KvPrefixSnapshot` / `Qwen4MtpState::truncate` rollback on mismatch. By Tier T2 `M`-invariance
+   - During prompt prefill and post-verify KV advances (`Qwen4MtpHead::populate_state_only`), only the
+     1-layer indexer (`QsaIndexer::record_keys_only`) and attention K/V weight rows (`Projections::forward_from(1)`)
+     are evaluated (`0-ULP` identical cache state to `forward_step`), skipping `yq`/`gate`, `QsaSelect`,
+     `QsaAttention`, `o_proj`, and `blk.N`'s `SparseMoe` FFN.
+   - During generation (`rustmlx serve`, `generate --mtp`), MTP draft tokens $[d_1, \dots, d_K]$
+     (optionally constrained via zero-allocation `GrammarDraftProbe` + deterministic forced-token
+     lookahead in `Qwen4MtpHead::propose_draft_with_grammar`) are verified in one batched main-decoder
+     call `cache.forward_speculative(model, &[t_L, d_1, ...])` using the exact target sampler
+     (`sample_chain` + committed `GrammarSession`) at each row $i$ and zero-reforward O(1)
+     `truncate_speculative` / `Qwen4MtpState::truncate` rollback on mismatch. By Tier T2 `M`-invariance
      and causal masking, accepted tokens and sampler states are **0-ULP bit-identical** to single-token
      non-speculative decoding.

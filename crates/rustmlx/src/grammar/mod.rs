@@ -133,101 +133,30 @@ impl GrammarSession {
     ///   NaN-preserving per `docs/FP_CONTRACT_GRAMMAR_MASK.md` §1.2) and returns
     ///   `Ok(Some(MaskStep::Masked(masked_logits)))`.
     pub fn mask_logits(&mut self, logits: &Array, trie: &VocabByteTrie) -> Result<Option<MaskStep>> {
-        if !self.gate_open {
-            return Ok(None);
-        }
-        let vocab = *logits
-            .shape()
-            .last()
-            .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
-        if self.active {
-            match self.pda.probe_forced_token(trie, vocab)? {
-                ForcedProbe::DeadEnd => {
-                    return Err(Error::InvalidArgument(
-                        "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
-                    ));
-                }
-                ForcedProbe::Forced(only_tok) => {
-                    return Ok(Some(MaskStep::Forced(only_tok)));
-                }
-                ForcedProbe::Multiple => {}
-            }
-        }
-        if self.keep_buf.len() != vocab {
-            self.keep_buf.resize(vocab, 0);
-        }
-        let (mut count, mut single) = self.pda.fill_allowed_mask(trie, &mut self.keep_buf[..vocab])?;
-        if count == 0 {
-            return Err(Error::InvalidArgument(
-                "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
-            ));
-        }
-        if !self.active {
-            for &pid in &self.preamble_ids {
-                let idx = pid as usize;
-                if idx < vocab && self.keep_buf[idx] == 0 {
-                    self.keep_buf[idx] = 1;
-                    count += 1;
-                    single = None;
-                }
-            }
-            if self.allow_strip_newlines {
-                let mut cur = 0u32;
-                for _ in 0..2 {
-                    let edges = trie.edges_of(cur);
-                    let Ok(pos) = edges.binary_search_by_key(&b'\n', |e| e.byte) else {
-                        break;
-                    };
-                    cur = edges[pos].child;
-                    for &tid in trie.tokens_at(cur) {
-                        let idx = tid as usize;
-                        if idx < vocab && self.keep_buf[idx] == 0 {
-                            self.keep_buf[idx] = 1;
-                            count += 1;
-                            single = None;
-                        }
-                    }
-                }
-            }
-            let _ = count;
-        }
-        if let Some(only_tok) = single {
-            return Ok(Some(MaskStep::Forced(only_tok)));
-        }
-        let dev = logits.device();
-        let l32 = logits.try_astype(Dtype::F32)?;
-        let keep_arr = Array::from_indices(&self.keep_buf[..vocab], &[vocab], dev)?
-            .try_reshape(l32.shape())?;
-        let neg_inf = Array::scalar(f32::NEG_INFINITY, dev)?.try_broadcast_to(l32.shape())?;
-        let masked = Array::try_where(&keep_arr, &l32, &neg_inf)?;
-        Ok(Some(MaskStep::Masked(masked)))
+        mask_logits_inner(
+            &self.pda,
+            self.active,
+            self.gate_open,
+            self.allow_strip_newlines,
+            &self.preamble_ids,
+            &mut self.keep_buf,
+            logits,
+            trie,
+        )
     }
 
     /// Advance the active PDA state after `sampled` is accepted. No-op while dormant or when
     /// `sampled` was a channel preamble / stripped post-`</think>` newline token.
     pub fn accept_token(&mut self, trie: &VocabByteTrie, sampled: u32) -> Result<()> {
-        if !self.gate_open {
-            return Ok(());
-        }
-        if !self.active {
-            let is_stripped_nl = self.allow_strip_newlines && {
-                let b = trie.bytes_of_token(sampled);
-                !b.is_empty() && b.iter().all(|&c| c == b'\n')
-            };
-            if self.preamble_ids.contains(&sampled) || is_stripped_nl {
-                return Ok(());
-            }
-            self.active = true;
-            self.allow_strip_newlines = false;
-            self.preamble_ids.clear();
-        }
-        let Some(next) = self.pda.step_token(trie, sampled)? else {
-            return Err(Error::InvalidArgument(format!(
-                "accepted token {sampled} violated active grammar PDA"
-            )));
-        };
-        self.pda = next;
-        Ok(())
+        accept_token_inner(
+            &mut self.pda,
+            &mut self.active,
+            self.gate_open,
+            &mut self.allow_strip_newlines,
+            &mut self.preamble_ids,
+            trie,
+            sampled,
+        )
     }
 
     /// Rank 8 Forced-Token Lookahead (`docs/FP_CONTRACT_GRAMMAR_MASK.md` §5):
@@ -236,27 +165,216 @@ impl GrammarSession {
     /// to `max_tokens` (`<= MAX_FORCED_FAST_FORWARD`) forced tokens WITHOUT mutating `self.pda`
     /// or allocating any mask buffer.
     pub fn peek_forced_run(&self, trie: &VocabByteTrie, max_tokens: usize) -> Result<Vec<u32>> {
-        if !self.active || max_tokens == 0 {
-            return Ok(Vec::new());
-        }
-        let limit = max_tokens.min(MAX_FORCED_FAST_FORWARD);
-        let mut probe = self.pda.clone();
-        let mut run = Vec::new();
-        for _ in 0..limit {
-            let ForcedProbe::Forced(tok_id) = probe.probe_forced_token(trie, trie.vocab_size)? else {
-                break;
-            };
-            if trie.stop_ids.contains(&tok_id) {
-                break;
-            }
-            let Some(next_probe) = probe.step_token(trie, tok_id)? else {
-                break;
-            };
-            run.push(tok_id);
-            probe = next_probe;
-        }
-        Ok(run)
+        peek_forced_run_inner(&self.pda, self.active, trie, max_tokens)
     }
+
+    /// Create an ephemeral zero-allocation probe for speculative draft generation (clones only the
+    /// lightweight PDA state while borrowing `self.keep_buf` in place so drafting never mutates
+    /// `self` or allocates a `vocab_size` mask buffer).
+    pub fn draft_probe(&mut self) -> GrammarDraftProbe<'_> {
+        GrammarDraftProbe {
+            pda: self.pda.clone(),
+            active: self.active,
+            gate_open: self.gate_open,
+            allow_strip_newlines: self.allow_strip_newlines,
+            preamble_ids: self.preamble_ids.clone(),
+            keep_buf: &mut self.keep_buf,
+        }
+    }
+}
+
+/// Ephemeral zero-allocation fork of a [`GrammarSession`] used during speculative MTP drafting.
+pub struct GrammarDraftProbe<'a> {
+    pda: GrammarPdaState,
+    active: bool,
+    gate_open: bool,
+    allow_strip_newlines: bool,
+    preamble_ids: Vec<u32>,
+    keep_buf: &'a mut Vec<u32>,
+}
+
+impl GrammarDraftProbe<'_> {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.gate_open
+    }
+
+    pub fn mask_logits(&mut self, logits: &Array, trie: &VocabByteTrie) -> Result<Option<MaskStep>> {
+        mask_logits_inner(
+            &self.pda,
+            self.active,
+            self.gate_open,
+            self.allow_strip_newlines,
+            &self.preamble_ids,
+            self.keep_buf,
+            logits,
+            trie,
+        )
+    }
+
+    pub fn accept_token(&mut self, trie: &VocabByteTrie, sampled: u32) -> Result<()> {
+        let was_strip = self.allow_strip_newlines;
+        accept_token_inner(
+            &mut self.pda,
+            &mut self.active,
+            self.gate_open,
+            &mut self.allow_strip_newlines,
+            &mut self.preamble_ids,
+            trie,
+            sampled,
+        )?;
+        // A single stripped post-`</think>` newline transition consumes the leading newline strip.
+        if was_strip && !self.active {
+            self.allow_strip_newlines = false;
+        }
+        Ok(())
+    }
+
+    pub fn peek_forced_run(&self, trie: &VocabByteTrie, max_tokens: usize) -> Result<Vec<u32>> {
+        peek_forced_run_inner(&self.pda, self.active, trie, max_tokens)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mask_logits_inner(
+    pda: &GrammarPdaState,
+    active: bool,
+    gate_open: bool,
+    allow_strip_newlines: bool,
+    preamble_ids: &[u32],
+    keep_buf: &mut Vec<u32>,
+    logits: &Array,
+    trie: &VocabByteTrie,
+) -> Result<Option<MaskStep>> {
+    if !gate_open {
+        return Ok(None);
+    }
+    let vocab = *logits
+        .shape()
+        .last()
+        .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
+    if active {
+        match pda.probe_forced_token(trie, vocab)? {
+            ForcedProbe::DeadEnd => {
+                return Err(Error::InvalidArgument(
+                    "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
+                ));
+            }
+            ForcedProbe::Forced(only_tok) => {
+                return Ok(Some(MaskStep::Forced(only_tok)));
+            }
+            ForcedProbe::Multiple => {}
+        }
+    }
+    if keep_buf.len() != vocab {
+        keep_buf.resize(vocab, 0);
+    }
+    let (mut count, mut single) = pda.fill_allowed_mask(trie, &mut keep_buf[..vocab])?;
+    if count == 0 {
+        return Err(Error::InvalidArgument(
+            "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
+        ));
+    }
+    if !active {
+        for &pid in preamble_ids {
+            let idx = pid as usize;
+            if idx < vocab && keep_buf[idx] == 0 {
+                keep_buf[idx] = 1;
+                count += 1;
+                single = None;
+            }
+        }
+        if allow_strip_newlines {
+            let mut cur = 0u32;
+            for _ in 0..2 {
+                let edges = trie.edges_of(cur);
+                let Ok(pos) = edges.binary_search_by_key(&b'\n', |e| e.byte) else {
+                    break;
+                };
+                cur = edges[pos].child;
+                for &tid in trie.tokens_at(cur) {
+                    let idx = tid as usize;
+                    if idx < vocab && keep_buf[idx] == 0 {
+                        keep_buf[idx] = 1;
+                        count += 1;
+                        single = None;
+                    }
+                }
+            }
+        }
+        let _ = count;
+    }
+    if let Some(only_tok) = single {
+        return Ok(Some(MaskStep::Forced(only_tok)));
+    }
+    let dev = logits.device();
+    let l32 = logits.try_astype(Dtype::F32)?;
+    let keep_arr = Array::from_indices(&keep_buf[..vocab], &[vocab], dev)?
+        .try_reshape(l32.shape())?;
+    let neg_inf = Array::scalar(f32::NEG_INFINITY, dev)?.try_broadcast_to(l32.shape())?;
+    let masked = Array::try_where(&keep_arr, &l32, &neg_inf)?;
+    Ok(Some(MaskStep::Masked(masked)))
+}
+
+fn accept_token_inner(
+    pda: &mut GrammarPdaState,
+    active: &mut bool,
+    gate_open: bool,
+    allow_strip_newlines: &mut bool,
+    preamble_ids: &mut Vec<u32>,
+    trie: &VocabByteTrie,
+    sampled: u32,
+) -> Result<()> {
+    if !gate_open {
+        return Ok(());
+    }
+    if !*active {
+        let is_stripped_nl = *allow_strip_newlines && {
+            let b = trie.bytes_of_token(sampled);
+            !b.is_empty() && b.iter().all(|&c| c == b'\n')
+        };
+        if preamble_ids.contains(&sampled) || is_stripped_nl {
+            return Ok(());
+        }
+        *active = true;
+        *allow_strip_newlines = false;
+        preamble_ids.clear();
+    }
+    let Some(next) = pda.step_token(trie, sampled)? else {
+        return Err(Error::InvalidArgument(format!(
+            "accepted token {sampled} violated active grammar PDA"
+        )));
+    };
+    *pda = next;
+    Ok(())
+}
+
+fn peek_forced_run_inner(
+    pda: &GrammarPdaState,
+    active: bool,
+    trie: &VocabByteTrie,
+    max_tokens: usize,
+) -> Result<Vec<u32>> {
+    if !active || max_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = max_tokens.min(MAX_FORCED_FAST_FORWARD);
+    let mut probe = pda.clone();
+    let mut run = Vec::new();
+    for _ in 0..limit {
+        let ForcedProbe::Forced(tok_id) = probe.probe_forced_token(trie, trie.vocab_size)? else {
+            break;
+        };
+        if trie.stop_ids.contains(&tok_id) {
+            break;
+        }
+        let Some(next_probe) = probe.step_token(trie, tok_id)? else {
+            break;
+        };
+        run.push(tok_id);
+        probe = next_probe;
+    }
+    Ok(run)
 }
 
 /// Result of [`GrammarSession::mask_logits`].

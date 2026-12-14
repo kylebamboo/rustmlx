@@ -501,5 +501,98 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         "base_arrays omitted Qwen4MtpHead weights"
     );
 
+    // 4. `GrammarDraftProbe` + `Qwen4MtpHead::propose_draft_with_grammar` (`K = 3`, GPU == CPU 0-ULP):
+    //    - Constrains non-forced MTP choice (`"1" | "2"`, tokens 8 and 9) while forbidding illegal tokens;
+    //    - Auto-appends deterministic grammar-forced suffix (`"}"`, token 10, or prefix `"{\"k\":"`, tokens 4..8)
+    //      without mutating the parent `GrammarSession`, leaving `state.len() == verified_mtp_len`.
+    {
+        use rustmlx::gguf::Header;
+        use rustmlx::grammar::{GrammarActivation, GrammarSession, VocabByteTrie, compile_gbnf};
+        use rustmlx::tokenizer::Tokenizer;
+
+        let mut toks = vec![
+            "<unk>".into(),
+            "<s>".into(),
+            "</s>".into(),
+            "<eos>".into(),
+            "{".into(),
+            "\"".into(),
+            "k".into(),
+            ":".into(),
+            "1".into(),
+            "2".into(),
+            "}".into(),
+        ];
+        while toks.len() < 64 {
+            toks.push(format!("x{}", toks.len()));
+        }
+        let mut ttypes = vec![1i32; 64];
+        ttypes[0] = 2;
+        ttypes[1] = 3;
+        ttypes[2] = 3;
+        ttypes[3] = 3;
+        let hdr = Header {
+            version: 3,
+            alignment: 32,
+            metadata: vec![
+                ("tokenizer.ggml.model".into(), Value::String("llama".into())),
+                ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(toks))),
+                ("tokenizer.ggml.scores".into(), Value::Array(ArrayValue::F32(vec![0.0; 64]))),
+                ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(ttypes))),
+            ],
+            tensors: vec![],
+            data_start: 32,
+        };
+        let tok64 = Tokenizer::from_gguf_header(&hdr).unwrap();
+        let trie = VocabByteTrie::build(&tok64, &[3], 64).unwrap();
+        // Grammar forces `{`, `"`, `k`, `"`, `:` (tokens 4, 5, 6, 5, 7), then allows `"1" | "2"` (8 | 9), then forces `}` (10).
+        let g = compile_gbnf("root ::= \"{\\\"k\\\":\" (\"1\" | \"2\") \"}\"").unwrap();
+        let mut gs = GrammarSession::new(&g, GrammarActivation::OnAnswerStart, true, 64).unwrap();
+
+        // Case A: All 3 draft tokens forced (`"{"`, `"\""`, `"k"` -> `[4, 5, 6]`), parent `gs` untouched!
+        let hc1_g = hc_g.try_slice(1, 0, 1).unwrap();
+        let hc1_c = hc_c.try_slice(1, 0, 1).unwrap();
+        let mut st_dg = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let mut st_dc = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let d_forced_g = {
+            let mut pr = gs.draft_probe();
+            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie))).unwrap()
+        };
+        let d_forced_c = {
+            let mut pr = gs.draft_probe();
+            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie))).unwrap()
+        };
+        assert_eq!(d_forced_g, vec![4, 5, 6]);
+        assert_eq!(d_forced_c, vec![4, 5, 6]);
+        assert_eq!(st_dg.len(), 1);
+        assert_eq!(st_dc.len(), 1);
+        // Parent `gs` was not mutated by `draft_probe`: its next forced run still begins at `4` (`"{"`).
+        assert_eq!(gs.peek_forced_run(&trie, 5).unwrap(), vec![4, 5, 6, 5, 7]);
+
+        // Case B: Advance `gs` across `[4, 5, 6, 5]` (`"{\"k\""`), leaving 1 forced token `7` (`":"`),
+        // 1 grammar-masked MTP choice (`8` or `9`), and 1 trailing forced token `10` (`"}"`) -> `K = 3`!
+        for &t in &[4u32, 5, 6, 5] {
+            gs.accept_token(&trie, t).unwrap();
+        }
+        let d_mix_g = {
+            let mut pr = gs.draft_probe();
+            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie))).unwrap()
+        };
+        let d_mix_c = {
+            let mut pr = gs.draft_probe();
+            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie))).unwrap()
+        };
+        assert_eq!(d_mix_g, d_mix_c, "propose_draft_with_grammar GPU != CPU 0-ULP");
+        assert_eq!(d_mix_g.len(), 3);
+        assert_eq!(d_mix_g[0], 7);
+        assert!(d_mix_g[1] == 8 || d_mix_g[1] == 9, "expected grammar-legal choice 8 or 9, got {}", d_mix_g[1]);
+        assert_eq!(d_mix_g[2], 10);
+        assert_eq!(st_dg.len(), 2);
+        assert_eq!(st_dc.len(), 2);
+        for (ag, ac) in st_dg.arrays().iter().zip(&st_dc.arrays()) {
+            assert_eq!(bits(ag), bits(ac));
+        }
+    }
+
     std::fs::remove_dir_all(&dir).ok();
 }

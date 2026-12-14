@@ -389,66 +389,6 @@ impl Qwen4MtpHead {
         Ok(())
     }
 
-    /// Propose up to `max_draft` greedy draft tokens after `verified_tok` (`res_hc_last`: `[1, 1, H_c, D]`
-    /// from main-decoder position `L - 1`, committing cell `L - 1` into `state` so `state.len()`
-    /// advances to `L`, and restoring `state.truncate(L)` after any chained `k >= 2` step).
-    pub fn propose_draft(
-        &self,
-        model: &LlamaModel,
-        res_hc_last: &Array,
-        verified_tok: u32,
-        state: &mut Qwen4MtpState,
-        stop_ids: &[u32],
-        max_draft: usize,
-    ) -> Result<Vec<u32>> {
-        if max_draft == 0 {
-            self.populate_state_only(model, res_hc_last, &[verified_tok], state)?;
-            crate::eval(&state.arrays())?;
-            return Ok(Vec::new());
-        }
-        let (mut cur_hc, logits_opt) =
-            self.forward_step(model, res_hc_last, &[verified_tok], Some(state), true)?;
-        let verified_mtp_len = state.len();
-        let logits = logits_opt.ok_or_else(|| Error::Internal("MTP missing draft logits".into()))?;
-        let mut arg = logits.try_argmax(-1)?;
-        {
-            let mut roots = state.arrays();
-            roots.push(&cur_hc);
-            roots.push(&arg);
-            crate::eval(&roots)?;
-        }
-        let mut draft = Vec::with_capacity(max_draft);
-        let d1 = arg.to_bits()?[0];
-        if stop_ids.contains(&d1) {
-            return Ok(draft);
-        }
-        draft.push(d1);
-
-        for _ in 1..max_draft {
-            let prev_d = *draft.last().unwrap_or(&d1);
-            let (next_hc, l_opt) =
-                self.forward_step(model, &cur_hc, &[prev_d], Some(state), true)?;
-            let l = l_opt.ok_or_else(|| Error::Internal("MTP missing chained draft logits".into()))?;
-            arg = l.try_argmax(-1)?;
-            {
-                let mut roots = state.arrays();
-                roots.push(&next_hc);
-                roots.push(&arg);
-                crate::eval(&roots)?;
-            }
-            let dk = arg.to_bits()?[0];
-            cur_hc = next_hc;
-            if stop_ids.contains(&dk) {
-                break;
-            }
-            draft.push(dk);
-        }
-        // Keep `state.len` strictly at `verified_mtp_len` (`L`); any chained `d_1..` cells will be
-        // overwritten with true main-decoder `res_hc` once verified.
-        state.truncate(verified_mtp_len);
-        Ok(draft)
-    }
-
     /// Update `state` across a newly prefilled main-decoder chunk `chunk_tokens` whose post-block
     /// multi-stream residual was `chunk_res_hc` (`[1, T_chunk, H_c, D]`), given `prev_last_hc`
     /// (`Some([1, 1, H_c, D])` from the token immediately preceding `chunk_tokens`, or `None` at

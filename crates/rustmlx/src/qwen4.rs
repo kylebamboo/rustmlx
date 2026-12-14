@@ -9,6 +9,7 @@ use crate::nn::{KvCache, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 mod mtp;
+mod mtp_draft;
 mod ple;
 mod qsa;
 mod qsa_attn;

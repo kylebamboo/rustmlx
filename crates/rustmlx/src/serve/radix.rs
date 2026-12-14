@@ -534,7 +534,10 @@ pub(super) fn step_slot(
         && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k)
     {
         let kd = mtp_draft_k.min(3).min(rem_budget);
-        let draft = mtp.propose_draft(model, &prev_hc, sampled, ms, stop_ids, kd)?;
+        let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
+        let g_draft = g_probe.as_mut().zip(vocab_trie);
+        let draft =
+            mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft)?;
         if draft.is_empty() {
             let next = model.forward(&[sampled], &mut slot.cache, true)?;
             let nhc = slot.cache.qwen4_last_res_hc.take();
