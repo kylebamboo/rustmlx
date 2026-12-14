@@ -29,6 +29,11 @@ use std::time::Instant;
 /// learning on hybrid/recurrent models without explicit `cache_control` / `cache_prefix_tokens`.
 pub(super) const MIN_LEARNED_PREFIX_TOKENS: usize = 16;
 
+/// Pre-closure body anchor slack (`max_reuse - BODY_TAIL_SLACK`) captured on long recurrent prompts
+/// so validation retries that append error feedback before `<|im_end|>\n<|im_start|>assistant\n`
+/// still hit the full document body instead of falling back to the short system/learned prefix.
+pub(super) const BODY_TAIL_SLACK: usize = 12;
+
 #[derive(Clone)]
 pub(super) struct PrefixAnchor {
     pub(super) tokens: Vec<u32>,
@@ -40,6 +45,7 @@ pub(super) struct PrefixAnchor {
 pub(super) enum AnchorKind {
     System,
     Shared,
+    Body,
     Prompt,
 }
 
@@ -66,6 +72,7 @@ pub(super) struct ActiveJob {
     pub(super) prefill_pos: usize,
     pub(super) sys_anchor_at: Option<usize>,
     pub(super) shared_anchor_at: Option<usize>,
+    pub(super) body_anchor_at: Option<usize>,
     pub(super) prompt_anchor_at: Option<usize>,
     pub(super) next_logits: Option<Array>,
     pub(super) pending_token: Option<u32>,
@@ -87,6 +94,7 @@ pub(super) struct EngineSlot {
     pub(super) cached_tokens: Vec<u32>,
     pub(super) system_anchor: Option<PrefixAnchor>,
     pub(super) shared_anchor: Option<PrefixAnchor>,
+    pub(super) body_anchor: Option<PrefixAnchor>,
     pub(super) prompt_anchor: Option<PrefixAnchor>,
     pub(super) last_used: u64,
     pub(super) active: Option<ActiveJob>,
@@ -103,17 +111,66 @@ fn next_prefill_end(
     pos: usize,
     chunk: usize,
     prompt_len: usize,
-    a1: Option<usize>,
-    a2: Option<usize>,
-    a3: Option<usize>,
+    anchors: &[Option<usize>],
 ) -> usize {
     let mut end = (pos + chunk).min(prompt_len);
-    for b in [a1, a2, a3].into_iter().flatten() {
+    for &b in anchors.iter().flatten() {
         if b > pos && b < end {
             end = b;
         }
     }
     end
+}
+
+/// Publish a slot's completed `body_anchor` and `prompt_anchor` (or stateless `max_reuse` prefix)
+/// into `RadixPrefixCache` AFTER decoding finishes (or before eviction), avoiding any CoW buffer
+/// sharing during the request's own decode loop while ensuring cross-slot and interleaved retries
+/// hit the full 14k+ prompt anchor instead of a short learned prefix.
+pub(super) fn publish_completed_anchors(
+    slot: &EngineSlot,
+    radix: &mut RadixPrefixCache,
+    prompt_len: usize,
+    enabled: bool,
+    clock: u64,
+) {
+    if !enabled {
+        return;
+    }
+    let mtp_at = |n: usize, lhc: Option<&Array>| -> Option<(Qwen4MtpState, Array)> {
+        let (ms, hc) = (slot.mtp_state.as_ref()?, lhc?);
+        if n == 0 || ms.len() < n - 1 {
+            return None;
+        }
+        let mut ms_sub = ms.clone();
+        ms_sub.truncate(n - 1);
+        crate::eval(&ms_sub.arrays()).ok()?;
+        Some((ms_sub, hc.clone()))
+    };
+    let mut published_any = false;
+    for anch in [&slot.body_anchor, &slot.prompt_anchor].into_iter().flatten() {
+        let n = anch.tokens.len();
+        if n > 0
+            && n <= slot.cache.len()
+            && slot.cached_tokens.starts_with(&anch.tokens)
+            && let Ok(shared) = slot.cache.export_shared_from_snapshot(&anch.snap)
+        {
+            radix.insert(
+                anch.tokens.clone(),
+                shared,
+                mtp_at(n, anch.mtp_last_hc.as_ref()),
+                clock,
+            );
+            published_any = true;
+        }
+    }
+    if !published_any && !slot.cache.has_recurrent_state() && prompt_len > 1 {
+        let n = (prompt_len - 1).min(slot.cache.len()).min(slot.cached_tokens.len());
+        if n >= MIN_LEARNED_PREFIX_TOKENS
+            && let Ok(shared) = slot.cache.export_shared_stateless_at(n)
+        {
+            radix.insert(slot.cached_tokens[..n].to_vec(), shared, None, clock);
+        }
+    }
 }
 
 fn sample_one(
@@ -259,9 +316,12 @@ pub(super) fn step_slot(
             act.prefill_pos,
             prefill_chunk,
             prompt_len,
-            act.sys_anchor_at,
-            act.shared_anchor_at,
-            act.prompt_anchor_at,
+            &[
+                act.sys_anchor_at,
+                act.shared_anchor_at,
+                act.body_anchor_at,
+                act.prompt_anchor_at,
+            ],
         );
         let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
         let logits = model.forward(chunk, &mut slot.cache, true)?;
@@ -335,6 +395,13 @@ pub(super) fn step_slot(
             {
                 radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
             }
+        }
+        if act.body_anchor_at == Some(end) {
+            slot.body_anchor = Some(PrefixAnchor {
+                tokens: slot.cached_tokens.clone(),
+                snap: slot.cache.snapshot_prefix()?,
+                mtp_last_hc: slot.mtp_last_hc.clone(),
+            });
         }
         if act.prompt_anchor_at == Some(end) {
             slot.prompt_anchor = Some(PrefixAnchor {

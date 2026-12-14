@@ -83,9 +83,32 @@ pub(crate) struct KvSharedPrefix {
 }
 
 impl KvSharedPrefix {
-    /// Distinct evaluated Metal buffer bytes held by this shared prefix checkpoint.
-    pub(crate) fn storage_bytes(&self) -> usize {
-        let mut seen = std::collections::HashSet::new();
+    pub(crate) fn snapshot(&self) -> &KvPrefixSnapshot {
+        &self.snap
+    }
+
+    /// True when this prefix entry carries non-positional recurrent/convolutional state that can
+    /// only be restored at its exact `snap.len` boundary (rather than sliced to an arbitrary LCP).
+    pub(crate) fn has_recurrent_state(&self) -> bool {
+        self.snap.linear.iter().any(Option::is_some)
+            || self.snap.qwen4_ple_conv.iter().any(Option::is_some)
+            || !self.snap.qwen4_prev_tokens.is_empty()
+            || self.snap.inkling2_conv.iter().any(Option::is_some)
+    }
+
+    /// Return a pure-attention CoW prefix view truncated to `1 <= prefix_len <= self.snap.len`.
+    pub(crate) fn slice_stateless(&self, prefix_len: usize) -> Option<Self> {
+        if self.has_recurrent_state() || prefix_len == 0 || prefix_len > self.snap.len {
+            return None;
+        }
+        let mut out = self.clone();
+        out.snap.len = prefix_len;
+        Some(out)
+    }
+
+    /// Add every distinct evaluated `Storage` buffer in this shared prefix to `seen`,
+    /// returning the newly added bytes.
+    pub(crate) fn add_unique_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         let mut total = 0usize;
         let mut add = |a: &Array| {
             if let Some(s) = a.storage()
@@ -479,6 +502,46 @@ impl KvCache {
             qwen4_idx_k: self.qwen4_idx_k.clone(),
             qwen4_idx_pool: self.qwen4_idx_pool.clone(),
             snap,
+        })
+    }
+
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] from an earlier [`KvPrefixSnapshot`]
+    /// (`snap.len <= self.len`) whose KV rows `0..snap.len` remain intact in `self`.
+    pub(crate) fn export_shared_from_snapshot(&self, snap: &KvPrefixSnapshot) -> Result<KvSharedPrefix> {
+        let n = self.layers.len();
+        if snap.linear.len() != n || snap.qwen4_ple_conv.len() != n || snap.inkling2_conv.len() != n {
+            return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
+        }
+        self.verify_prefix_stores(snap.len)?;
+        crate::eval(&self.arrays())?;
+        Ok(KvSharedPrefix {
+            layers: if snap.len == 0 { vec![None; n] } else { self.layers.clone() },
+            qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
+            qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            snap: snap.clone(),
+        })
+    }
+
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at `prefix_len <= self.len` on a
+    /// pure-attention cache (`!self.has_recurrent_state()`).
+    pub(crate) fn export_shared_stateless_at(&self, prefix_len: usize) -> Result<KvSharedPrefix> {
+        if self.has_recurrent_state() {
+            return Err(Error::Unsupported("export_shared_stateless_at requires a pure-attention cache".into()));
+        }
+        self.verify_prefix_stores(prefix_len)?;
+        crate::eval(&self.arrays())?;
+        let n = self.layers.len();
+        Ok(KvSharedPrefix {
+            layers: if prefix_len == 0 { vec![None; n] } else { self.layers.clone() },
+            qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
+            qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            snap: KvPrefixSnapshot {
+                len: prefix_len,
+                linear: vec![None; n],
+                qwen4_ple_conv: vec![None; n],
+                qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: vec![None; n],
+            },
         })
     }
 

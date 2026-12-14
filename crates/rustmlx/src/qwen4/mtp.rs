@@ -86,9 +86,12 @@ impl Qwen4MtpState {
         out
     }
 
-    /// Distinct evaluated Metal buffer bytes held by this MTP state and its paired `last_hc`.
-    pub(crate) fn storage_bytes(&self, last_hc: &Array) -> usize {
-        let mut seen = std::collections::HashSet::new();
+    /// Add every distinct evaluated `Storage` buffer held by `self` and `last_hc` into `seen`.
+    pub(crate) fn add_unique_bytes(
+        &self,
+        last_hc: &Array,
+        seen: &mut std::collections::HashSet<usize>,
+    ) -> usize {
         let mut total = 0usize;
         for a in self.arrays().into_iter().chain(std::iter::once(last_hc)) {
             if let Some(s) = a.storage()

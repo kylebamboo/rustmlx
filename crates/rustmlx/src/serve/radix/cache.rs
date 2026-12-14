@@ -15,14 +15,14 @@ const MAX_RADIX_ENTRIES: usize = 16;
 pub(in crate::serve) const MAX_DRAFT_TOKENS: usize = 3;
 
 fn default_radix_max_bytes() -> usize {
-    const MIN_CAP: usize = 64 << 20;
-    const MAX_CAP: usize = 1 << 30;
-    const FALLBACK: usize = 512 << 20;
+    const MIN_CAP: usize = 128 << 20;
+    const MAX_CAP: usize = 8 << 30;
+    const FALLBACK: usize = 1 << 30;
     crate::device_info()
         .ok()
         .and_then(|d| d.physical_memory)
         .map_or(FALLBACK, |ram| {
-            usize::try_from(ram / 32)
+            usize::try_from(ram / 8)
                 .unwrap_or(MAX_CAP)
                 .clamp(MIN_CAP, MAX_CAP)
         })
@@ -32,13 +32,12 @@ struct RadixEntry {
     tokens: Vec<u32>,
     prefix: KvSharedPrefix,
     mtp: SharedMtpPrefix,
-    bytes: usize,
     last_used: u64,
 }
 
 /// Cross-slot LRU prefix cache of evaluated Copy-on-Write [`KvSharedPrefix`] checkpoints
-/// (disabled when `num_slots <= 1`, and bounded by both `cap` and `max_bytes` so stale prefixes
-/// never retain unbounded VRAM or force single-slot CoW forks).
+/// (bounded by both `cap` and `max_bytes` of distinct physical `Storage` buffers so long-context
+/// 14k–32k prompt anchors coexist with system/learned prefixes without retaining unbounded VRAM).
 pub(in crate::serve) struct RadixPrefixCache {
     entries: Vec<RadixEntry>,
     recent_prompts: std::collections::VecDeque<Vec<u32>>,
@@ -49,14 +48,8 @@ pub(in crate::serve) struct RadixPrefixCache {
 
 impl RadixPrefixCache {
     pub(in crate::serve) fn new(num_slots: usize) -> Self {
-        let (cap, max_bytes) = if num_slots <= 1 {
-            (0, 0)
-        } else {
-            (
-                (num_slots.saturating_mul(4)).clamp(4, MAX_RADIX_ENTRIES),
-                default_radix_max_bytes(),
-            )
-        };
+        let cap = (num_slots.max(1).saturating_mul(6)).clamp(6, MAX_RADIX_ENTRIES);
+        let max_bytes = default_radix_max_bytes();
         Self {
             entries: Vec::new(),
             recent_prompts: std::collections::VecDeque::new(),
@@ -66,8 +59,20 @@ impl RadixPrefixCache {
         }
     }
 
+    fn distinct_entry_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for e in &self.entries {
+            total = total.saturating_add(e.prefix.add_unique_bytes(&mut seen));
+            if let Some((ref ms, ref hc)) = e.mtp {
+                total = total.saturating_add(ms.add_unique_bytes(hc, &mut seen));
+            }
+        }
+        total
+    }
+
     /// Record a completed prompt's token IDs (zero KV buffer retention) so cross-slot `best_lcp`
-    /// can discover shared preambles without exporting a CoW `KvSharedPrefix` at `end == prompt_len`.
+    /// can discover shared preambles without exporting a CoW `KvSharedPrefix` mid-prefill.
     pub(in crate::serve) fn record_prompt(&mut self, tokens: Vec<u32>) {
         if tokens.is_empty() || self.recent_prompts.iter().any(|p| *p == tokens) {
             return;
@@ -78,6 +83,32 @@ impl RadixPrefixCache {
         self.recent_prompts.push_back(tokens);
     }
 
+    fn entry_match_len(e: &RadixEntry, prompt_tokens: &[u32], max_reuse: usize) -> usize {
+        let n = e.tokens.len();
+        if n == 0 {
+            return 0;
+        }
+        if e.prefix.has_recurrent_state() {
+            if n <= max_reuse && prompt_tokens.starts_with(&e.tokens) {
+                n
+            } else {
+                0
+            }
+        } else {
+            common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse)
+        }
+    }
+
+    /// Length of the longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`
+    /// (read-only: does not update LRU timestamps).
+    pub(in crate::serve) fn best_prefix_len(&self, prompt_tokens: &[u32], max_reuse: usize) -> usize {
+        self.entries
+            .iter()
+            .map(|e| Self::entry_match_len(e, prompt_tokens, max_reuse))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`.
     pub(in crate::serve) fn lookup(
         &mut self,
@@ -85,24 +116,21 @@ impl RadixPrefixCache {
         max_reuse: usize,
         clock: u64,
     ) -> Option<(usize, KvSharedPrefix, SharedMtpPrefix)> {
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
-            let n = e.tokens.len();
-            if n > 0
-                && n <= max_reuse
-                && prompt_tokens.starts_with(&e.tokens)
-                && best.is_none_or(|bi| n > self.entries[bi].tokens.len())
-            {
-                best = Some(i);
+            let m = Self::entry_match_len(e, prompt_tokens, max_reuse);
+            if m > 0 && best.is_none_or(|(_, bm)| m > bm) {
+                best = Some((i, m));
             }
         }
-        let idx = best?;
+        let (idx, match_len) = best?;
         self.entries[idx].last_used = clock;
-        Some((
-            self.entries[idx].tokens.len(),
-            self.entries[idx].prefix.clone(),
-            self.entries[idx].mtp.clone(),
-        ))
+        let e = &self.entries[idx];
+        if match_len == e.tokens.len() {
+            Some((match_len, e.prefix.clone(), e.mtp.clone()))
+        } else {
+            Some((match_len, e.prefix.slice_stateless(match_len)?, None))
+        }
     }
 
     /// Longest common prefix length (`>= min_len`, `<= max_reuse`) shared with any existing entry
@@ -123,8 +151,8 @@ impl RadixPrefixCache {
             .unwrap_or(0)
     }
 
-    /// Insert or refresh an evaluated CoW prefix checkpoint for `tokens` when `num_slots > 1`
-    /// and within the `max_bytes` memory cap.
+    /// Insert or refresh an evaluated CoW prefix checkpoint for `tokens` within `max_bytes`
+    /// of distinct `Storage` buffers.
     pub(in crate::serve) fn insert(
         &mut self,
         tokens: Vec<u32>,
@@ -139,38 +167,38 @@ impl RadixPrefixCache {
         if self.cap == 0 || self.max_bytes == 0 {
             return;
         }
-        let mtp_bytes = mtp.as_ref().map_or(0, |(ms, hc)| ms.storage_bytes(hc));
-        let entry_bytes = prefix.storage_bytes().saturating_add(mtp_bytes);
+        let mut solo_seen = std::collections::HashSet::new();
+        let mut entry_bytes = prefix.add_unique_bytes(&mut solo_seen);
+        if let Some((ref ms, ref hc)) = mtp {
+            entry_bytes = entry_bytes.saturating_add(ms.add_unique_bytes(hc, &mut solo_seen));
+        }
         if entry_bytes > self.max_bytes {
             return;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
-            let old = self.entries.swap_remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            self.entries.swap_remove(pos);
         }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.cap
-                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+        self.entries.push(RadixEntry {
+            tokens,
+            prefix,
+            mtp,
+            last_used: clock,
+        });
+        self.total_bytes = self.distinct_entry_bytes();
+        while self.entries.len() > 1
+            && (self.entries.len() > self.cap || self.total_bytes > self.max_bytes)
         {
-            let Some((evict_idx, _)) = self
-                .entries
+            let last_idx = self.entries.len() - 1;
+            let Some((evict_idx, _)) = self.entries[..last_idx]
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, e)| e.last_used)
             else {
                 break;
             };
-            let removed = self.entries.swap_remove(evict_idx);
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.entries.remove(evict_idx);
+            self.total_bytes = self.distinct_entry_bytes();
         }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.push(RadixEntry {
-            tokens,
-            prefix,
-            mtp,
-            bytes: entry_bytes,
-            last_used: clock,
-        });
     }
 }
 

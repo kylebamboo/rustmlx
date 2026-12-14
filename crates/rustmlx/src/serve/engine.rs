@@ -9,8 +9,9 @@
 use super::chat::{ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
 use super::embed::{EmbedJob, RerankJob};
 use super::radix::{
-    ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache, apply_reuse_plan,
-    common_prefix_len, plan_slot_reuse, select_idle_slot, step_slot,
+    ActiveJob, BODY_TAIL_SLACK, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache,
+    apply_reuse_plan, common_prefix_len, plan_slot_reuse, publish_completed_anchors,
+    select_idle_slot, step_slot,
 };
 use super::tools::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily, ToolStreamParser};
 use crate::grammar::{Grammar, GrammarActivation, GrammarSession, VocabByteTrie};
@@ -239,6 +240,7 @@ pub fn run_engine_loop(
                 cached_tokens: Vec::new(),
                 system_anchor: None,
                 shared_anchor: None,
+                body_anchor: None,
                 prompt_anchor: None,
                 last_used: 0,
                 active: None,
@@ -273,7 +275,13 @@ pub fn run_engine_loop(
                 if job.cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let best_idx = select_idle_slot(&slots, &job, allow_prefix_reuse);
+                let max_reuse = job.prompt_tokens.len().saturating_sub(1);
+                let radix_reuse = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
+                    radix.best_prefix_len(&job.prompt_tokens, max_reuse)
+                } else {
+                    0
+                };
+                let best_idx = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse);
                 let Some(slot_idx) = best_idx else {
                     g.pending.push_front(job);
                     break;
@@ -281,7 +289,6 @@ pub fn run_engine_loop(
                 clock += 1;
                 let slot = &mut slots[slot_idx];
                 slot.last_used = clock;
-                let max_reuse = job.prompt_tokens.len().saturating_sub(1);
                 let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
                     common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse)
                 } else {
@@ -320,7 +327,12 @@ pub fn run_engine_loop(
                             slot.cached_tokens.clear();
                             slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
                             slot.system_anchor = None;
-                            slot.shared_anchor = None;
+                            slot.shared_anchor = Some(super::radix::PrefixAnchor {
+                                tokens: job.prompt_tokens[..rn].to_vec(),
+                                snap: shared_pfx.snapshot().clone(),
+                                mtp_last_hc: slot.mtp_last_hc.clone(),
+                            });
+                            slot.body_anchor = None;
                             slot.prompt_anchor = None;
                             rn
                         }
@@ -354,12 +366,21 @@ pub fn run_engine_loop(
                     && Some(prev_lcp) != sys_anchor_at)
                     .then_some(prev_lcp);
                 let shared_anchor_at = explicit_at.or(learned_at);
+                let body_cand = max_reuse.saturating_sub(BODY_TAIL_SLACK);
+                let body_anchor_at = (allow_prefix_reuse
+                    && job.cache_prompt
+                    && is_recurrent_model
+                    && body_cand > reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
+                    && Some(body_cand) != sys_anchor_at
+                    && Some(body_cand) != shared_anchor_at)
+                    .then_some(body_cand);
                 let prompt_anchor_at = (allow_prefix_reuse
                     && job.cache_prompt
                     && is_recurrent_model
                     && max_reuse > reused
                     && Some(max_reuse) != sys_anchor_at
-                    && Some(max_reuse) != shared_anchor_at)
+                    && Some(max_reuse) != shared_anchor_at
+                    && Some(max_reuse) != body_anchor_at)
                     .then_some(max_reuse);
 
                 let req_id = job.req_id;
@@ -425,6 +446,7 @@ pub fn run_engine_loop(
                     prefill_pos: reused,
                     sys_anchor_at,
                     shared_anchor_at,
+                    body_anchor_at,
                     prompt_anchor_at,
                     next_logits: None,
                     pending_token: None,
@@ -487,6 +509,14 @@ pub fn run_engine_loop(
             };
             if act.job.cancelled.load(Ordering::Relaxed) {
                 eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
+                clock += 1;
+                publish_completed_anchors(
+                    slot,
+                    &mut radix,
+                    act.job.prompt_tokens.len(),
+                    allow_prefix_reuse && act.job.cache_prompt,
+                    clock,
+                );
                 sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
                 continue;
             }
@@ -522,6 +552,13 @@ pub fn run_engine_loop(
                     );
                     clock += 1;
                     slot.last_used = clock;
+                    publish_completed_anchors(
+                        slot,
+                        &mut radix,
+                        act.job.prompt_tokens.len(),
+                        allow_prefix_reuse && act.job.cache_prompt,
+                        clock,
+                    );
                     sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), n_gen);
                 }
                 Ok(false) => {
@@ -548,6 +585,7 @@ pub fn run_engine_loop(
                     slot.cached_tokens.clear();
                     slot.system_anchor = None;
                     slot.shared_anchor = None;
+                    slot.body_anchor = None;
                     slot.prompt_anchor = None;
                     sched.update_slot(slot.id, false, None, 0, 0);
                 }
