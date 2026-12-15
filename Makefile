@@ -16,7 +16,8 @@ lint:
 
 ## test: all tests incl. bit-exact GPU-vs-reference (needs Apple silicon)
 test:
-	cargo test --workspace --release -q
+	cargo test --workspace --release --lib --tests -q
+	cargo test --workspace --release --doc -q
 
 ## mutants: print the quantised matmul merge-step kill matrix (docs/MUTATION.md; also part of `test`)
 mutants:
@@ -24,7 +25,7 @@ mutants:
 
 ## test-debug: debug assertions + integer overflow checks + profile-independence check on core crates & contracts
 test-debug:
-	cargo test -q -p metal -p kernels -p reference
+	cargo test -q --lib --tests -p metal -p kernels -p reference
 	cargo test -q -p rustmlx --test invariants_regressions --test array --test matmul --test rope --test quant
 
 ## test-debug-full: entire workspace in default test profile (both profiles already run opt-level = 3)

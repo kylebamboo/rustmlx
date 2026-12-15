@@ -421,41 +421,36 @@ pub(super) fn encode_gpu(
 fn matmul_wt_cpu(x: &Array, w_rows: &Array, xs: &Storage, w: &[f32], nrows: usize, k: usize, odt: Dtype) -> Result<Vec<u32>> {
     let p = qmatmul_params(x, w_rows)?;
     let xb = bits_of(xs, x)?;
-    let needed = extent(x.shape(), x.strides(), x.offset());
-    if needed > xb.len() {
-        return Err(Error::Internal(format!("input view needs {needed} elements, storage has {}", xb.len())));
+    if extent(x.shape(), x.strides(), x.offset()) > xb.len() {
+        return Err(Error::Internal("input view exceeds storage".into()));
     }
-    let mut y = Vec::with_capacity(p.batch as usize * p.m as usize * nrows);
-    for bz in 0..p.batch as usize {
-        for i in 0..p.m as usize {
-            for j in 0..nrows {
-                let xa = |kk: usize| x.dtype().load(xb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + kk as i64 * p.a_cs) as usize]);
-                y.push(odt.store(reference::linalg::seg_dot(k, xa, |kk| w[j * k + kk])));
-            }
-        }
-    }
-    Ok(y)
+    let (batch, m, xdt) = (p.batch as usize, p.m as usize, x.dtype());
+    let xr: Vec<f32> = if k == 0 {
+        vec![]
+    } else {
+        (0..batch * m * k)
+            .map(|e| xdt.load(xb[(p.a_off + (e / k / m) as i64 * p.a_bs + ((e / k) % m) as i64 * p.a_rs + (e % k) as i64 * p.a_cs) as usize]))
+            .collect()
+    };
+    Ok(reference::linalg::seg_matmul_wt_store(&xr, w, batch * m, nrows, k, odt))
 }
 
 /// CPU stream of transposed `g [batch.., M, N] @ dequantize(W [N, K])` (`SEG = 0`, `w` rounded to `odt`).
 fn matmul_w_t_cpu(g: &Array, gs: &Storage, w_f32: &[f32], nrows: usize, k_cols: usize, odt: Dtype) -> Result<Vec<u32>> {
     let p = qmatmul_t_params(g, nrows, k_cols)?;
     let gb = bits_of(gs, g)?;
-    let needed = extent(g.shape(), g.strides(), g.offset());
-    if needed > gb.len() {
-        return Err(Error::Internal(format!("input view needs {needed} elements, storage has {}", gb.len())));
+    if extent(g.shape(), g.strides(), g.offset()) > gb.len() {
+        return Err(Error::Internal("input view exceeds storage".into()));
     }
-    let w: Vec<f32> = w_f32.iter().map(|&v| odt.load(odt.store(v))).collect();
-    let mut y = Vec::with_capacity(p.batch as usize * p.m as usize * k_cols);
-    for bz in 0..p.batch as usize {
-        for i in 0..p.m as usize {
-            for c in 0..k_cols {
-                let ga = |nn: usize| g.dtype().load(gb[(p.a_off + bz as i64 * p.a_bs + i as i64 * p.a_rs + nn as i64 * p.a_cs) as usize]);
-                y.push(odt.store(reference::linalg::dot_chain(nrows, ga, |nn| w[nn * k_cols + c])));
-            }
-        }
-    }
-    Ok(y)
+    let (batch, m, gdt) = (p.batch as usize, p.m as usize, g.dtype());
+    let gr: Vec<f32> = if nrows == 0 {
+        vec![]
+    } else {
+        (0..batch * m * nrows)
+            .map(|e| gdt.load(gb[(p.a_off + (e / nrows / m) as i64 * p.a_bs + ((e / nrows) % m) as i64 * p.a_rs + (e % nrows) as i64 * p.a_cs) as usize]))
+            .collect()
+    };
+    Ok(reference::linalg::matmul_w_t_store(&gr, w_f32, batch * m, nrows, k_cols, odt))
 }
 
 pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {
@@ -475,7 +470,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let (wq, sc, bi) = (raw(qi)?, raw(qi + 1)?, raw(qi + 2)?);
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi + 1].shape()[1] * group as usize);
             let spec = reference::quant::QuantSpec { k, group: group as usize, bits, dt: odt };
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e / k, e % k)).collect();
+            let w = reference::linalg::par_generate(nrows * k, 8, |e| reference::quant::dequant_f32(&spec, &wq, &sc, &bi, e / k, e % k));
             match prim {
                 Prim::Dequantize { .. } => Ok(w.into_iter().map(|v| odt.store(v)).collect()),
                 Prim::QMatmul { .. } => matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt),
@@ -486,7 +481,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let qi = usize::from(!matches!(prim, Prim::GgufDequantize(_)));
             let planes = reference::gguf::Planes { qs: raw(qi)?, meta: raw(qi + 1)? };
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi].shape()[1] * fmt.per_word());
-            let w: Vec<f32> = (0..nrows * k).map(|e| reference::gguf::dequant_f32(fmt, &planes, k, e / k, e % k)).collect();
+            let w = reference::linalg::par_generate(nrows * k, 8, |e| reference::gguf::dequant_f32(fmt, &planes, k, e / k, e % k));
             match prim {
                 Prim::GgufDequantize(_) => Ok(w.into_iter().map(|v| odt.store(v)).collect()),
                 Prim::GgufMatmul(_) => matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt),

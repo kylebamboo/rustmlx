@@ -41,15 +41,73 @@ pub fn seg_dot(k: usize, a: impl Fn(usize) -> f32, b: impl Fn(usize) -> f32) -> 
     acc
 }
 
+/// Minimum total scalar inner-loop steps (`total * work_per_elem`) before spawning scoped
+/// CPU worker threads (`std::thread::scope`). Each output slot is computed independently with
+/// zero cross-slot reduction, so parallel execution is bit-for-bit identical (`0 ULP`) to serial.
+const PAR_MIN_WORK: usize = 131_072;
+
+/// Generate `total` independent elements in parallel across `std::thread::scope` workers when
+/// `total * work_per_elem >= PAR_MIN_WORK` (preserving exact T0/T2 bits).
+pub fn par_generate<T: Copy + Default + Send>(
+    total: usize,
+    work_per_elem: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    if total <= 1 || total.saturating_mul(work_per_elem) < PAR_MIN_WORK {
+        return (0..total).map(&f).collect();
+    }
+    let nw = std::thread::available_parallelism().map_or(1, |n| n.get()).min(total);
+    if nw <= 1 {
+        return (0..total).map(&f).collect();
+    }
+    let chunk = total.div_ceil(nw);
+    let mut out = vec![T::default(); total];
+    std::thread::scope(|s| {
+        for (ci, slice) in out.chunks_mut(chunk).enumerate() {
+            let base = ci * chunk;
+            let f_ref = &f;
+            s.spawn(move || {
+                for (off, slot) in slice.iter_mut().enumerate() {
+                    *slot = f_ref(base + off);
+                }
+            });
+        }
+    });
+    out
+}
+
 /// Row-major [m, k] x [k, n] -> [m, n] (values already loaded to f32; result not yet stored).
 pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            c[i * n + j] = dot_chain(k, |kk| a[i * k + kk], |kk| b[kk * n + j]);
-        }
+    if n == 0 {
+        return vec![];
     }
-    c
+    par_generate(m * n, k, |idx| {
+        let (i, j) = (idx / n, idx % n);
+        dot_chain(k, |kk| a[i * k + kk], |kk| b[kk * n + j])
+    })
+}
+
+/// CPU reference helper for `x [rows, k] @ w [nrows, k]^T` using [`seg_dot`] and storing to `odt`.
+pub fn seg_matmul_wt_store(xr: &[f32], w: &[f32], rows: usize, nrows: usize, k: usize, odt: crate::dtype::Dtype) -> Vec<u32> {
+    if nrows == 0 {
+        return vec![];
+    }
+    par_generate(rows * nrows, k, |idx| {
+        let (r, j) = (idx / nrows, idx % nrows);
+        odt.store(seg_dot(k, |kk| xr[r * k + kk], |kk| w[j * k + kk]))
+    })
+}
+
+/// CPU reference helper for `g [rows, nrows] @ round_odt(w [nrows, k_cols])` using [`dot_chain`].
+pub fn matmul_w_t_store(gr: &[f32], w_f32: &[f32], rows: usize, nrows: usize, k_cols: usize, odt: crate::dtype::Dtype) -> Vec<u32> {
+    if k_cols == 0 {
+        return vec![];
+    }
+    let w = par_generate(w_f32.len(), 2, |i| odt.load(odt.store(w_f32[i])));
+    par_generate(rows * k_cols, nrows, |idx| {
+        let (r, c) = (idx / k_cols, idx % k_cols);
+        odt.store(dot_chain(nrows, |nn| gr[r * nrows + nn], |nn| w[nn * k_cols + c]))
+    })
 }
 
 #[cfg(test)]

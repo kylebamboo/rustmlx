@@ -7,11 +7,19 @@ use std::os::fd::AsRawFd;
 
 #[link(name = "System")]
 unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> c_int;
     fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+}
+
+/// Register a process-exit callback via `libSystem` `atexit` (used to flush dirty
+/// `MTLBinaryArchive` shards from static contexts that never run `Drop`).
+pub fn register_atexit(cb: extern "C" fn()) {
+    // SAFETY: `cb` is a valid C-ABI function pointer with static lifetime and no arguments.
+    let _ = unsafe { atexit(cb) };
 }
 
 #[repr(C)]

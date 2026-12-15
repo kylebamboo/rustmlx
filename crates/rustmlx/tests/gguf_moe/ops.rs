@@ -10,13 +10,18 @@ fn experts(fmt: GgufFormat, raw: &[u8], e: usize, n: usize, k: usize, d: Device)
     (GgufWeight::from_blocks(raw, fmt, &[e, n, k], d).unwrap(), each)
 }
 
-/// Per-row oracle: row (t, j) through `gguf_matmul` with its expert alone.
+/// Per-row oracle: row (t, j) through `gguf_matmul` with its expert alone (evaluated in one
+/// batched submission per call so all `t * s` independent 1-row nodes share one command buffer).
 fn per_row(x: &Array, idx: &[u32], each: &[GgufWeight]) -> Vec<u32> {
     let (t, s, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
+    let rows: Vec<Array> = (0..t * s)
+        .map(|r| x.slice(0, r / s, r / s + 1).slice(1, r % s, r % s + 1).reshape(&[1, k]).gguf_matmul(&each[idx[r] as usize]))
+        .collect();
+    let refs: Vec<&Array> = rows.iter().collect();
+    rustmlx::eval(&refs).unwrap();
     let mut out = vec![];
-    for r in 0..t * s {
-        let xr = x.slice(0, r / s, r / s + 1).slice(1, r % s, r % s + 1).reshape(&[1, k]);
-        out.extend(xr.gguf_matmul(&each[idx[r] as usize]).to_bits().unwrap());
+    for row in &rows {
+        out.extend(row.to_bits().unwrap());
     }
     out
 }

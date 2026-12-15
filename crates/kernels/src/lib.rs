@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 pub use metal;
 
+mod domains;
 mod generated;
 mod params;
 pub mod probe;
@@ -154,22 +155,38 @@ fn fnv1a_128(parts: &[&[u8]]) -> u128 {
     (u128::from(h1) << 64) | u128::from(h2)
 }
 
-fn open_pipeline_archive(device: &Device, source: &str) -> Option<Arc<PipelineArchive>> {
+fn archive_registry() -> &'static Mutex<HashMap<u128, Arc<PipelineArchive>>> {
     static ARCHIVES: std::sync::OnceLock<Mutex<HashMap<u128, Arc<PipelineArchive>>>> = std::sync::OnceLock::new();
+    ARCHIVES.get_or_init(|| {
+        extern "C" fn flush_at_exit() {
+            if let Ok(map) = archive_registry().try_lock() {
+                for arch in map.values() {
+                    arch.flush_nonblocking();
+                }
+            }
+        }
+        metal::sys::register_atexit(flush_at_exit);
+        Mutex::new(HashMap::new())
+    })
+}
+
+fn open_pipeline_archive(device: &Device, tag: &str, source: &str) -> Option<Arc<PipelineArchive>> {
     let dev_name = device.name();
-    let digest = fnv1a_128(&[dev_name.as_bytes(), b"|v3.2-safe-precise|", source.as_bytes()]);
-    let map_lock = ARCHIVES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let digest = fnv1a_128(&[dev_name.as_bytes(), b"|v3.2-safe-precise-s8|", tag.as_bytes(), b"|", source.as_bytes()]);
+    let mut map = archive_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(&digest) {
         return Some(existing.clone());
     }
     let dir = std::env::temp_dir().join("rustmlx-pipeline-cache");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("pso-{digest:032x}.metallib"));
+    let path = dir.join(format!("pso-{tag}-{digest:032x}.metallib"));
     let arch = Arc::new(PipelineArchive::open(device, path)?);
     map.insert(digest, arch.clone());
     Some(arch)
 }
+
+type DomainEntry = Result<(Library, Option<Arc<PipelineArchive>>)>;
+type DomainCache = Box<[std::sync::OnceLock<DomainEntry>; domains::NUM_DOMAINS]>;
 
 /// Device + queue + compiled library + pipeline cache.
 pub struct Context {
@@ -180,8 +197,11 @@ pub struct Context {
     pub max_buffer_length: usize,
     pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
     unarchived_compile: Mutex<()>,
-    /// Process-shared persistent `MTLBinaryArchive` cache (for `fold_mutant == 0`).
+    /// Process-shared persistent `MTLBinaryArchive` cache for `Domain::Core` (when `fold_mutant == 0`).
     binary_archive: Option<Arc<PipelineArchive>>,
+    /// Lazily compiled per-domain `MTLLibrary` + sharded `PipelineArchive` slices (`fold_mutant == 0`).
+    domain_libs: Option<DomainCache>,
+    use_pipeline_cache: bool,
     /// Generated (fused) kernels, compiled and failed (`generated`). Context-global.
     generated: Mutex<generated::Generated>,
     generated_hits: std::sync::atomic::AtomicUsize,
@@ -217,7 +237,7 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
 
 impl Context {
     pub fn new() -> Result<Self> {
-        Self::with_library_source(&full_source(), 0)
+        Self::with_library_source(&domains::Domain::Core.source(), 0)
     }
 
     /// **Test-only** (mutation testing, docs/MUTATION.md): a separate context, with its own
@@ -247,8 +267,14 @@ impl Context {
         let queue = device.new_command_queue()?;
         let library = device.new_library_with_source(source, &CompileOptions::bit_exact()?)?;
         let max_buffer_length = device.max_buffer_length();
-        let binary_archive = if fold_mutant == 0 && std::env::var_os("RUSTMLX_NO_PIPELINE_CACHE").is_none() {
-            open_pipeline_archive(&device, source)
+        let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTMLX_NO_PIPELINE_CACHE").is_none();
+        let binary_archive = if use_pipeline_cache {
+            open_pipeline_archive(&device, domains::Domain::Core.tag(), source)
+        } else {
+            None
+        };
+        let domain_libs = if fold_mutant == 0 {
+            Some(Box::new(std::array::from_fn(|_| std::sync::OnceLock::new())))
         } else {
             None
         };
@@ -260,6 +286,8 @@ impl Context {
             pipelines: Mutex::new(HashMap::new()),
             unarchived_compile: Mutex::new(()),
             binary_archive,
+            domain_libs,
+            use_pipeline_cache,
             generated: Mutex::new(generated::Generated::default()),
             generated_hits: std::sync::atomic::AtomicUsize::new(0),
             generated_misses: std::sync::atomic::AtomicUsize::new(0),
@@ -271,6 +299,28 @@ impl Context {
                 id
             },
         })
+    }
+
+    fn library_and_archive_for(&self, name: &str) -> Result<(&Library, Option<&PipelineArchive>)> {
+        let Some(slots) = &self.domain_libs else {
+            return Ok((&self.library, self.binary_archive.as_deref()));
+        };
+        let dom = domains::Domain::for_kernel(name);
+        if dom == domains::Domain::Core {
+            return Ok((&self.library, self.binary_archive.as_deref()));
+        }
+        let res = slots[dom as usize].get_or_init(|| {
+            let src = dom.source();
+            let lib = self.device.new_library_with_source(&src, &CompileOptions::bit_exact()?)?;
+            let arch = if self.use_pipeline_cache {
+                open_pipeline_archive(&self.device, dom.tag(), &src)
+            } else {
+                None
+            };
+            Ok((lib, arch))
+        });
+        let (lib, arch) = res.as_ref().map_err(Clone::clone)?;
+        Ok((lib, arch.as_deref()))
     }
 
     /// Compile an ad-hoc source with explicit options (used by probes).
@@ -288,7 +338,8 @@ impl Context {
             return Ok(p.clone());
         }
         drop(map);
-        let _serial = if self.binary_archive.is_none() {
+        let (lib, archive) = self.library_and_archive_for(name)?;
+        let _serial = if archive.is_none() {
             let g = self.unarchived_compile.lock().unwrap_or_else(|e| e.into_inner());
             let map2 = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = map2.get(name) {
@@ -299,7 +350,7 @@ impl Context {
         } else {
             None
         };
-        let p = Arc::new(self.device.new_compute_pipeline_with_archive(&self.library.function(name)?, self.binary_archive.as_deref())?);
+        let p = Arc::new(self.device.new_compute_pipeline_with_archive(&lib.function(name)?, archive)?);
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
@@ -315,11 +366,33 @@ impl Context {
         Ok(out)
     }
 
-    /// Persist the in-memory `MTLBinaryArchive` (if enabled and dirty) to disk atomically.
+    /// Persist all dirty `MTLBinaryArchive` shards across initialized domains to disk atomically.
     pub fn flush_binary_archive(&self) {
         if let Some(arch) = &self.binary_archive {
             arch.flush();
         }
+        if let Some(slots) = &self.domain_libs {
+            for slot in slots.iter() {
+                if let Some(Ok((_, Some(arch)))) = slot.get() {
+                    arch.flush();
+                }
+            }
+        }
+    }
+
+    /// Aggregate `(hits, misses)` across all initialized `PipelineArchive` domains.
+    pub fn binary_archive_stats(&self) -> (usize, usize) {
+        let (mut h, mut m) = self.binary_archive.as_ref().map_or((0, 0), |a| a.stats());
+        if let Some(slots) = &self.domain_libs {
+            for slot in slots.iter() {
+                if let Some(Ok((_, Some(arch)))) = slot.get() {
+                    let (sh, sm) = arch.stats();
+                    h += sh;
+                    m += sm;
+                }
+            }
+        }
+        (h, m)
     }
 
     pub fn buffer<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
@@ -532,5 +605,38 @@ mod tests {
         // (1 << 62) * 4 wraps to 0 in unchecked usize arithmetic
         assert!(matches!(ctx.empty::<f32>(1usize << 62), Err(Error::InvalidArgument(_))));
         assert!(matches!(ctx.empty::<u8>(ctx.device.max_buffer_length() + 1), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn all_domains_compile_resolve_and_hit_sharded_archive() {
+        use domains::Domain;
+        let probes: &[(Domain, &str)] = &[
+            (Domain::Core, "sum_rows_f32"),
+            (Domain::AttnKv, "attention_f32"),
+            (Domain::FlashAttn, "flash_decode_r1_d1_f32"),
+            (Domain::RelSinkAttn, "rel_sink_scores_f32"),
+            (Domain::QsaAttn, "qsa_pv_wide_f32"),
+            (Domain::LinearAttn, "gdr_params_layout"),
+            (Domain::QuantAffine, "qmatvec4_32_f32"),
+            (Domain::GgufBase, "gguf_qmatvec_n8_q8_0_f32"),
+            (Domain::MoeAndGgufMoe, "gather_gguf_qmatvec_q4_k_f32"),
+            (Domain::GgufIq, "gguf_qmatvec_iq2_xxs_f32"),
+            (Domain::Probe, "probe_add"),
+        ];
+        assert_eq!(probes.len(), domains::NUM_DOMAINS);
+        let ctx1 = Context::new().unwrap();
+        for &(dom, k) in probes {
+            assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
+            let _ = ctx1.pipeline(k).unwrap();
+        }
+        ctx1.flush_binary_archive();
+        let (h0, _) = ctx1.binary_archive_stats();
+
+        let ctx2 = Context::new().unwrap();
+        for &(_, k) in probes {
+            let _ = ctx2.pipeline(k).unwrap();
+        }
+        let (h1, _) = ctx2.binary_archive_stats();
+        assert!(h1 >= h0 + probes.len(), "expected archive hits on second context ({h0} -> {h1})");
     }
 }

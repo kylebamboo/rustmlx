@@ -196,91 +196,189 @@ impl Device {
         })
     }
 
-    /// Create a compute pipeline for `f`, consulting `archive` first when provided and inserting
-    /// newly compiled pipeline binaries into `archive` on cache miss. All accesses to the
-    /// underlying `MTLBinaryArchive` are serialized by `PipelineArchive`'s mutex while cache-miss
-    /// compilation runs unlocked across threads.
+    /// Look up an already-archived pipeline for `f` inside `arch` without JIT compilation
+    /// (`MTLPipelineOptionFailOnBinaryArchiveMiss = 4`). Caller must hold `arch`'s shard lock.
+    fn lookup_archived_pipeline(&self, f: &Function, arch: &BinaryArchive) -> Option<ComputePipeline> {
+        autorelease_pool(|| {
+            let cls = objc::class(c"MTLComputePipelineDescriptor")?;
+            let arr = objc::nsarray_one(arch.as_ptr())?;
+            // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
+            let desc = unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }?;
+            // SAFETY: live descriptor, function, and NSArray of MTLBinaryArchive.
+            unsafe {
+                msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id);
+                msg!((); desc.as_ptr(), "setBinaryArchives:", arr.as_ptr() => id);
+            }
+            let mut err_hit: id = NIL;
+            // SAFETY: serialized by caller's shard mutex; option 4 (`FailOnBinaryArchiveMiss`)
+            // performs an archive lookup without JIT compilation; reflection is nullable.
+            let hit = unsafe {
+                msg!(id; self.as_ptr(), "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                    desc.as_ptr() => id, 4usize => NSUInteger, core::ptr::null_mut::<id>() => *mut id, &mut err_hit as *mut id => *mut id)
+            };
+            // SAFETY: +1 or nil.
+            unsafe { Id::from_owned(hit) }.map(ComputePipeline)
+        })
+    }
+
+    /// Compile `f` directly into `arch` once (`addComputePipelineFunctionsWithDescriptor:error:`).
+    /// Caller must hold `arch`'s shard lock and a `CompilePermit`.
+    fn add_pipeline_to_archive(&self, f: &Function, arch: &BinaryArchive) -> bool {
+        for attempt in 0..2 {
+            let (ok, interrupted) = autorelease_pool(|| {
+                let Some(cls) = objc::class(c"MTLComputePipelineDescriptor") else { return (false, false) };
+                // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
+                let Some(desc) = (unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }) else {
+                    return (false, false);
+                };
+                // SAFETY: live descriptor and function.
+                unsafe { msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id) };
+                let mut add_err: id = NIL;
+                // SAFETY: serialized by caller's shard mutex; live MTLBinaryArchive and descriptor.
+                let added = unsafe {
+                    msg!(bool; arch.as_ptr(), "addComputePipelineFunctionsWithDescriptor:error:",
+                        desc.as_ptr() => id, &mut add_err as *mut id => *mut id)
+                };
+                if added {
+                    (true, false)
+                } else {
+                    // SAFETY: `add_err` is nil or the autoreleased NSError Metal stored.
+                    let log = unsafe { nserror_description(add_err) };
+                    (false, log.contains("XPC_ERROR_CONNECTION_INTERRUPTED"))
+                }
+            });
+            if ok {
+                return true;
+            }
+            if attempt == 0 && interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Create a compute pipeline for `f`, consulting the sharded `archive` first when provided.
+    /// On a cache miss, compiles `f` once into its target shard (`addComputePipelineFunctions`)
+    /// and materializes the `ComputePipeline` via `FailOnBinaryArchiveMiss` (avoiding double JIT
+    /// compilation while allowing up to `ARCHIVE_SHARDS` shards to compile concurrently).
     pub fn new_compute_pipeline_with_archive(&self, f: &Function, archive: Option<&PipelineArchive>) -> Result<ComputePipeline> {
         let Some(pa) = archive else {
             return self.new_compute_pipeline(f);
         };
-        if let Ok(guard) = pa.inner.lock() {
-            let hit = autorelease_pool(|| {
-                let cls = objc::class(c"MTLComputePipelineDescriptor")?;
-                let arr = objc::nsarray_one(guard.0.as_ptr())?;
-                // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
-                let desc = unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }?;
-                // SAFETY: live descriptor, function, and NSArray of MTLBinaryArchive.
-                unsafe {
-                    msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id);
-                    msg!((); desc.as_ptr(), "setBinaryArchives:", arr.as_ptr() => id);
-                }
-                let mut err_hit: id = NIL;
-                // SAFETY: serialized on `pa.inner`; option 4 (`MTLPipelineOptionFailOnBinaryArchiveMiss`)
-                // performs an archive lookup without JIT compilation; reflection is nullable (`null_mut()`).
-                let hit = unsafe {
-                    msg!(id; self.as_ptr(), "newComputePipelineStateWithDescriptor:options:reflection:error:",
-                        desc.as_ptr() => id, 4usize => NSUInteger, core::ptr::null_mut::<id>() => *mut id, &mut err_hit as *mut id => *mut id)
-                };
-                // SAFETY: +1 or nil.
-                unsafe { Id::from_owned(hit) }.map(ComputePipeline)
-            });
+        let fname = f.name();
+        let shard = pa.shard_for(&fname);
+        if let Ok(guard) = shard.inner.lock()
+            && let Some(ps) = self.lookup_archived_pipeline(f, &guard.0)
+        {
             drop(guard);
-            if let Some(ps) = hit {
+            pa.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ps);
+        }
+        let permit = CompilePermit::acquire();
+        if let Ok(mut guard) = shard.inner.lock() {
+            if let Some(ps) = self.lookup_archived_pipeline(f, &guard.0) {
+                drop(guard);
+                drop(permit);
+                pa.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(ps);
+            }
+            if self.add_pipeline_to_archive(f, &guard.0)
+                && let Some(ps) = self.lookup_archived_pipeline(f, &guard.0)
+            {
+                guard.1 += 1;
+                if guard.1 >= ARCHIVE_FLUSH_THRESHOLD && guard.0.serialize_to_path(&shard.path) {
+                    guard.1 = 0;
+                }
+                drop(guard);
+                drop(permit);
+                pa.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(ps);
             }
         }
-        // Cache miss: compile unlocked so parallel worker threads compile simultaneously.
-        let ps = self.new_compute_pipeline(f)?;
-        let should_flush = if let Ok(mut guard) = pa.inner.lock() {
-            let added = autorelease_pool(|| {
-                let Some(cls) = objc::class(c"MTLComputePipelineDescriptor") else { return false };
-                // SAFETY: `cls` is MTLComputePipelineDescriptor; `alloc`/`init` returns +1 or nil.
-                let Some(desc) = (unsafe { Id::from_owned(msg!(id; msg!(id; cls, "alloc"), "init")) }) else { return false };
-                // SAFETY: live descriptor and function.
-                unsafe { msg!((); desc.as_ptr(), "setComputeFunction:", f.as_ptr() => id) };
-                let mut add_err: id = NIL;
-                // SAFETY: serialized on `pa.inner`; live MTLBinaryArchive and descriptor.
-                unsafe {
-                    msg!(bool; guard.0.as_ptr(), "addComputePipelineFunctionsWithDescriptor:error:",
-                        desc.as_ptr() => id, &mut add_err as *mut id => *mut id)
-                }
-            });
-            if added {
-                guard.1 += 1;
-            }
-            guard.1 >= 24
-        } else {
-            false
-        };
-        if should_flush {
-            pa.flush();
-        }
-        Ok(ps)
+        drop(permit);
+        pa.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.new_compute_pipeline(f)
     }
 }
 
-/// Synchronized persistent `MTLBinaryArchive` backed by an on-disk `.metallib` path.
-pub struct PipelineArchive {
+const ARCHIVE_SHARDS: usize = 8;
+const ARCHIVE_FLUSH_THRESHOLD: usize = 4;
+
+struct ArchiveShard {
     inner: std::sync::Mutex<(BinaryArchive, usize)>,
     path: std::path::PathBuf,
 }
 
-impl PipelineArchive {
-    pub fn open(device: &Device, path: std::path::PathBuf) -> Option<Self> {
-        let existing = path.is_file().then(|| path.to_str()).flatten();
-        let arch = device.new_binary_archive(existing).or_else(|| device.new_binary_archive(None))?;
-        Some(Self { inner: std::sync::Mutex::new((arch, 0)), path })
+impl ArchiveShard {
+    fn flush_blocking(&self) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        if guard.1 > 0 && guard.0.serialize_to_path(&self.path) {
+            guard.1 = 0;
+        }
     }
 
-    /// Persist the archive to disk atomically if new pipeline functions were added since the last flush.
-    pub fn flush(&self) {
-        let Ok(mut guard) = self.inner.lock() else { return };
-        if guard.1 == 0 {
-            return;
-        }
-        if guard.0.serialize_to_path(&self.path) {
+    fn flush_try(&self) {
+        let Ok(mut guard) = self.inner.try_lock() else { return };
+        if guard.1 > 0 && guard.0.serialize_to_path(&self.path) {
             guard.1 = 0;
+        }
+    }
+}
+
+/// Sharded, synchronized persistent `MTLBinaryArchive` set backed by `ARCHIVE_SHARDS` on-disk
+/// `.metallib` files so parallel threads compile and read disjoint shards without contention.
+pub struct PipelineArchive {
+    shards: Vec<ArchiveShard>,
+    hits: std::sync::atomic::AtomicUsize,
+    misses: std::sync::atomic::AtomicUsize,
+}
+
+impl PipelineArchive {
+    pub fn open(device: &Device, base_path: std::path::PathBuf) -> Option<Self> {
+        let parent = base_path.parent()?;
+        let stem = base_path.file_stem()?.to_str()?;
+        let mut shards = Vec::with_capacity(ARCHIVE_SHARDS);
+        for idx in 0..ARCHIVE_SHARDS {
+            let path = parent.join(format!("{stem}-s{idx}.metallib"));
+            let existing = path.is_file().then(|| path.to_str()).flatten();
+            let arch = device.new_binary_archive(existing).or_else(|| device.new_binary_archive(None))?;
+            shards.push(ArchiveShard { inner: std::sync::Mutex::new((arch, 0)), path });
+        }
+        Some(Self {
+            shards,
+            hits: std::sync::atomic::AtomicUsize::new(0),
+            misses: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn shard_for(&self, func_name: &str) -> &ArchiveShard {
+        let h = func_name
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |acc, b| (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        &self.shards[(h as usize) % self.shards.len()]
+    }
+
+    /// Return `(hits, misses)` served by this archive instance.
+    pub fn stats(&self) -> (usize, usize) {
+        (
+            self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            self.misses.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Persist all dirty shards to disk atomically (blocking lock).
+    pub fn flush(&self) {
+        for s in &self.shards {
+            s.flush_blocking();
+        }
+    }
+
+    /// Non-blocking best-effort flush safe for `atexit` process teardown (`try_lock` only).
+    pub fn flush_nonblocking(&self) {
+        for s in &self.shards {
+            s.flush_try();
         }
     }
 }
@@ -344,15 +442,23 @@ impl ResourceOptions {
     pub const SHARED: ResourceOptions = ResourceOptions(0);
 }
 
-const MAX_CONCURRENT_COMPILES: usize = 4;
+fn max_concurrent_compiles() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(4, 12))
+            .unwrap_or(8)
+    })
+}
 
 struct CompilePermit;
 
 impl CompilePermit {
     fn acquire() -> Self {
+        let cap = max_concurrent_compiles();
         let (lock, cvar) = compile_gate();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= MAX_CONCURRENT_COMPILES {
+        while *active >= cap {
             active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
         }
         *active += 1;

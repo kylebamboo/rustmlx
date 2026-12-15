@@ -263,20 +263,20 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 b.dtype().load(xb[(p.b_off + bz as i64 * p.b_bs + kk as i64 * p.b_rs + j as i64 * p.b_cs) as usize])
             };
             let seg = prim == Prim::SegMatmul;
-            let mut y = Vec::with_capacity(n);
-            for bz in 0..p.batch as usize {
-                for i in 0..m {
-                    for j in 0..nn {
-                        let v = if seg {
-                            reference::linalg::seg_dot(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
-                        } else {
-                            reference::linalg::dot_chain(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
-                        };
-                        y.push(odt.store(v));
-                    }
-                }
+            if m == 0 || nn == 0 {
+                vec![]
+            } else {
+                reference::linalg::par_generate(p.batch as usize * m * nn, k, |idx| {
+                    let (j, rem) = (idx % nn, idx / nn);
+                    let (i, bz) = (rem % m, rem / m);
+                    let v = if seg {
+                        reference::linalg::seg_dot(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
+                    } else {
+                        reference::linalg::dot_chain(k, |kk| at(bz, i, kk), |kk| bt(bz, kk, j))
+                    };
+                    odt.store(v)
+                })
             }
-            y
         }
         Prim::Random { key, uniform } => {
             let b = reference::random::bits(key, n);
