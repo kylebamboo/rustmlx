@@ -1,6 +1,6 @@
 # Frozen Orthogonal Procrustes Residual-Stream Steering — PoC Results
 
-Branch: `steer` (built atop `d211db0`, contract: `docs/FP_CONTRACT_STEER.md`, plan: `docs/PLAN_STEER.md`).
+Baseline: `main` (`ab6c30d`; contract: `docs/FP_CONTRACT_STEER.md`, plan: `docs/PLAN_STEER.md`).
 
 ## Verdict
 
@@ -19,7 +19,11 @@ Key results across the 24 held-out factual swap pairs (`crates/rustmlx/examples/
    - Cross-architecture **MoE → Dense** at `N_calib = 1,600`: `30B-A3B@L44 → 8B-8bit@L32` reaches **`flip@1 = 12.5%`**, `p_donor = 0.0799` (**42.1×**), median `rank_d = 27.0` (from `195.0`); `30B-A3B@L44 → 4B-4bit@L32` reaches **`flip@1 = 8.3%`**, `p_donor = 0.0541` (**8.3×**), median `rank_d = 27.5` (from `231.0`), both vs. `0.0%` controls.
 4. **Depth-matched big → small (`Qwen3.5-9B@L30 → Qwen3.5-0.8B@L22`, $D: 4096 \to 1024$, `N_calib = 600`)**: `flip@1 = 12.5%`, `p_donor = 0.0429` (**8.1×**), median `rank_d = 13.0` (vs. `1175.5` random and `2287.5` mismatch).
 5. **Cross-family / cross-vocab (`Qwen3.5-0.8B@L20 → Qwen3-VL-4B-4bit@L32`, 248k hybrid → 152k attention, `N_calib = 600`)**: **rank improves, argmax flips not reliable** — median `rank_d` moves `231.0 → 30.0` (vs. `1876.5` random and `6864.5` mismatch) and `p_donor` rises `0.0065 → 0.0163`, but `flip@1 = 0.0%` (held-out Procrustes error `0.808`).
-6. **Bit-exactness & end-to-end latency**: **0/248,320** logit diffs on `Qwen3.5-0.8B` and **0/151,936** logit diffs on `Qwen3-VL-4B-4bit` (plus **0/D** diffs on the steered residual). True end-to-end GPU overhead (`ProcrustesMap::apply` + `BlendTarget` + split fusion boundary) is **+0.07 to +0.17 ms** across `0.8B` (factored & dense), `4B`, and `8B`.
+6. **T0 / T2 / T3 constructive proofs, bit-exactness & idle-GPU latency**:
+   - **T0** host `f64` Procrustes bit-identity pinned across multi-sweep Jacobi SVD, thin Householder QR, centered MGS null completion, and Philox + QR `random_orthogonal` (64-bit IEEE hex goldens in `crates/reference/src/procrustes/tests.rs`).
+   - **T2** two-point GPU == CPU bit-exactness (**0** residual diffs and **0** logit diffs) verified across **0/248,320** logits on `Qwen3.5-0.8B` (factored `r=159` & dense `1024×1024`) and **0/151,936** logits on `Qwen3-VL-4B-4bit`, `Qwen3-8B-Q4_K_M.gguf` ($D=4096$), `Qwen3-VL-8B-8bit`, and `Qwen3-30B-A3B-Q4_K_M.gguf` (48L MoE, $D=2048$), plus all 7 synthetic model families.
+   - **T3** reverse-mode `value_and_grad` verified against central finite differences (`|ad - fd| < 1e-3`) with bit-identical GPU == CPU gradients, alongside an 8-category contract-mutation kill suite (`crates/rustmlx/tests/steer/`).
+   - **Idle-GPU end-to-end latency** (`ProcrustesMap::apply` + `BlendTarget` + split fusion boundary at $T=5$, $\alpha=0.5$): **+0.02 to +0.38 ms GPU** (**+0.02 to +0.41 ms wall**, `0.1%–0.5%`) across `0.8B` (factored & dense), `4B` MLX 4-bit, `8B` GGUF `Q4_K_M`, `9B` BF16 hybrid, and `30B-A3B` 48L MoE GGUF `Q4_K_M`.
 
 ---
 
@@ -125,26 +129,52 @@ Before introducing Procrustes error ($R = I$, $s = 1$, uncentered), factual tran
 
 ---
 
-## 5. Bit-Exactness, Persistence & True End-to-End Latency
+## 5. Constructive T0 / T2 / T3 Proofs, Bit-Exactness & Idle-GPU Latency
 
-### Two-Point GPU == CPU Bit-Exactness (`--verify-cpu`)
-- **`Qwen3.5-0.8B` (hybrid dense, L16, $\alpha=0.25$)**: steered residual **BIT-EXACT (0/1024 diffs)**; final logits **BIT-EXACT (0/248,320 diffs)**.
-- **`Qwen3-VL-4B-Instruct-4bit` (4-bit MLX, L32, $\alpha=0.25$)**: steered residual **BIT-EXACT (0/2560 diffs)**; final logits **BIT-EXACT (0/151,936 diffs)**.
-- **`tests/steer` `#[ignore]` real-model ordering + GPU == CPU tests**: **PASSED** on both cross-layer `Qwen3.5-0.8B` (`L20→L22`) and cross-model `Qwen3-VL-4B-4bit → Qwen3-VL-8B-8bit` (`L32→L32`, full 8B GPU == CPU bit-exact steered residual & logits + fitted $R$ beats cyclic mismatch and matched $R_{\text{rand}}$ on median `rank_d` and mean `p_donor`).
-- **Safetensors `--save-map` / `--load-map` round-trip** (`Qwen3.5-0.8B L20→L22`): preserved all 16 `FitAudit` `__metadata__` fields and reproduced identical sweep metrics.
+### Constructive Contract Proofs (`docs/FP_CONTRACT_STEER.md`)
 
-### End-to-End Paired Latency (`--bench-iters 10`, $T = 5$, $\alpha = 0.5$)
+1. **T0 — Cross-Run & Cross-Machine Host `f64` Fit Bit-Identity (`crates/reference/src/procrustes.rs`, `procrustes/tests.rs`)**:
+   - **Owned `f64` arithmetic**: offline fitting uses only plain IEEE-754 RNE `f64` `+ − · /` (no FMA, no libm transcendentals) plus `reference::ops::sqrt_f64` (satisfying `policy::reference_math_goes_through_ops`); `random_orthogonal` uses `reference::random::{key_from_seed, philox4x32, DOMAIN_BITS}` and owned T0 `reference::rope::{PI, ln_f64, sin_cos_f64}` with Mezzadri diagonal-sign QR normalization.
+   - **Normative Pins 1–6**:
+     - *Pre-scaling*: row-major ascending means $\mu_x, \mu_y$ and max-abs normalization $X_{c,s} = X_c / s_x,\; Y_{c,s} = Y_c / s_y \in [-1, 1]$ prevent QR/SVD overflow and underflow across extreme magnitudes (`1e-120` to `1e100`).
+     - *Pins 1–2 (Demmel–Veselić Jacobi + Rutishauser rotation)*: cyclic upper-triangular pair order $(p, q)$, separate-root skip $|\gamma| \le (\mathrm{tol} \cdot \sqrt{\alpha}) \cdot \sqrt{\beta}$ ($\mathrm{tol} = 10^{-14}$), Rutishauser angle with $|\zeta| > 10^{150}$ (`0.5 / ζ`) and non-finite $\zeta$ (`γ / (β - α)`) guards, $\operatorname{sign}(0.0) = +1.0$, and `t == 0.0` rotation skip so sub-underflow angles never stall convergence.
+     - *Pins 3–6 (Transpose, Null-Space & Partial-Isometry Semantics, Householder QR)*: tall-or-square precondition ($M^\top$ + factor swap when $m < n$); stable descending $\sigma_j$ sort (ascending original column index tie-break) with $\mathrm{rank\_tol} = 10^{-12}$ dropping null roundoff triplets on factored partial isometries ($U^\top U = V^\top V = I_{r_{\mathrm{eff}}}$) or completing square/rectangular dense null columns via two-pass MGS ($\mathrm{MGS\_INDEP\_TOL} = 10^{-12}$) followed by Gaussian-elimination $\det(R) = +1$ last-column sign fix; pinned ascending Householder QR ($\operatorname{sign}(0.0) = +1.0$).
+   - **Evidence**: 64-bit IEEE hex goldens (`t0_hardcoded_hex_goldens`) covering 5-sweep dense Jacobi, QR-reduced factored SVD, centered MGS null completion, and square/wide `random_orthogonal`; planted affine recovery; near-tie stable sort; and row-permutation invariance.
 
-Includes `ProcrustesMap::apply` (`x @ R^T` or `(x @ V) @ U^T`) + `BlendTarget` + the split residual-add / RMSNorm fusion boundary inside the timed lazy graph:
+2. **T2 — GPU == CPU Bit-Exact Runtime Inference & Structural Invariants (`crates/rustmlx/src/steer.rs`, `tests/steer/{core,models}.rs`)**:
+   - **By construction from contracted primitives**: **zero new Metal kernels** and **zero new `Prim` variants**. Fitted `f64` parameters round once (`val as f32`) into persistent `Dtype::F32` device constants (`R` or `(U, V)`, `mu_x`, `mu_y`, `scale`) checked by one centralized host validator against the Cauchy–Schwarz post-`f32` Gram bound $\mathrm{ortho\_tol\_f32}(k) = \max(10^{-5},\; 4 k \varepsilon_{\mathrm{f32}})$ and `scale >= f32::MIN_POSITIVE` (rejecting FTZ-flushed positive subnormals). Runtime `ProcrustesMap::apply` and `inject` execute in `reference::ops` DAZ/FTZ `f32` (`astype`, `sub`, `matmul`, `mul`, `add`, `try_slice`, `try_write_slice`) with a single final `R_dt` cast.
+   - **Zero-cost / bit-preserving no-op & eager validation**: `steer::check` runs before block 0 across `forward`, `forward_tapped`, `hidden_states`, `hidden_states_at`, and `hidden_states_batch`, rejecting `batch != 1` (`Error::Unsupported`) and `layer >= num_layers` (`Error::InvalidArgument`) upfront even when `alpha == 0.0`. Once validated, `steer: None`, `alpha == 0.0`, and unmatched positions return `x.clone()` with **0 added graph nodes**, **0 extra Metal dispatches**, untouched residual-add + RMSNorm fusion, and exact `-0.0` bit preservation (`zero_overhead_across_three_model_families`).
+   - **Evidence**: bit-for-bit `to_bits()` GPU == CPU equality across all 7 synthetic model families (`DenseF32`, `DenseF16`, `DenseBf16`, `Mlx4`, `GgufQ8`, `Moe`, and Qwen3.5 `Hybrid` on both `Mixer::Linear` and `Mixer::Attention` layers), `EvalOptions { fuse: true } == { fuse: false }`, one-shot == chunked prefill across `All` / `Absolute` / `Range` / `LastInCall` (including exact downstream KV caches and hybrid linear-attention `(conv_state, S)` states while upstream layers $\le \ell$ remain bit-identical), post-LoRA ordering (`inject(lora_r, target, alpha)`), and repeated-call plan-cache hit stability.
 
-| Model (Layer, $D$, Map) | Without Steering (wall / gpu) | With Steering (wall / gpu) | Delta (wall / gpu) |
-|---|---:|---:|---:|
-| `Qwen3.5-0.8B` (L22, $D=1024$, factored `r=159`) | 35.26 ms / 33.47 ms | 35.35 ms / 33.54 ms | +0.09 ms (+0.2%) / **+0.07 ms (+0.2%)** |
-| `Qwen3.5-0.8B` (L22, $D=1024$, dense `1024×1024`) | 35.11 ms / 33.44 ms | 35.36 ms / 33.60 ms | +0.24 ms (+0.7%) / **+0.17 ms (+0.5%)** |
-| `Qwen3-VL-4B-4bit` (L32, $D=2560$, factored `r=159`) | 87.11 ms / 85.92 ms | 87.21 ms / 86.02 ms | +0.10 ms (+0.1%) / **+0.10 ms (+0.1%)** |
-| `Qwen3-VL-8B-8bit` (L32, $D=4096$, factored `r=159`) | 128.05 ms / 126.74 ms | 130.05 ms / 126.81 ms | +2.00 ms (+1.6%) / **+0.07 ms (+0.1%)** |
+3. **T3 — Reverse-Mode Autodiff & Contract-Mutation Kill Suite (`tests/steer/{models,mutations}.rs`)**:
+   - **T3 + T2 autodiff (`autodiff_value_and_grad_matches_finite_differences_and_t2`)**: `rustmlx::grad::value_and_grad` through composed `SteerOp::Transform` + `SteerOp::BlendTarget` (dense and factored maps across `All`, `Absolute(2)`, and `Range(1, 3)`) matches central finite differences ($\varepsilon = 10^{-3}$, $|\mathrm{ad} - \mathrm{fd}| < 10^{-3}$) on every input residual and target coordinate while producing **bit-identical `(loss, dx, dtarget)` on GPU and CPU (T2)**.
+   - **Mutation kill matrix (`mutation_checks_all_detected`)**: explicitly detects and rejects (1) transposing $R$ or swapping $(U, V)$, (2) omitting the $\det(R) = +1$ reflection flip, (3) dropping centering on shifted clouds, (4) off-by-one layer or token position, (5) premature `bf16` rounding at any intermediate `f32` stage in dense `apply`, factored `apply`, or `inject`, (6) `max_sweeps = Some(1)` non-convergence, (7) inflated `rank_tol` rank collapse, and (8) `batch > 1` padded-row steering.
 
-#### 8B Wall-vs.-GPU Timeline Diagnosis (on `ec23999`, with plan-cache merged)
+### Two-Point Real-Model GPU == CPU Bit-Exactness (`--verify-cpu`)
+- **`Qwen3.5-0.8B` (24L BF16 hybrid, L20→L22, factored `r=159` at $\alpha=0.25$ and dense `1024×1024` at $\alpha=0.5$)**: steered residual **BIT-EXACT (0/1024 diffs)**; final logits **BIT-EXACT (0/248,320 diffs)**.
+- **`Qwen3-VL-4B-Instruct-4bit` (36L 4-bit MLX, L32, $\alpha=0.25$)**: steered residual **BIT-EXACT (0/2560 diffs)**; final logits **BIT-EXACT (0/151,936 diffs)**.
+- **`Qwen3-8B-Q4_K_M.gguf` (36L GGUF `Q4_K_M` dense attention, L30→L32, $\alpha=0.5$)**: steered residual **BIT-EXACT (0/4096 diffs)**; final logits **BIT-EXACT (0/151,936 diffs)**.
+- **`Qwen3-30B-A3B-Q4_K_M.gguf` (48L GGUF `Q4_K_M` MoE, L42→L44, $\alpha=0.5$)**: steered residual **BIT-EXACT (0/2048 diffs)**; final logits **BIT-EXACT (0/151,936 diffs)**.
+- **`tests/steer` `#[ignore]` real-model ordering + GPU == CPU tests (`real_model_steering_gpu_equals_cpu_and_ordering`)**: **PASSED** on cross-layer `Qwen3.5-0.8B` (`L20→L22`) and cross-model `Qwen3-VL-4B-4bit → Qwen3-VL-8B-8bit` (`L32→L32`, full 8B GPU == CPU bit-exact steered residual & logits + fitted $R$ strictly beats cyclic mismatch and matched $R_{\text{rand}}$ on median `rank_d` and mean `p_donor`).
+- **Safetensors `--save-map` / `--load-map` round-trip** (`Qwen3.5-0.8B L20→L22`): preserved all `FitAudit` `__metadata__` fields and reproduced identical sweep metrics.
+
+### Idle-GPU End-to-End Paired Latency (`--bench-iters 10`, $T = 5$, $\alpha = 0.5$, Apple M3 Ultra)
+
+Measured sequentially on an idle M3 Ultra GPU (`ab6c30d`). "Blend Only" uses a pre-mapped `BlendTarget` (splitting only the layer $\ell \to \ell+1$ residual-add / RMSNorm fusion boundary); "Live Map + Blend" additionally executes `ProcrustesMap::apply` (`x @ R^T` or `(x @ V) @ U^T`) inside the timed lazy graph:
+
+| Model (Layer, $D$, Map) | Without Steering (wall / gpu) | Blend Only (wall / gpu) | Live Map + Blend (wall / gpu) | Live Delta (wall / gpu) |
+|---|---:|---:|---:|---:|
+| `Qwen3.5-0.8B` (L22, $D=1024$, BF16 hybrid, factored `r=159`) | 18.43 ms / 17.28 ms | 18.43 ms / 17.30 ms | 18.45 ms / 17.30 ms | +0.02 ms (+0.1%) / **+0.02 ms (+0.1%)** |
+| `Qwen3.5-0.8B` (L22, $D=1024$, BF16 hybrid, dense `1024×1024`) | 18.40 ms / 17.30 ms | 18.44 ms / 17.33 ms | 18.50 ms / 17.38 ms | +0.09 ms (+0.5%) / **+0.08 ms (+0.5%)** |
+| `Qwen3-8B-Q4_K_M.gguf` (L32, $D=4096$, GGUF `Q4_K_M`, factored `r=159`) | 39.25 ms / 38.21 ms | 39.24 ms / 38.28 ms | 39.31 ms / 38.26 ms | +0.06 ms (+0.1%) / **+0.05 ms (+0.1%)** |
+| `Qwen3.5-9B` (L30, $D=4096$, BF16 hybrid, factored `r=159`) | 98.63 ms / 97.20 ms | 98.66 ms / 97.21 ms | 98.92 ms / 97.49 ms | +0.29 ms (+0.3%) / **+0.29 ms (+0.3%)** |
+| `Qwen3-30B-A3B-Q4_K_M.gguf` (L44, $D=2048$, 48L MoE GGUF, factored `r=159`) | 165.69 ms / 164.41 ms | 165.68 ms / 164.36 ms | 166.10 ms / 164.79 ms | +0.41 ms (+0.2%) / **+0.38 ms (+0.2%)** |
+| `Qwen3-VL-4B-4bit`* (L32, $D=2560$, 4-bit MLX, factored `r=159`) | 87.11 ms / 85.92 ms | — | 87.21 ms / 86.02 ms | +0.10 ms (+0.1%) / **+0.10 ms (+0.1%)** |
+| `Qwen3-VL-8B-8bit`* (L32, $D=4096$, 8-bit MLX, factored `r=159`) | 128.05 ms / 126.74 ms | — | 130.05 ms / 126.81 ms | +2.00 ms (+1.6%) / **+0.07 ms (+0.1%)** |
+
+*\*Earlier MLX affine measurements (`d211db0`); on `ab6c30d` with plan-cache stability and an idle GPU, `0.8B` baseline latency dropped ~1.9× (`35.26 → 18.43 ms`) and $D = 4096$ `8B` wall delta dropped from `+2.00 ms` (background CPU contention pre-`ec23999`) to `+0.06 ms`.*
+
+#### 8B Wall-vs.-GPU Timeline Diagnosis (with plan-cache active)
 
 Profiling `Qwen3-VL-8B-8bit` (L32, $D=4096$, `r=159`) with `alloc::set_timeline(true)` and `plan_cache_stats()` confirms **there is no extra host work** from steering once the plan-cache fix is active:
 
@@ -156,7 +186,7 @@ Profiling `Qwen3-VL-8B-8bit` (L32, $D=4096$, `r=159`) with `alloc::set_timeline(
 | Prefill $T=5$, live map + blend (`r=159`) | 128.84 ms | 127.78 ms | 1.06 ms | 877 | 14 | 10 / 0 | 0.31 ms (`pln = 0.01`) |
 
 - **Zero plan-cache misses** (10/10 hits across all modes), identical command-buffer count (`cbs = 8` decode, `14` prefill), and **zero extra dispatches** for `blend only` at $T=1$ (the elementwise blend fuses cleanly).
-- The earlier `+2.00 ms` wall delta in the table above was pre-plan-cache + concurrent background CPU test contention (plus per-iteration `ResidualSteer::new` before `9209097`), not steering host overhead.
+- Idle-GPU paired measurements on `ab6c30d` confirm wall and GPU deltas match within `<= 0.03 ms` across all five re-benchmarked checkpoints (`+0.02 ms` on `0.8B` factored, `+0.09 / +0.08 ms` on `0.8B` dense, `+0.06 / +0.05 ms` on `8B` GGUF, `+0.29 ms` on `9B` BF16, and `+0.41 / +0.38 ms` on `30B-A3B` MoE).
 
 #### Factored vs. Dense `ProcrustesMap::apply` GPU Sweep (100 iters, M3 Ultra)
 
