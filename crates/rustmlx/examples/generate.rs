@@ -86,6 +86,8 @@ adapter, attention & long-context KV options:
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
   --mtp[=K]                        Qwen4 NextN/MTP lossless speculative decoding (K=1..3 draft tokens; 0 disables)
+  --draft-model PATH               External small draft model (.gguf or dir) for lossless speculative decoding
+  --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
@@ -113,6 +115,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut attn: Option<rustmlx::AttnImpl> = None;
     let mut matmul = rustmlx::MatmulImpl::Exact;
     let mut mtp_draft_k: Option<usize> = None;
+    let mut draft_model_path: Option<String> = None;
+    let mut draft_k: usize = 4;
     let mut use_jinja = true;
     let mut chat_template: Option<String> = None;
     let mut chat_template_kwargs: Option<String> = None;
@@ -197,6 +201,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => mtp_draft_k = Some(value.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
+                "--draft-model" => draft_model_path = Some(value),
+                "--draft-k" => {
+                    draft_k = value.parse().unwrap_or_else(|_| bad("an integer in 1..=7"));
+                    if !(1..=rustmlx::spec::MAX_SPEC_DRAFT_K).contains(&draft_k) {
+                        bad("an integer in 1..=7");
+                    }
+                }
                 "--chat-template" => chat_template = Some(value),
                 "--chat-template-file" => {
                     let s = std::fs::read_to_string(&value).map_err(|e| {
@@ -406,6 +417,29 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         );
     }
 
+    let draft_model = if let Some(ref dpath) = draft_model_path {
+        let ddir = std::path::Path::new(dpath.as_str());
+        let mut dm = if ddir.extension().is_some_and(|e| e == "gguf") {
+            let g = rustmlx::gguf::Gguf::open(ddir, device)?;
+            g.check_arch()?;
+            g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
+        } else {
+            LlamaModel::load(ddir, device)?
+        };
+        if dm.config.vocab_size != model.config.vocab_size {
+            return Err(rustmlx::Error::InvalidArgument(format!(
+                "--draft-model vocab_size ({}) != target vocab_size ({})",
+                dm.config.vocab_size, model.config.vocab_size
+            )));
+        }
+        dm.attn_impl = resolved_attn;
+        dm.matmul_impl = matmul;
+        dm.exec_mode = model.exec_mode;
+        Some(dm)
+    } else {
+        None
+    };
+
     let t1 = Instant::now();
     let mut first: Option<std::time::Duration> = None;
     let mut printed = 0usize;
@@ -431,38 +465,60 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             }
         }
     };
-    let (out, mtp_acc, mtp_prop) = match (
-        mtp_draft_k.filter(|&k| k > 0 && adapter.is_none()),
-        model.qwen4.as_deref().and_then(|q| q.mtp.as_deref()),
-    ) {
-        (Some(k), Some(mtp)) => {
-            let mut mtp_state = rustmlx::qwen4::Qwen4MtpState::new(kv);
-            mtp.generate_with_sampler_in(
-                &model,
-                &mut cache,
-                &mut mtp_state,
-                &ids,
-                max_new,
-                &stop,
-                &params,
-                &mut sampler_state,
-                Key::new(seed),
-                k,
-                &mut on_tok,
-            )?
-        }
-        _ => {
-            let toks = model.generate_with_sampler_in(
-                &mut cache,
-                &ids,
-                max_new,
-                &stop,
-                &params,
-                &mut sampler_state,
-                Key::new(seed),
-                &mut on_tok,
-            )?;
-            (toks, 0, 0)
+    let (out, mtp_acc, mtp_prop, spec_label) = if let Some(ref dm) = draft_model {
+        let mut proposer = rustmlx::spec::DraftModelProposer::new(dm, kv)?;
+        let (toks, stats) = rustmlx::spec::generate_speculative(
+            &model,
+            &mut cache,
+            &mut proposer,
+            &ids,
+            max_new,
+            params.temperature,
+            draft_k,
+            draft_k,
+            seed,
+            |t| stop.contains(&t),
+            |t| {
+                on_tok(t);
+                Ok(())
+            },
+        )?;
+        (toks, stats.total_accepted, stats.total_drafted, "Spec")
+    } else {
+        match (
+            mtp_draft_k.filter(|&k| k > 0 && adapter.is_none()),
+            model.qwen4.as_deref().and_then(|q| q.mtp.as_deref()),
+        ) {
+            (Some(k), Some(mtp)) => {
+                let mut mtp_state = rustmlx::qwen4::Qwen4MtpState::new(kv);
+                let (toks, acc, prop) = mtp.generate_with_sampler_in(
+                    &model,
+                    &mut cache,
+                    &mut mtp_state,
+                    &ids,
+                    max_new,
+                    &stop,
+                    &params,
+                    &mut sampler_state,
+                    Key::new(seed),
+                    k,
+                    &mut on_tok,
+                )?;
+                (toks, acc, prop, "MTP")
+            }
+            _ => {
+                let toks = model.generate_with_sampler_in(
+                    &mut cache,
+                    &ids,
+                    max_new,
+                    &stop,
+                    &params,
+                    &mut sampler_state,
+                    Key::new(seed),
+                    &mut on_tok,
+                )?;
+                (toks, 0, 0, "MTP")
+            }
         }
     };
     println!();
@@ -474,7 +530,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let decode_n = out.len().saturating_sub(1);
     if mtp_prop > 0 {
         eprintln!(
-            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s (MTP accepted {mtp_acc}/{mtp_prop} = {:.1}%)",
+            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s ({spec_label} accepted {mtp_acc}/{mtp_prop} = {:.1}%)",
             ids.len(),
             prefill,
             ids.len() as f64 / prefill.as_secs_f64(),
