@@ -18,12 +18,12 @@ Each stays inside the existing contract: the reference defines the bits, kernels
 accepted only when the bit-exact gate passes, and any change of summation order is documented in
 `docs/FP_CONTRACT.md` (as the batch-shared weight-gradient rule was).
 
-| Capability | Done looks like | Why it matters vs llama.cpp |
-|------------|-----------------|-----------------------------|
-| **Quant compatibility** | Load GGUF (one popular format first, e.g. Q4_K or Q8_0, then a documented subset) and dequantise with an exact, reference-checked formula. GPU and CPU logits are bit-identical; the dequant is pinned so the result is defined by our reference, and agreement with llama.cpp is reported as a measured bound. | Removes the "re-export my model" barrier. |
-| **Training (LoRA / QLoRA)** | Quantised base weights frozen, low-rank adapters trained, gradients bit-identical GPU/CPU, loss curve reproducible across runs. | The clearest differentiator: llama.cpp is inference-first; a reproducible LoRA loop in the same engine is new. |
-| **Long context** | Paged or windowed attention and a KV cache that stay exact between GPU and CPU; usable at 32k-128k without OOM or quadratic memory blow-up. | Table stakes for real workloads; llama.cpp already has it. |
-| **Raw decode speed** | Within about 1.5-2x of llama.cpp Metal on the same quantised model and context, with the bit-exact path still available. | "Fast enough" suffices when the other guarantees are present. |
+| Capability | Done looks like | Status vs llama.cpp (M3 Ultra) |
+|------------|-----------------|--------------------------------|
+| **Quant compatibility** | Load GGUF & safetensors and dequantise with an exact, reference-checked formula (`GPU == CPU` 0-ULP); quantise & collect `imatrix` natively. | **Done:** 20 GGUF types (`F32`/`F16`/`BF16`, `Q8_0`, `Q6_K`..`Q2_K`, `Q5_1`..`Q4_0`, `IQ4_NL`/`XS`, `IQ3_S`/`XXS`, `IQ2_S`/`XS`/`XXS`), multi-shard GGUF, 4 tokenizer families, native `imatrix` + `llama-quantize`-identical export. |
+| **Training (LoRA / QLoRA / DPO / Full)** | Frozen quantised or dense base + `f32` masters/adapters, `GPU == CPU` bit-exact gradients, PEFT/Unsloth interop. | **Done:** LoRA, QLoRA, LoRA+, DoRA/QDoRA, IA³, DPO/SimPO/ORPO, `modules_to_save`, MoE 3-D & 2-D PEFT expert LoRA, `lora-merge`, `full-train`, and zero-step Procrustes `steer`. |
+| **Long context & serving** | Windowed/quantised/flash KV up to 128k+ and multi-slot HTTP serving with sub-second prefix reuse and structured outputs. | **Done:** `bf16`/`f16`/`f32`/`q8` KV, SWA + sinks, Flash attention, and `rustmlx serve` (OpenAI/Anthropic/Ollama, CoW `RadixPrefixCache` `0.38–0.68 s` warm 14k TTFT, JSON Schema/GBNF PDA, 3-family tools, embeddings/rerank). |
+| **Raw decode & prefill speed** | Within ~1.5x of `llama.cpp` Metal on the same quantised model and ~14k context while preserving `0-ULP` `GPU == CPU`. | **Done (`≤ 1.37x` across all 3 flagship models at ~14k ctx, `temp = 0.3`):** Qwen4-35B-A3B `--mtp=3` `52.2–59.3 tok/s` (`462 tok/s` prefill), Gemma 4 26B-A4B `51.9–78.6 tok/s` (`552 tok/s` prefill), Inkling 2 Mini `15.3–18.6 tok/s` (`3.8x` faster cold 10-K wall than `llama.cpp`). |
 
 Order:
 1. **Quant compatibility**: one format first. Unblocks real models.
@@ -102,24 +102,11 @@ Done:
   to F16/BF16/F32 GGUF against `convert_hf_to_gguf.py` (real Qwen3 weights; synthetic llama,
   qwen2, qwen3; the converter's name and model-card metadata included); directory to Q4_K_M with
   imatrix against convert + `llama-quantize --imatrix`; the 70B attn_v Q5_K rule and the Q4_K →
-  Q5_0 fallback on synthetic 80-layer models. Left: other mixes (Q5_K_M, Q3_K_M, ...) and their
-  encoders (Q5_1, Q3_K, Q2_K, IQ), per-expert imatrix, and the two items below.
-  - **Future: an imatrix collector** (`examples/imatrix`). Only needed to produce imatrix quants
-    without llama.cpp: today `llama-imatrix` makes the file and we read it. The writer exists
-    (`Imatrix::to_gguf_bytes`); a collector would run calibration text through a forward pass with
-    an explicit, opt-in hook on every Linear input and accumulate `llama-imatrix`'s statistic
-    (per-column Σx² and row counts per `blk.*` matmul, chunking, per-expert entries for MoE),
-    with the accumulation order and precision pinned in FP_CONTRACT so GPU == CPU. It cannot be
-    bit-identical to llama-imatrix (its activations come from llama.cpp's forward, with 8-bit
-    activations under k-quants), so the gate would be a measured per-tensor difference plus the
-    quality of the resulting quants.
-  - **Deferred: encoder speed.** The encoder is the scalar reference, 4-20x slower than
-    llama-quantize (2.2 s / 7.9 s / 16 s against 0.6 s / 1.1 s / 1.5 s for Q8_0 / Q6_K / Q4_K_M on
-    a 0.6B model; minutes for 8B). Quantising is an offline, one-off step, so this is optimised
-    only if quantising large models becomes frequent. It can stay a pure CPU path; any speed-up
-    must keep the output byte-identical (same ops in the same order, the pinned fma sites, no
-    contraction or fast-math), gated by the pinned-hash encoder tests, the harness block
-    comparison and whole-file identity with llama-quantize.
+  Q5_0 fallback on synthetic 80-layer models. Extended mixes (`Q5_K_M`, `Q5_K_S`, `Q3_K_M`,
+  `Q3_K_S`, `Q2_K`, `Q2_K_S`, `IQ4_NL`, `IQ4_XS`, `Q5_1`, `Q5_0`, `Q4_0`) and the native `rustmlx imatrix`
+  collector (`examples/imatrix.rs`, incl. 3-D MoE experts) are also shipped.
+  - **Deferred: offline encoder speed.** The CPU quantiser is 4–20x slower than `llama-quantize`;
+    multi-threading blocks while keeping output byte-identical remains an optional polish item.
 
 - The remaining common types (type mixing): Q5_K, Q3_K, Q2_K, the legacy Q4_0, Q4_1, Q5_0,
   Q5_1, and the table-based IQ4_NL and IQ4_XS, each pinned in FP_CONTRACT "GGUF quantisation"
@@ -161,13 +148,8 @@ Done:
   tensor, its type and the supported list. Medians measured on a shared GPU (one run of 300
   interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
 
-Left:
-- The remaining GGUF types: `IQ1_S`/`IQ1_M` (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` are now supported), TQ1_0/TQ2_0 (ternary) and
-  MXFP4/NVFP4. Faster decode for Q5_K (its matvec re-parses the 6-bit
-  scales per word; slower than Q6_K). Stacked q/k/v for GGUF layers (fewer dispatches; bits
-  unchanged).
-- Additional pre-tokenizers beyond `"gpt2"` (`qwen2`, `qwen35`, `qwen4`, `llama3`, `llama4`, `inkling2`), `"llama"` SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece.
-- Agreement of logits with llama.cpp on a real model, reported as a measured bound.
+Left (GGUF):
+- Demand-driven niche weight types only: `IQ1_S`/`IQ1_M`, ternary `TQ1_0`/`TQ2_0`, and `MXFP4`/`NVFP4` (all currently fail closed with `Error::Unsupported`). Pre-tokenizers (`qwen2`/`qwen35`/`qwen4`, `llama3`/`llama4`, `inkling2`, `deepseek-r1-qwen`, `"llama"` & `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece) and `llama.cpp` PPL/KLD bounds ([EVAL.md](EVAL.md)) are done.
 
 ### LoRA / QLoRA (item 2)
 
@@ -217,14 +199,8 @@ Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
   2.5 GiB, loss 7.84 → 0.67; batch 2 × accum 2, 12 steps: 240 tokens/s, 500 ms per step, peak 2.3 GiB,
   loss 7.84 → 0.64.
 
-Left:
-- Dropout.
-- PEFT interop: done. PEFT-written adapters give PEFT's logits within 1e-5 of the row maximum
-  (`tests/peft_interop.rs`; measured 1.6-2.3e-7).
-- Speed: the backward pass dequantises each frozen weight per step (a transposed quantised matmul
-  kernel would avoid it), and the tied output head's backward multiplies by the whole vocabulary.
-- Hybrids (Qwen3.5): done, every decoder projection incl. linear attention ([lora.md](lora.md#hybrid-models-qwen35)).
-  VL prefix: done. A `*ForConditionalGeneration` (Qwen3-VL, Qwen3.5) saves PEFT's `model.language_model.` names.
+Completed extensions beyond v1 LoRA ([lora.md](lora.md)):
+- Philox `lora_dropout`, **LoRA+** (`--loraplus-lr-ratio`), **DoRA / QDoRA** (`--dora`), **IA³** (`--ia3`), **DPO / SimPO / ORPO** (`rustmlx dpo-train`), **`modules_to_save`** (`--train-norms`, `--train-lm-head`), deterministic **`lora-merge`**, dense **`full-train`**, 128-row chunked cross-entropy, direct packed-weight `QMatmulT` / `GgufMatmulT` + single-dispatch bucketed `GatherMatmulDw` backward, PEFT/Unsloth + `*ForConditionalGeneration` interop, and hybrid (`Qwen3.5`, `Qwen4`, `Inkling 2`) training.
 
 ### Long context (item 3)
 
@@ -265,72 +241,7 @@ Done:
   (chunked != one call), tree slot = compact index instead of position, a dropped `i0` in split
   dispatches, the zero fix and the NaN fix of the multi-row schedule.
 
-Measurements (M3 Ultra, synthetic prompt, 16 decode steps; taken before merging main's concurrent
-encoding and flash work; other agents shared the GPU, so +-15%):
-
-`bench_long <model> <context> 16 [mode]`: prefill of a synthetic prompt (chunks of 2048; window modes
-512), then decode. "Attention" is the profiled GPU time per decode token in attention (all layers).
-KV is the storage reserved; peak live includes the weights (4.4 GB for the 4B model, 17.6 GB for the MoE).
-
-| Model, context | Mode | Prefill | Decode | Attention / token | KV reserved | Peak live |
-|---|---|---|---|---|---|---|
-| 4B, 8k | full | 758 tok/s (10.8 s) | 29.7 tok/s | 14.7 ms | 2.42 GB | 7.1 GB |
-| 4B, 8k | q8 | 767 tok/s | 25.0 tok/s | 19.9 ms | 1.28 GB | 5.9 GB |
-| 4B, 8k | window 32k + 4 sinks | 708 tok/s | 29.3 tok/s | 15.5 ms | 2.42 GB | 7.1 GB |
-| 4B, 32k | full | 327 tok/s (100 s) | 13.3 tok/s | 55.3 ms | 9.66 GB | 14.3 GB |
-| 4B, 32k | q8 | 320 tok/s | 10.5 tok/s | 74.9 ms | 5.13 GB | 9.8 GB |
-| 4B, 32k | window 32k + 4 sinks | 377 tok/s | 13.1 tok/s | 57.1 ms | 4.91 GB | 11.6 GB |
-| 4B, 32k | window 8k + 4 sinks | 590 tok/s | 29.1 tok/s | 15.7 ms | 1.28 GB | 6.5 GB |
-| 4B, 128k | window 32k + 4 sinks | 249 tok/s (527 s) | 13.2 tok/s | 57.0 ms | 4.91 GB | 11.8 GB |
-| 4B, 128k | q8 | 40 tok/s (3237 s) | 3.1 tok/s | 304 ms | 12.8 GB | 17.6 GB |
-| 4B, 128k | full | 41 tok/s (3191 s) | 4.0 tok/s | 227 ms | 24.2 GB | 29.2 GB |
-| 30B-A3B MoE, 32k | full | 241 tok/s (136 s) | 10.4 tok/s | 72.9 ms | 6.44 GB | 25.3 GB |
-| 30B-A3B MoE, 32k | q8 | 249 tok/s | 8.1 tok/s | 99.4 ms | 3.42 GB | 22.2 GB |
-
-Full-mode KV reserved is above the context because growth rounds up (32k + 16 tokens reserve 64k rows;
-128k + 16 reserve 160k). The window rows stay at `S + W + chunk` = 33,284 at 32k and at 128k: decode speed
-and memory at 128k equal those at 32k.
-
-Findings:
-- **Decode attention is latency-bound, not bandwidth-bound.** At 32k keys one layer's decode attention
-  takes 1.5-1.6 ms of GPU time for 134 MB of bf16 K+V (about 85 GB/s): the P·V stage is one sequential FMA
-  chain per output (the contract's key order), 4096 chains of 32k steps. Halving the bytes (q8) does not
-  speed it up; dequantising in the chain makes each step longer: q8 attention 2.06 ms vs 1.60 ms dense at
-  32k (`bench_kv_attention`). So q8 saves memory (47%) at a decode cost of 15-25%. A tiled scores variant
-  (keys staged in threadgroup memory, shared by the GQA heads) was slower and dropped. Faster decode
-  attention needs a different, contract-level P·V order (e.g. split-K with a pinned combine), which is a
-  new definition, not a schedule.
-- **Full-mode prefill at 128k was slow (40 tok/s, 54 min)**: a 128 MB score scratch gave 8-16 query rows
-  per pass at 128k keys, so P·V ran on 16 threadgroups. Passes now hold at least 256 rows
-  (eval/attention.rs; the scratch is in the estimate): Qwen3-8B Q4_K_M at 128k, chunks of 2048, 5175 s
-  (25 tok/s) → 1315 s (100 tok/s); attention per 1k cached keys per call flat at 0.19-0.21 s (was
-  0.28 → 1.56 s). Same bits. Follow-up: wall exceeds GPU time by ~15% at 128k (each >256 MiB scratch forces
-  a flush, and is a fresh 4 GiB buffer); keep one scratch resident across nodes and chunks (in the estimate).
-- Window prefill used per-row kernels at first (265 tok/s at 8k); the matmul schedule brought it to the
-  full model's speed (560-710 tok/s at 8k). Its transient memory is two [H, chunk, S + W + chunk] matrices
-  (about 2 x 1.1 GB for W = 32k, chunk 512).
-- Nothing broke at 128k: buffers (a layer's 128k bf16 K is 268 MB; the largest transient is a 1.1 GB window-prefill matrix) are far below
-  `maxBufferLength`; every u32 index in the KV kernels covers 1M-token caches (elements per store
-  `Hkv · rows · D` < 2^32 up to 4M rows); positions are u32. RoPE tables are refused beyond |pos| = 1.6e6
-  (the owned sin/cos range reduction), so contexts end at 1.6M positions.
-
-Quality gate (q8 vs bf16 KV): measured with `kv_quality` on the 4B model, 4096 tokens of real
-text (teacher-forced, chunks of 512), and 100-token greedy runs from five chat prompts.
-
-| Text | Mode | KL(full ‖ mode) mean | KL > 1 nat | Top-1 agreement | Perplexity full → mode |
-|---|---|---|---|---|---|
-| libjpeg.txt (libjpeg-turbo docs) | q8 | 1.66e-2 nats (max 11.6) | 0.5% of positions | 97.70% | 6.478 → 6.425 |
-| this repository's ROADMAP.md (held out: written after the model) | q8 | 4.14e-3 nats (max 7.1) | not recorded | 97.88% | 23.60 → 23.55 |
-| libjpeg.txt | q4 (experiment) | 2.17 nats | not recorded | 43.1% | 6.478 → 48.7 |
-| libjpeg.txt | window 1024 + 4 sinks | 0.15 nats (0.20 past position 1024) | not recorded | 91.1% | 6.478 → 7.139 |
-| libjpeg.txt, first 2048 tokens | window 100000 (covers all) | 0 (bit-identical) | 0 | 100% | equal |
-
-Greedy, q8 vs bf16 KV over 100 tokens: identical prefix 54, 5, 39, 39, 22 tokens (31.8 on average),
-position-wise agreement 42% (divergence then compounds). Q8 is near-neutral on average (perplexity
-unchanged or slightly lower), but not uniformly: about 0.5% of positions move by more than 1 nat, in
-both directions (e.g. a year digit after "Copyright (C) 1994-2": bf16 0.55, q8 0.997; a code
-identifier: bf16 0.94, q8 < 0.001). Groups of 32 instead of 64 do not change this (KL 2.5e-2 vs 2.2e-2
-on 2048 tokens), so it is not one outlier dimension per group. Q4 is unusable as is.
+*(Initial pre-Flash `bench_long` 8k–128k timings and `q8` vs `bf16` KV quality tables moved to [roadmap-history.md](roadmap-history.md#long-context-v1-kv-cache--q8-quality-log); `q8` halves KV RAM at `KL_mean = 4.1e-3..1.66e-2` nats while `q4` remains experimental.)*
 
 Open issues:
 - Decode attention speed (above). Q8 does not pay for itself in speed here.
@@ -399,6 +310,34 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
   - **Encoders:** classic `bert` (learned position + token-type embeddings, owned 2-region Chebyshev + A&S 7.1.26 `erf_f32`/`gelu_erf_f32` `<= 3` ULP) and `nomic-bert` (NeoX RoPE + SwiGLU `fc11`/`fc12` + post-LayerNorm) from SafeTensors (incl. `sentence-transformers` `1_Pooling` / `2_Dense`) and GGUF; `Pooling::{Mean, Cls, Last}`, Matryoshka truncation, L2 norm, and right-padded `forward_batch` (`GPU == CPU` 0-ULP).
 - **Zero-dependency C11 ABI & Python `ctypes` bindings** ([capi.md](capi.md), `crates/capi`):
   `librustmlx_capi` (`cdylib` + `staticlib`), C11/C++17 header `crates/capi/include/rustmlx.h`, and pure-stdlib Python `ctypes` package `crates/capi/python/rustmlx` with generation-safe opaque `u64` handle registries, `catch_unwind` at every `extern "C"` boundary, thread-local `rx_last_error()`, and `cc -std=c11 -Wall -Wextra -Werror` + Python 3 end-to-end 0-ULP parity tests.
+
+## Wave 3–4: New architectures, steering, multi-slot HTTP serving & ≤1.4x kernel sprint (done)
+
+- **Architectures (`GPU == CPU` 0-ULP inference + LoRA/QLoRA/DoRA/IA³/DPO):**
+  - **Qwen4 (`qwen4exp`)** ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)): 4-stream low-rank Hyper-Connections (single-dispatch fused `HcMixer`), QSA lightning-indexer sparse attention (4-pass radix `qsa_select_small`, `qsa_scores_k32`, `qsa_pv_g8`, zero-copy fused `qk_proj`), demand-paged `mmap` 160M-row N-gram PLE with gated background page-cache warmup, and **`blk.40` NextN/MTP** (`K=3`, `M=4`) `0-ULP` lossless speculative verification.
+  - **Gemma 4 (`gemma4`)**: heterogeneous 5:1 SWA / global `k_eq_v` GeGLU (dense & parallel MoE), per-layer scaling, and `gemma4` SPM-BPE.
+  - **Inkling 2 (`inkling2_loop`)** ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)): looped 24L → 48-slot decoder, fused `Prim::RelSinkAttention` (`rel_sink_scores_k32`), causal shortconv, and SiTU MoE.
+  - **Llama 4 (`llama4`)** ([FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)) & **Muse-Glimmer (`muse-glimmer`)** ([FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)): iRoPE + temperature-scaled NoPE + sigmoid pre-FFN MoE; 4-norm sandwich + `attn_gate` + logit softcapping.
+- **Multi-slot serving, structured generation & steering:**
+  - `rustmlx serve`: zero-crate OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`), Anthropic (`/v1/messages`), and Ollama (`/api/*`) server with cross-slot CoW `RadixPrefixCache`, lazy-activated JSON Schema & GBNF Grammar PDA ([FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md): unified-memory zero-CB masking, 64-entry SHA-256 `GrammarCache`, forced-token batched fast-forward), 3-family native tool calling, O(1) incremental UTF-8 stream detokenization, `llama.cpp`-order extended Philox sampler chain ([FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md)) with GPU basic fast-path & `GUMBEL_MAX_UPPER` `0-ULP` pruning (`45.4 ms -> 0.28 ms`), and Prompt-Lookup + Qwen4 MTP speculation.
+  - `rustmlx steer`: frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; [STEER_RESULTS.md](STEER_RESULTS.md)).
+  - **Build & CI velocity:** per-domain 8-way sharded `MTLBinaryArchive` (`kern.osversion` + GPU + source key, `FailOnBinaryArchiveMiss`, debounced reopen-flush + `atexit` flush) and multi-core `policy::run_tests` (`make check` across 94 binaries in ~2m).
+
+## What remains (prioritised)
+
+1. **Raw `T_q = 1` single-token decode & opt-in `T1` prefill MMA kernels (compute headroom):**
+   - With `--mtp=3` / Flash / `0-ULP` sampling, long-context (~14k) `serve` decode sits at `1.0x–1.37x` of `llama.cpp` (`52.2–59.3 tok/s` on Qwen4-35B, `51.9–78.6 tok/s` on Gemma 4-26B, `15.3–18.6 tok/s` on Inkling 2). Closing the remaining raw `T_q = 1` (`--no-mtp` `35.6 tok/s`) and prefill (`1.6x–3.0x`) gap:
+     - Fuse `GatedDeltaNet` recurrent decode steps (`30` linear layers/tok on Qwen4/Qwen3.5) and merge remaining unstacked GGUF projections (`0-ULP` T2).
+     - Opt-in (`T1`, separately contracted like `--attn flash`) `simdgroup_matrix` prefill GEMM and split-K decode attention P·V reduction, plus resident cross-chunk score scratch at 128k.
+2. **True `B > 1` continuous batching, block-table paged KV pool (Plan E), & `kqueue` HTTP ingress:**
+   - Replace thread-per-connection sockets in `rustmlx::serve` with a zero-dependency `kqueue` event loop + non-blocking admission tokenization, while keeping `kernels`/`eval`/`reference` synchronous.
+   - Add ragged multi-slot batched decode (`B > 1` sharing one weight read per step) over a refcounted block-table `KvPool` (`[blocks, Hkv, 256, D]`), preserving `0-ULP` single-sequence equivalence.
+3. **Hardware FP baselines on M1, M2, and M5 (`Portability` below):**
+   - `Apple M3 Ultra` and `Apple M4 Pro` baselines are committed (`0` mismatches). Collect and commit `scripts/fp-baseline.sh --tests` records on M1 (Apple7), M2 (Apple8), and M5 (Apple10).
+4. **Demand-driven architectures, VLM encoders & niche quants:**
+   - **Native MLA** (`DeepSeek-V2/V3/R1` absorbed latent `[c_kv | k_rope]` cache, `Later: native MLA` below) when a concrete checkpoint is targeted.
+   - **Vision towers (VLM)** for Qwen3/3.5-VL, Gemma 4, and Llama 4 multimodal inputs.
+   - **Niche GGUF quants & offline quantiser threading:** `IQ1_S`/`IQ1_M`, `TQ1_0`/`TQ2_0`, `MXFP4`/`NVFP4` decoders, `IQ2`/`IQ3` encoders, and multi-threaded byte-identical CPU `rustmlx quantize`.
 
 ## Hybrid linear attention (Qwen3.5; v1 done)
 

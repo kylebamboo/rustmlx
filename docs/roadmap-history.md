@@ -152,6 +152,36 @@ GPU and the CPU.
   - Inputs keep the existing zero-copy upload path (`newBufferWithBytesNoCopy`).
 - `simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1.
 
+## Long-context v1 KV-cache & q8 quality log
+
+*(Moved from [ROADMAP.md](ROADMAP.md); pre-Flash `bench_long` M3 Ultra measurements across 8k–128k contexts and `kv_quality` `q8` vs `bf16` evaluation.)*
+
+| Model, context | Mode | Prefill | Decode | Attention / token | KV reserved | Peak live |
+|---|---|---|---|---|---|---|
+| 4B, 8k | full | 758 tok/s (10.8 s) | 29.7 tok/s | 14.7 ms | 2.42 GB | 7.1 GB |
+| 4B, 8k | q8 | 767 tok/s | 25.0 tok/s | 19.9 ms | 1.28 GB | 5.9 GB |
+| 4B, 8k | window 32k + 4 sinks | 708 tok/s | 29.3 tok/s | 15.5 ms | 2.42 GB | 7.1 GB |
+| 4B, 32k | full | 327 tok/s (100 s) | 13.3 tok/s | 55.3 ms | 9.66 GB | 14.3 GB |
+| 4B, 32k | q8 | 320 tok/s | 10.5 tok/s | 74.9 ms | 5.13 GB | 9.8 GB |
+| 4B, 32k | window 32k + 4 sinks | 377 tok/s | 13.1 tok/s | 57.1 ms | 4.91 GB | 11.6 GB |
+| 4B, 32k | window 8k + 4 sinks | 590 tok/s | 29.1 tok/s | 15.7 ms | 1.28 GB | 6.5 GB |
+| 4B, 128k | window 32k + 4 sinks | 249 tok/s (527 s) | 13.2 tok/s | 57.0 ms | 4.91 GB | 11.8 GB |
+| 4B, 128k | q8 | 40 tok/s (3237 s) | 3.1 tok/s | 304 ms | 12.8 GB | 17.6 GB |
+| 4B, 128k | full | 41 tok/s (3191 s) | 4.0 tok/s | 227 ms | 24.2 GB | 29.2 GB |
+| 30B-A3B MoE, 32k | full | 241 tok/s (136 s) | 10.4 tok/s | 72.9 ms | 6.44 GB | 25.3 GB |
+| 30B-A3B MoE, 32k | q8 | 249 tok/s | 8.1 tok/s | 99.4 ms | 3.42 GB | 22.2 GB |
+
+- **Findings:** Decode exact attention P·V is sequential-chain latency-bound (`1.60 ms` dense vs `2.06 ms` `q8` at 32k, `47%` KV RAM reduction); raising 128k prefill passes to `>= 256` query rows lifted Qwen3-8B `Q4_K_M` 128k prefill `25 -> 100 tok/s`; `u32` KV indexing holds up to 4M rows and RoPE tables up to `|pos| = 1.6e6`.
+- **Quality gate (`kv_quality`, 4B model, 4096 tokens):**
+
+| Text | Mode | KL(full ‖ mode) mean | KL > 1 nat | Top-1 agreement | Perplexity full → mode |
+|---|---|---|---|---|---|
+| libjpeg.txt | q8 | 1.66e-2 nats (max 11.6) | 0.5% of positions | 97.70% | 6.478 → 6.425 |
+| ROADMAP.md (held out) | q8 | 4.14e-3 nats (max 7.1) | — | 97.88% | 23.60 → 23.55 |
+| libjpeg.txt | q4 (experiment) | 2.17 nats | — | 43.1% | 6.478 → 48.7 |
+| libjpeg.txt | window 1024 + 4 sinks | 0.15 nats | — | 91.1% | 6.478 → 7.139 |
+| libjpeg.txt, first 2048 tokens | window 100000 (covers all) | 0 (bit-identical) | 0 | 100% | equal |
+
 ## Mixture of experts v1 merge & historical open-issue log
 
 *(Moved from [ROADMAP.md](ROADMAP.md); subsequent rounds landed fused MoE routing + gate/up/SwiGLU decode, packed 3-D & PEFT 2-D MoE LoRA/QLoRA, single-dispatch `GatherMatmulDw` backward, and GGUF/SafeTensors loaders for `qwen35moe`, `qwen4exp`, `gemma4`, `inkling2`, `llama4`, and `mixtral`.)*
