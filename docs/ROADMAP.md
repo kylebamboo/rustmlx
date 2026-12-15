@@ -379,11 +379,16 @@ a committed baseline.
   per chip.
 - **Dual-Mode Execution (`ExecMode::Fast` T1 default on inference CLIs vs `--exact` / `--t2` T2 bit-exact, shipped):**
   Hardware `simdgroup_matrix` 8×8 dense (`dense_matmul_t1.metal`), 12-format fused GGUF (`gguf_mm_t1.metal`),
-  batched MoE (`moe_mm_t1.metal`), and Flash Attention prefill (`flash_attn_t1.metal`) live in isolated
-  `crates/kernels/src/msl/fast/` domains (`|v3.2-fast-t1-s8|` archives, enforced by `t1_t2_msl_isolation`).
-  Idle-GPU M3 Ultra A/B: `1.36×–1.56×` GPU prefill speedup across Qwen3-8B, Gemma 4 26B-A4B, and Qwen4-35B-A3B
-  with `|ΔPPL| = 0.00034`, `KLD = 7.24e-7`, and `100.0%` top-1 agreement; `--exact`/`--t2`, library APIs,
-  training, and all T2 tests stay `0-ULP` bit-exact.
+  batched MoE (`moe_mm_t1.metal`, incl. hybrid `len < 4` streaming for `M = 4` MTP verify), Flash Attention
+  prefill (`flash_attn_t1.metal`, `D in {64, 128, 256, 512}`), split-K decode P·V (`decode_pv_splitk_t1.metal`),
+  Qwen4 QSA prefill (`qsa_attn_t1.metal`), and Inkling 2 `RelSink` prefill (`rel_sink_attn_t1.metal`) live in
+  isolated `crates/kernels/src/msl/fast/` domains (`|v3.2-fast-t1-s8|` archives, enforced by `t1_t2_msl_isolation`).
+  Combined with T2 `0-ULP` `T_q = 1` GatedDeltaNet fusion (`gdn_decode.metal`), `Projections::Grouped`,
+  `HcMixer` fusion, `GatherGgufGeglu`, and resident 128k score scratch, all 3 flagship models reach **100%
+  `simdgroup_matrix` prefill coverage** on M3 Ultra (`1.32×–1.48×` GPU prefill speedup; Gemma 4 26B-A4B
+  `784.9 tok/s` 2k prefill / `71.7 tok/s` ctx=20 / `62.6 tok/s` ctx=1k decode; Qwen4-35B-A3B `896 tok/s` 2k
+  GPU prefill / `51.7 tok/s` ctx=20 / `44.9 tok/s` ctx=2.5k raw `T=1` decode; Inkling 2 Mini `1.37×` prefill);
+  `--exact`/`--t2`, library APIs, training, and all T2 tests stay `0-ULP` bit-exact.
 - **Kernels (T2 exact path):** plain MSL, safe math, `contract(off)`, register-resident schedules,
   no `simdgroup_matrix`, Metal 4 or TensorOps. Pipelines verify SIMD width 32 and at least 256 threads
   (128 for isolated T1 fast domains) at creation, and refuse otherwise.
