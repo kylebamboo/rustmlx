@@ -323,7 +323,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastRelSinkAttention { .. } => {
             return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
         }
-        Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
+        Prim::Cumsum | Prim::MlaAttention { .. } => {
+            return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented")));
+        }
         Prim::GatherLast => {
             // each slot's gradient placed at its index, then summed over the slots with the
             // fixed tree (duplicates accumulate; out-of-range indices place nothing)

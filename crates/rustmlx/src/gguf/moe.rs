@@ -90,6 +90,7 @@ impl Gguf {
             decoder_sparse_step,
             mlp_only_layers,
             sigmoid_pre_input,
+            v3_routing: Default::default(),
         })
     }
 }
@@ -105,6 +106,7 @@ pub(super) fn hf_module(part: &str) -> Option<&'static str> {
         "ffn_up_shexp" => "mlp.shared_expert.up_proj",
         "ffn_down_shexp" => "mlp.shared_expert.down_proj",
         "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
+        "exp_probs_b" => "mlp.exp_probs_b",
         _ => return None,
     })
 }

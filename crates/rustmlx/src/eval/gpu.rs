@@ -495,6 +495,9 @@ pub(super) fn encode_gpu(
         Prim::FastRelSinkAttention { tk, offset, window, extent } => {
             dispatches = super::fast_attn::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
         }
+        Prim::MlaAttention { dv, scale_bits, offset, causal } => {
+            dispatches = crate::mla::encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)

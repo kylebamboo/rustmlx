@@ -35,9 +35,19 @@ fn raw_blocks_for(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usi
     let mut out = vec![0u8; n_blocks * bsz];
     for bi in 0..n_blocks {
         let blk = &mut out[bi * bsz..(bi + 1) * bsz];
-        // Set leading f16 d (and dmin/m where present) to small finite values
-        blk[0] = 0x00;
-        blk[1] = 0x30; // 0.125
+        // Set leading f16 d (and dmin/m where present) to small finite values.
+        // IQ2/IQ3 lattice grids have integer magnitudes up to 43..62, so use d = 2^-7 (0x2000)
+        // to keep dequantized weights in realistic [-1.5, 1.5] range.
+        if matches!(
+            fmt,
+            GgufFormat::IQ2XXS | GgufFormat::IQ2XS | GgufFormat::IQ2S | GgufFormat::IQ3XXS | GgufFormat::IQ3S
+        ) {
+            blk[0] = 0x00;
+            blk[1] = 0x20; // 0.0078125
+        } else {
+            blk[0] = 0x00;
+            blk[1] = 0x30; // 0.125
+        }
         if bsz >= 4 {
             blk[2] = 0x00;
             blk[3] = 0x2c; // 0.0625
@@ -69,6 +79,11 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
         (GgufFormat::Q5K, GgmlType::Q5_K),
         (GgufFormat::IQ4NL, GgmlType::IQ4_NL),
         (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
+        (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
+        (GgufFormat::IQ2XS, GgmlType::IQ2_XS),
+        (GgufFormat::IQ2S, GgmlType::IQ2_S),
+        (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
+        (GgufFormat::IQ3S, GgmlType::IQ3_S),
     ];
 
     let (n, k) = (71usize, 256usize);
@@ -87,6 +102,15 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
             // Test all edge M values for Q8_0/Q4K/Q6K, and representative M={8, 65} for the rest
             let m_list: &[usize] = if matches!(fmt, GgufFormat::Q8_0 | GgufFormat::Q4K | GgufFormat::Q6K) {
                 &ms
+            } else if matches!(
+                fmt,
+                GgufFormat::IQ2XXS
+                    | GgufFormat::IQ2XS
+                    | GgufFormat::IQ2S
+                    | GgufFormat::IQ3XXS
+                    | GgufFormat::IQ3S
+            ) {
+                &[1, 4, 8, 65]
             } else {
                 &[8, 65]
             };
@@ -112,6 +136,26 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
                     .unwrap();
                 check_close(&fast, &exact, abs_tol, rel_tol, &format!("{fmt:?} {dt:?} M={m} N={n} K={k}"));
             }
+        }
+    }
+    // Exercise multi-superblock (K=512) load_sb/seg_sb transitions for IQ2/IQ3 formats.
+    let (n2, k2) = (37usize, 512usize);
+    let w2_f32 = vec![0.0f32; n2 * k2];
+    for (fmt, ty) in [
+        (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
+        (GgufFormat::IQ2XS, GgmlType::IQ2_XS),
+        (GgufFormat::IQ2S, GgmlType::IQ2_S),
+        (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
+        (GgufFormat::IQ3S, GgmlType::IQ3_S),
+    ] {
+        let raw = raw_blocks_for(fmt, ty, &w2_f32, n2, k2);
+        let wg = GgufWeight::from_blocks(&raw, fmt, &[n2, k2], Device::Gpu).unwrap();
+        for m in [1usize, 17] {
+            let x_vals: Vec<f32> = (0..m * k2).map(|i| ((i as f32) * 0.053).sin() * 0.5).collect();
+            let x = Array::from_slice(&x_vals, &[m, k2], Device::Gpu).unwrap();
+            let fast = x.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+            let exact = x.try_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+            check_close(&fast, &exact, 1.5e-2, 5e-3, &format!("{fmt:?} F32 M={m} N={n2} K={k2}"));
         }
     }
 }

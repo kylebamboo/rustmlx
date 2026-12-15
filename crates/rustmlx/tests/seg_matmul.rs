@@ -233,6 +233,7 @@ fn tiny_model(moe: bool, dev: Device) -> LlamaModel {
             decoder_sparse_step: 1,
             mlp_only_layers: vec![],
             sigmoid_pre_input: false,
+            v3_routing: Default::default(),
         }),
         hybrid: None,
         language_model_prefix: false,

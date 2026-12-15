@@ -38,6 +38,7 @@ pub mod kvcache;
 pub mod linear;
 pub mod llama4;
 pub mod lora;
+pub mod mla;
 pub mod moe;
 pub mod muse;
 pub mod nn;

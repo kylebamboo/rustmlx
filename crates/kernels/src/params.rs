@@ -433,3 +433,43 @@ impl RelSinkAttnParams {
             .0
     }
 }
+
+/// Tier T2 exact Multi-head Latent Attention parameters. Mirrors `RxMlaAttnParams` in
+/// `mla_attention.metal`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MlaAttnParams {
+    pub b: u32,
+    pub h: u32,
+    pub tq: u32,
+    pub tk: u32,
+    pub dk: u32,
+    pub dv: u32,
+    pub offset: u32,
+    pub causal: u32,
+    pub q_i0: u32,
+    pub q_c: u32,
+    pub kv_bs: u32,
+    pub scale_bits: u32,
+}
+
+impl MlaAttnParams {
+    pub const MSL_SIZE: usize = 48;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[
+                self.b,
+                self.h,
+                self.tq,
+                self.tk,
+                self.dk,
+                self.dv,
+                self.offset,
+                self.causal,
+                self.q_i0,
+                self.q_c,
+                self.kv_bs,
+                self.scale_bits,
+            ])
+            .0
+    }
+}

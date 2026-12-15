@@ -15,7 +15,7 @@ mod params;
 pub mod probe;
 use archive::{open_pipeline_archive, schedule_background_archive_flush};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
@@ -25,6 +25,9 @@ pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
 pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("dense_matmul_t1.metal", include_str!("msl/fast/dense_matmul_t1.metal")),
     ("gguf_policies_t1.metal", include_str!("msl/fast/gguf_policies_t1.metal")),
+    ("gguf_iq3_t1.metal", include_str!("msl/fast/gguf_iq3_t1.metal")),
+    ("gguf_iq2_t1.metal", include_str!("msl/fast/gguf_iq2_t1.metal")),
+    ("gguf_iq2s_t1.metal", include_str!("msl/fast/gguf_iq2s_t1.metal")),
     ("gguf_mm_t1.metal", include_str!("msl/fast/gguf_mm_t1.metal")),
     ("gguf_qmv_t1.metal", include_str!("msl/fast/gguf_qmv_t1.metal")),
     ("moe_mm_t1.metal", include_str!("msl/fast/moe_mm_t1.metal")),
@@ -67,6 +70,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("qsa_select.metal", include_str!("msl/qsa_select.metal")),
     ("qsa_attention.metal", include_str!("msl/qsa_attention.metal")),
     ("rel_sink_attention.metal", include_str!("msl/rel_sink_attention.metal")),
+    ("mla_attention.metal", include_str!("msl/mla_attention.metal")),
     ("probe.metal", include_str!("msl/probe.metal")),
 ];
 
@@ -643,6 +647,7 @@ mod tests {
             (Domain::FastGguf, "t1_gguf_mm64_q8_0_f32"),
             (Domain::FastMoe, "t1_moe_gguf_mm64_q8_0_f32"),
             (Domain::FastAttn, "t1_attn_flash_prefill_d64_f32"),
+            (Domain::MlaAttn, "mla_scores_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();

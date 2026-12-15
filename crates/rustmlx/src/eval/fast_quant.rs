@@ -30,6 +30,11 @@ pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
             | GgufFormat::Q5K
             | GgufFormat::IQ4NL
             | GgufFormat::IQ4XS
+            | GgufFormat::IQ2XXS
+            | GgufFormat::IQ2XS
+            | GgufFormat::IQ2S
+            | GgufFormat::IQ3XXS
+            | GgufFormat::IQ3S
     )
 }
 

@@ -351,6 +351,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::FastRelSinkAttention { tk, offset, window, extent } => {
             crate::inkling2::run_rel_sink_cpu((tk, offset, window, extent), node, inputs, ins)?
         }
+        Prim::MlaAttention { dv, scale_bits, offset, causal } => {
+            crate::mla::run_mla_cpu((dv, scale_bits, offset, causal), inputs, ins)?
+        }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

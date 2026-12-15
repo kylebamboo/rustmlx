@@ -25,9 +25,10 @@ pub(crate) enum Domain {
     FastGguf = 12,
     FastMoe = 13,
     FastAttn = 14,
+    MlaAttn = 15,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 15;
+pub(crate) const NUM_DOMAINS: usize = 16;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
@@ -54,6 +55,7 @@ impl Domain {
             Domain::FastGguf => "t1_gguf",
             Domain::FastMoe => "t1_moe",
             Domain::FastAttn => "t1_attn",
+            Domain::MlaAttn => "mla",
         }
     }
 
@@ -82,6 +84,8 @@ impl Domain {
             Domain::QsaAttn
         } else if name.starts_with("rel_sink_") {
             Domain::RelSinkAttn
+        } else if name.starts_with("mla_") {
+            Domain::MlaAttn
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
         } else if name.starts_with("gdr_") || name.starts_with("gdn_") {
@@ -188,11 +192,21 @@ impl Domain {
                 &["probe.metal"],
             ),
             Domain::FastDense => (&[], &["dense_matmul_t1.metal"]),
-            Domain::FastGguf => (&["gguf_policies_t1.metal"], &["gguf_mm_t1.metal", "gguf_qmv_t1.metal"]),
-            Domain::FastMoe => (&["gguf_policies_t1.metal"], &["moe_mm_t1.metal", "moe_qmv_t1.metal"]),
+            Domain::FastGguf => (
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal"],
+                &["gguf_mm_t1.metal", "gguf_qmv_t1.metal"],
+            ),
+            Domain::FastMoe => (
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal"],
+                &["moe_mm_t1.metal", "moe_qmv_t1.metal"],
+            ),
             Domain::FastAttn => (
                 &[],
                 &["flash_attn_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal"],
+            ),
+            Domain::MlaAttn => (
+                &["dtype.metal", "math.metal", "reduce.metal"],
+                &["mla_attention.metal"],
             ),
         }
     }

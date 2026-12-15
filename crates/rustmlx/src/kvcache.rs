@@ -243,13 +243,15 @@ pub struct KvCache {
     pub(crate) qwen4_prev_tokens: Vec<u32>,
     /// Inkling 2 per-slot shortconv histories (`[1, K_conv - 1, C_total]` in `f32`).
     pub(crate) inkling2_conv: Vec<Option<Array>>,
+    /// Per-layer compressed MLA latent KV stores (`[1, 1, cap, d_c + d_r]`).
+    pub(crate) mla_kv: Vec<Option<Array>>,
     /// When `true` (`rustmlx serve` / `--mtp`), `qwen4::forward_hidden` records the post-block
     /// multi-stream residual `res_hc` (`[1, T, H_c, D]`) in `qwen4_last_res_hc` for MTP drafting.
     pub(crate) qwen4_capture_res_hc: bool,
     pub(crate) qwen4_last_res_hc: Option<Array>,
     pub(crate) capture_spec_steps: bool,
     pub(crate) spec_steps: Option<checkpoint::KvSpecSteps>,
-    len: usize,
+    pub(crate) len: usize,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
     pub(crate) poisoned: bool,
@@ -268,8 +270,9 @@ pub(crate) struct KvGraphUndo {
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
     inkling2_conv: Vec<Option<Array>>,
+    mla_kv: Vec<Option<Array>>,
     spec_steps: Option<checkpoint::KvSpecSteps>,
-    len: usize,
+    pub(crate) len: usize,
 }
 
 impl KvCache {
@@ -284,6 +287,7 @@ impl KvCache {
             qwen4_ple_conv: (0..layers).map(|_| None).collect(),
             qwen4_prev_tokens: Vec::new(),
             inkling2_conv: (0..layers).map(|_| None).collect(),
+            mla_kv: (0..layers).map(|_| None).collect(),
             qwen4_capture_res_hc: false,
             qwen4_last_res_hc: None,
             capture_spec_steps: false,
@@ -312,7 +316,9 @@ impl KvCache {
 
     /// Rows of storage currently reserved per layer.
     pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next().unwrap_or(0)
+        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next()
+            .or_else(|| self.mla_kv.iter().flatten().map(|z| z.shape()[2]).next())
+            .unwrap_or(0)
     }
 
     /// Bytes of the buffers the cache holds: every layer's K and V stores and the linear layers'
@@ -341,32 +347,11 @@ impl KvCache {
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
-        let q4 = self
-            .qwen4_idx_k
-            .iter()
-            .flatten()
-            .chain(self.qwen4_idx_pool.iter().flatten())
-            .chain(self.qwen4_ple_conv.iter().flatten());
-        let ink = self.inkling2_conv.iter().flatten();
-        let spec_lin = self
-            .spec_steps
-            .iter()
-            .flat_map(|sp| sp.linear.iter().flatten().flatten())
-            .flat_map(|s| [&s.conv, &s.s]);
-        let spec_ple = self
-            .spec_steps
-            .iter()
-            .flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten());
-        self.layers
-            .iter()
-            .flatten()
-            .flat_map(|(k, v)| [k, v])
-            .chain(states)
-            .chain(q4)
-            .chain(ink)
-            .chain(spec_lin)
-            .chain(spec_ple)
-            .collect()
+        let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_idx_pool.iter().flatten()).chain(self.qwen4_ple_conv.iter().flatten());
+        let ink = self.inkling2_conv.iter().flatten().chain(self.mla_kv.iter().flatten());
+        let spec_lin = self.spec_steps.iter().flat_map(|sp| sp.linear.iter().flatten().flatten()).flat_map(|s| [&s.conv, &s.s]);
+        let spec_ple = self.spec_steps.iter().flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten());
+        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).chain(spec_lin).chain(spec_ple).collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -478,6 +463,7 @@ impl KvCache {
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv: self.inkling2_conv.clone(),
+            mla_kv: self.mla_kv.clone(),
             spec_steps: self.spec_steps.clone(),
             len: self.len,
         }
@@ -491,6 +477,7 @@ impl KvCache {
         self.qwen4_ple_conv = undo.qwen4_ple_conv;
         self.qwen4_prev_tokens = undo.qwen4_prev_tokens;
         self.inkling2_conv = undo.inkling2_conv;
+        self.mla_kv = undo.mla_kv;
         self.spec_steps = undo.spec_steps;
         self.len = undo.len;
     }
@@ -520,6 +507,7 @@ impl KvCache {
         let qwen4_idx_pool = self.qwen4_idx_pool.iter().map(cp_opt).collect::<Result<_>>()?;
         let qwen4_ple_conv = self.qwen4_ple_conv.iter().map(cp_opt).collect::<Result<_>>()?;
         let inkling2_conv = self.inkling2_conv.iter().map(cp_opt).collect::<Result<_>>()?;
+        let mla_kv = self.mla_kv.iter().map(cp_opt).collect::<Result<_>>()?;
         let out = KvCache {
             config: self.config,
             layers,
@@ -529,6 +517,7 @@ impl KvCache {
             qwen4_ple_conv,
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv,
+            mla_kv,
             qwen4_capture_res_hc: self.qwen4_capture_res_hc,
             qwen4_last_res_hc: cp_opt(&self.qwen4_last_res_hc)?,
             capture_spec_steps: false,

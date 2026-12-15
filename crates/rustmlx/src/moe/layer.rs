@@ -229,6 +229,33 @@ pub struct SharedExpert {
     pub gate: Option<Linear>,
 }
 
+/// DeepSeek-V3 / GLM-5 / Kimi K2 routing extensions (post-expert sigmoid, `exp_probs_b` bias,
+/// grouped top-k `n_group`/`topk_group`, and `routed_scaling_factor`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct V3RoutingConfig {
+    pub sigmoid_routing: bool,
+    pub routed_scaling_factor: f32,
+    pub n_group: usize,
+    pub topk_group: usize,
+}
+
+impl Default for V3RoutingConfig {
+    fn default() -> Self {
+        V3RoutingConfig {
+            sigmoid_routing: false,
+            routed_scaling_factor: 1.0,
+            n_group: 1,
+            topk_group: 1,
+        }
+    }
+}
+
+impl V3RoutingConfig {
+    pub fn is_active(&self) -> bool {
+        self.sigmoid_routing || self.n_group > 1 || self.routed_scaling_factor != 1.0
+    }
+}
+
 /// MoE hyper-parameters (`config.json`, or its `text_config`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoeConfig {
@@ -244,6 +271,8 @@ pub struct MoeConfig {
     /// Llama 4 routing: `top_k` on raw logits, `sigmoid` weight applied to the expert input before
     /// `gate_proj`/`up_proj` rather than after `down_proj` (docs/FP_CONTRACT_LLAMA4.md §2).
     pub sigmoid_pre_input: bool,
+    /// DeepSeek-V3 / GLM-5 / Kimi K2 routing options (defaults to standard softmax routing).
+    pub v3_routing: V3RoutingConfig,
 }
 
 impl MoeConfig {
@@ -251,7 +280,9 @@ impl MoeConfig {
     pub fn from_json(t: &crate::json::Json) -> Result<Option<MoeConfig>> {
         use crate::json::Json;
         let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
-        let Some(num_experts) = int("num_experts").filter(|&e| e > 0) else { return Ok(None) };
+        let Some(num_experts) = int("num_experts").or_else(|| int("n_routed_experts")).filter(|&e| e > 0) else {
+            return Ok(None);
+        };
         if num_experts > MAX_EXPERTS {
             return Err(Error::Unsupported(format!("config.json: {num_experts} experts (at most {MAX_EXPERTS})")));
         }
@@ -260,9 +291,29 @@ impl MoeConfig {
         if k == 0 || k > num_experts {
             return Err(Error::Format(format!("config.json: num_experts_per_tok {k} with {num_experts} experts")));
         }
-        let only = match t.get("mlp_only_layers") {
+        let mut only: Vec<usize> = match t.get("mlp_only_layers") {
             Some(Json::Array(v)) => v.iter().map(|x| x.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| Error::Format("config.json: mlp_only_layers".into()))).collect::<Result<_>>()?,
             _ => vec![],
+        };
+        if let Some(first_k) = int("first_k_dense_replace") {
+            for i in 0..first_k {
+                if !only.contains(&i) {
+                    only.push(i);
+                }
+            }
+        }
+        let n_group = int("n_group").unwrap_or(1);
+        let topk_group = int("topk_group").unwrap_or(1);
+        if n_group == 0 || topk_group == 0 || topk_group > n_group {
+            return Err(Error::Format(format!(
+                "config.json: invalid grouped routing n_group={n_group}, topk_group={topk_group}"
+            )));
+        }
+        let v3_routing = V3RoutingConfig {
+            sigmoid_routing: t.get("scoring_func").and_then(Json::as_str) == Some("sigmoid"),
+            routed_scaling_factor: t.get("routed_scaling_factor").and_then(Json::as_f64).map_or(1.0, |v| v as f32),
+            n_group,
+            topk_group,
         };
         Ok(Some(MoeConfig {
             num_experts,
@@ -278,6 +329,7 @@ impl MoeConfig {
             decoder_sparse_step: int("decoder_sparse_step").unwrap_or(1).max(1),
             mlp_only_layers: only,
             sigmoid_pre_input: false,
+            v3_routing,
         }))
     }
 
@@ -297,6 +349,10 @@ pub struct SparseMoe {
     pub top_k: usize,
     pub norm_topk_prob: bool,
     pub sigmoid_pre_input: bool,
+    pub v3_routing: V3RoutingConfig,
+    /// Optional DeepSeek-V3 / GLM-5 / Kimi K2 router bias (`[E]` in `F32`, `e_score_correction_bias`
+    /// / `exp_probs_b`): added only for expert selection, while output weights come from un-biased probs.
+    pub exp_probs_b: Option<Array>,
     pub shared: Option<SharedExpert>,
 }
 
@@ -377,6 +433,24 @@ impl SparseMoe {
             }
             None
         };
+        let bias_key_hf = format!("{p}.gate.e_score_correction_bias");
+        let bias_key_gg = format!("{p}.exp_probs_b.bias");
+        let exp_probs_b = if w.contains(&bias_key_hf) {
+            Some(w.get(&bias_key_hf)?)
+        } else if w.contains(&bias_key_gg) {
+            Some(w.get(&bias_key_gg)?)
+        } else {
+            None
+        };
+        if let Some(ref b) = exp_probs_b
+            && b.shape() != [cfg.num_experts]
+        {
+            return Err(Error::Format(format!(
+                "{p}: exp_probs_b shape {:?} != [{}]",
+                b.shape(),
+                cfg.num_experts
+            )));
+        }
         let m = SparseMoe {
             router: lin(&format!("{p}.gate"))?,
             gate,
@@ -385,6 +459,8 @@ impl SparseMoe {
             top_k: cfg.num_experts_per_tok,
             norm_topk_prob: cfg.norm_topk_prob,
             sigmoid_pre_input: cfg.sigmoid_pre_input,
+            v3_routing: cfg.v3_routing.clone(),
+            exp_probs_b,
             shared,
         };
         let e = m.router.out_features();
@@ -461,6 +537,17 @@ impl SparseMoe {
             let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
             let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?.try_binary(&w.try_reshape(&[t, self.top_k, 1])?, BinaryOp::Mul)?;
             (idx, w, hb)
+        } else if self.v3_routing.is_active() || self.exp_probs_b.is_some() {
+            let (idx, w) = route_v3(
+                &logits,
+                self.top_k,
+                self.norm_topk_prob,
+                &self.v3_routing,
+                self.exp_probs_b.as_ref(),
+                dt,
+            )?;
+            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
+            (idx, w, hb)
         } else {
             let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
             let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
@@ -497,4 +584,92 @@ impl SparseMoe {
         }
         Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })
     }
+}
+
+/// DeepSeek-V3 / GLM-5 / Kimi K2 MoE routing (`0-ULP` GPU == CPU over contracted `Array` ops):
+/// post-expert sigmoid (or softmax), optional `exp_probs_b` selection bias, optional grouped
+/// top-k (`n_group`, `topk_group`), optional renormalization (`+ 1e-20`), and `routed_scaling_factor`.
+pub fn route_v3(
+    logits: &Array,
+    top_k: usize,
+    norm_topk_prob: bool,
+    cfg: &V3RoutingConfig,
+    exp_probs_b: Option<&Array>,
+    dt: Dtype,
+) -> Result<(Array, Array)> {
+    let &[t, e] = logits.shape() else {
+        return Err(Error::InvalidArgument(format!("route_v3: expected [T, E], got {:?}", logits.shape())));
+    };
+    let dev = logits.device();
+    let l32 = logits.try_astype(Dtype::F32)?;
+    let probs = if cfg.sigmoid_routing {
+        sigmoid(&l32, Dtype::F32)?
+    } else {
+        l32.try_softmax(-1)?
+    };
+    let mut sel = if let Some(bias) = exp_probs_b {
+        if bias.shape() != [e] && bias.shape() != [1, e] {
+            return Err(Error::InvalidArgument(format!(
+                "route_v3: exp_probs_b shape {:?} incompatible with num_experts {e}",
+                bias.shape()
+            )));
+        }
+        let b32 = bias.try_astype(Dtype::F32)?.try_reshape(&[1, e])?;
+        probs.try_binary(&b32, BinaryOp::Add)?
+    } else {
+        probs.clone()
+    };
+    if cfg.n_group > 1 {
+        if cfg.topk_group == 0 || cfg.topk_group > cfg.n_group {
+            return Err(Error::InvalidArgument(format!(
+                "route_v3: invalid topk_group ({}) for n_group ({})",
+                cfg.topk_group, cfg.n_group
+            )));
+        }
+        if !e.is_multiple_of(cfg.n_group) {
+            return Err(Error::InvalidArgument(format!(
+                "route_v3: num_experts ({e}) not divisible by n_group ({})",
+                cfg.n_group
+            )));
+        }
+        let g_sz = e / cfg.n_group;
+        if top_k > cfg.topk_group * g_sz {
+            return Err(Error::InvalidArgument(format!(
+                "route_v3: top_k ({top_k}) exceeds selected group capacity ({} * {g_sz})",
+                cfg.topk_group
+            )));
+        }
+        if cfg.topk_group < cfg.n_group {
+            let sel_g = sel.try_reshape(&[t, cfg.n_group, g_sz])?;
+            let g_scores = if exp_probs_b.is_some() && g_sz >= 2 {
+                let top2 = sel_g.try_top_k(2)?;
+                sel_g.try_gather_last(&top2)?.try_sum_axes(&[-1], false)?
+            } else {
+                let top1 = sel_g.try_top_k(1)?;
+                sel_g.try_gather_last(&top1)?.try_reshape(&[t, cfg.n_group])?
+            };
+            let g_idx = g_scores.try_top_k(cfg.topk_group)?;
+            let ones = Array::from_slice(&[1.0f32], &[1], dev)?.try_broadcast_to(&[t, cfg.topk_group])?.try_contiguous()?;
+            let g_mask = Array::try_scatter_along_last(&ones, &g_idx, cfg.n_group)?.try_sum_axes(&[-2], false)?;
+            let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
+            let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[t, cfg.n_group, g_sz])?;
+            let keep = g_mask
+                .try_reshape(&[t, cfg.n_group, 1])?
+                .try_broadcast_to(&[t, cfg.n_group, g_sz])?
+                .try_compare(&zero, crate::CompareOp::Gt)?;
+            sel = Array::try_where(&keep, &sel_g, &neg_inf)?.try_reshape(&[t, e])?;
+        }
+    }
+    let idx = sel.try_top_k(top_k)?;
+    let mut w = probs.try_gather_last(&idx)?;
+    if norm_topk_prob {
+        let eps = Array::from_slice(&[1e-20f32], &[1], dev)?;
+        let denom = w.try_sum_axes(&[-1], true)?.try_binary(&eps, BinaryOp::Add)?;
+        w = w.try_binary(&denom, BinaryOp::Div)?;
+    }
+    if cfg.routed_scaling_factor != 1.0 {
+        let sc = Array::from_slice(&[cfg.routed_scaling_factor], &[1], dev)?;
+        w = w.try_binary(&sc, BinaryOp::Mul)?;
+    }
+    Ok((idx, w.try_astype(dt)?))
 }

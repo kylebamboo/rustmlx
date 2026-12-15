@@ -604,6 +604,8 @@ impl Gguf {
                         top_k: mc.num_experts_per_tok,
                         norm_topk_prob: mc.norm_topk_prob,
                         sigmoid_pre_input: mc.sigmoid_pre_input,
+                        v3_routing: mc.v3_routing.clone(),
+                        exp_probs_b: None,
                         shared,
                     };
                     moe.cache_router_shared_gate()?;

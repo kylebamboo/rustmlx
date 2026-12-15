@@ -104,6 +104,8 @@ fn dense_layer(r: &mut Rng, e: usize, k: usize, i: usize, shared: bool, norm: bo
         top_k: k,
         norm_topk_prob: norm,
         sigmoid_pre_input: false,
+        v3_routing: Default::default(),
+        exp_probs_b: None,
         shared: shared.then(|| rustmlx::moe::SharedExpert {
             mlp: Mlp { gate_up: Projections::Separate(vec![lin(r, SI, D), lin(r, SI, D)]), down: lin(r, D, SI) },
             gate: Some(lin(r, 1, D)),
@@ -329,7 +331,7 @@ fn take(m: &SparseMoe) -> SparseMoe {
         Experts::Quantized { wq, scales, biases, group, bits } => Experts::Quantized { wq: wq.clone(), scales: scales.clone(), biases: biases.clone(), group: *group, bits: *bits },
         Experts::Gguf { w } => Experts::Gguf { w: w.clone() },
     };
-    SparseMoe { router: lin(&m.router), gate: ex(&m.gate), up: ex(&m.up), down: ex(&m.down), top_k: m.top_k, norm_topk_prob: m.norm_topk_prob, sigmoid_pre_input: m.sigmoid_pre_input, shared: None }
+    SparseMoe { router: lin(&m.router), gate: ex(&m.gate), up: ex(&m.up), down: ex(&m.down), top_k: m.top_k, norm_topk_prob: m.norm_topk_prob, sigmoid_pre_input: m.sigmoid_pre_input, v3_routing: m.v3_routing.clone(), exp_probs_b: m.exp_probs_b.clone(), shared: None }
 }
 
 /// Expert weights are frozen (no gradient is produced for them, as for quantised weights),

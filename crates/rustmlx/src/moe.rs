@@ -24,7 +24,7 @@ mod layer;
 mod vjp;
 
 pub(crate) use dispatch::{encode_gpu, par_map, run_cpu};
-pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe};
+pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig, route_v3};
 pub(crate) use vjp::vjp;
 
 /// Experts per row the top-k kernel accepts (`RX_MOE_MAX_E` in moe.metal).

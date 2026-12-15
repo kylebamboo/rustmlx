@@ -44,6 +44,8 @@ pub(crate) struct Checkpoint {
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
     inkling2_conv: Vec<Option<Array>>,
+    mla_kv_empty: Vec<bool>,
+    mla_kv_pre: Vec<Option<Pre>>,
 }
 
 /// Lightweight prefix anchor for rewinding a full-mode [`KvCache`] back to a previously
@@ -79,6 +81,7 @@ pub(crate) struct KvSharedPrefix {
     layers: super::NewKv,
     qwen4_idx_k: Vec<Option<Array>>,
     qwen4_idx_pool: Vec<Option<Array>>,
+    mla_kv: Vec<Option<Array>>,
     snap: KvPrefixSnapshot,
 }
 
@@ -125,6 +128,9 @@ impl KvSharedPrefix {
             add(a);
         }
         for a in self.qwen4_idx_pool.iter().flatten() {
+            add(a);
+        }
+        for a in self.mla_kv.iter().flatten() {
             add(a);
         }
         for st in self.snap.linear.iter().flatten() {
@@ -201,6 +207,8 @@ impl KvCache {
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv: self.inkling2_conv.clone(),
+            mla_kv_empty: self.mla_kv.iter().map(Option::is_none).collect(),
+            mla_kv_pre: vec![None; n],
         })
     }
 
@@ -223,6 +231,7 @@ impl KvCache {
         ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
         ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.qwen4_pool_pre = self.qwen4_idx_pool.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
+        ck.mla_kv_pre = self.mla_kv.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         let layout = self.config.layout();
         let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
         let a = s.max((ck.len + 1).saturating_sub(w)).max(self.len.saturating_sub(r));
@@ -282,6 +291,14 @@ impl KvCache {
             .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
             .collect();
         self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+        let mla_bases: Vec<Option<Option<Array>>> = self
+            .mla_kv
+            .iter()
+            .zip(ck.mla_kv_empty)
+            .zip(ck.mla_kv_pre)
+            .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
+            .collect();
+        self.mla_kv.iter_mut().for_each(|l| *l = None);
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
         let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
@@ -319,6 +336,11 @@ impl KvCache {
             for (slot, base) in self.qwen4_idx_pool.iter_mut().zip(pool_bases) {
                 if let Some(base) = base {
                     *slot = Some(base.ok_or_else(|| Error::Internal("no evaluated Qwen4 indexer pool store to roll back to".into()))?);
+                }
+            }
+            for (slot, base) in self.mla_kv.iter_mut().zip(mla_bases) {
+                if let Some(base) = base {
+                    *slot = Some(base.ok_or_else(|| Error::Internal("no evaluated MLA latent KV store to roll back to".into()))?);
                 }
             }
             Ok(())
@@ -360,11 +382,16 @@ impl KvCache {
                 return Err(Error::Internal("Qwen4 indexer store shorter than rewind prefix".into()));
             }
         }
+        for z in self.mla_kv.iter().flatten() {
+            if z.shape()[2] < prefix_len {
+                return Err(Error::Internal("MLA latent KV store shorter than rewind prefix".into()));
+            }
+        }
         Ok(())
     }
 
     /// Rewind a pure-attention full-mode [`KvCache`] to an arbitrary `prefix_len <= self.len` in O(1).
-    pub(crate) fn truncate_stateless(&mut self, prefix_len: usize) -> Result<()> {
+    pub fn truncate_stateless(&mut self, prefix_len: usize) -> Result<()> {
         if self.has_recurrent_state() {
             return Err(Error::Unsupported("truncate_stateless requires a pure-attention cache without recurrent state".into()));
         }
@@ -374,6 +401,7 @@ impl KvCache {
             self.layers.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+            self.mla_kv.iter_mut().for_each(|l| *l = None);
         }
         self.spec_steps = None;
         self.capture_spec_steps = false;
@@ -483,6 +511,7 @@ impl KvCache {
             self.layers.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+            self.mla_kv.iter_mut().for_each(|l| *l = None);
         }
         self.linear = snap.linear.clone();
         self.qwen4_ple_conv = snap.qwen4_ple_conv.clone();
@@ -501,6 +530,7 @@ impl KvCache {
             layers: self.layers.clone(),
             qwen4_idx_k: self.qwen4_idx_k.clone(),
             qwen4_idx_pool: self.qwen4_idx_pool.clone(),
+            mla_kv: self.mla_kv.clone(),
             snap,
         })
     }
@@ -518,6 +548,7 @@ impl KvCache {
             layers: if snap.len == 0 { vec![None; n] } else { self.layers.clone() },
             qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
             qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: snap.clone(),
         })
     }
@@ -535,6 +566,7 @@ impl KvCache {
             layers: if prefix_len == 0 { vec![None; n] } else { self.layers.clone() },
             qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
             qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: KvPrefixSnapshot {
                 len: prefix_len,
                 linear: vec![None; n],
@@ -551,13 +583,14 @@ impl KvCache {
             return Err(Error::Unsupported("shared prefix import is not supported on sliding-window KV caches".into()));
         }
         let n = self.layers.len();
-        if shared.layers.len() != n || shared.snap.linear.len() != n {
+        if shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
             return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
         }
         self.poisoned = false;
         self.layers = shared.layers.clone();
         self.qwen4_idx_k = shared.qwen4_idx_k.clone();
         self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
+        self.mla_kv = shared.mla_kv.clone();
         self.linear = shared.snap.linear.clone();
         self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
         self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
