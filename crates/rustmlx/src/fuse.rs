@@ -653,6 +653,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastGatherGgufAct { fmt, .. } => [23, fmt as u8],
         Prim::FastGgufAct { fmt, .. } => [24, fmt as u8],
         Prim::MlaAttention { .. } => [25, 0],
+        Prim::FastMlaAttention { .. } => [26, 0],
         _ => [0xfe, 0],
     }
 }

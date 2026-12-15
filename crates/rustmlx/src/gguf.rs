@@ -36,6 +36,7 @@ use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod deepseek2;
 mod gemma4;
 mod hybrid;
 mod inkling2;

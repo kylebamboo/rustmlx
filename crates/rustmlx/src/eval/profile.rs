@@ -83,6 +83,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),
         Prim::FastRelSinkAttention { .. } => "t1_rel_sink_attn".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
+        Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::SegMatmul => super::matmul::seg_label(inputs),
         Prim::Attention { .. } => {
             if inputs[0].shape().get(2).is_some_and(|&t| t <= ATTN_DECODE_MAX_TQ) { "attention(decode)".into() } else { "attention(prefill)".into() }

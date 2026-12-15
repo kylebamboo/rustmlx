@@ -16,6 +16,7 @@
 pub mod alloc;
 mod array;
 pub mod bert;
+pub mod deepseek2;
 pub mod dpo;
 pub mod embed;
 mod eval;

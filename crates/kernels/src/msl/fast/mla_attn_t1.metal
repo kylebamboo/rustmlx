@@ -1,0 +1,203 @@
+// Tier T1 Split-K register-resident Multi-head Latent Attention (`ExecMode::Fast`).
+// Operates directly on the compressed single-head latent KV cache (`H_kv = 1`, `K_lat: [B, 1, Tk, Dk]`,
+// `V = K_lat[..., :Dv]`) for any `1 <= Dv <= 512`, `Dv <= Dk <= 640`, with zero `P_scores` scratch
+// buffer and skipping the `Dk - Dv` RoPE tail during `P @ C_kv`.
+
+struct T1MlaParams {
+    uint  b;
+    uint  h;
+    uint  tq;
+    uint  tk;
+    uint  dk;
+    uint  dv;
+    uint  offset;
+    uint  causal;
+    uint  splits;
+    float scale;
+    ulong kv_bs;
+    ulong q_off;
+    ulong kv_off;
+};
+
+template <typename QT, typename KVT>
+[[kernel]] void t1_attn_mla_splitk(
+    device const QT*      Q        [[buffer(0)]],
+    device const KVT*     KV_lat   [[buffer(1)]],
+    device float*         partials [[buffer(2)]],
+    constant T1MlaParams& P        [[buffer(3)]],
+    uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]],
+    uint                  sg_id    [[simdgroup_index_in_threadgroup]],
+    uint                  lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr uint MAX_DK = 640u;
+    constexpr uint MAX_DV = 512u;
+    constexpr uint MAX_EPT = MAX_DV / 32u; // 16
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+
+    const uint sp = tg.x;
+    const uint row = tg.y;
+    const uint rows = P.b * P.h * P.tq;
+    if (sp >= P.splits || row >= rows) return;
+
+    const uint qi = row % P.tq;
+    const uint bh = row / P.tq;
+    const uint b = bh / P.h;
+
+    const uint k_end = (P.causal != 0u) ? uint(min(ulong(P.tk), ulong(P.offset) + ulong(qi) + 1ul)) : P.tk;
+    const uint chunk = (k_end + P.splits - 1u) / P.splits;
+    const uint k_lo = sp * chunk;
+    const uint k_hi = min(k_end, k_lo + chunk);
+
+    const ulong part_stride = ulong(P.dv) + 2ul;
+    device float* p_out = partials + (ulong(row) * P.splits + sp) * part_stride;
+
+    if (k_lo >= k_hi) {
+        if (sg_id == 0u && lane == 0u) {
+            p_out[0] = NEG_LARGE;
+            p_out[1] = 0.0f;
+        }
+        return;
+    }
+
+    // Stage Q[row, 0..dk] into SRAM once (2.5 KiB max), shared across all 4 simdgroups.
+    threadgroup float Qs[MAX_DK];
+    const ulong q_base = P.q_off + ulong(row) * P.dk;
+    for (uint dd = tid; dd < P.dk; dd += 128u) {
+        Qs[dd] = t1_to_f32(Q[q_base + dd]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong kv_base = P.kv_off + ulong(b) * P.kv_bs;
+    float m_sg = NEG_LARGE;
+    float l_sg = 0.0f;
+    float o_sg[MAX_EPT];
+    _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) o_sg[i] = 0.0f;
+
+    for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
+        device const KVT* k_ptr = KV_lat + kv_base + ulong(kp) * P.dk;
+        float dot = 0.0f;
+        for (uint dd = lane; dd < P.dk; dd += 32u) {
+            dot = fma(Qs[dd], t1_to_f32(k_ptr[dd]), dot);
+        }
+        const float score = simd_sum(dot) * P.scale;
+        const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+        const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+        const float p = fast::exp2((score - new_m) * LOG2E);
+        l_sg = l_sg * a + p;
+        m_sg = new_m;
+
+        // Accumulate P @ C_kv only for dd < dv (skipping the Dk - Dv RoPE tail).
+        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+            const uint dd = lane + i * 32u;
+            if (dd < P.dv) {
+                o_sg[i] = fma(p, t1_to_f32(k_ptr[dd]), o_sg[i] * a);
+            }
+        }
+    }
+
+    // Merge 4 simdgroups in SRAM (8 KiB max at Dv=512, 1 barrier).
+    threadgroup float M_s[4];
+    threadgroup float L_s[4];
+    threadgroup float O_s[4][MAX_DV];
+
+    if (lane == 0u) {
+        M_s[sg_id] = m_sg;
+        L_s[sg_id] = l_sg;
+    }
+    _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+        const uint dd = lane + i * 32u;
+        if (dd < P.dv) O_s[sg_id][dd] = o_sg[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float m_tot = NEG_LARGE;
+        _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+            if (L_s[s] > 0.0f) m_tot = max(m_tot, M_s[s]);
+        }
+        float w_s[4];
+        float l_tot = 0.0f;
+        _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+            w_s[s] = (L_s[s] > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
+            l_tot += L_s[s] * w_s[s];
+        }
+        if (lane == 0u) {
+            p_out[0] = m_tot;
+            p_out[1] = l_tot;
+        }
+        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+            const uint dd = lane + i * 32u;
+            if (dd < P.dv) {
+                float acc = 0.0f;
+                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                    acc = fma(w_s[s], O_s[s][dd], acc);
+                }
+                p_out[2u + dd] = acc;
+            }
+        }
+    }
+}
+
+template <typename QT>
+[[kernel]] void t1_attn_mla_reduce(
+    device const float*   partials [[buffer(0)]],
+    device QT*            O        [[buffer(1)]],
+    constant T1MlaParams& P        [[buffer(2)]],
+    uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+
+    const uint d_idx = tg.x * 32u + lane;
+    const uint row = tg.y;
+    const uint rows = P.b * P.h * P.tq;
+    if (d_idx >= P.dv || row >= rows) return;
+
+    const ulong part_stride = ulong(P.dv) + 2ul;
+    const ulong base = ulong(row) * P.splits * part_stride;
+
+    float m_tot = NEG_LARGE;
+    for (uint s = 0; s < P.splits; ++s) {
+        const float ls = partials[base + ulong(s) * part_stride + 1ul];
+        if (ls > 0.0f) {
+            m_tot = max(m_tot, partials[base + ulong(s) * part_stride]);
+        }
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (uint s = 0; s < P.splits; ++s) {
+        const ulong po = base + ulong(s) * part_stride;
+        const float ls = partials[po + 1ul];
+        if (ls > 0.0f) {
+            const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
+            l_tot += ls * w;
+            o_tot = fma(w, partials[po + 2ul + d_idx], o_tot);
+        }
+    }
+    const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
+    O[ulong(row) * P.dv + d_idx] = t1_from_f32<QT>(out_v);
+}
+
+#define RX_T1_MLA_PAIR(TAG, QT, KVT)                                                               \
+    template [[host_name("t1_attn_mla_splitk_" #TAG)]]                                             \
+    [[kernel]] void t1_attn_mla_splitk<QT, KVT>(                                                   \
+        device const QT*, device const KVT*, device float*, constant T1MlaParams&,                 \
+        uint3, uint, uint, uint);
+
+#define RX_T1_MLA_RED(TAG, QT)                                                                     \
+    template [[host_name("t1_attn_mla_reduce_" #TAG)]]                                             \
+    [[kernel]] void t1_attn_mla_reduce<QT>(                                                        \
+        device const float*, device QT*, constant T1MlaParams&, uint3, uint);
+
+RX_T1_MLA_PAIR(f32, float, float)
+RX_T1_MLA_PAIR(f16, half, half)
+RX_T1_MLA_PAIR(bf16, bfloat, bfloat)
+RX_T1_MLA_PAIR(f32_f16, float, half)
+RX_T1_MLA_PAIR(f32_bf16, float, bfloat)
+
+RX_T1_MLA_RED(f32, float)
+RX_T1_MLA_RED(f16, half)
+RX_T1_MLA_RED(bf16, bfloat)

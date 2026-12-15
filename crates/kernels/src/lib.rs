@@ -37,6 +37,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
     ("rel_sink_attn_t1.metal", include_str!("msl/fast/rel_sink_attn_t1.metal")),
+    ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
 ];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).

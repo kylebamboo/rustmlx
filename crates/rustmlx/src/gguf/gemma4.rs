@@ -484,6 +484,7 @@ impl Gguf {
                 rope_freqs_global,
                 layers: extra_layers,
             })),
+            deepseek2: None,
             f32_residual: opts.f32_residual,
         })
     }

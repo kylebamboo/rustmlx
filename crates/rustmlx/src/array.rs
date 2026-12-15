@@ -197,6 +197,8 @@ pub(crate) enum Prim {
     /// Tier T2 exact Multi-head Latent Attention (MLA) over compressed single-head latent KV cache
     /// (`Q: [B, H, Tq, Dk]`, `kv_lat: [B, 1, Tk, Dk]`, `V = kv_lat[..., :dv]`).
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
+    /// Tier T1 fast Split-K register-resident MLA (`ExecMode::Fast`).
+    FastMlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

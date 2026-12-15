@@ -11,46 +11,26 @@ use std::collections::HashMap;
 /// Architectures [`Gguf::load_model`] maps onto [`LlamaModel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Arch {
-    /// Q/K rows stored permuted for llama.cpp's interleaved RoPE (undone on load).
     Llama,
-    /// q/k/v biases.
     Qwen2,
-    /// q/k RMSNorm.
     Qwen3,
-    /// Qwen3 with sparse MoE layers (`gguf::moe`).
     Qwen3Moe,
-    /// Qwen2 with sparse MoE layers and a shared expert.
     Qwen2Moe,
-    /// Qwen3.5 hybrid: Gated DeltaNet and gated attention layers (`gguf::hybrid`).
     Qwen35,
-    /// Qwen3.5 hybrid with sparse MoE layers and a gated shared expert (`gguf::hybrid` + `gguf::moe`).
     Qwen35Moe,
-    /// Qwen4 (`qwen4exp`): 4-stream hyper-connections, QSA lightning-indexer sparse attention,
-    /// N-gram PLE, Gated DeltaNet (`sigmoid` gate), and sparse MoE (`gguf::qwen4`).
     Qwen4Exp,
-    /// Llama 4 (`llama4` Scout / Maverick): iRoPE (`3` chunked RoPE + `1` NoPE), sigmoid pre-input
-    /// MoE routing, and ungated shared expert (`crate::llama4`).
     Llama4,
-    /// Inkling 2 (`inkling2`): NoPE relative-position + dynamic-sink attention, 4-tap shortconv,
-    /// block attention residuals, and `SiTU` sparse MoE (`gguf::inkling2`).
     Inkling2,
-    /// Inkling 2 Loop (`inkling2_loop`, e.g. Inkling-2-Mini): looped middle core with prelude
-    /// resets and rank-`R` cross-pass message controllers (`gguf::inkling2`).
     Inkling2Loop,
-    /// Muse-Glimmer (`muse-glimmer`, e.g. Muse-Glimmer-30B): 4-norm sandwich, 3:1 SWA + interleaved
-    /// RoPE / NoPE schedule, pre-`o_proj` sigmoid attention gate, and scaled + softcapped logits.
     MuseGlimmer,
-    /// Gemma 4 (`gemma4`, e.g. `gemma-4-26B-A4B-it` parallel Dense + 128E MoE and `gemma-4-31B-it`
-    /// dense): heterogeneous 5:1 SWA / global `k_eq_v` GeGLU decoder and proportional RoPE.
     Gemma4,
-    /// Phi-4 / Phi-3 (`phi3`, e.g. `microsoft/phi-4` 14B): fused `attn_qkv` (`qkv_proj`) and
-    /// `ffn_up` (`gate_up_proj`), NeoX split-half RoPE.
     Phi3,
+    DeepSeek2,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 14] = [
+const ARCH_NAMES: [(&str, Arch); 16] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -65,6 +45,8 @@ const ARCH_NAMES: [(&str, Arch); 14] = [
     ("muse-glimmer", Arch::MuseGlimmer),
     ("gemma4", Arch::Gemma4),
     ("phi3", Arch::Phi3),
+    ("deepseek2", Arch::DeepSeek2),
+    ("kimi_k2", Arch::DeepSeek2),
 ];
 
 impl Arch {
@@ -86,7 +68,7 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2)
     }
 
     /// Whether the architecture is `inkling2` or `inkling2_loop`.
@@ -150,6 +132,8 @@ pub struct ModelConfig {
     pub muse: Option<crate::muse::MuseConfig>,
     /// Gemma 4 (`gemma4`) 5:1 SWA / global `k_eq_v` attention and optional parallel MoE config.
     pub gemma4: Option<crate::gemma4::Gemma4Config>,
+    /// DeepSeek-V2 / V3 / R1 & Kimi K2 (`deepseek2` / `kimi_k2`) native MLA config.
+    pub deepseek2: Option<crate::deepseek2::DeepSeek2Config>,
 }
 
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -233,13 +217,15 @@ impl Gguf {
             None if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
             None => return Err(md_err(format!("no attention.key_length and embedding_length {hidden_size} is not a multiple of head_count {num_heads}"))),
         };
-        if let Some(vl) = self.usize_key(&k("attention.value_length"))?
+        if arch != Arch::DeepSeek2
+            && let Some(vl) = self.usize_key(&k("attention.value_length"))?
             && vl != head_dim
         {
             return Err(Error::Unsupported(format!("value head size {vl} != key head size {head_dim}")));
         }
         let rotary = self.usize_key(&k("rope.dimension_count"))?;
-        if let Some(rd) = rotary
+        if arch != Arch::DeepSeek2
+            && let Some(rd) = rotary
             && rd != head_dim
             && !arch.is_hybrid()
             && !(arch.is_inkling2() && rd == 0)
@@ -326,6 +312,11 @@ impl Gguf {
                         || self.info(&format!("blk.{i}.rope_factors_short.weight")).is_some()
                 }),
         };
+        let deepseek2 = if arch == Arch::DeepSeek2 {
+            Some(self.deepseek2_config(name, num_heads, head_dim, &rope_scaling)?)
+        } else {
+            None
+        };
         let config = Config {
             hidden_size,
             num_layers,
@@ -370,7 +361,7 @@ impl Gguf {
                 "GGUF {name}.attention.sliding_window = {sw} (< context_length {context_length:?})"
             )));
         }
-        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4 })
+        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2 })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -395,6 +386,8 @@ impl Gguf {
         let mc = self.model_config()?;
         let rs_check = if matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
             RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
+        } else if mc.arch == Arch::DeepSeek2 && mc.rope_scaling.kind.as_deref() == Some("yarn") {
+            RopeScaling::default()
         } else {
             mc.rope_scaling.clone()
         };
@@ -406,6 +399,9 @@ impl Gguf {
         }
         if mc.arch == Arch::Gemma4 {
             return self.load_gemma4_model(&mc, opts);
+        }
+        if mc.arch == Arch::DeepSeek2 {
+            return self.load_deepseek2_model(&mc, opts);
         }
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;

@@ -44,6 +44,8 @@ pub struct LlamaModel {
     pub muse: Option<Box<crate::muse::MuseExtra>>,
     /// Gemma 4 (`gemma4`) heterogeneous 5:1 SWA / global `k_eq_v` GeGLU (dense or parallel MoE) decoder.
     pub gemma4: Option<Box<crate::gemma4::Gemma4Extra>>,
+    /// DeepSeek-V2 / V3 / R1 & Kimi K2 (`deepseek2` / `kimi_k2`) native MLA decoder.
+    pub deepseek2: Option<Box<crate::deepseek2::DeepSeek2Extra>>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
 }
@@ -189,6 +191,7 @@ impl LlamaModel {
             inkling2: None,
             muse: None,
             gemma4: None,
+            deepseek2: None,
             f32_residual: false,
         })
     }
@@ -255,7 +258,13 @@ impl LlamaModel {
 
     /// Logical KV cache slots (`config.num_layers`, or `cache_slots()` on `inkling2_loop`).
     pub(crate) fn cache_layers(&self) -> usize {
-        self.inkling2.as_ref().map_or(self.layers.len(), |ink| ink.config.cache_slots())
+        if let Some(ink) = &self.inkling2 {
+            ink.config.cache_slots()
+        } else if let Some(ds) = &self.deepseek2 {
+            ds.layers.len()
+        } else {
+            self.layers.len()
+        }
     }
 
     /// An empty cache in the default (full) mode.
@@ -451,6 +460,9 @@ impl LlamaModel {
         }
         if let Some(g4) = &self.gemma4 {
             return crate::gemma4::forward_hidden(self, g4, tokens, b, cache, rope_len);
+        }
+        if let Some(ds) = &self.deepseek2 {
+            return crate::deepseek2::forward_hidden(self, ds, tokens, b, cache, rope_len);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

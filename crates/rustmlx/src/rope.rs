@@ -48,6 +48,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("muse_glimmer", 1.0),
     ("gemma4", 1.0),
     ("gemma4_text", 1.0),
+    ("deepseek2", 1.0),
+    ("kimi_k2", 1.0),
 ];
 
 /// The table's factor for `model_type`, if it has one ([`DEFAULT_PARTIAL_FACTORS`]).

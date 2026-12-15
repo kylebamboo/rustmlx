@@ -202,7 +202,7 @@ impl Domain {
             ),
             Domain::FastAttn => (
                 &[],
-                &["flash_attn_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal"],
+                &["flash_attn_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal", "mla_attn_t1.metal"],
             ),
             Domain::MlaAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],

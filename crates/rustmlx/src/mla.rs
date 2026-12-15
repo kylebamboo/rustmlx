@@ -29,6 +29,31 @@ impl Array {
         offset: usize,
         causal: bool,
     ) -> Result<Array> {
+        self.build_mla_attention(kv_lat, dv, scale, offset, causal, false)
+    }
+
+    /// Tier T1 fast Split-K register-resident MLA (`ExecMode::Fast`, GPU only; falls back to T2 on CPU).
+    pub fn try_fast_mla_attention(
+        &self,
+        kv_lat: &Array,
+        dv: usize,
+        scale: f32,
+        offset: usize,
+        causal: bool,
+    ) -> Result<Array> {
+        let fast = self.device() == crate::Device::Gpu && dv <= 512;
+        self.build_mla_attention(kv_lat, dv, scale, offset, causal, fast)
+    }
+
+    fn build_mla_attention(
+        &self,
+        kv_lat: &Array,
+        dv: usize,
+        scale: f32,
+        offset: usize,
+        causal: bool,
+        fast: bool,
+    ) -> Result<Array> {
         if self.device() != kv_lat.device() {
             return Err(Error::InvalidArgument(format!(
                 "mla_attention: device mismatch ({:?} vs {:?})",
@@ -79,13 +104,12 @@ impl Array {
         let scale_r = q_dt.load(q_dt.store(scale));
         let dv32 = u32::try_from(dv).map_err(|_| Error::Unsupported("mla_attention dv overflow".into()))?;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("mla_attention offset overflow".into()))?;
-        Array::op(
-            Prim::MlaAttention { dv: dv32, scale_bits: scale_r.to_bits(), offset: off32, causal },
-            q_dt,
-            vec![b, h, tq, dv],
-            q.device(),
-            vec![q, kv],
-        )
+        let prim = if fast {
+            Prim::FastMlaAttention { dv: dv32, scale_bits: scale_r.to_bits(), offset: off32, causal }
+        } else {
+            Prim::MlaAttention { dv: dv32, scale_bits: scale_r.to_bits(), offset: off32, causal }
+        };
+        Array::op(prim, q_dt, vec![b, h, tq, dv], q.device(), vec![q, kv])
     }
 }
 
@@ -211,6 +235,81 @@ pub(crate) fn encode_mla_gpu(
     }
     scratch.push(s_buf);
     Ok(dispatches)
+}
+
+/// GPU Metal encoder for [`Prim::FastMlaAttention`] (2-dispatch Split-K register-resident MLA).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_fast_mla_gpu(
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
+    (dv, scale_bits, offset, causal): (u32, u32, u32, bool),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
+    if dv > 512 {
+        return encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch);
+    }
+    let &[b, h, tq, dk] = inputs[0].shape() else {
+        return Err(Error::Internal("FastMlaAttention Q is not 4-D".into()));
+    };
+    let &[_, _, tk, _] = inputs[1].shape() else {
+        return Err(Error::Internal("FastMlaAttention kv_lat is not 4-D".into()));
+    };
+    let q_dt = inputs[0].dtype();
+    let kv_dt = inputs[1].dtype();
+    let ptag = pair_tag(q_dt, kv_dt)?;
+    let qtag = dt_tag(q_dt)?;
+
+    let rows = b * h * tq;
+    let splits = (tk / 64).clamp(1, 256usize.div_ceil(rows.max(1)).clamp(1, 32));
+    let part_stride = (dv as usize) + 2;
+    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
+
+    let b32 = u32::try_from(b).map_err(|_| Error::Unsupported("FastMlaAttention b overflow".into()))?;
+    let h32 = u32::try_from(h).map_err(|_| Error::Unsupported("FastMlaAttention h overflow".into()))?;
+    let tq32 = u32::try_from(tq).map_err(|_| Error::Unsupported("FastMlaAttention tq overflow".into()))?;
+    let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
+    let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
+    let kv_bs = (tk * dk) as u64;
+    let q_off = inputs[0].offset() as u64;
+    let kv_off = inputs[1].offset() as u64;
+
+    // Matches `struct T1MlaParams` (64 bytes, 8-byte aligned) in `mla_attn_t1.metal`.
+    let mut pb = [0u8; 64];
+    pb[0..4].copy_from_slice(&b32.to_ne_bytes());
+    pb[4..8].copy_from_slice(&h32.to_ne_bytes());
+    pb[8..12].copy_from_slice(&tq32.to_ne_bytes());
+    pb[12..16].copy_from_slice(&tk32.to_ne_bytes());
+    pb[16..20].copy_from_slice(&dk32.to_ne_bytes());
+    pb[20..24].copy_from_slice(&dv.to_ne_bytes());
+    pb[24..28].copy_from_slice(&offset.to_ne_bytes());
+    pb[28..32].copy_from_slice(&u32::from(causal).to_ne_bytes());
+    pb[32..36].copy_from_slice(&(splits as u32).to_ne_bytes());
+    pb[36..40].copy_from_slice(&scale_bits.to_ne_bytes());
+    pb[40..48].copy_from_slice(&kv_bs.to_ne_bytes());
+    pb[48..56].copy_from_slice(&q_off.to_ne_bytes());
+    pb[56..64].copy_from_slice(&kv_off.to_ne_bytes());
+
+    let sp_pso = ctx.pipeline(&format!("t1_attn_mla_splitk_{ptag}"))?;
+    let red_pso = ctx.pipeline(&format!("t1_attn_mla_reduce_{qtag}"))?;
+
+    enc.set_pipeline(&sp_pso);
+    enc.set_buffer(0, ins[0].buffer(), 0);
+    enc.set_buffer(1, ins[1].buffer(), 0);
+    enc.set_buffer(2, partials.buffer(), 0);
+    enc.set_bytes(3, &pb);
+    enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
+
+    enc.set_pipeline(&red_pso);
+    enc.set_buffer(0, partials.buffer(), 0);
+    enc.set_buffer(1, out.buffer(), 0);
+    enc.set_bytes(2, &pb);
+    enc.dispatch_threadgroups(MTLSize::new((dv as usize).div_ceil(32), rows, 1), MTLSize::x(32));
+
+    scratch.push(partials);
+    Ok(2)
 }
 
 /// Pure-Rust `reference`-crate CPU twin of [`Prim::MlaAttention`].
@@ -378,8 +477,25 @@ impl crate::kvcache::KvCache {
         dv: usize,
         scale: f32,
     ) -> Result<(Array, Array)> {
+        self.mla_attend_mode(layer, q, z_new, dv, scale, false)
+    }
+
+    /// Like [`KvCache::mla_attend`], dispatching Tier T1 Split-K MLA when `fast` is `true`.
+    pub fn mla_attend_mode(
+        &self,
+        layer: usize,
+        q: &Array,
+        z_new: &Array,
+        dv: usize,
+        scale: f32,
+        fast: bool,
+    ) -> Result<(Array, Array)> {
         let (active, updated) = self.mla_append(layer, z_new)?;
-        let out = q.try_mla_attention(&active, dv, scale, self.len(), true)?;
+        let out = if fast {
+            q.try_fast_mla_attention(&active, dv, scale, self.len(), true)?
+        } else {
+            q.try_mla_attention(&active, dv, scale, self.len(), true)?
+        };
         Ok((out, updated))
     }
 }
