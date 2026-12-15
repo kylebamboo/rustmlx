@@ -140,9 +140,9 @@ pub(crate) fn forward_hidden(
         let z_new = Array::try_concatenate(&[&c_kv, &k_pe], 3)?;
 
         // 3. Latent attention over single-head compressed KV cache (`o_lat: [B, H, T, d_c]`).
-        // Tier T1 `FastMlaAttention` is a Split-K decode kernel (1 query row/TG, no Q-tiling);
-        // route `t > 16` prefill through tiled `Prim::MlaAttention` so long prefills stay fast.
-        let fast = model.exec_mode == crate::ExecMode::Fast && t <= 16;
+        // Under `ExecMode::Fast`, `Prim::FastMlaAttention` dispatches Q-tiled `simdgroup_matrix`
+        // FlashMLA for prefill (`t > 16`) and vectorized Split-K for decode (`t <= 16`).
+        let fast = model.exec_mode == crate::ExecMode::Fast;
         let o_lat = match cache.as_deref() {
             None if fast => q_lat.try_fast_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
             None => q_lat.try_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,

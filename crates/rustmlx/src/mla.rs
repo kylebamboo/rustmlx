@@ -262,6 +262,41 @@ pub(crate) fn encode_fast_mla_gpu(
     let ptag = pair_tag(q_dt, kv_dt)?;
     let qtag = dt_tag(q_dt)?;
 
+    let kv_bs = (tk * dk) as u64;
+    let base_q_off = inputs[0].offset() as u64;
+    let base_kv_off = inputs[1].offset() as u64;
+    let tq32 = u32::try_from(tq).map_err(|_| Error::Unsupported("FastMlaAttention tq overflow".into()))?;
+    let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
+    let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
+
+    // Q-tiled `simdgroup_matrix` FlashMLA prefill (`tq > 16`): zero P_scores DRAM scratch.
+    if tq > 16 && ctx.caps.simdgroup_f16_f32 {
+        let b32 = u32::try_from(b).map_err(|_| Error::Unsupported("FastMlaAttention b overflow".into()))?;
+        let h32 = u32::try_from(h).map_err(|_| Error::Unsupported("FastMlaAttention h overflow".into()))?;
+        let mut pb = [0u8; 64];
+        pb[0..4].copy_from_slice(&b32.to_ne_bytes());
+        pb[4..8].copy_from_slice(&h32.to_ne_bytes());
+        pb[8..12].copy_from_slice(&tq32.to_ne_bytes());
+        pb[12..16].copy_from_slice(&tk32.to_ne_bytes());
+        pb[16..20].copy_from_slice(&dk32.to_ne_bytes());
+        pb[20..24].copy_from_slice(&dv.to_ne_bytes());
+        pb[24..28].copy_from_slice(&offset.to_ne_bytes());
+        pb[28..32].copy_from_slice(&u32::from(causal).to_ne_bytes());
+        pb[32..36].copy_from_slice(&1u32.to_ne_bytes());
+        pb[36..40].copy_from_slice(&scale_bits.to_ne_bytes());
+        pb[40..48].copy_from_slice(&kv_bs.to_ne_bytes());
+        pb[48..56].copy_from_slice(&base_q_off.to_ne_bytes());
+        pb[56..64].copy_from_slice(&base_kv_off.to_ne_bytes());
+        let pso = ctx.pipeline(&format!("t1_attn_mla_prefill_{ptag}"))?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, out.buffer(), 0);
+        enc.set_bytes(3, &pb);
+        enc.dispatch_threadgroups(MTLSize::new(tq.div_ceil(16), h, b), MTLSize::x(128));
+        return Ok(1);
+    }
+
     let rows = b
         .checked_mul(h)
         .and_then(|v| v.checked_mul(tq))
@@ -277,13 +312,6 @@ pub(crate) fn encode_fast_mla_gpu(
 
     let sp_pso = ctx.pipeline(&format!("t1_attn_mla_splitk_{ptag}"))?;
     let red_pso = ctx.pipeline(&format!("t1_attn_mla_reduce_{qtag}"))?;
-
-    let kv_bs = (tk * dk) as u64;
-    let base_q_off = inputs[0].offset() as u64;
-    let base_kv_off = inputs[1].offset() as u64;
-    let tq32 = u32::try_from(tq).map_err(|_| Error::Unsupported("FastMlaAttention tq overflow".into()))?;
-    let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
-    let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
 
     let run_chunk = |partials: &Storage,
                          cb: usize,
@@ -476,12 +504,16 @@ impl crate::kvcache::KvCache {
         };
         let off = self.len();
         let end = off + t;
+        let target = next_mla_cap(0, end);
         let existing = self.mla_kv[layer].as_ref();
         let updated = match existing {
-            // `Prim::WriteSlice` is CoW-safe at eval time: `eval.rs` checks `donatable(2, 2)`
-            // after `KvGraphUndo` drops, donating in place when uniquely owned and copying into a
-            // fresh buffer whenever a `KvSharedPrefix` shares `buf`'s storage.
-            Some(buf) if buf.shape()[2] >= end => Array::try_write_slice(buf, &z, 2, off)?,
+            // `Prim::WriteSlice` is CoW-safe at eval time (`eval.rs` checks `donatable(2, 2)`
+            // after `KvGraphUndo` drops). Matching `buf.shape()[2] == target` keeps normal decode
+            // on `WriteSlice` while `KvGraphUndo` is live, and shrinks oversized shared prefixes
+            // (`buf.shape()[2] > target && buf.is_shared_storage()`) down to `target` on fork.
+            Some(buf) if buf.shape()[2] >= end && (buf.shape()[2] == target || !buf.is_shared_storage()) => {
+                Array::try_write_slice(buf, &z, 2, off)?
+            }
             Some(buf) => {
                 let cap = next_mla_cap(buf.shape()[2], end);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);

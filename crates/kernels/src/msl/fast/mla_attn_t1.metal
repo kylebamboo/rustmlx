@@ -62,7 +62,7 @@ template <typename QT, typename KVT>
     }
 
     // Stage Q[row, 0..dk] into SRAM once (2.5 KiB max), shared across all 4 simdgroups.
-    threadgroup float Qs[MAX_DK];
+    alignas(16) threadgroup float Qs[MAX_DK];
     const ulong q_base = P.q_off + ulong(row) * P.dk;
     for (uint dd = tid; dd < P.dk; dd += 128u) {
         Qs[dd] = t1_to_f32(Q[q_base + dd]);
@@ -70,45 +70,92 @@ template <typename QT, typename KVT>
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const ulong kv_base = P.kv_off + ulong(b) * P.kv_bs;
+    const bool vec4_ok = ((P.dk & 3u) == 0u) && ((P.dv & 3u) == 0u) && ((kv_base & 3ul) == 0ul);
     float m_sg = NEG_LARGE;
     float l_sg = 0.0f;
-    float o_sg[MAX_EPT];
-    _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) o_sg[i] = 0.0f;
-
-    for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-        device const KVT* k_ptr = KV_lat + kv_base + ulong(kp) * P.dk;
-        float dot = 0.0f;
-        for (uint dd = lane; dd < P.dk; dd += 32u) {
-            dot = fma(Qs[dd], t1_to_f32(k_ptr[dd]), dot);
-        }
-        const float score = simd_sum(dot) * P.scale;
-        const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-        const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-        const float p = fast::exp2((score - new_m) * LOG2E);
-        l_sg = l_sg * a + p;
-        m_sg = new_m;
-
-        // Accumulate P @ C_kv only for dd < dv (skipping the Dk - Dv RoPE tail).
-        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
-            const uint dd = lane + i * 32u;
-            if (dd < P.dv) {
-                o_sg[i] = fma(p, t1_to_f32(k_ptr[dd]), o_sg[i] * a);
-            }
-        }
-    }
 
     // Merge 4 simdgroups in SRAM (8 KiB max at Dv=512, 1 barrier).
     threadgroup float M_s[4];
     threadgroup float L_s[4];
-    threadgroup float O_s[4][MAX_DV];
+    alignas(16) threadgroup float O_s[4][MAX_DV];
 
-    if (lane == 0u) {
-        M_s[sg_id] = m_sg;
-        L_s[sg_id] = l_sg;
-    }
-    _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
-        const uint dd = lane + i * 32u;
-        if (dd < P.dv) O_s[sg_id][dd] = o_sg[i];
+    if (vec4_ok) {
+        const uint dv4 = P.dv >> 2;
+        const uint dk4 = P.dk >> 2;
+        threadgroup const float4* qs4 = reinterpret_cast<threadgroup const float4*>(Qs);
+        float4 o4[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
+            device const vec<KVT, 4>* kv4 =
+                reinterpret_cast<device const vec<KVT, 4>*>(KV_lat + kv_base + ulong(kp) * P.dk);
+            float4 cv[4];
+            float d = 0.0f;
+            _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
+                const uint idx = lane + i * 32u;
+                if (idx < dv4) {
+                    const vec<KVT, 4> raw = kv4[idx];
+                    cv[i] = float4(t1_to_f32(raw[0]), t1_to_f32(raw[1]), t1_to_f32(raw[2]), t1_to_f32(raw[3]));
+                    d += dot(qs4[idx], cv[i]);
+                } else {
+                    cv[i] = float4(0.0f);
+                }
+            }
+            // RoPE tail (dk - dv): only enters dot product, not P @ C_kv.
+            for (uint idx = dv4 + lane; idx < dk4; idx += 32u) {
+                const vec<KVT, 4> raw = kv4[idx];
+                const float4 rv = float4(t1_to_f32(raw[0]), t1_to_f32(raw[1]), t1_to_f32(raw[2]), t1_to_f32(raw[3]));
+                d += dot(qs4[idx], rv);
+            }
+            const float score = simd_sum(d) * P.scale;
+            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+            const float p = fast::exp2((score - new_m) * LOG2E);
+            l_sg = l_sg * a + p;
+            m_sg = new_m;
+            _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
+                o4[i] = fma(float4(p), cv[i], o4[i] * a);
+            }
+        }
+        if (lane == 0u) {
+            M_s[sg_id] = m_sg;
+            L_s[sg_id] = l_sg;
+        }
+        threadgroup float4* os4 = reinterpret_cast<threadgroup float4*>(O_s[sg_id]);
+        _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
+            const uint idx = lane + i * 32u;
+            if (idx < dv4) os4[idx] = o4[i];
+        }
+    } else {
+        float o_sg[MAX_EPT];
+        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) o_sg[i] = 0.0f;
+        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
+            device const KVT* k_ptr = KV_lat + kv_base + ulong(kp) * P.dk;
+            float dot_v = 0.0f;
+            for (uint dd = lane; dd < P.dk; dd += 32u) {
+                dot_v = fma(Qs[dd], t1_to_f32(k_ptr[dd]), dot_v);
+            }
+            const float score = simd_sum(dot_v) * P.scale;
+            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+            const float p = fast::exp2((score - new_m) * LOG2E);
+            l_sg = l_sg * a + p;
+            m_sg = new_m;
+
+            // Accumulate P @ C_kv only for dd < dv (skipping the Dk - Dv RoPE tail).
+            _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                if (dd < P.dv) {
+                    o_sg[i] = fma(p, t1_to_f32(k_ptr[dd]), o_sg[i] * a);
+                }
+            }
+        }
+        if (lane == 0u) {
+            M_s[sg_id] = m_sg;
+            L_s[sg_id] = l_sg;
+        }
+        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+            const uint dd = lane + i * 32u;
+            if (dd < P.dv) O_s[sg_id][dd] = o_sg[i];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

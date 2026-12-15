@@ -196,6 +196,9 @@ fn t1_fast_mla_matches_t2_exact_across_dims_and_dtypes() -> Result<()> {
         (1usize, 8usize, 1usize, 257usize, 576usize, 512usize, 256usize, true, rustmlx::Dtype::F32, rustmlx::Dtype::F32, 1e-4f32),
         (1, 8, 1, 257, 576, 512, 256, true, rustmlx::Dtype::F32, rustmlx::Dtype::BF16, 1e-4),
         (1, 4, 16, 144, 576, 512, 128, true, rustmlx::Dtype::BF16, rustmlx::Dtype::BF16, 2e-2),
+        (1, 4, 37, 101, 576, 512, 64, true, rustmlx::Dtype::F32, rustmlx::Dtype::F32, 5e-3),
+        (1, 4, 37, 101, 576, 512, 64, true, rustmlx::Dtype::F32, rustmlx::Dtype::BF16, 5e-3),
+        (2, 4, 33, 64, 96, 64, 0, false, rustmlx::Dtype::F16, rustmlx::Dtype::F16, 5e-3),
         (2, 4, 5, 80, 96, 64, 0, false, rustmlx::Dtype::F16, rustmlx::Dtype::F16, 5e-3),
     ] {
         let qv = rand_f32(&mut r, b * h * tq * dk, 0.35, 0.0);
