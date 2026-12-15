@@ -179,7 +179,7 @@ fn grammar_pda_sign_preserving_mask_fail_closed_and_forced_fast_forward() {
     // 1. Fail-closed refusal on unsupported JSON Schema keywords
     for bad_kw in [
         r#"{"type":"string","pattern":"^[a-z]+$"}"#,
-        r#"{"type":"number","minimum":0}"#,
+        r#"{"type":"number","multipleOf":5}"#,
         r#"{"allOf":[{"type":"object"}]}"#,
         r#"{"$ref":"https://example.com/schema.json"}"#,
     ] {

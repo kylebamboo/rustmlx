@@ -2,6 +2,7 @@
 //! `Array::try_where` logit masking, and Rank 8 forced-token batched fast-forward
 //! (`docs/FP_CONTRACT_GRAMMAR_MASK.md`).
 
+mod bounds;
 pub mod cache;
 mod dfa;
 mod dfa_arena;

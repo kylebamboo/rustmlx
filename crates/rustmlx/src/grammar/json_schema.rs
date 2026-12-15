@@ -20,12 +20,6 @@ const UNSUPPORTED_KEYWORDS: &[&str] = &[
     "then",
     "else",
     "patternProperties",
-    "minLength",
-    "maxLength",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
     "multipleOf",
     "uniqueItems",
     "minProperties",
@@ -266,9 +260,9 @@ impl<'a> SchemaCompiler<'a> {
 
     fn compile_typed(&mut self, schema: &'a Json, ty: &str, depth: usize) -> Result<String> {
         match ty {
-            "string" => Ok("json-string".into()),
-            "number" => Ok("json-number".into()),
-            "integer" => Ok("json-int".into()),
+            "string" => super::bounds::compile_bounded_string(&mut self.rules, &mut self.counter, schema),
+            "number" => super::bounds::compile_bounded_number(&mut self.rules, &mut self.counter, schema),
+            "integer" => super::bounds::compile_bounded_integer(&mut self.rules, &mut self.counter, schema),
             "boolean" => Ok("json-bool".into()),
             "null" => Ok("json-null".into()),
             "object" => self.compile_object(schema, depth),
