@@ -81,49 +81,63 @@ template <typename T, typename F, uint BM>
     const ulong col_global = ulong(e) * ulong(P.n) + ulong(col_local);
     const ulong qs_row = col_global * ulong(P.k / F::PER);
 
-    // Hybrid len < 4 streaming micro-path (e.g. M=4 MTP verify buckets with 1..3 rows):
-    // reads each expert's GGUF blocks once across all `len` rows with zero 32-row padding waste
-    // and zero threadgroup barriers.
+    // Hybrid len < 4 coalesced K-streaming micro-path (e.g. M=4..8 MTP/SpecDec verify):
+    // 4 SGs split the 64 output cols (16 cols/SG); all 32 lanes stream contiguous K in 128B bursts.
     if (len < 4u) {
-        if (col_local < P.n) {
-            long a_base[3];
-            uint out_row[3];
-            _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
-                if (r < len) {
-                    const uint rid = rows[r];
-                    out_row[r] = rid;
-                    a_base[r] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
-                } else {
-                    out_row[r] = 0u;
-                    a_base[r] = 0;
-                }
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        const uint n_segs = P.k / 16u;
+        const ulong words_per_row = ulong(P.k / F::PER);
+        const ulong e_col_base = ulong(e) * ulong(P.n);
+        const bool contig = (P.x_cs == 1);
+        long a_base[3];
+        uint out_row[3];
+        _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
+            if (r < len) {
+                const uint rid = rows[r];
+                out_row[r] = rid;
+                a_base[r] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
+            } else {
+                out_row[r] = 0u;
+                a_base[r] = 0;
             }
+        }
+        const uint sg_c0 = n0 + sg_id * 16u;
+        for (uint c_off = 0u; c_off < 16u; ++c_off) {
+            const uint col_l = sg_c0 + c_off;
+            if (col_l >= P.n) break;
+            const ulong wrow = e_col_base + ulong(col_l);
             float acc_s[3] = {0.0f, 0.0f, 0.0f};
-            for (uint k0 = 0; k0 < P.k; k0 += BK) {
-                const uint k_seg = k0 + b_sh * 16u;
-                if (k_seg < P.k) {
-                    const typename F::Meta seg_m = F::seg(MT, col_global, k_seg, P.k);
-                    const ulong wi = qs_row + k_seg / F::PER;
-                    _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-                        const uint w = QS[wi + jj];
-                        const typename F::Meta mw = F::word(seg_m, jj);
-                        const uint k_word = k_seg + jj * F::PER;
-                        _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
-                            const float wf = F::deq(w, q, mw);
-                            const long ko = long(k_word + q) * P.x_cs;
-                            _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
-                                if (r < len) {
-                                    acc_s[r] = fma(t1_to_f32(A[a_base[r] + ko]), wf, acc_s[r]);
-                                }
+            for (uint seg = lane; seg < n_segs; seg += 32u) {
+                const uint k0 = seg * 16u;
+                const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
+                const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
+                float wv[16];
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint w = QS[qbase + j];
+                    const typename F::Meta mw = F::word(ms, j);
+                    _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
+                        wv[j * F::PER + q] = F::deq(w, q, mw);
+                    }
+                }
+                _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
+                    if (r < len) {
+                        float s = acc_s[r];
+                        if (contig) {
+                            device const T* ap = A + a_base[r] + k0;
+                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
+                        } else {
+                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
+                                s = fma(t1_to_f32(A[a_base[r] + long(k0 + i) * P.x_cs]), wv[i], s);
                             }
                         }
+                        acc_s[r] = s;
                     }
                 }
             }
             _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
-                const float tot = acc_s[r] + simd_shuffle_xor(acc_s[r], 1);
-                if (r < len && b_sh == 0u) {
-                    Y[ulong(out_row[r]) * P.n + col_local] = t1_from_f32<T>(tot);
+                if (r < len) {
+                    const float tot = simd_sum(acc_s[r]);
+                    if (lane == 0u) Y[ulong(out_row[r]) * P.n + col_l] = t1_from_f32<T>(tot);
                 }
             }
         }
@@ -147,6 +161,7 @@ template <typename T, typename F, uint BM>
     const uint a_r0 = tid >> 5;
     const uint a_c  = tid & 31u;
 
+    typename F::SB sb;
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
         const uint gk = k0 + a_c;
         const bool k_ok = gk < P.k;
@@ -163,7 +178,10 @@ template <typename T, typename F, uint BM>
 
         const uint k_seg = k0 + b_sh * 16u;
         if (col_local < P.n && k_seg < P.k) {
-            const typename F::Meta seg_m = F::seg(MT, col_global, k_seg, P.k);
+            if ((k0 & 255u) == 0u) {
+                sb = F::load_sb(MT, col_global, k_seg, P.k);
+            }
+            const typename F::Meta seg_m = F::seg_sb(MT, col_global, k_seg, P.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
             _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
                 const uint w = QS[wi + jj];

@@ -116,6 +116,7 @@ template <typename T, typename F, uint BM>
     const uint col  = n0 + b_n;
     const ulong qs_row = ulong(col) * (p.k / F::PER);
 
+    typename F::SB sb;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
         // Stage A tile [BM, 32] into half SRAM
         const uint gk = k0 + a_c;
@@ -135,7 +136,10 @@ template <typename T, typename F, uint BM>
         // Dequantize one 16-element GGUF sub-segment per thread directly into Bs[64][40]
         const uint k_seg = k0 + b_sh * 16u;
         if (col < p.n && k_seg < p.k) {
-            const typename F::Meta seg_m = F::seg(MT, col, k_seg, p.k);
+            if ((k0 & 255u) == 0u) {
+                sb = F::load_sb(MT, col, k_seg, p.k);
+            }
+            const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
             _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
                 const uint w = QS[wi + jj];

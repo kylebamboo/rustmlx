@@ -108,17 +108,17 @@ kernel void t1_dense_mm_impl(
 
         const uint a_sg_r = sg_r * SG_M;
         const uint b_sg_c = sg_c * SG_N;
-        for (uint kk = 0; kk < BK; kk += 8) {
+        _Pragma("unroll") for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_matrix<Stage, 8, 8> ma[TM];
             simdgroup_matrix<Stage, 8, 8> mb[TN];
-            for (uint mi = 0; mi < TM; ++mi) {
+            _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
                 simdgroup_load(ma[mi], As + (a_sg_r + mi * 8) * A_STRIDE + kk, A_STRIDE);
             }
-            for (uint ni = 0; ni < TN; ++ni) {
+            _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
                 simdgroup_load(mb[ni], Bs + kk * B_STRIDE + (b_sg_c + ni * 8), B_STRIDE);
             }
-            for (uint mi = 0; mi < TM; ++mi) {
-                for (uint ni = 0; ni < TN; ++ni) {
+            _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
+                _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
                     simdgroup_multiply_accumulate(acc[mi][ni], ma[mi], mb[ni], acc[mi][ni]);
                 }
             }
@@ -127,16 +127,20 @@ kernel void t1_dense_mm_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Epilogue: each simdgroup stages its 8x8 blocks through `Cs[sg]` (1 KiB total, zero TG barriers)
+    // Epilogue: direct simdgroup_store on interior f32 tiles (0 barriers), staged via Cs[sg] otherwise
     device Out* c_batch = C + ulong(bz) * ulong(p.m) * ulong(p.n);
     const uint sg_m0 = m0 + sg_r * SG_M;
     const uint sg_n0 = n0 + sg_c * SG_N;
-    for (uint mi = 0; mi < TM; ++mi) {
+    _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
         const uint r0 = sg_m0 + mi * 8;
         if (r0 >= p.m) continue;
-        for (uint ni = 0; ni < TN; ++ni) {
+        _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
             const uint c0 = sg_n0 + ni * 8;
             if (c0 >= p.n) continue;
+            if (sizeof(Out) == 4 && r0 + 8 <= p.m && c0 + 8 <= p.n) {
+                simdgroup_store(acc[mi][ni], reinterpret_cast<device float*>(c_batch) + ulong(r0) * ulong(p.n) + ulong(c0), p.n);
+                continue;
+            }
             simdgroup_store(acc[mi][ni], Cs[sg], 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             // 32 lanes write 64 elements (2 per lane)
