@@ -249,7 +249,8 @@ pub fn run_engine_loop(
         .collect::<Result<_>>()?;
 
     let mut rerank_cache = model.new_cache_with(kv_cfg)?;
-    let mut vocab_trie: Option<VocabByteTrie> = None;
+    let mut vocab_trie: Option<VocabByteTrie> =
+        VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size).ok();
 
     loop {
         // 1. Dequeue pending jobs into available idle slots (longest prefix match first, else LRU).

@@ -78,6 +78,22 @@ pub fn dry_breakers_from_tokenizer(tok: &Tokenizer, breakers: &[String]) -> Resu
     Ok(out)
 }
 
+/// Sample one token ID directly from an already-widened `f32` logit slice `[V]` (`V >= 1`)
+/// using the stateful `llama.cpp`-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
+pub fn sample_chain_f32(
+    row: &[f32],
+    params: &SamplerChainParams,
+    state: &mut SamplerState,
+    k_step: Key,
+) -> Result<u32> {
+    if row.is_empty() {
+        return Err(Error::InvalidArgument(
+            "sample_chain_f32 expects V >= 1 logits, got 0".into(),
+        ));
+    }
+    reference::sampler::sample_token(row, params, state, k_step.0).map_err(Error::InvalidArgument)
+}
+
 /// Sample one token ID from a 1-row `[V]` or `[1, V]` `logits` array using the stateful
 /// `llama.cpp`-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 ///
@@ -114,5 +130,5 @@ pub fn sample_chain(
             row.len()
         )));
     }
-    reference::sampler::sample_token(&row, params, state, k_step.0).map_err(Error::InvalidArgument)
+    sample_chain_f32(&row, params, state, k_step)
 }

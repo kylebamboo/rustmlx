@@ -302,6 +302,109 @@ pub struct TokenStepOut {
     pub stopped_by_token: bool,
 }
 
+struct IncrementalTokenText {
+    in_band_tags: bool,
+    count: usize,
+    wp_ids: Vec<u32>,
+    tail_bytes: Vec<u8>,
+    lstrip: Option<bool>,
+    special_map: Option<Vec<(u32, &'static str)>>,
+    text: String,
+}
+
+impl IncrementalTokenText {
+    fn new(in_band_tags: bool) -> Self {
+        Self {
+            in_band_tags,
+            count: 0,
+            wp_ids: Vec::new(),
+            tail_bytes: Vec::with_capacity(8),
+            lstrip: None,
+            special_map: None,
+            text: String::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn clean(&self) -> &str {
+        self.text.trim_end_matches('\u{fffd}')
+    }
+
+    fn push(&mut self, tok: &Tokenizer, id: u32) -> Result<()> {
+        self.count += 1;
+        if tok.is_wordpiece() {
+            self.wp_ids.push(id);
+            self.text = if self.in_band_tags {
+                decode_answer_tokens(tok, &self.wp_ids)?
+            } else {
+                tok.decode(&self.wp_ids, true)?
+            };
+            return Ok(());
+        }
+        if self.in_band_tags {
+            let map = self.special_map.get_or_insert_with(|| {
+                IN_BAND_SPECIAL_TAGS
+                    .iter()
+                    .filter_map(|&tag| tok.token_to_id(tag).map(|tid| (tid, tag)))
+                    .collect()
+            });
+            if let Some(&(_, tag)) = map.iter().find(|&&(sid, _)| sid == id) {
+                if !self.tail_bytes.is_empty() {
+                    self.text.push_str(&String::from_utf8_lossy(&self.tail_bytes));
+                    self.tail_bytes.clear();
+                }
+                self.text.push_str(tag);
+                self.lstrip = Some(tok.lstrip_leading_space());
+                return Ok(());
+            }
+        }
+        let lstrip = self.lstrip.get_or_insert_with(|| tok.lstrip_leading_space());
+        let prev_tail = self.tail_bytes.len();
+        tok.append_token_bytes(id, true, lstrip, &mut self.tail_bytes)?;
+        if self.tail_bytes.len() > prev_tail {
+            self.drain_valid_utf8();
+        }
+        Ok(())
+    }
+
+    fn drain_valid_utf8(&mut self) {
+        let mut pos = 0usize;
+        while pos < self.tail_bytes.len() {
+            match std::str::from_utf8(&self.tail_bytes[pos..]) {
+                Ok(valid) => {
+                    self.text.push_str(valid);
+                    self.tail_bytes.clear();
+                    return;
+                }
+                Err(err) => {
+                    let v = err.valid_up_to();
+                    if v > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.tail_bytes[pos..pos + v]) {
+                            self.text.push_str(valid);
+                        }
+                        pos += v;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            self.text.push('\u{fffd}');
+                            pos += bad_len;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if pos > 0 {
+            self.tail_bytes.drain(..pos);
+        }
+    }
+}
+
 /// Token-by-token incremental stream decoder handling all 4 [`ThoughtProtocol`]s, UTF-8 boundary
 /// buffering, [`ThinkSplitter`], and [`StopMatcher`].
 pub struct TokenStreamDecoder {
@@ -309,11 +412,11 @@ pub struct TokenStreamDecoder {
     state: ChannelState,
     split_reasoning: bool,
     header_toks: Vec<u32>,
-    reason_toks: Vec<u32>,
+    reason_buf: IncrementalTokenText,
     reason_emitted: usize,
     gemma_stripped_header: bool,
     inkling_saw_content: bool,
-    answer_toks: Vec<u32>,
+    answer_buf: IncrementalTokenText,
     stop_matcher: StopMatcher,
     xml_splitter: ThinkSplitter,
 }
@@ -331,11 +434,11 @@ impl TokenStreamDecoder {
             state,
             split_reasoning,
             header_toks: Vec::new(),
-            reason_toks: Vec::new(),
+            reason_buf: IncrementalTokenText::new(false),
             reason_emitted: 0,
             gemma_stripped_header: false,
             inkling_saw_content: false,
-            answer_toks: Vec::new(),
+            answer_buf: IncrementalTokenText::new(true),
             stop_matcher: StopMatcher::new(stop_strings),
             xml_splitter: ThinkSplitter::new(
                 split_reasoning && matches!(protocol, ThoughtProtocol::XmlThink { .. }),
@@ -356,9 +459,8 @@ impl TokenStreamDecoder {
         }
     }
 
-    fn decode_new_reason(&mut self, tok: &Tokenizer, strip_gemma_prefix: bool) -> Result<String> {
-        let full = tok.decode(&self.reason_toks, true)?;
-        let clean = full.trim_end_matches('\u{fffd}');
+    fn decode_new_reason(&mut self, strip_gemma_prefix: bool) -> String {
+        let clean = self.reason_buf.clean();
         let body = if strip_gemma_prefix {
             if !self.gemma_stripped_header {
                 if let Some(after) = clean.strip_prefix("thought\n").or_else(|| clean.strip_prefix("thought")) {
@@ -366,10 +468,10 @@ impl TokenStreamDecoder {
                         self.gemma_stripped_header = true;
                         self.reason_emitted = clean.len() - after.len();
                     } else {
-                        return Ok(String::new());
+                        return String::new();
                     }
                 } else if "thought\n".starts_with(clean) {
-                    return Ok(String::new());
+                    return String::new();
                 } else {
                     self.gemma_stripped_header = true;
                 }
@@ -379,11 +481,11 @@ impl TokenStreamDecoder {
             clean
         };
         if body.len() <= self.reason_emitted {
-            return Ok(String::new());
+            return String::new();
         }
         let delta = body.get(self.reason_emitted..).unwrap_or("").to_string();
         self.reason_emitted = body.len();
-        Ok(delta)
+        delta
     }
 
     /// Process one newly sampled token ID.
@@ -397,7 +499,7 @@ impl TokenStreamDecoder {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
                 self.header_toks.push(sampled);
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
@@ -408,10 +510,10 @@ impl TokenStreamDecoder {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, false)?;
+                self.reason_buf.push(tok, sampled)?;
+                let r = self.decode_new_reason(false);
                 let (rd, cd) = self.route(r, String::new());
                 return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
             }
@@ -419,7 +521,7 @@ impl TokenStreamDecoder {
                 if sampled == msg_id {
                     self.state = ChannelState::MuseUser;
                 } else if sampled != eot_id && stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
             }
@@ -436,10 +538,10 @@ impl TokenStreamDecoder {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, true)?;
+                self.reason_buf.push(tok, sampled)?;
+                let r = self.decode_new_reason(true);
                 let (rd, cd) = self.route(r, String::new());
                 return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
             }
@@ -456,7 +558,7 @@ impl TokenStreamDecoder {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if end_sample_id == Some(sampled) || sampled == end_msg_id || stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
                 self.state = ChannelState::InklingAnswer;
             }
@@ -464,7 +566,7 @@ impl TokenStreamDecoder {
                 ThoughtProtocol::Inkling2 { content_id, end_msg_id, end_sample_id, .. },
                 ChannelState::InklingThought,
             ) => {
-                if content_id == Some(sampled) && self.reason_toks.is_empty() {
+                if content_id == Some(sampled) && self.reason_buf.is_empty() {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if sampled == end_msg_id {
@@ -472,17 +574,17 @@ impl TokenStreamDecoder {
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if end_sample_id == Some(sampled) || stop_ids.contains(&sampled) {
-                    return self.finish_on_eos(tok);
+                    return self.finish_on_eos();
                 }
-                self.reason_toks.push(sampled);
-                let r = self.decode_new_reason(tok, false)?;
+                self.reason_buf.push(tok, sampled)?;
+                let r = self.decode_new_reason(false);
                 let (rd, cd) = self.route(r, String::new());
                 return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
             }
             (
                 ThoughtProtocol::Inkling2 { content_id, .. },
                 ChannelState::InklingAnswer,
-            ) if !self.inkling_saw_content && content_id == Some(sampled) && self.answer_toks.is_empty() => {
+            ) if !self.inkling_saw_content && content_id == Some(sampled) && self.answer_buf.is_empty() => {
                 self.inkling_saw_content = true;
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
             }
@@ -490,11 +592,10 @@ impl TokenStreamDecoder {
         }
 
         if stop_ids.contains(&sampled) {
-            return self.finish_on_eos(tok);
+            return self.finish_on_eos();
         }
-        self.answer_toks.push(sampled);
-        let decoded = decode_answer_tokens(tok, &self.answer_toks)?;
-        let clean = decoded.trim_end_matches('\u{fffd}');
+        self.answer_buf.push(tok, sampled)?;
+        let clean = self.answer_buf.clean();
         let (delta, hit_stop_str) = self.stop_matcher.step(clean);
         let (mut r, mut c) = self.xml_splitter.push(&delta);
         if hit_stop_str {
@@ -511,8 +612,8 @@ impl TokenStreamDecoder {
         })
     }
 
-    fn finish_on_eos(&mut self, tok: &Tokenizer) -> Result<TokenStepOut> {
-        let (rd, cd) = self.flush_remaining(tok, true)?;
+    fn finish_on_eos(&mut self) -> Result<TokenStepOut> {
+        let (rd, cd) = self.flush_remaining(true);
         Ok(TokenStepOut {
             reasoning_delta: rd,
             content_delta: cd,
@@ -522,8 +623,8 @@ impl TokenStreamDecoder {
     }
 
     /// Flush any buffered stop-string holdback and `<think>` tail when `max_new` is reached.
-    pub fn finish_on_length(&mut self, tok: &Tokenizer) -> Result<(String, String)> {
-        self.flush_remaining(tok, true)
+    pub fn finish_on_length(&mut self, _tok: &Tokenizer) -> Result<(String, String)> {
+        Ok(self.flush_remaining(true))
     }
 
     /// Whether the decoder has exited any model thought channel and is currently emitting answer tokens
@@ -579,7 +680,7 @@ impl TokenStreamDecoder {
                 Some((false, ids))
             }
             (ThoughtProtocol::Inkling2 { content_id, .. }, ChannelState::InklingAnswer) => {
-                let ids = if !self.inkling_saw_content && self.answer_toks.is_empty() {
+                let ids = if !self.inkling_saw_content && self.answer_buf.is_empty() {
                     content_id.into_iter().collect()
                 } else {
                     Vec::new()
@@ -591,12 +692,11 @@ impl TokenStreamDecoder {
         }
     }
 
-    fn flush_remaining(&mut self, tok: &Tokenizer, flush_held_stop: bool) -> Result<(String, String)> {
+    fn flush_remaining(&mut self, flush_held_stop: bool) -> (String, String) {
         let mut r = String::new();
         let mut c = String::new();
-        if flush_held_stop && !self.answer_toks.is_empty() {
-            let decoded = decode_answer_tokens(tok, &self.answer_toks).unwrap_or_default();
-            let clean = decoded.trim_end_matches('\u{fffd}');
+        if flush_held_stop && !self.answer_buf.is_empty() {
+            let clean = self.answer_buf.clean();
             let tail = self.stop_matcher.finish(clean);
             if !tail.is_empty() {
                 let (rt, ct) = self.xml_splitter.push(&tail);
@@ -607,6 +707,6 @@ impl TokenStreamDecoder {
         let (rf, cf) = self.xml_splitter.finish();
         r.push_str(&rf);
         c.push_str(&cf);
-        Ok(self.route(r, c))
+        self.route(r, c)
     }
 }

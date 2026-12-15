@@ -170,6 +170,57 @@ fn archive_registry() -> &'static Mutex<HashMap<u128, Arc<PipelineArchive>>> {
     })
 }
 
+fn schedule_background_archive_flush() {
+    type Signal = Arc<(Mutex<u64>, std::sync::Condvar)>;
+    static FLUSHER: std::sync::OnceLock<Option<Signal>> = std::sync::OnceLock::new();
+    let sig = FLUSHER.get_or_init(|| {
+        let pair: Signal = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let spawned = std::thread::Builder::new()
+            .name("rustmlx-pso-flush".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                let mut seen = 0u64;
+                loop {
+                    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *seq == seen {
+                        seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                    }
+                    // Debounce bursts of cold PSO compiles into a single `.metallib` write per shard.
+                    loop {
+                        let snap = *seq;
+                        let (next, _) = cvar
+                            .wait_timeout(seq, std::time::Duration::from_millis(200))
+                            .unwrap_or_else(|e| e.into_inner());
+                        seq = next;
+                        if *seq == snap {
+                            seen = snap;
+                            break;
+                        }
+                    }
+                    drop(seq);
+                    let dirty_archives: Vec<Arc<PipelineArchive>> = archive_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .filter(|a| a.dirty_count() > 0)
+                        .cloned()
+                        .collect();
+                    for arch in dirty_archives {
+                        arch.flush();
+                    }
+                }
+            });
+        spawned.ok().map(|_| pair)
+    });
+    if let Some(pair) = sig {
+        let (lock, cvar) = &**pair;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_one();
+    }
+}
+
 fn open_pipeline_archive(device: &Device, tag: &str, source: &str) -> Option<Arc<PipelineArchive>> {
     let dev_name = device.name();
     let digest = fnv1a_128(&[dev_name.as_bytes(), b"|v3.2-safe-precise-s8|", tag.as_bytes(), b"|", source.as_bytes()]);
@@ -351,6 +402,9 @@ impl Context {
             None
         };
         let p = Arc::new(self.device.new_compute_pipeline_with_archive(&lib.function(name)?, archive)?);
+        if archive.is_some_and(|a| a.dirty_count() > 0) {
+            schedule_background_archive_flush();
+        }
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }

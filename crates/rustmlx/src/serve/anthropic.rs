@@ -10,7 +10,7 @@ use super::tools::{
     ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages, compile_tool_grammar,
     serialize_json,
 };
-use crate::grammar::compile_json_schema;
+use crate::grammar::cached_compile_json_schema;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use std::io::Write as _;
@@ -67,7 +67,7 @@ fn parse_anthropic_tools(
                 .unwrap_or_else(|| Json::Object(vec![("type".into(), Json::String("object".into()))]));
             let strict = item.get("strict").and_then(Json::as_bool).unwrap_or(false);
             if strict {
-                compile_json_schema(&parameters).map_err(|e| bad(e.to_string()))?;
+                cached_compile_json_schema(&parameters).map_err(|e| bad(e.to_string()))?;
             }
             tools.push(ToolDef {
                 name: name.to_string(),

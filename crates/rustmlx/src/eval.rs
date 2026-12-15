@@ -362,7 +362,6 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
     }
     timeline::mark("encoded");
     flush(&mut batch, &mut resolved)?;
-    ctx.flush_binary_archive();
     timeline::mark("flushed");
     Ok(())
 }

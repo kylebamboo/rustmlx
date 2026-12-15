@@ -14,11 +14,11 @@
 use super::chat::TokenStreamDecoder;
 use super::engine::{GenerationJob, JobEvent};
 use super::tools::{ToolCallDelta, ToolStreamParser};
-use crate::grammar::{GrammarSession, MaskStep, VocabByteTrie};
+use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::{KvCache, LlamaModel};
 use crate::qwen4::Qwen4MtpState;
-use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain};
+use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
@@ -182,9 +182,10 @@ fn sample_one(
     step: usize,
 ) -> Result<u32> {
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+    let key = Key::new(seed).fold_in(s32);
     if let Some((gs, trie)) = grammar {
-        match gs.mask_logits(logits, trie)? {
-            Some(MaskStep::Forced(only_tok)) => {
+        match gs.mask_evaluated_row(logits, trie)? {
+            HostMaskStep::Forced(only_tok) => {
                 if params.mirostat == 2 {
                     // Surprise of probability-1 token is `-log2(1) = 0`: `mu -= eta * (0 - tau)`.
                     sampler.mirostat_mu = reference::ops::add(
@@ -194,14 +195,23 @@ fn sample_one(
                 }
                 return Ok(only_tok);
             }
-            Some(MaskStep::Masked(masked)) => {
-                crate::eval(&[&masked])?;
-                return sample_chain(&masked, params, sampler, Key::new(seed).fold_in(s32));
+            HostMaskStep::Masked(masked_row) => {
+                return sample_chain_f32(masked_row, params, sampler, key);
             }
-            None => {}
+            HostMaskStep::Dormant => {}
         }
     }
-    sample_chain(logits, params, sampler, Key::new(seed).fold_in(s32))
+    sample_chain(logits, params, sampler, key)
+}
+
+fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>) -> Result<()> {
+    if let Some(ms) = mtp_state {
+        let roots = ms.arrays();
+        if roots.iter().any(|a| !a.is_evaluated()) {
+            crate::eval(&roots)?;
+        }
+    }
+    Ok(())
 }
 
 fn send_delta(
@@ -455,6 +465,7 @@ pub(super) fn step_slot(
         };
         let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
         if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s)? {
+            flush_pending_mtp(slot.mtp_state.as_ref())?;
             return Ok(true);
         }
         s
@@ -483,6 +494,7 @@ pub(super) fn step_slot(
                     );
                 }
                 if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
+                    flush_pending_mtp(slot.mtp_state.as_ref())?;
                     return Ok(true);
                 }
                 batch_in.push(ftok);
@@ -616,16 +628,8 @@ pub(super) fn step_slot(
         let n_d = draft.len();
         let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
         mtp.populate_state_only(model, &mtp_in, &draft, ms)?;
-        let lhc = batch_hc.try_slice(1, n_d, n_d + 1)?.try_contiguous()?;
-        let last_row = all_logits.try_slice(0, n_d, n_d + 1)?.try_contiguous()?;
-        {
-            let mut roots = ms.arrays();
-            roots.push(&lhc);
-            roots.push(&last_row);
-            crate::eval(&roots)?;
-        }
-        slot.mtp_last_hc = Some(lhc);
-        act.next_logits = Some(last_row);
+        slot.mtp_last_hc = Some(batch_hc.try_slice(1, n_d, n_d + 1)?);
+        act.next_logits = Some(all_logits.try_slice(0, n_d, n_d + 1)?);
         return Ok(false);
     }
 
@@ -682,11 +686,7 @@ pub(super) fn step_slot(
                 }
                 slot.cached_tokens.push(v_tok);
             }
-            let last_row = all_logits
-                .try_slice(0, draft.len(), draft.len() + 1)?
-                .try_contiguous()?;
-            crate::eval(&[&last_row])?;
-            act.next_logits = Some(last_row);
+            act.next_logits = Some(all_logits.try_slice(0, draft.len(), draft.len() + 1)?);
             return Ok(false);
         }
     }

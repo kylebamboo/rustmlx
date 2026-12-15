@@ -583,3 +583,173 @@ fn json_object_and_utf8_subtree_bulk_accept_match_bruteforce_oracle_bit_for_bit(
     }
     assert!(st.is_accepting());
 }
+
+#[test]
+fn host_mask_evaluated_row_is_zero_ulp_and_zero_gpu_dispatch() {
+    use rustmlx::grammar::{
+        DraftMaskPlan, HostMaskStep, cached_compile_gbnf, cached_compile_json_object_grammar,
+        cached_compile_json_schema, cached_wrap_schema_in_tags,
+    };
+    use rustmlx::random::{DryBreakers, Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32};
+
+    let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
+    tokens.push("<|im_end|>".into());
+    let eos_id = (tokens.len() - 1) as u32;
+    let mut types = vec![1i32; tokens.len() - 1];
+    types.push(3);
+    let nv = tokens.len();
+
+    let h = Header {
+        version: 3,
+        alignment: 32,
+        metadata: vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(eos_id)),
+        ],
+        tensors: vec![],
+        data_start: 32,
+    };
+    let tok = Tokenizer::from_gguf_header(&h).unwrap();
+    let trie = VocabByteTrie::build(&tok, &[eos_id], nv).unwrap();
+
+    // SHA-256 `GrammarCache` returns `Arc`-identical compiled grammars across calls:
+    let g1 = cached_compile_gbnf(r#"root ::= "a" | "b" | "c""#).unwrap();
+    let g2 = cached_compile_gbnf(r#"root ::= "a" | "b" | "c""#).unwrap();
+    let g3 = cached_compile_gbnf(r#"root ::= "a" | "b""#).unwrap();
+    assert!(g1.ptr_eq(&g2));
+    assert!(!g1.ptr_eq(&g3));
+    let jo1 = cached_compile_json_object_grammar().unwrap();
+    let jo2 = cached_compile_json_object_grammar().unwrap();
+    assert!(jo1.ptr_eq(&jo2));
+    let sch = json::parse(r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}"#).unwrap();
+    let js1 = cached_compile_json_schema(&sch).unwrap();
+    let js2 = cached_compile_json_schema(&sch).unwrap();
+    assert!(js1.ptr_eq(&js2));
+    let wr1 = cached_wrap_schema_in_tags(&sch, "<tool_call>\n", "\n</tool_call>", false).unwrap();
+    let wr2 = cached_wrap_schema_in_tags(&sch, "<tool_call>\n", "\n</tool_call>", false).unwrap();
+    assert!(wr1.ptr_eq(&wr2));
+
+    // Verify 0-ULP bit identity + 0 GPU dispatches across F32, F16, BF16, and sliced batch rows
+    // (including `-0.0`, `+inf`, `-inf`, and finite logits).
+    let mut raw_f32: Vec<f32> = (0..nv * 2)
+        .map(|i| ((i as f32) * 0.125) - 16.0)
+        .collect();
+    raw_f32[nv + (b'a' as usize)] = -0.0f32;
+    raw_f32[nv + (b'b' as usize)] = 3.5f32;
+    raw_f32[nv + (b'z' as usize)] = f32::INFINITY; // disallowed token must become `-inf`, NOT `NaN`!
+
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let batch_f32 = Array::from_slice(&raw_f32, &[2, nv], Device::Gpu).unwrap();
+        let batch = batch_f32.try_astype(dt).unwrap();
+        rustmlx::eval(&[&batch]).unwrap();
+        let row = batch.try_slice(0, 1, 2).unwrap();
+
+        let mut gs_gpu = GrammarSession::new(&g1, GrammarActivation::OnAnswerStart, true, nv).unwrap();
+        let Some(MaskStep::Masked(gpu_masked)) = gs_gpu.mask_logits(&row, &trie).unwrap() else {
+            panic!("expected MaskStep::Masked");
+        };
+        let gpu_bits = gpu_masked.to_bits().unwrap();
+        let gpu_argmax = gpu_masked.try_argmax(-1).unwrap().to_bits().unwrap()[0];
+
+        let mut gs_host = GrammarSession::new(&g1, GrammarActivation::OnAnswerStart, true, nv).unwrap();
+        let disp_before = rustmlx::alloc::dispatches();
+        let host_bits: Vec<u32> = match gs_host.mask_evaluated_row(&row, &trie).unwrap() {
+            HostMaskStep::Masked(slice) => slice.iter().map(|v| v.to_bits()).collect(),
+            _ => panic!("expected HostMaskStep::Masked"),
+        };
+        let mut probe = gs_host.draft_probe();
+        assert!(matches!(probe.prepare_draft_mask(nv, &trie).unwrap(), DraftMaskPlan::Multiple));
+        let host_argmax = probe.masked_argmax_evaluated(&row).unwrap();
+        let disp_after = rustmlx::alloc::dispatches();
+
+        assert_eq!(disp_after, disp_before, "mask_evaluated_row must issue 0 GPU dispatches");
+        assert_eq!(host_bits, gpu_bits, "0-ULP mismatch for dtype {dt:?}");
+        assert_eq!(host_argmax, gpu_argmax, "argmax mismatch for dtype {dt:?}");
+
+        // Coupled Philox sampler parity:
+        let params = SamplerChainParams {
+            temperature: 0.7,
+            top_k: 8,
+            ..Default::default()
+        };
+        let mut st_gpu = SamplerState::new(&params, DryBreakers::default(), &[]);
+        let mut st_host = SamplerState::new(&params, DryBreakers::default(), &[]);
+        let k = Key::new(12345).fold_in(0);
+        let t_gpu = sample_chain(&gpu_masked, &params, &mut st_gpu, k).unwrap();
+        let HostMaskStep::Masked(slice) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else {
+            unreachable!();
+        };
+        let t_host = sample_chain_f32(slice, &params, &mut st_host, k).unwrap();
+        assert_eq!(t_host, t_gpu);
+    }
+}
+
+#[test]
+fn incremental_token_stream_decoder_matches_whole_sequence_across_split_utf8_and_tags() {
+    use rustmlx::serve::chat::ThoughtProtocol;
+    use rustmlx::serve::stream::TokenStreamDecoder;
+
+    let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
+    tokens.push("<think>".into());
+    let think_open = (tokens.len() - 1) as u32;
+    tokens.push("</think>".into());
+    let think_close = (tokens.len() - 1) as u32;
+    tokens.push("<tool_call>".into());
+    let tool_open = (tokens.len() - 1) as u32;
+    tokens.push("<|im_end|>".into());
+    let eos_id = (tokens.len() - 1) as u32;
+    let mut types = vec![1i32; 256];
+    types.extend([4, 4, 4, 3]);
+
+    let h = Header {
+        version: 3,
+        alignment: 32,
+        metadata: vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(eos_id)),
+        ],
+        tensors: vec![],
+        data_start: 32,
+    };
+    let tok = Tokenizer::from_gguf_header(&h).unwrap();
+
+    // Feed 1 byte per token across `<think>café € 日本 🦀</think>\nAns 🚀` + invalid UTF-8 `[0xE2, 0x82, b'x']`
+    // + `<tool_call>` + stop string `"STOP"`:
+    let mut seq: Vec<u32> = vec![think_open, b'\n' as u32];
+    seq.extend("café € 日本 🦀".bytes().map(u32::from));
+    seq.push(think_close);
+    seq.push(b'\n' as u32);
+    seq.extend("Ans 🚀 ".bytes().map(u32::from));
+    seq.extend([0xE2u32, 0x82u32, u32::from(b'x'), u32::from(b' ')]);
+    seq.push(tool_open);
+    seq.extend("{\"a\":1}STOP_TAIL".bytes().map(u32::from));
+
+    let mut dec = TokenStreamDecoder::new(
+        ThoughtProtocol::XmlThink { prefilled_open: false },
+        true,
+        vec!["STOP".into()],
+    );
+    let mut r_acc = String::new();
+    let mut c_acc = String::new();
+    let mut stopped = false;
+    for id in seq {
+        let out = dec.push_token(&tok, &[eos_id], id).unwrap();
+        r_acc.push_str(&out.reasoning_delta);
+        c_acc.push_str(&out.content_delta);
+        if out.stopped {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    assert_eq!(r_acc, "café € 日本 🦀");
+    assert_eq!(c_acc, "Ans 🚀 \u{fffd}x <tool_call>{\"a\":1}");
+}

@@ -14,7 +14,9 @@ use super::tools::{
     parse_tools_and_choice,
 };
 use crate::embed::{EmbedOptions, EmbedPooling};
-use crate::grammar::{GrammarActivation, compile_json_object_grammar, compile_json_schema};
+use crate::grammar::{
+    GrammarActivation, cached_compile_json_object_grammar, cached_compile_json_schema,
+};
 use crate::json::{self, Json};
 use crate::tokenizer::Tokenizer;
 use std::fmt::Write as _;
@@ -118,12 +120,13 @@ fn parse_ollama_opts(
     if let Some(fmt) = root.get("format").filter(|v| !v.is_null()) {
         match fmt {
             Json::String(s) if s == "json" => {
-                let g = compile_json_object_grammar().map_err(|e| (400u16, e.to_string()))?;
+                let g =
+                    cached_compile_json_object_grammar().map_err(|e| (400u16, e.to_string()))?;
                 opts.grammar = Some(g);
             }
             Json::String(s) if s.is_empty() => {}
             obj @ Json::Object(_) => {
-                let g = compile_json_schema(obj).map_err(|e| (400u16, e.to_string()))?;
+                let g = cached_compile_json_schema(obj).map_err(|e| (400u16, e.to_string()))?;
                 opts.grammar = Some(g);
             }
             _ => {

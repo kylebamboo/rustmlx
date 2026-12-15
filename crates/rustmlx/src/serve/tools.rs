@@ -8,7 +8,8 @@
 
 use super::chat::{ChatMessage, json_quote};
 use crate::grammar::{
-    Grammar, GrammarActivation, compile_gbnf, compile_json_schema,
+    Grammar, GrammarActivation, cached_compile_gbnf, cached_compile_json_schema,
+    cached_wrap_schema_in_tags,
 };
 use crate::json::{self, Json};
 use crate::tokenizer::Tokenizer;
@@ -124,7 +125,7 @@ pub fn parse_tools_and_choice(root: &Json) -> Result<(Vec<ToolDef>, ToolChoice)>
                 .unwrap_or(false);
             if strict {
                 // Validate upfront that the tool's parameters schema compiles cleanly under fail-closed rules!
-                let _ = compile_json_schema(&parameters)?;
+                let _ = cached_compile_json_schema(&parameters)?;
             }
             tools.push(ToolDef {
                 name: name.to_string(),
@@ -438,7 +439,7 @@ pub fn compile_tool_grammar(
             )
         };
         let src = format!("root ::= {root_rhs}\n{}\n", extra_rules.join("\n"));
-        return Ok(Some((compile_gbnf(&src)?, act)));
+        return Ok(Some((cached_compile_gbnf(&src)?, act)));
     }
 
     // Build unified JSON envelope schema `{"name": ..., "arguments"|"parameters": <tool.parameters>}`
@@ -476,7 +477,7 @@ pub fn compile_tool_grammar(
     } else {
         Json::Object(vec![("anyOf".into(), Json::Array(branches))])
     };
-    let json_grammar = compile_json_schema(&union_schema)?;
+    let json_grammar = cached_compile_json_schema(&union_schema)?;
     if !forced {
         let trig = match family {
             ToolFamily::QwenJson => "<tool_call>",
@@ -492,60 +493,15 @@ pub fn compile_tool_grammar(
     // Forced `tool_choice`: wrap envelope schema with family tag directly from answer start!
     match family {
         ToolFamily::LlamaPythonTag => {
-            let wrapped = wrap_schema_in_tags(&union_schema, "<|python_tag|>", "", true)?;
+            let wrapped = cached_wrap_schema_in_tags(&union_schema, "<|python_tag|>", "", true)?;
             Ok(Some((wrapped, GrammarActivation::OnAnswerStart)))
         }
         ToolFamily::QwenJson | ToolFamily::Qwen4Xml => {
-            let wrapped = wrap_schema_in_tags(&union_schema, "<tool_call>\n", "\n</tool_call>", false)?;
+            let wrapped =
+                cached_wrap_schema_in_tags(&union_schema, "<tool_call>\n", "\n</tool_call>", false)?;
             Ok(Some((wrapped, GrammarActivation::OnAnswerStart)))
         }
     }
-}
-
-fn wrap_schema_in_tags(
-    schema: &Json,
-    open_tag: &str,
-    close_tag: &str,
-    optional_open: bool,
-) -> Result<Grammar> {
-    // Validate `schema` with fail-closed `compile_json_schema` first!
-    let inner = compile_json_schema(schema)?;
-    let mut ops = inner.ops().to_vec();
-    let mut cur_next = ops.len() as u32;
-    ops.push(crate::grammar::pda::PdaOp::End);
-    for &b in close_tag.as_bytes().iter().rev() {
-        let id = ops.len() as u32;
-        ops.push(crate::grammar::pda::PdaOp::Bytes {
-            set: crate::grammar::ByteSet::singleton(b),
-            next: cur_next,
-        });
-        cur_next = id;
-    }
-    let call_id = ops.len() as u32;
-    ops.push(crate::grammar::pda::PdaOp::RuleRef {
-        rule_entry: inner.root_entry(),
-        ret_next: cur_next,
-    });
-    cur_next = call_id;
-    for &b in open_tag.as_bytes().iter().rev() {
-        let id = ops.len() as u32;
-        ops.push(crate::grammar::pda::PdaOp::Bytes {
-            set: crate::grammar::ByteSet::singleton(b),
-            next: cur_next,
-        });
-        cur_next = id;
-    }
-    let root_entry = if optional_open && cur_next != call_id {
-        let fork_id = ops.len() as u32;
-        ops.push(crate::grammar::pda::PdaOp::Fork {
-            a: cur_next,
-            b: call_id,
-        });
-        fork_id
-    } else {
-        cur_next
-    };
-    Grammar::new(ops, root_entry)
 }
 
 mod parser;

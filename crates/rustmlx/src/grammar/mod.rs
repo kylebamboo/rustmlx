@@ -2,6 +2,7 @@
 //! `Array::try_where` logit masking, and Rank 8 forced-token batched fast-forward
 //! (`docs/FP_CONTRACT_GRAMMAR_MASK.md`).
 
+pub mod cache;
 mod dfa;
 mod dfa_arena;
 pub mod gbnf;
@@ -9,6 +10,10 @@ pub mod json_schema;
 pub mod pda;
 pub mod vocab_trie;
 
+pub use cache::{
+    cached_compile_gbnf, cached_compile_json_object_grammar, cached_compile_json_schema,
+    cached_wrap_schema_in_tags,
+};
 pub use gbnf::compile_gbnf;
 pub use json_schema::{compile_json_object_grammar, compile_json_schema};
 pub use pda::{ByteSet, ForcedProbe, Grammar, GrammarPdaState};
@@ -34,7 +39,7 @@ pub enum GrammarActivation {
 }
 
 /// Per-request stateful grammar session tracking lazy activation, current PDA state, and
-/// reusable `keep_u32` mask buffer.
+/// reusable `keep_u32` + unified-memory `masked_buf` scratch buffers.
 pub struct GrammarSession {
     pda: GrammarPdaState,
     activation: GrammarActivation,
@@ -43,6 +48,7 @@ pub struct GrammarSession {
     allow_strip_newlines: bool,
     preamble_ids: Vec<u32>,
     keep_buf: Vec<u32>,
+    masked_buf: Vec<f32>,
 }
 
 impl GrammarSession {
@@ -62,6 +68,7 @@ impl GrammarSession {
             allow_strip_newlines: false,
             preamble_ids: Vec::new(),
             keep_buf: vec![0u32; vocab_size],
+            masked_buf: vec![0.0f32; vocab_size],
         })
     }
 
@@ -145,6 +152,56 @@ impl GrammarSession {
         )
     }
 
+    /// Zero-GPU unified-memory equivalent of [`GrammarSession::mask_logits`] for `[V]` or `[1, V]`
+    /// float `logits` already materialized in unified memory (`0 ULP` bit-identical to
+    /// `Array::try_where(&keep_u32, &logits.try_astype(Dtype::F32), &neg_inf)`, preserving `-0.0`,
+    /// `+inf`, and exact `f32` / cast-canonicalized `NaN` bit patterns while eliminating the extra
+    /// `993 KiB` mask upload and synchronous GPU command-buffer drain on every token).
+    pub fn mask_evaluated_row(
+        &mut self,
+        logits: &Array,
+        trie: &VocabByteTrie,
+    ) -> Result<HostMaskStep<'_>> {
+        let shape = logits.shape();
+        let vocab = match shape {
+            [v] if *v > 0 => *v,
+            [1, v] if *v > 0 => *v,
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "mask_evaluated_row expects [V] or [1, V] logits with V >= 1, got {shape:?}"
+                )));
+            }
+        };
+        if !logits.dtype().is_float() {
+            return Err(Error::InvalidArgument(format!(
+                "mask_evaluated_row expects float logits, got {:?}",
+                logits.dtype()
+            )));
+        }
+        match prepare_keep_mask_inner(
+            &self.pda,
+            self.active,
+            self.gate_open,
+            self.allow_strip_newlines,
+            &self.preamble_ids,
+            &mut self.keep_buf,
+            vocab,
+            trie,
+        )? {
+            KeepMaskOutcome::Dormant => Ok(HostMaskStep::Dormant),
+            KeepMaskOutcome::Forced(only_tok) => Ok(HostMaskStep::Forced(only_tok)),
+            KeepMaskOutcome::Multiple => {
+                apply_keep_mask_into(
+                    logits,
+                    &self.keep_buf[..vocab],
+                    &mut self.masked_buf,
+                    vocab,
+                )?;
+                Ok(HostMaskStep::Masked(&self.masked_buf[..vocab]))
+            }
+        }
+    }
+
     /// Advance the active PDA state after `sampled` is accepted. No-op while dormant or when
     /// `sampled` was a channel preamble / stripped post-`</think>` newline token.
     pub fn accept_token(&mut self, trie: &VocabByteTrie, sampled: u32) -> Result<()> {
@@ -179,6 +236,7 @@ impl GrammarSession {
             allow_strip_newlines: self.allow_strip_newlines,
             preamble_ids: self.preamble_ids.clone(),
             keep_buf: &mut self.keep_buf,
+            masked_buf: &mut self.masked_buf,
         }
     }
 }
@@ -191,6 +249,18 @@ pub struct GrammarDraftProbe<'a> {
     allow_strip_newlines: bool,
     preamble_ids: Vec<u32>,
     keep_buf: &'a mut Vec<u32>,
+    masked_buf: &'a mut Vec<f32>,
+}
+
+/// Pre-evaluation outcome of [`GrammarDraftProbe::prepare_draft_mask`].
+pub enum DraftMaskPlan {
+    /// Grammar is dormant; evaluate `logits.try_argmax(-1)` directly in the draft CB.
+    Dormant,
+    /// Exactly one token is legal; skip evaluating `lm_head` `logits` entirely.
+    Forced(u32),
+    /// Multiple tokens are legal (`keep_buf` populated); evaluate `logits` in the draft CB and
+    /// call [`GrammarDraftProbe::masked_argmax_evaluated`] in unified memory.
+    Multiple,
 }
 
 impl GrammarDraftProbe<'_> {
@@ -210,6 +280,35 @@ impl GrammarDraftProbe<'_> {
             logits,
             trie,
         )
+    }
+
+    pub fn prepare_draft_mask(&mut self, vocab: usize, trie: &VocabByteTrie) -> Result<DraftMaskPlan> {
+        match prepare_keep_mask_inner(
+            &self.pda,
+            self.active,
+            self.gate_open,
+            self.allow_strip_newlines,
+            &self.preamble_ids,
+            self.keep_buf,
+            vocab,
+            trie,
+        )? {
+            KeepMaskOutcome::Dormant => Ok(DraftMaskPlan::Dormant),
+            KeepMaskOutcome::Forced(tok) => Ok(DraftMaskPlan::Forced(tok)),
+            KeepMaskOutcome::Multiple => Ok(DraftMaskPlan::Multiple),
+        }
+    }
+
+    /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
+    /// + `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory.
+    pub fn masked_argmax_evaluated(&mut self, logits: &Array) -> Result<u32> {
+        let vocab = *logits
+            .shape()
+            .last()
+            .filter(|&&v| v > 0)
+            .ok_or_else(|| Error::InvalidArgument("masked_argmax_evaluated expects V >= 1".into()))?;
+        apply_keep_mask_into(logits, &self.keep_buf[..vocab], self.masked_buf, vocab)?;
+        Ok(reference::reduce::argmax_row_f32(&self.masked_buf[..vocab]))
     }
 
     pub fn accept_token(&mut self, trie: &VocabByteTrie, sampled: u32) -> Result<()> {
@@ -235,24 +334,26 @@ impl GrammarDraftProbe<'_> {
     }
 }
 
+enum KeepMaskOutcome {
+    Dormant,
+    Forced(u32),
+    Multiple,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn mask_logits_inner(
+fn prepare_keep_mask_inner(
     pda: &GrammarPdaState,
     active: bool,
     gate_open: bool,
     allow_strip_newlines: bool,
     preamble_ids: &[u32],
     keep_buf: &mut Vec<u32>,
-    logits: &Array,
+    vocab: usize,
     trie: &VocabByteTrie,
-) -> Result<Option<MaskStep>> {
+) -> Result<KeepMaskOutcome> {
     if !gate_open {
-        return Ok(None);
+        return Ok(KeepMaskOutcome::Dormant);
     }
-    let vocab = *logits
-        .shape()
-        .last()
-        .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
     if active {
         match pda.probe_forced_token(trie, vocab)? {
             ForcedProbe::DeadEnd => {
@@ -261,7 +362,7 @@ fn mask_logits_inner(
                 ));
             }
             ForcedProbe::Forced(only_tok) => {
-                return Ok(Some(MaskStep::Forced(only_tok)));
+                return Ok(KeepMaskOutcome::Forced(only_tok));
             }
             ForcedProbe::Multiple => {}
         }
@@ -305,15 +406,72 @@ fn mask_logits_inner(
         let _ = count;
     }
     if let Some(only_tok) = single {
-        return Ok(Some(MaskStep::Forced(only_tok)));
+        return Ok(KeepMaskOutcome::Forced(only_tok));
     }
-    let dev = logits.device();
-    let l32 = logits.try_astype(Dtype::F32)?;
-    let keep_arr = Array::from_indices(&keep_buf[..vocab], &[vocab], dev)?
-        .try_reshape(l32.shape())?;
-    let neg_inf = Array::scalar(f32::NEG_INFINITY, dev)?.try_broadcast_to(l32.shape())?;
-    let masked = Array::try_where(&keep_arr, &l32, &neg_inf)?;
-    Ok(Some(MaskStep::Masked(masked)))
+    Ok(KeepMaskOutcome::Multiple)
+}
+
+fn apply_keep_mask_into(
+    logits: &Array,
+    keep: &[u32],
+    out: &mut Vec<f32>,
+    vocab: usize,
+) -> Result<()> {
+    logits.read_f32_into(out)?;
+    if out.len() != vocab {
+        return Err(Error::Internal(format!(
+            "grammar mask read {} elements for vocab={vocab}",
+            out.len()
+        )));
+    }
+    let canon_nan = logits.dtype() != Dtype::F32;
+    for (val, &k) in out[..vocab].iter_mut().zip(keep.iter()) {
+        if k == 0 {
+            *val = f32::NEG_INFINITY;
+        } else if canon_nan && val.is_nan() {
+            *val = f32::from_bits(Dtype::F32.store(*val));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mask_logits_inner(
+    pda: &GrammarPdaState,
+    active: bool,
+    gate_open: bool,
+    allow_strip_newlines: bool,
+    preamble_ids: &[u32],
+    keep_buf: &mut Vec<u32>,
+    logits: &Array,
+    trie: &VocabByteTrie,
+) -> Result<Option<MaskStep>> {
+    let vocab = *logits
+        .shape()
+        .last()
+        .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
+    match prepare_keep_mask_inner(
+        pda,
+        active,
+        gate_open,
+        allow_strip_newlines,
+        preamble_ids,
+        keep_buf,
+        vocab,
+        trie,
+    )? {
+        KeepMaskOutcome::Dormant => Ok(None),
+        KeepMaskOutcome::Forced(only_tok) => Ok(Some(MaskStep::Forced(only_tok))),
+        KeepMaskOutcome::Multiple => {
+            let dev = logits.device();
+            let l32 = logits.try_astype(Dtype::F32)?;
+            let keep_arr = Array::from_indices(&keep_buf[..vocab], &[vocab], dev)?
+                .try_reshape(l32.shape())?;
+            let neg_inf = Array::scalar(f32::NEG_INFINITY, dev)?.try_broadcast_to(l32.shape())?;
+            let masked = Array::try_where(&keep_arr, &l32, &neg_inf)?;
+            Ok(Some(MaskStep::Masked(masked)))
+        }
+    }
 }
 
 fn accept_token_inner(
@@ -383,4 +541,14 @@ pub enum MaskStep {
     Forced(u32),
     /// Multiple tokens are legal; `Array` holds `where(keep, f32(logits), -inf)`.
     Masked(Array),
+}
+
+/// Zero-GPU unified-memory result of [`GrammarSession::mask_evaluated_row`].
+pub enum HostMaskStep<'a> {
+    /// Grammar session is dormant (`!gate_open`); sample `logits` directly without masking.
+    Dormant,
+    /// Only one token ID is grammar-legal (`p(tok) == 1.0` without evaluating `sample_chain`).
+    Forced(u32),
+    /// Multiple tokens are legal; slice holds `where(keep, f32(logits), -inf)` in host/unified memory.
+    Masked(&'a [f32]),
 }

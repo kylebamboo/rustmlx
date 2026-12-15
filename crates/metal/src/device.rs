@@ -288,9 +288,7 @@ impl Device {
                 && let Some(ps) = self.lookup_archived_pipeline(f, &guard.0)
             {
                 guard.1 += 1;
-                if guard.1 >= ARCHIVE_FLUSH_THRESHOLD && guard.0.serialize_to_path(&shard.path) {
-                    guard.1 = 0;
-                }
+                pa.dirty.fetch_add(1, std::sync::atomic::Ordering::Release);
                 drop(guard);
                 drop(permit);
                 pa.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -304,7 +302,6 @@ impl Device {
 }
 
 const ARCHIVE_SHARDS: usize = 8;
-const ARCHIVE_FLUSH_THRESHOLD: usize = 4;
 
 struct ArchiveShard {
     inner: std::sync::Mutex<(BinaryArchive, usize)>,
@@ -312,17 +309,33 @@ struct ArchiveShard {
 }
 
 impl ArchiveShard {
-    fn flush_blocking(&self) {
-        let Ok(mut guard) = self.inner.lock() else { return };
-        if guard.1 > 0 && guard.0.serialize_to_path(&self.path) {
-            guard.1 = 0;
+    fn sub_dirty(dirty: &std::sync::atomic::AtomicUsize, flushed: usize) {
+        let mut cur = dirty.load(std::sync::atomic::Ordering::Acquire);
+        while let Err(actual) = dirty.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(flushed),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            cur = actual;
         }
     }
 
-    fn flush_try(&self) {
-        let Ok(mut guard) = self.inner.try_lock() else { return };
-        if guard.1 > 0 && guard.0.serialize_to_path(&self.path) {
+    fn flush_blocking(&self, dirty: &std::sync::atomic::AtomicUsize) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        let pending = guard.1;
+        if pending > 0 && guard.0.serialize_to_path(&self.path) {
             guard.1 = 0;
+            Self::sub_dirty(dirty, pending);
+        }
+    }
+
+    fn flush_try(&self, dirty: &std::sync::atomic::AtomicUsize) {
+        let Ok(mut guard) = self.inner.try_lock() else { return };
+        let pending = guard.1;
+        if pending > 0 && guard.0.serialize_to_path(&self.path) {
+            guard.1 = 0;
+            Self::sub_dirty(dirty, pending);
         }
     }
 }
@@ -333,6 +346,7 @@ pub struct PipelineArchive {
     shards: Vec<ArchiveShard>,
     hits: std::sync::atomic::AtomicUsize,
     misses: std::sync::atomic::AtomicUsize,
+    dirty: std::sync::atomic::AtomicUsize,
 }
 
 impl PipelineArchive {
@@ -350,6 +364,7 @@ impl PipelineArchive {
             shards,
             hits: std::sync::atomic::AtomicUsize::new(0),
             misses: std::sync::atomic::AtomicUsize::new(0),
+            dirty: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -368,17 +383,29 @@ impl PipelineArchive {
         )
     }
 
-    /// Persist all dirty shards to disk atomically (blocking lock).
+    /// Number of newly compiled PSOs awaiting on-disk `.metallib` serialization.
+    #[inline]
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Persist all dirty shards to disk atomically (0 mutex locks when clean).
     pub fn flush(&self) {
+        if self.dirty_count() == 0 {
+            return;
+        }
         for s in &self.shards {
-            s.flush_blocking();
+            s.flush_blocking(&self.dirty);
         }
     }
 
     /// Non-blocking best-effort flush safe for `atexit` process teardown (`try_lock` only).
     pub fn flush_nonblocking(&self) {
+        if self.dirty_count() == 0 {
+            return;
+        }
         for s in &self.shards {
-            s.flush_try();
+            s.flush_try(&self.dirty);
         }
     }
 }

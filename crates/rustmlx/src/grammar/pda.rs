@@ -138,6 +138,13 @@ impl Grammar {
         self.inner.root_entry
     }
 
+    /// Whether two [`Grammar`] handles share the exact same underlying `Arc<CompiledGrammar>`
+    /// (and therefore share its memoised subset-DFA transition cache).
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Return the initial epsilon-closed [`GrammarPdaState`] positioned at `root_entry`.
     pub fn start_state(&self) -> Result<GrammarPdaState> {
         Ok(GrammarPdaState {

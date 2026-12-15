@@ -408,6 +408,64 @@ impl Tokenizer {
         Ok(mapped.unwrap_or_else(|| tok.as_bytes().to_vec()))
     }
 
+    /// Whether this tokenizer uses BERT-style WordPiece subword assembly (`##` continuation join +
+    /// punctuation spacing cleanup).
+    #[inline]
+    pub fn is_wordpiece(&self) -> bool {
+        self.wordpiece.is_some()
+    }
+
+    /// Whether SentencePiece BPE detokenization strips one dummy leading `' '` on the first
+    /// non-empty emitted token of a sequence (`add_space_prefix = true`).
+    #[inline]
+    pub fn lstrip_leading_space(&self) -> bool {
+        self.spm_bpe.as_ref().is_some_and(|s| s.lstrip_leading_space())
+    }
+
+    /// Append the decoded bytes of a single non-WordPiece token `id` into `out` in `O(1)`,
+    /// updating `lstrip` identically to whole-sequence [`Tokenizer::decode_bytes`].
+    pub fn append_token_bytes(
+        &self,
+        id: u32,
+        skip_special_tokens: bool,
+        lstrip: &mut bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if (skip_special_tokens && self.special_ids.contains(&id)) || self.empty_ids.contains(&id) {
+            return Ok(());
+        }
+        let tok = self
+            .id_to_token(id)
+            .ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
+        if self.verbatim_ids.contains(&id) {
+            let b = tok.as_bytes();
+            if *lstrip && b.first() == Some(&b' ') {
+                out.extend_from_slice(&b[1..]);
+            } else {
+                out.extend_from_slice(b);
+            }
+            *lstrip = false;
+            return Ok(());
+        }
+        if let Some(spm) = &self.spm_bpe {
+            let base = out.len();
+            spm.decode_token(id, tok, out);
+            if *lstrip {
+                if out.get(base) == Some(&b' ') {
+                    out.remove(base);
+                }
+                *lstrip = false;
+            }
+            return Ok(());
+        }
+        let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();
+        match mapped {
+            Some(b) => out.extend(b),
+            None => out.extend_from_slice(tok.as_bytes()),
+        }
+        Ok(())
+    }
+
     /// Bytes of `ids`. As HF's ByteLevel decoder, per token (added tokens included): its
     /// characters mapped back to bytes if all are in the byte map, else its raw UTF-8. For
     /// GGUF `"llama"` SentencePiece (`add_space_prefix = true`), strips one leading `' '` on the
@@ -425,38 +483,9 @@ impl Tokenizer {
             return Ok(wp.decode_tokens(&pieces));
         }
         let mut out = vec![];
-        let mut lstrip = self.spm_bpe.as_ref().is_some_and(|s| s.lstrip_leading_space());
+        let mut lstrip = self.lstrip_leading_space();
         for &id in ids {
-            if (skip_special_tokens && self.special_ids.contains(&id)) || self.empty_ids.contains(&id) {
-                continue;
-            }
-            let tok = self.id_to_token(id).ok_or_else(|| Error::InvalidArgument(format!("unknown token id {id}")))?;
-            if self.verbatim_ids.contains(&id) {
-                let b = tok.as_bytes();
-                if lstrip && b.first() == Some(&b' ') {
-                    out.extend_from_slice(&b[1..]);
-                } else {
-                    out.extend_from_slice(b);
-                }
-                lstrip = false;
-                continue;
-            }
-            if let Some(spm) = &self.spm_bpe {
-                let base = out.len();
-                spm.decode_token(id, tok, &mut out);
-                if lstrip {
-                    if out.get(base) == Some(&b' ') {
-                        out.remove(base);
-                    }
-                    lstrip = false;
-                }
-                continue;
-            }
-            let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();
-            match mapped {
-                Some(b) => out.extend(b),
-                None => out.extend_from_slice(tok.as_bytes()),
-            }
+            self.append_token_bytes(id, skip_special_tokens, &mut lstrip, &mut out)?;
         }
         Ok(out)
     }

@@ -281,12 +281,13 @@ fn parse_response_grammar(
         let g_str = g_val
             .as_str()
             .ok_or_else(|| bad("\"grammar\" must be a GBNF string".into()))?;
-        let compiled = crate::grammar::compile_gbnf(g_str).map_err(|e| bad(e.to_string()))?;
+        let compiled =
+            crate::grammar::cached_compile_gbnf(g_str).map_err(|e| bad(e.to_string()))?;
         return Ok(Some(compiled));
     }
     if let Some(js_val) = root.get("json_schema").filter(|v| !v.is_null()) {
         let compiled =
-            crate::grammar::compile_json_schema(js_val).map_err(|e| bad(e.to_string()))?;
+            crate::grammar::cached_compile_json_schema(js_val).map_err(|e| bad(e.to_string()))?;
         return Ok(Some(compiled));
     }
     let Some(rf) = root.get("response_format").filter(|v| !v.is_null()) else {
@@ -294,7 +295,7 @@ fn parse_response_grammar(
     };
     if let Some(s) = rf.as_str() {
         return match s {
-            "json" | "json_object" => crate::grammar::compile_json_object_grammar()
+            "json" | "json_object" => crate::grammar::cached_compile_json_object_grammar()
                 .map(Some)
                 .map_err(|e| bad(e.to_string())),
             "text" => Ok(None),
@@ -309,11 +310,11 @@ fn parse_response_grammar(
         "text" => Ok(None),
         "json_object" => {
             if let Some(sch) = rf.get("schema").filter(|v| !v.is_null()) {
-                let compiled =
-                    crate::grammar::compile_json_schema(sch).map_err(|e| bad(e.to_string()))?;
+                let compiled = crate::grammar::cached_compile_json_schema(sch)
+                    .map_err(|e| bad(e.to_string()))?;
                 Ok(Some(compiled))
             } else {
-                crate::grammar::compile_json_object_grammar()
+                crate::grammar::cached_compile_json_object_grammar()
                     .map(Some)
                     .map_err(|e| bad(e.to_string()))
             }
@@ -323,8 +324,8 @@ fn parse_response_grammar(
             let schema = js_obj
                 .get("schema")
                 .ok_or_else(|| bad("\"response_format.json_schema.schema\" is required".into()))?;
-            let compiled =
-                crate::grammar::compile_json_schema(schema).map_err(|e| bad(e.to_string()))?;
+            let compiled = crate::grammar::cached_compile_json_schema(schema)
+                .map_err(|e| bad(e.to_string()))?;
             Ok(Some(compiled))
         }
         other => Err(bad(format!(

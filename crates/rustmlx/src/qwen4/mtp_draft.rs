@@ -8,7 +8,7 @@
 //! suffix runs (`": "`, `",\n  "`, required keys) without evaluating `blk.N`'s 248k-row `lm_head`.
 
 use super::{Qwen4MtpHead, Qwen4MtpState};
-use crate::grammar::{GrammarDraftProbe, MaskStep, VocabByteTrie};
+use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
 use crate::nn::LlamaModel;
 use crate::{Array, Error, Result};
 
@@ -24,22 +24,25 @@ fn pick_draft_token(
     grammar: &mut Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
 ) -> Result<PickedDraft> {
     if let Some((probe, trie)) = grammar.as_mut() {
-        match probe.mask_logits(logits, trie) {
-            Ok(Some(MaskStep::Forced(only_tok))) => {
+        let vocab = *logits
+            .shape()
+            .last()
+            .ok_or_else(|| Error::InvalidArgument("MTP draft logits expects >= 1-D".into()))?;
+        match probe.prepare_draft_mask(vocab, trie) {
+            Ok(DraftMaskPlan::Forced(only_tok)) => {
                 let mut roots = state.arrays();
                 roots.push(cur_hc);
                 crate::eval(&roots)?;
                 return Ok(PickedDraft::Token(only_tok));
             }
-            Ok(Some(MaskStep::Masked(masked))) => {
-                let arg = masked.try_argmax(-1)?;
+            Ok(DraftMaskPlan::Multiple) => {
                 let mut roots = state.arrays();
                 roots.push(cur_hc);
-                roots.push(&arg);
+                roots.push(logits);
                 crate::eval(&roots)?;
-                return Ok(PickedDraft::Token(arg.to_bits()?[0]));
+                return Ok(PickedDraft::Token(probe.masked_argmax_evaluated(logits)?));
             }
-            Ok(None) => {}
+            Ok(DraftMaskPlan::Dormant) => {}
             Err(_) => {
                 let mut roots = state.arrays();
                 roots.push(cur_hc);

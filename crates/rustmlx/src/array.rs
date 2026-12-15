@@ -434,10 +434,49 @@ impl Array {
         Ok((0..self.size()).map(|i| data[strided_offset(i, self.shape(), self.strides(), self.offset())]).collect())
     }
 
+    /// Evaluate and copy the values as `f32` (exact widening for `f16`/`bf16`) into `out`,
+    /// reading contiguous row-major `f32`/`f16`/`bf16` unified memory directly without
+    /// per-element strided index division or intermediate `Vec<u32>` allocations.
+    pub fn read_f32_into(&self, out: &mut Vec<f32>) -> Result<()> {
+        self.eval()?;
+        let n = self.size();
+        if n == 0 {
+            out.clear();
+            return Ok(());
+        }
+        let dt = self.dtype();
+        let storage = self.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
+        if self.is_row_major() {
+            let off = self.offset();
+            match dt {
+                Dtype::F32 => {
+                    out.resize(n, 0.0);
+                    storage.buffer().read(off, &mut out[..n])?;
+                    return Ok(());
+                }
+                Dtype::F16 | Dtype::BF16 => {
+                    let raw = storage.buffer().to_vec::<u16>(off, n)?;
+                    out.clear();
+                    out.reserve(n);
+                    out.extend(raw.into_iter().map(|b| dt.load(u32::from(b))));
+                    return Ok(());
+                }
+                Dtype::U32 => {}
+            }
+        }
+        let (lo, hi) = span(self.shape(), self.strides(), self.offset());
+        let data = Win::new(storage.read_bits_range(dt, lo, hi)?, lo);
+        out.clear();
+        out.reserve(n);
+        out.extend((0..n).map(|i| dt.load(data[strided_offset(i, self.shape(), self.strides(), self.offset())])));
+        Ok(())
+    }
+
     /// Evaluate and return the values as f32 (exact widening for f16/bf16).
     pub fn to_vec(&self) -> Result<Vec<f32>> {
-        let dt = self.dtype();
-        Ok(self.to_bits()?.into_iter().map(|b| dt.load(b)).collect())
+        let mut out = Vec::with_capacity(self.size());
+        self.read_f32_into(&mut out)?;
+        Ok(out)
     }
 
     pub(crate) fn storage(&self) -> Option<Arc<Storage>> {
