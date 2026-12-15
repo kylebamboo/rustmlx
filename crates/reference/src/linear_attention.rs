@@ -62,6 +62,52 @@ pub fn step(s: &mut [f32], q: &[f32], k: &[f32], v: f32, a: f32, beta: f32) -> f
     lane_sum(s, q)
 }
 
+/// Kimi Delta Attention (KDA) step: fine-grained channel-wise diagonal decay `a[0..Dk]`
+/// (`s_i = s_i * a_i`), followed by the exact same delta-rule update and `lane_sum` output.
+pub fn step_kda(s: &mut [f32], q: &[f32], k: &[f32], v: f32, a: &[f32], beta: f32) -> f32 {
+    for (x, &ai) in s.iter_mut().zip(a) {
+        *x = mul(*x, ai);
+    }
+    let kv = lane_sum(s, k);
+    let d = mul(sub(v, kv), beta);
+    for (x, &ki) in s.iter_mut().zip(k) {
+        *x = fma(ki, d, *x);
+    }
+    lane_sum(s, q)
+}
+
+/// KDA recurrence for one column `(b, h, j)` over all T tokens (`alpha: [B, T, Hv, Dk]`).
+#[allow(clippy::too_many_arguments)]
+pub fn kda_column(
+    d: GdrDims,
+    b: usize,
+    h: usize,
+    j: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    s: &mut [f32],
+) -> Vec<f32> {
+    let kh = h / (d.hv / d.hk);
+    let mut y = Vec::with_capacity(d.t);
+    for t in 0..d.t {
+        let qk = ((b * d.t + t) * d.hk + kh) * d.dk;
+        let g = (b * d.t + t) * d.hv + h;
+        let a_off = g * d.dk;
+        y.push(step_kda(
+            s,
+            &q[qk..qk + d.dk],
+            &k[qk..qk + d.dk],
+            v[g * d.dv + j],
+            &alpha[a_off..a_off + d.dk],
+            beta[g],
+        ));
+    }
+    y
+}
+
 /// Shape of one `gated_delta_rule` call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GdrDims {

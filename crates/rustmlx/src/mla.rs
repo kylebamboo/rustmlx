@@ -262,54 +262,99 @@ pub(crate) fn encode_fast_mla_gpu(
     let ptag = pair_tag(q_dt, kv_dt)?;
     let qtag = dt_tag(q_dt)?;
 
-    let rows = b * h * tq;
+    let rows = b
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(tq))
+        .ok_or_else(|| Error::Unsupported("FastMlaAttention row count overflow".into()))?;
     let splits = (tk / 64).clamp(1, 256usize.div_ceil(rows.max(1)).clamp(1, 32));
     let part_stride = (dv as usize) + 2;
-    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
-
-    let b32 = u32::try_from(b).map_err(|_| Error::Unsupported("FastMlaAttention b overflow".into()))?;
-    let h32 = u32::try_from(h).map_err(|_| Error::Unsupported("FastMlaAttention h overflow".into()))?;
-    let tq32 = u32::try_from(tq).map_err(|_| Error::Unsupported("FastMlaAttention tq overflow".into()))?;
-    let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
-    let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
-    let kv_bs = (tk * dk) as u64;
-    let q_off = inputs[0].offset() as u64;
-    let kv_off = inputs[1].offset() as u64;
-
-    // Matches `struct T1MlaParams` (64 bytes, 8-byte aligned) in `mla_attn_t1.metal`.
-    let mut pb = [0u8; 64];
-    pb[0..4].copy_from_slice(&b32.to_ne_bytes());
-    pb[4..8].copy_from_slice(&h32.to_ne_bytes());
-    pb[8..12].copy_from_slice(&tq32.to_ne_bytes());
-    pb[12..16].copy_from_slice(&tk32.to_ne_bytes());
-    pb[16..20].copy_from_slice(&dk32.to_ne_bytes());
-    pb[20..24].copy_from_slice(&dv.to_ne_bytes());
-    pb[24..28].copy_from_slice(&offset.to_ne_bytes());
-    pb[28..32].copy_from_slice(&u32::from(causal).to_ne_bytes());
-    pb[32..36].copy_from_slice(&(splits as u32).to_ne_bytes());
-    pb[36..40].copy_from_slice(&scale_bits.to_ne_bytes());
-    pb[40..48].copy_from_slice(&kv_bs.to_ne_bytes());
-    pb[48..56].copy_from_slice(&q_off.to_ne_bytes());
-    pb[56..64].copy_from_slice(&kv_off.to_ne_bytes());
+    let bytes_per_row = splits
+        .checked_mul(part_stride)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Unsupported("FastMlaAttention scratch size overflow".into()))?;
+    let total_bytes = rows.saturating_mul(bytes_per_row);
+    let q_elem_bytes = q_dt.size();
 
     let sp_pso = ctx.pipeline(&format!("t1_attn_mla_splitk_{ptag}"))?;
     let red_pso = ctx.pipeline(&format!("t1_attn_mla_reduce_{qtag}"))?;
 
-    enc.set_pipeline(&sp_pso);
-    enc.set_buffer(0, ins[0].buffer(), 0);
-    enc.set_buffer(1, ins[1].buffer(), 0);
-    enc.set_buffer(2, partials.buffer(), 0);
-    enc.set_bytes(3, &pb);
-    enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
+    let kv_bs = (tk * dk) as u64;
+    let base_q_off = inputs[0].offset() as u64;
+    let base_kv_off = inputs[1].offset() as u64;
+    let tq32 = u32::try_from(tq).map_err(|_| Error::Unsupported("FastMlaAttention tq overflow".into()))?;
+    let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
+    let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
 
-    enc.set_pipeline(&red_pso);
-    enc.set_buffer(0, partials.buffer(), 0);
-    enc.set_buffer(1, out.buffer(), 0);
-    enc.set_bytes(2, &pb);
-    enc.dispatch_threadgroups(MTLSize::new((dv as usize).div_ceil(32), rows, 1), MTLSize::x(32));
+    let run_chunk = |partials: &Storage,
+                         cb: usize,
+                         ch: usize,
+                         q_off: u64,
+                         kv_off: u64,
+                         o_byte_off: usize|
+     -> Result<()> {
+        let cb32 = u32::try_from(cb).map_err(|_| Error::Unsupported("FastMlaAttention b overflow".into()))?;
+        let ch32 = u32::try_from(ch).map_err(|_| Error::Unsupported("FastMlaAttention h overflow".into()))?;
+        let chunk_rows = cb * ch * tq;
+        let mut pb = [0u8; 64];
+        pb[0..4].copy_from_slice(&cb32.to_ne_bytes());
+        pb[4..8].copy_from_slice(&ch32.to_ne_bytes());
+        pb[8..12].copy_from_slice(&tq32.to_ne_bytes());
+        pb[12..16].copy_from_slice(&tk32.to_ne_bytes());
+        pb[16..20].copy_from_slice(&dk32.to_ne_bytes());
+        pb[20..24].copy_from_slice(&dv.to_ne_bytes());
+        pb[24..28].copy_from_slice(&offset.to_ne_bytes());
+        pb[28..32].copy_from_slice(&u32::from(causal).to_ne_bytes());
+        pb[32..36].copy_from_slice(&(splits as u32).to_ne_bytes());
+        pb[36..40].copy_from_slice(&scale_bits.to_ne_bytes());
+        pb[40..48].copy_from_slice(&kv_bs.to_ne_bytes());
+        pb[48..56].copy_from_slice(&q_off.to_ne_bytes());
+        pb[56..64].copy_from_slice(&kv_off.to_ne_bytes());
 
+        enc.set_pipeline(&sp_pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, partials.buffer(), 0);
+        enc.set_bytes(3, &pb);
+        enc.dispatch_threadgroups(MTLSize::new(splits, chunk_rows, 1), MTLSize::x(128));
+
+        enc.set_pipeline(&red_pso);
+        enc.set_buffer(0, partials.buffer(), 0);
+        enc.set_buffer(1, out.buffer(), o_byte_off);
+        enc.set_bytes(2, &pb);
+        enc.dispatch_threadgroups(MTLSize::new((dv as usize).div_ceil(32), chunk_rows, 1), MTLSize::x(32));
+        Ok(())
+    };
+
+    if total_bytes <= MLA_SCRATCH_CAP_BYTES {
+        let partials = Arc::new(Storage::alloc(total_bytes)?);
+        run_chunk(&partials, b, h, base_q_off, base_kv_off, 0)?;
+        scratch.push(partials);
+        return Ok(2);
+    }
+
+    let bytes_per_head = tq
+        .checked_mul(bytes_per_row)
+        .ok_or_else(|| Error::Unsupported("FastMlaAttention head scratch overflow".into()))?;
+    let h_chunk = (MLA_SCRATCH_CAP_BYTES / bytes_per_head.max(1)).clamp(1, h);
+    let scratch_bytes = h_chunk
+        .checked_mul(bytes_per_head)
+        .ok_or_else(|| Error::Unsupported("FastMlaAttention chunk scratch overflow".into()))?;
+    let partials = Arc::new(Storage::alloc(scratch_bytes)?);
+    let mut dispatches = 0usize;
+    for bi in 0..b {
+        let mut h0 = 0usize;
+        while h0 < h {
+            let h_cur = (h - h0).min(h_chunk);
+            let q_off = base_q_off + ((bi * h + h0) * tq * dk) as u64;
+            let kv_off = base_kv_off + (bi * tk * dk) as u64;
+            let o_byte_off = (bi * h + h0) * tq * (dv as usize) * q_elem_bytes;
+            run_chunk(&partials, 1, h_cur, q_off, kv_off, o_byte_off)?;
+            dispatches += 2;
+            h0 += h_cur;
+        }
+    }
     scratch.push(partials);
-    Ok(2)
+    Ok(dispatches)
 }
 
 /// Pure-Rust `reference`-crate CPU twin of [`Prim::MlaAttention`].
@@ -433,7 +478,7 @@ impl crate::kvcache::KvCache {
         let end = off + t;
         let existing = self.mla_kv[layer].as_ref();
         let updated = match existing {
-            Some(buf) if buf.shape()[2] >= end && (buf.shape()[2] == end || !buf.is_shared_storage()) => {
+            Some(buf) if buf.shape()[2] >= end && !buf.is_shared_storage() => {
                 Array::try_write_slice(buf, &z, 2, off)?
             }
             Some(buf) => {

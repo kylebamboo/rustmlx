@@ -123,7 +123,7 @@ pub(crate) fn forward_hidden(
         let q_nope = q_raw.try_slice(3, 0, d_nope)?;
         let q_pe = q_raw.try_slice(3, d_nope, d_nope + d_r)?.try_rope(&cos, &sin, dc.rope_traditional)?;
         let w_uk = layer.w_uk.try_reshape(&[1, h, d_nope, d_c])?;
-        let q_abs = q_nope.try_matmul(&w_uk)?;
+        let q_abs = mm.matmul(&q_nope, &w_uk)?;
         let q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
 
         // 2. Latent KV: c_kv = RMSNorm(kv_raw[..., :d_c]), k_pe = RoPE(kv_raw[..., d_c:]),
@@ -153,7 +153,7 @@ pub(crate) fn forward_hidden(
 
         // 4. Value absorption (`o_lat @ W_uv` -> `[B, H, T, d_v]`) + output projection.
         let w_uv = layer.w_uv.try_reshape(&[1, h, d_c, d_v])?;
-        let o_h = o_lat.try_matmul(&w_uv)?;
+        let o_h = mm.matmul(&o_lat, &w_uv)?;
         let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
         let yo = layer.o_proj.forward_with(&o_flat, mm)?;
         x = add(&x, &yo)?;
@@ -167,4 +167,25 @@ pub(crate) fn forward_hidden(
         ca.commit_mla(new_mla, t)?;
     }
     x.try_reshape(&[b * t, c.hidden_size])
+}
+
+/// Account for compressed MLA latent KV cache (`[1, 1, cap, d_c + d_r]`) in `LlamaModel::kv_estimate`.
+pub(crate) fn adjust_kv_estimate(
+    est: &mut crate::kvcache::KvEstimate,
+    ds: &DeepSeek2Extra,
+    dt: crate::Dtype,
+    context: usize,
+    config: &crate::kvcache::KvCacheConfig,
+) {
+    let store_dt = config.store_dt(dt);
+    let dk = ds.config.kv_lora_rank + ds.config.qk_rope_head_dim;
+    let cap = context.max(1).next_power_of_two().max(64);
+    let per_layer = crate::alloc::bucket(cap.saturating_mul(dk).saturating_mul(store_dt.size()));
+    let kv_bytes = ds.layers.len().saturating_mul(per_layer);
+    let scratch = 32usize * 1024 * 1024;
+    let per_tok = ds.layers.len().saturating_mul(dk).saturating_mul(store_dt.size());
+    est.bytes_per_token = est.bytes_per_token.saturating_add(per_tok);
+    est.bytes = est.bytes.saturating_add(kv_bytes);
+    est.transient_bytes = est.transient_bytes.saturating_add(scratch);
+    est.peak_bytes = est.peak_bytes.saturating_add(kv_bytes).saturating_add(scratch);
 }

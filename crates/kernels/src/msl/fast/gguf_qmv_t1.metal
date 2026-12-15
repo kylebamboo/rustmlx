@@ -1,14 +1,30 @@
 // Tier T1 coalesced K-parallel GGUF QMV (`ExecMode::Fast`, `M in 1..7`, `K % 32 == 0`).
-// Replaces T2 `gguf_qmatvec` (which strides 32 lanes across 32 different rows with SRAM staging
-// and TG barriers for SEG=256 bit-exactness) with 100% coalesced 128-byte K-streaming:
+// Split into dedicated `m1`, `m4`, and `m7` kernels so `M=1` decode and `M=2..4` MTP verify
+// never pay the register-allocation cost of the `M=5..7` accumulator array.
 //   - 128 threads (4 SGs), NR = 2 output columns/SG = 8 columns/TG, 0 SRAM, 0 TG barriers
-//   - Lane `lane` streams 16-element GGUF sub-segments `seg = lane, lane + 32, ...` -> all 32
-//     lanes read one contiguous 256-512B span per weight row
-//   - M == 1 reuses `x[16]` across NR=2 rows in registers; M in 2..7 dequantizes each weight
-//     sub-segment once into registers and dots against all M activation rows.
+//   - Vectorized `vec<T, 4>` activation loads hoisted outside the NR=2 weight-row loop
+//   - Streaming 4 elements at a time (`Q_PER_W = F::PER / 4`) eliminates `float wv[16]`
 
+template <typename T>
+static inline float4 t1_load4(device const T* A, long a_row, uint ko, long a_cs, bool aligned4, bool contig) {
+    if (aligned4) {
+        const vec<T, 4> v = *reinterpret_cast<device const vec<T, 4>*>(A + a_row + ko);
+        return float4(t1_to_f32(v[0]), t1_to_f32(v[1]), t1_to_f32(v[2]), t1_to_f32(v[3]));
+    }
+    if (contig) {
+        device const T* ap = A + a_row + ko;
+        return float4(t1_to_f32(ap[0]), t1_to_f32(ap[1]), t1_to_f32(ap[2]), t1_to_f32(ap[3]));
+    }
+    return float4(
+        t1_to_f32(A[a_row + long(ko + 0u) * a_cs]),
+        t1_to_f32(A[a_row + long(ko + 1u) * a_cs]),
+        t1_to_f32(A[a_row + long(ko + 2u) * a_cs]),
+        t1_to_f32(A[a_row + long(ko + 3u) * a_cs]));
+}
+
+// Dedicated M == 1 QMV: 2 scalar accumulators + 1 float4 activation + 1 float4 weight (~10 live floats).
 template <typename T, typename F>
-[[kernel]] void t1_gguf_qmv(
+[[kernel]] void t1_gguf_qmv_m1(
     device const T*          A  [[buffer(0)]],
     device const uint*       QS [[buffer(1)]],
     device const uint*       MT [[buffer(2)]],
@@ -20,156 +36,227 @@ template <typename T, typename F>
 ) {
     constexpr uint NR = 2;
     constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
 
+    const bool has1 = (n_base + 1u) < p.n;
+    const ulong col0 = ulong(n_base);
+    const ulong col1 = has1 ? ulong(n_base + 1u) : col0;
     const uint n_segs = p.k / 16u;
     const ulong words_per_row = ulong(p.k / F::PER);
+    const long a_row = p.a_off + long(b) * p.a_bs;
+    const bool contig = (p.a_cs == 1);
+    const bool aligned4 = contig && ((a_row & 3l) == 0l);
 
-    if (p.m == 1u) {
-        const long a_row = p.a_off + long(b) * p.a_bs;
-        const bool contig = (p.a_cs == 1);
-        float acc[NR];
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
-
-        for (uint seg = lane; seg < n_segs; seg += 32u) {
-            const uint k0 = seg * 16u;
-            float xv[16];
-            if (contig) {
-                device const T* ap = A + a_row + k0;
-                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(ap[i]);
-            } else {
-                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                    xv[i] = t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]);
-                }
-            }
-            _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                const uint col = n_base + r;
-                if (col < p.n) {
-                    const typename F::Meta ms = F::seg(MT, ulong(col), k0, p.k);
-                    const ulong qbase = ulong(col) * words_per_row + ulong(seg) * W_PER_SEG;
-                    _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                        const uint w = QS[qbase + j];
-                        const typename F::Meta mw = F::word(ms, j);
-                        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                            acc[r] = fma(xv[j * F::PER + e], F::deq(w, e, mw), acc[r]);
-                        }
-                    }
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint seg = lane; seg < n_segs; seg += 32u) {
+        const uint k0 = seg * 16u;
+        const typename F::Meta ms0 = F::seg(MT, col0, k0, p.k);
+        const typename F::Meta ms1 = F::seg(MT, col1, k0, p.k);
+        const ulong qbase0 = col0 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong qbase1 = col1 * words_per_row + ulong(seg) * W_PER_SEG;
+        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+            const uint w0 = QS[qbase0 + j];
+            const uint w1 = QS[qbase1 + j];
+            const typename F::Meta mw0 = F::word(ms0, j);
+            const typename F::Meta mw1 = F::word(ms1, j);
+            _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                const uint ko = k0 + j * F::PER + q * 4u;
+                const float4 xv = t1_load4(A, a_row, ko, p.a_cs, aligned4, contig);
+                const float4 dw0 = float4(
+                    F::deq(w0, q * 4u + 0u, mw0), F::deq(w0, q * 4u + 1u, mw0),
+                    F::deq(w0, q * 4u + 2u, mw0), F::deq(w0, q * 4u + 3u, mw0));
+                acc0 += dot(xv, dw0);
+                if (has1) {
+                    const float4 dw1 = float4(
+                        F::deq(w1, q * 4u + 0u, mw1), F::deq(w1, q * 4u + 1u, mw1),
+                        F::deq(w1, q * 4u + 2u, mw1), F::deq(w1, q * 4u + 3u, mw1));
+                    acc1 += dot(xv, dw1);
                 }
             }
         }
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            const float sum = simd_sum(acc[r]);
-            const uint col = n_base + r;
-            if (lane == 0u && col < p.n) {
-                C[ulong(b) * p.n + col] = t1_from_f32<T>(sum);
-            }
-        }
-        return;
     }
-
-    // M in 2..7: dequantize each 16-elem weight sub-segment once and dot across all M rows.
-    // Fully unroll the M loop with compile-time indices so `acc` stays in registers (no stack spill).
-    if (p.m <= 4u) {
-        constexpr uint M4 = 4;
-        const uint m_cnt = p.m;
-        const long a_b = p.a_off + long(b) * p.a_bs;
-        const bool contig = (p.a_cs == 1);
-        float acc[NR][M4];
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            _Pragma("unroll") for (uint m = 0; m < M4; ++m) acc[r][m] = 0.0f;
-        }
-        for (uint seg = lane; seg < n_segs; seg += 32u) {
-            const uint k0 = seg * 16u;
-            _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                const uint col = n_base + r;
-                if (col < p.n) {
-                    const typename F::Meta ms = F::seg(MT, ulong(col), k0, p.k);
-                    const ulong qbase = ulong(col) * words_per_row + ulong(seg) * W_PER_SEG;
-                    float wv[16];
-                    _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                        const uint w = QS[qbase + j];
-                        const typename F::Meta mw = F::word(ms, j);
-                        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                            wv[j * F::PER + e] = F::deq(w, e, mw);
-                        }
-                    }
-                    _Pragma("unroll") for (uint m = 0; m < M4; ++m) {
-                        if (m < m_cnt) {
-                            const long a_row = a_b + long(m) * p.a_rs;
-                            float s = acc[r][m];
-                            if (contig) {
-                                device const T* ap = A + a_row + k0;
-                                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
-                            } else {
-                                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                                    s = fma(t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]), wv[i], s);
-                                }
-                            }
-                            acc[r][m] = s;
-                        }
-                    }
-                }
-            }
-        }
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            const uint col = n_base + r;
-            _Pragma("unroll") for (uint m = 0; m < M4; ++m) {
-                if (m < m_cnt) {
-                    const float sum = simd_sum(acc[r][m]);
-                    if (lane == 0u && col < p.n) {
-                        C[(ulong(b) * p.m + m) * p.n + col] = t1_from_f32<T>(sum);
-                    }
-                }
-            }
-        }
-        return;
+    const float sum0 = simd_sum(acc0);
+    const float sum1 = simd_sum(acc1);
+    if (lane == 0u) {
+        C[ulong(b) * p.n + col0] = t1_from_f32<T>(sum0);
+        if (has1) C[ulong(b) * p.n + col1] = t1_from_f32<T>(sum1);
     }
+}
 
+// Dedicated M in 2..4 QMV (MTP verify): hoisted vectorized float4 A loads reused across NR=2 rows,
+// zero `wv[16]` array, ~24 live floats total for high M3 Ultra occupancy.
+template <typename T, typename F>
+[[kernel]] void t1_gguf_qmv_m4(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NR = 2;
+    constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
+    const uint n_base = (tg.x * 4u + sg_id) * NR;
+    const uint b = tg.z;
+    if (n_base >= p.n || b >= p.batch) return;
+
+    const bool has1 = (n_base + 1u) < p.n;
+    const ulong col0 = ulong(n_base);
+    const ulong col1 = has1 ? ulong(n_base + 1u) : col0;
+    const uint m_cnt = p.m;
+    const uint n_segs = p.k / 16u;
+    const ulong words_per_row = ulong(p.k / F::PER);
+    const long a_b = p.a_off + long(b) * p.a_bs;
+    const long r0 = a_b;
+    const long r1 = a_b + p.a_rs;
+    const long r2 = a_b + 2l * p.a_rs;
+    const long r3 = a_b + 3l * p.a_rs;
+    const bool contig = (p.a_cs == 1);
+    const bool al0 = contig && ((r0 & 3l) == 0l);
+    const bool al1 = contig && ((r1 & 3l) == 0l);
+    const bool al2 = contig && ((r2 & 3l) == 0l);
+    const bool al3 = contig && ((r3 & 3l) == 0l);
+
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    for (uint seg = lane; seg < n_segs; seg += 32u) {
+        const uint k0 = seg * 16u;
+        const typename F::Meta ms0 = F::seg(MT, col0, k0, p.k);
+        const typename F::Meta ms1 = F::seg(MT, col1, k0, p.k);
+        const ulong qbase0 = col0 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong qbase1 = col1 * words_per_row + ulong(seg) * W_PER_SEG;
+        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+            const uint w0 = QS[qbase0 + j];
+            const uint w1 = QS[qbase1 + j];
+            const typename F::Meta mw0 = F::word(ms0, j);
+            const typename F::Meta mw1 = F::word(ms1, j);
+            _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                const uint ko = k0 + j * F::PER + q * 4u;
+                const float4 a0 = t1_load4(A, r0, ko, p.a_cs, al0, contig);
+                const float4 a1 = (m_cnt > 1u) ? t1_load4(A, r1, ko, p.a_cs, al1, contig) : float4(0.0f);
+                const float4 a2 = (m_cnt > 2u) ? t1_load4(A, r2, ko, p.a_cs, al2, contig) : float4(0.0f);
+                const float4 a3 = (m_cnt > 3u) ? t1_load4(A, r3, ko, p.a_cs, al3, contig) : float4(0.0f);
+                {
+                    const float4 dw0 = float4(
+                        F::deq(w0, q * 4u + 0u, mw0), F::deq(w0, q * 4u + 1u, mw0),
+                        F::deq(w0, q * 4u + 2u, mw0), F::deq(w0, q * 4u + 3u, mw0));
+                    acc0.x += dot(a0, dw0);
+                    if (m_cnt > 1u) acc0.y += dot(a1, dw0);
+                    if (m_cnt > 2u) acc0.z += dot(a2, dw0);
+                    if (m_cnt > 3u) acc0.w += dot(a3, dw0);
+                }
+                if (has1) {
+                    const float4 dw1 = float4(
+                        F::deq(w1, q * 4u + 0u, mw1), F::deq(w1, q * 4u + 1u, mw1),
+                        F::deq(w1, q * 4u + 2u, mw1), F::deq(w1, q * 4u + 3u, mw1));
+                    acc1.x += dot(a0, dw1);
+                    if (m_cnt > 1u) acc1.y += dot(a1, dw1);
+                    if (m_cnt > 2u) acc1.z += dot(a2, dw1);
+                    if (m_cnt > 3u) acc1.w += dot(a3, dw1);
+                }
+            }
+        }
+    }
+    const ulong cb = ulong(b) * p.m;
+    const float s00 = simd_sum(acc0.x), s10 = simd_sum(acc1.x);
+    if (lane == 0u) {
+        C[(cb + 0u) * p.n + col0] = t1_from_f32<T>(s00);
+        if (has1) C[(cb + 0u) * p.n + col1] = t1_from_f32<T>(s10);
+    }
+    if (m_cnt > 1u) {
+        const float s01 = simd_sum(acc0.y), s11 = simd_sum(acc1.y);
+        if (lane == 0u) {
+            C[(cb + 1u) * p.n + col0] = t1_from_f32<T>(s01);
+            if (has1) C[(cb + 1u) * p.n + col1] = t1_from_f32<T>(s11);
+        }
+    }
+    if (m_cnt > 2u) {
+        const float s02 = simd_sum(acc0.z), s12 = simd_sum(acc1.z);
+        if (lane == 0u) {
+            C[(cb + 2u) * p.n + col0] = t1_from_f32<T>(s02);
+            if (has1) C[(cb + 2u) * p.n + col1] = t1_from_f32<T>(s12);
+        }
+    }
+    if (m_cnt > 3u) {
+        const float s03 = simd_sum(acc0.w), s13 = simd_sum(acc1.w);
+        if (lane == 0u) {
+            C[(cb + 3u) * p.n + col0] = t1_from_f32<T>(s03);
+            if (has1) C[(cb + 3u) * p.n + col1] = t1_from_f32<T>(s13);
+        }
+    }
+}
+
+// Dedicated M in 5..7 QMV: isolated from `m1`/`m4` so its larger accumulator footprint never
+// affects single-token decode or M<=4 MTP verification occupancy.
+template <typename T, typename F>
+[[kernel]] void t1_gguf_qmv_m7(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NR = 2;
     constexpr uint MAX_M = 7;
+    constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
+    const uint n_base = (tg.x * 4u + sg_id) * NR;
+    const uint b = tg.z;
+    if (n_base >= p.n || b >= p.batch) return;
+
+    const bool has1 = (n_base + 1u) < p.n;
+    const ulong col0 = ulong(n_base);
+    const ulong col1 = has1 ? ulong(n_base + 1u) : col0;
     const uint m_cnt = min(p.m, MAX_M);
+    const uint n_segs = p.k / 16u;
+    const ulong words_per_row = ulong(p.k / F::PER);
     const long a_b = p.a_off + long(b) * p.a_bs;
     const bool contig = (p.a_cs == 1);
+
     float acc[NR][MAX_M];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         _Pragma("unroll") for (uint m = 0; m < MAX_M; ++m) acc[r][m] = 0.0f;
     }
-
     for (uint seg = lane; seg < n_segs; seg += 32u) {
         const uint k0 = seg * 16u;
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            const uint col = n_base + r;
-            if (col < p.n) {
-                const typename F::Meta ms = F::seg(MT, ulong(col), k0, p.k);
-                const ulong qbase = ulong(col) * words_per_row + ulong(seg) * W_PER_SEG;
-                float wv[16];
-                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint w = QS[qbase + j];
-                    const typename F::Meta mw = F::word(ms, j);
-                    _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                        wv[j * F::PER + e] = F::deq(w, e, mw);
-                    }
-                }
+        const typename F::Meta ms0 = F::seg(MT, col0, k0, p.k);
+        const typename F::Meta ms1 = F::seg(MT, col1, k0, p.k);
+        const ulong qbase0 = col0 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong qbase1 = col1 * words_per_row + ulong(seg) * W_PER_SEG;
+        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+            const uint w0 = QS[qbase0 + j];
+            const uint w1 = QS[qbase1 + j];
+            const typename F::Meta mw0 = F::word(ms0, j);
+            const typename F::Meta mw1 = F::word(ms1, j);
+            _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                const uint ko = k0 + j * F::PER + q * 4u;
+                const float4 dw0 = float4(
+                    F::deq(w0, q * 4u + 0u, mw0), F::deq(w0, q * 4u + 1u, mw0),
+                    F::deq(w0, q * 4u + 2u, mw0), F::deq(w0, q * 4u + 3u, mw0));
+                const float4 dw1 = has1 ? float4(
+                    F::deq(w1, q * 4u + 0u, mw1), F::deq(w1, q * 4u + 1u, mw1),
+                    F::deq(w1, q * 4u + 2u, mw1), F::deq(w1, q * 4u + 3u, mw1)) : float4(0.0f);
                 _Pragma("unroll") for (uint m = 0; m < MAX_M; ++m) {
                     if (m < m_cnt) {
-                        const long a_row = a_b + long(m) * p.a_rs;
-                        float s = acc[r][m];
-                        if (contig) {
-                            device const T* ap = A + a_row + k0;
-                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
-                        } else {
-                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                                s = fma(t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]), wv[i], s);
-                            }
-                        }
-                        acc[r][m] = s;
+                        const long rm = a_b + long(m) * p.a_rs;
+                        const float4 am = t1_load4(A, rm, ko, p.a_cs, contig && ((rm & 3l) == 0l), contig);
+                        acc[0][m] += dot(am, dw0);
+                        if (has1) acc[1][m] += dot(am, dw1);
                     }
                 }
             }
         }
     }
-
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const uint col = n_base + r;
         _Pragma("unroll") for (uint m = 0; m < MAX_M; ++m) {
@@ -185,8 +272,6 @@ template <typename T, typename F>
 
 // Fused dense GGUF `[gate; up]` + SwiGLU (p.m == 0) | GeGLU (p.m != 0) for T=1 decode:
 // Weight `QS/MT` has `[2 * p.n, p.k]` rows (rows `0..p.n` = gate, rows `p.n..2*p.n` = up).
-// Reads `xv[16]` once in registers across both gate and up, eliminating the `[1, 2*N]` write+read
-// and the standalone SwiGLU/GeGLU dispatch.
 template <typename T, typename F>
 [[kernel]] void t1_gguf_qmv_act(
     device const T*          A  [[buffer(0)]],
@@ -200,52 +285,58 @@ template <typename T, typename F>
 ) {
     constexpr uint NR = 2;
     constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
 
+    const bool has1 = (n_base + 1u) < p.n;
+    const ulong col0 = ulong(n_base);
+    const ulong col1 = has1 ? ulong(n_base + 1u) : col0;
     const uint n_segs = p.k / 16u;
     const ulong words_per_row = ulong(p.k / F::PER);
     const long a_row = p.a_off + long(b) * p.a_bs;
     const bool contig = (p.a_cs == 1);
+    const bool aligned4 = contig && ((a_row & 3l) == 0l);
 
-    float acc_g[NR];
-    float acc_u[NR];
-    _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-        acc_g[r] = 0.0f;
-        acc_u[r] = 0.0f;
-    }
+    float acc_g[NR] = {0.0f, 0.0f};
+    float acc_u[NR] = {0.0f, 0.0f};
 
     for (uint seg = lane; seg < n_segs; seg += 32u) {
         const uint k0 = seg * 16u;
-        float xv[16];
-        if (contig) {
-            device const T* ap = A + a_row + k0;
-            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(ap[i]);
-        } else {
-            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                xv[i] = t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]);
-            }
-        }
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            const uint col = n_base + r;
-            if (col < p.n) {
-                const ulong g_row = ulong(col);
-                const ulong u_row = ulong(col + p.n);
-                const typename F::Meta mg = F::seg(MT, g_row, k0, p.k);
-                const typename F::Meta mu = F::seg(MT, u_row, k0, p.k);
-                const ulong gbase = g_row * words_per_row + ulong(seg) * W_PER_SEG;
-                const ulong ubase = u_row * words_per_row + ulong(seg) * W_PER_SEG;
-                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint wg = QS[gbase + j];
-                    const uint wu = QS[ubase + j];
-                    const typename F::Meta mwg = F::word(mg, j);
-                    const typename F::Meta mwu = F::word(mu, j);
-                    _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                        const float xval = xv[j * F::PER + e];
-                        acc_g[r] = fma(xval, F::deq(wg, e, mwg), acc_g[r]);
-                        acc_u[r] = fma(xval, F::deq(wu, e, mwu), acc_u[r]);
-                    }
+        const typename F::Meta mg0 = F::seg(MT, col0, k0, p.k);
+        const typename F::Meta mu0 = F::seg(MT, col0 + p.n, k0, p.k);
+        const typename F::Meta mg1 = F::seg(MT, col1, k0, p.k);
+        const typename F::Meta mu1 = F::seg(MT, col1 + p.n, k0, p.k);
+        const ulong gb0 = col0 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong ub0 = (col0 + p.n) * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong gb1 = col1 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong ub1 = (col1 + p.n) * words_per_row + ulong(seg) * W_PER_SEG;
+        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+            const uint wg0 = QS[gb0 + j], wu0 = QS[ub0 + j];
+            const uint wg1 = QS[gb1 + j], wu1 = QS[ub1 + j];
+            const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+            const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+            _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                const uint ko = k0 + j * F::PER + q * 4u;
+                const float4 xv = t1_load4(A, a_row, ko, p.a_cs, aligned4, contig);
+                const float4 dg0 = float4(
+                    F::deq(wg0, q * 4u + 0u, mwg0), F::deq(wg0, q * 4u + 1u, mwg0),
+                    F::deq(wg0, q * 4u + 2u, mwg0), F::deq(wg0, q * 4u + 3u, mwg0));
+                const float4 du0 = float4(
+                    F::deq(wu0, q * 4u + 0u, mwu0), F::deq(wu0, q * 4u + 1u, mwu0),
+                    F::deq(wu0, q * 4u + 2u, mwu0), F::deq(wu0, q * 4u + 3u, mwu0));
+                acc_g[0] += dot(xv, dg0);
+                acc_u[0] += dot(xv, du0);
+                if (has1) {
+                    const float4 dg1 = float4(
+                        F::deq(wg1, q * 4u + 0u, mwg1), F::deq(wg1, q * 4u + 1u, mwg1),
+                        F::deq(wg1, q * 4u + 2u, mwg1), F::deq(wg1, q * 4u + 3u, mwg1));
+                    const float4 du1 = float4(
+                        F::deq(wu1, q * 4u + 0u, mwu1), F::deq(wu1, q * 4u + 1u, mwu1),
+                        F::deq(wu1, q * 4u + 2u, mwu1), F::deq(wu1, q * 4u + 3u, mwu1));
+                    acc_g[1] += dot(xv, dg1);
+                    acc_u[1] += dot(xv, du1);
                 }
             }
         }
@@ -269,8 +360,16 @@ template <typename T, typename F>
 }
 
 #define RX_T1_GGUF_QMV_INST(FTAG, FTYPE, DTAG, DTYPE)                                              \
-    template [[host_name("t1_gguf_qmv_" #FTAG "_" #DTAG)]]                                         \
-    [[kernel]] void t1_gguf_qmv<DTYPE, FTYPE>(                                                     \
+    template [[host_name("t1_gguf_qmv_m1_" #FTAG "_" #DTAG)]]                                      \
+    [[kernel]] void t1_gguf_qmv_m1<DTYPE, FTYPE>(                                                  \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, uint3, uint, uint);                                                \
+    template [[host_name("t1_gguf_qmv_m4_" #FTAG "_" #DTAG)]]                                      \
+    [[kernel]] void t1_gguf_qmv_m4<DTYPE, FTYPE>(                                                  \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, uint3, uint, uint);                                                \
+    template [[host_name("t1_gguf_qmv_m7_" #FTAG "_" #DTAG)]]                                      \
+    [[kernel]] void t1_gguf_qmv_m7<DTYPE, FTYPE>(                                                  \
         device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
         constant T1GgufParams&, uint3, uint, uint);                                                \
     template [[host_name("t1_gguf_qmv_act_" #FTAG "_" #DTAG)]]                                     \

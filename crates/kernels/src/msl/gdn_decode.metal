@@ -211,3 +211,78 @@ template <typename T>
 RX_INSTANTIATE("gdn_post_norm_t1_f32", rx_gdn_post_norm_t1, RxF32)
 RX_INSTANTIATE("gdn_post_norm_t1_f16", rx_gdn_post_norm_t1, RxF16)
 RX_INSTANTIATE("gdn_post_norm_t1_bf16", rx_gdn_post_norm_t1, RxBF16)
+
+// Kimi Delta Attention (KDA) recurrence: channel-wise diagonal decay alpha [B, T, Hv, Dk].
+// Twin of `reference::linear_attention::kda_column` (0-ULP T2).
+template <uint NE>
+[[kernel]] void rx_kda_f32(device const float*      q [[buffer(0)]],
+                           device const float*      k [[buffer(1)]],
+                           device const float*      v [[buffer(2)]],
+                           device const float*  alpha [[buffer(3)]],
+                           device const float*   beta [[buffer(4)]],
+                           device const float*   s_in [[buffer(5)]],
+                           device float*          out [[buffer(6)]],
+                           constant RxGdrParams&    P [[buffer(7)]],
+                           uint3 tg   [[threadgroup_position_in_grid]],
+                           uint  sg   [[simdgroup_index_in_threadgroup]],
+                           uint  lane [[thread_index_in_simdgroup]]) {
+    const uint j = tg.x * RX_GDR_COLS + sg;
+    if (j >= P.dv) return;
+    const uint h = tg.y, b = tg.z;
+    const uint kh = h / (P.hv / P.hk);
+    const ulong row = ((ulong(b) * P.hv + h) * P.dv + j) * P.dk;
+    device float* y = out + ulong(P.b) * P.hv * P.dv * P.dk;
+
+    float s[NE];
+    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+        const uint i = lane + RX_SIMD * e;
+        s[e] = i < P.dk ? s_in[row + i] : 0.0f;
+    }
+    for (uint t = 0; t < P.t; ++t) {
+        const ulong qk = ((ulong(b) * P.t + t) * P.hk + kh) * P.dk;
+        const ulong g = (ulong(b) * P.t + t) * P.hv + h;
+        const ulong a_base = g * P.dk;
+        const float bt = beta[g];
+        const float vj = v[g * P.dv + j];
+
+        float kk[NE], qq[NE];
+        float p = 0.0f;
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + RX_SIMD * e;
+            if (i < P.dk) {
+                kk[e] = k[qk + i];
+                qq[e] = q[qk + i];
+                s[e] = s[e] * alpha[a_base + i];
+                p = fma(s[e], kk[e], p);
+            } else {
+                kk[e] = 0.0f;
+                qq[e] = 0.0f;
+            }
+        }
+        const float kv = rx_butterfly_sum(p);
+        const float d = (vj - kv) * bt;
+        float o = 0.0f;
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + RX_SIMD * e;
+            if (i < P.dk) {
+                s[e] = fma(kk[e], d, s[e]);
+                o = fma(s[e], qq[e], o);
+            }
+        }
+        o = rx_butterfly_sum(o);
+        if (lane == 0) y[g * P.dv + j] = canon(o);
+    }
+    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+        const uint i = lane + RX_SIMD * e;
+        if (i < P.dk) out[row + i] = canon(s[e]);
+    }
+}
+
+RX_INSTANTIATE("gdr_kda_f32_e1", rx_kda_f32, 1)
+RX_INSTANTIATE("gdr_kda_f32_e2", rx_kda_f32, 2)
+RX_INSTANTIATE("gdr_kda_f32_e3", rx_kda_f32, 3)
+RX_INSTANTIATE("gdr_kda_f32_e4", rx_kda_f32, 4)
+RX_INSTANTIATE("gdr_kda_f32_e5", rx_kda_f32, 5)
+RX_INSTANTIATE("gdr_kda_f32_e6", rx_kda_f32, 6)
+RX_INSTANTIATE("gdr_kda_f32_e7", rx_kda_f32, 7)
+RX_INSTANTIATE("gdr_kda_f32_e8", rx_kda_f32, 8)

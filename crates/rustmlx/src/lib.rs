@@ -29,6 +29,7 @@ pub mod gguf;
 mod gguf_quant;
 pub mod gguf_quantize;
 pub mod gguf_write;
+pub mod glm5;
 pub mod grad;
 pub mod grammar;
 pub mod hf_to_gguf;

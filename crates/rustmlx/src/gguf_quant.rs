@@ -275,15 +275,19 @@ impl Array {
     }
 
     /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`)
-    /// for single-token GPU decode (`ExecMode::Fast`). `w` must have shape `[2 * N, K]`.
+    /// for small-batch GPU decode (`ExecMode::Fast`, `1..=4` token rows). `w` must have shape `[2 * N, K]`.
     pub fn try_fast_gguf_act(&self, w: &GgufWeight, is_geglu: bool) -> Result<Array> {
         self.require_float("fast_gguf_act")?;
         let nd = self.ndim();
+        if nd < 2 {
+            return Err(Error::InvalidArgument("fast_gguf_act shape/device/format unsupported".into()));
+        }
         let (two_n, k) = (w.rows(), w.cols());
+        let rows: usize = self.shape()[..nd - 1].iter().product();
         if w.shape.len() != 2
             || !two_n.is_multiple_of(2)
             || two_n == 0
-            || nd < 2
+            || !(1..=4).contains(&rows)
             || self.shape()[nd - 1] != k
             || self.device() != Device::Gpu
             || w.device() != Device::Gpu
@@ -299,7 +303,7 @@ impl Array {
             self.dtype(),
             out_shape,
             Device::Gpu,
-            vec![self.clone(), w.qs.clone(), w.meta.clone()],
+            vec![self.try_contiguous()?, w.qs.try_contiguous()?, w.meta.try_contiguous()?],
         )
     }
 

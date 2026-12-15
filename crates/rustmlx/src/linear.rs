@@ -1,14 +1,5 @@
-//! Hybrid linear attention (docs/FP_CONTRACT.md, "Linear attention (gated delta rule)"): the
-//! gated delta rule primitive and the Gated DeltaNet layer of Qwen3.5 (sources:
-//! docs/LINEAR_ATTENTION.md).
-//!
-//! The recurrence is one primitive, `Prim::GatedDeltaRule`, whose output buffer holds the new
-//! state followed by the per-token outputs; everything around it (the causal conv, the L2 norm,
-//! the gates, the gated RMSNorm) is a graph of contracted ops, so GPU == CPU by construction.
-//!
-//! ```ignore
-//! let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, &s0)?; // f32
-//! ```
+//! Hybrid linear attention (`docs/FP_CONTRACT.md`): `Prim::GatedDeltaRule` (GDN scalar `alpha`
+//! or KDA channel-wise `alpha`) and the Gated DeltaNet layer of Qwen3.5 (`docs/LINEAR_ATTENTION.md`).
 
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
@@ -21,37 +12,34 @@ use kernels::metal::MTLSize;
 use reference::linear_attention::{GdrDims, LANES, MAX_DK};
 use std::sync::Arc;
 
-/// Value columns per threadgroup of the GPU kernel (`RX_GDR_COLS`).
+/// Value columns per threadgroup (`RX_GDR_COLS`).
 const GDR_COLS: usize = 4;
 
 impl Array {
-    /// A row-major copy in a buffer of its own, even if `self` is already row-major (e.g. to
-    /// let a large buffer that `self` views go).
+    /// Row-major copy in its own buffer, even if already contiguous.
     pub fn try_copy(&self) -> Result<Array> {
         Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
     }
 
-    /// The gated delta rule over T tokens (docs/FP_CONTRACT.md, step 6), all f32: `q`, `k`
-    /// [B, T, Hk, Dk] (L2-normalised, q scaled), `v` [B, T, Hv, Dv], `alpha` (= exp(g)) and
-    /// `beta` [B, T, Hv], `state` [B, Hv, Dv, Dk] (value column j of head h is row (h, j)).
-    /// Value head h reads key head `h / (Hv / Hk)`. Returns (new state [B, Hv, Dv, Dk],
-    /// y [B, T, Hv, Dv]), both views of one new f32 buffer `[state | y]` (never `state`'s own:
-    /// a re-run after a failed evaluation must see the old state). Its gradient is pinned in
-    /// docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md ([`grad`]).
+    /// Gated delta rule over `T` tokens (f32): `q,k [B,T,Hk,Dk]`, `v [B,T,Hv,Dv]`, `alpha`
+    /// (`[B,T,Hv]` GDN or `[B,T,Hv,Dk]` KDA), `beta [B,T,Hv]`, `state [B,Hv,Dv,Dk]`.
+    /// Returns `(new_state, y)` viewing one new `[state | y]` buffer.
     pub fn try_gated_delta_rule(q: &Array, k: &Array, v: &Array, alpha: &Array, beta: &Array, state: &Array) -> Result<(Array, Array)> {
         let all = [q, k, v, alpha, beta, state];
         if all.iter().any(|a| a.dtype() != Dtype::F32 || a.device() != q.device()) {
             return Err(invalid("gated_delta_rule: every input must be F32 on one device".into()));
         }
-        let ok_rank = q.ndim() == 4 && k.ndim() == 4 && v.ndim() == 4 && alpha.ndim() == 3 && beta.ndim() == 3 && state.ndim() == 4;
+        let is_kda = alpha.ndim() == 4;
+        let ok_rank = q.ndim() == 4 && k.ndim() == 4 && v.ndim() == 4 && (alpha.ndim() == 3 || is_kda) && beta.ndim() == 3 && state.ndim() == 4;
         if !ok_rank {
             return Err(invalid(format!("gated_delta_rule: ranks of q {:?}, v {:?}, alpha {:?}, state {:?}", q.shape(), v.shape(), alpha.shape(), state.shape())));
         }
         let (b, t, hk, dk) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
         let (hv, dv) = (v.shape()[2], v.shape()[3]);
+        let alpha_ok = if is_kda { alpha.shape() == [b, t, hv, dk] } else { alpha.shape() == [b, t, hv] };
         let fits = k.shape() == q.shape()
             && v.shape()[..2] == [b, t]
-            && alpha.shape() == [b, t, hv]
+            && alpha_ok
             && beta.shape() == [b, t, hv]
             && state.shape() == [b, hv, dv, dk]
             && hk > 0
@@ -96,6 +84,8 @@ pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncod
     let ne = d.dk.div_ceil(LANES);
     let name = if prim == Prim::GatedDeltaRuleVjp {
         "gdr_vjp_f32"
+    } else if inputs[3].ndim() == 4 {
+        "gdr_kda_f32"
     } else if d.t == 1 {
         "gdr_t1_f32"
     } else {
@@ -128,10 +118,15 @@ pub(crate) fn run_cpu(prim: Prim, inputs: &[Array], ins: &[Arc<Storage>]) -> Res
     }
     let [q, k, v, alpha, beta, state] = vals.as_slice() else { return Err(Error::Internal("gated_delta_rule takes six inputs".into())) };
     let cols = d.b * d.hv * d.dv;
+    let is_kda = inputs[3].ndim() == 4;
     let per_col: Vec<(Vec<f32>, Vec<f32>)> = crate::moe::par_map(cols, |c| {
         let (b, h, j) = (c / (d.hv * d.dv), (c / d.dv) % d.hv, c % d.dv);
         let mut s = state[c * d.dk..(c + 1) * d.dk].to_vec();
-        let y = reference::linear_attention::column(&d, q, k, v, alpha, beta, b, h, j, &mut s);
+        let y = if is_kda {
+            reference::linear_attention::kda_column(d, b, h, j, q, k, v, alpha, beta, &mut s)
+        } else {
+            reference::linear_attention::column(&d, q, k, v, alpha, beta, b, h, j, &mut s)
+        };
         (s, y)
     })?;
     let f = Dtype::F32;
@@ -688,6 +683,9 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     }
     if let Some(g4) = &m.gemma4 {
         crate::gemma4::adjust_kv_estimate(&mut est, g4, c, dt, m.device, m.attn_impl, prompt, context, config, usage);
+    }
+    if let Some(ds) = &m.deepseek2 {
+        crate::deepseek2::adjust_kv_estimate(&mut est, ds, dt, context, config);
     }
     if let Some(l4) = &m.llama4
         && l4.config.attn_chunk_size > 0

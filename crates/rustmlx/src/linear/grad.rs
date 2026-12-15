@@ -70,6 +70,9 @@ pub(crate) fn vjp(inputs: &[Array], g: &Array) -> Result<Vec<Option<Array>>> {
 /// (`None`: [`chunk_len`]); every choice gives the same bits.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_vjp(q: &Array, k: &Array, v: &Array, alpha: &Array, beta: &Array, s0: &Array, dy: &Array, ds: &Array, chunk: Option<usize>) -> Result<[Array; 6]> {
+    if alpha.ndim() == 4 {
+        return Err(Error::Unsupported("KDA backward (4-D channel-wise alpha) not implemented".into()));
+    }
     // the forward's and the cotangents' shape and dtype checks
     vjp_node(q, k, v, alpha, beta, s0, dy, ds)?;
     let (b, t, hk, dk) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);

@@ -72,14 +72,20 @@ impl Gguf {
             .usize_key(&k("rope.dimension_count"))?
             .filter(|&v| v > 0)
             .ok_or_else(|| md_err(format!("missing {}", k("rope.dimension_count"))))?;
-        let key_len = self.usize_key(&k("attention.key_length"))?.unwrap_or(head_dim);
+        let key_len = self
+            .usize_key(&k("attention.key_length_mla"))?
+            .or(self.usize_key(&k("attention.key_length"))?)
+            .unwrap_or(head_dim);
         if key_len <= qk_rope_head_dim {
             return Err(md_err(format!(
                 "deepseek2 key_length ({key_len}) <= rope.dimension_count ({qk_rope_head_dim})"
             )));
         }
         let qk_nope_head_dim = key_len - qk_rope_head_dim;
-        let v_head_dim = self.usize_key(&k("attention.value_length"))?.unwrap_or(qk_nope_head_dim);
+        let v_head_dim = self
+            .usize_key(&k("attention.value_length_mla"))?
+            .or(self.usize_key(&k("attention.value_length"))?)
+            .unwrap_or(qk_nope_head_dim);
         let latent = kv_lora_rank + qk_rope_head_dim;
         if latent > reference::mla::MLA_MAX_DK {
             return Err(Error::Unsupported(format!(
@@ -129,6 +135,11 @@ impl Gguf {
         };
         let dev = self.device();
 
+        let detach = |a: Array| -> Result<Array> {
+            let c = a.try_copy()?;
+            crate::eval(&[&c])?;
+            Ok(c)
+        };
         let load_linear = |name: &str| -> Result<Linear> {
             let info = self.need(name)?;
             if info.ty.dtype().is_none() {
@@ -141,7 +152,7 @@ impl Gguf {
             }
             let w = self.array(name)?;
             let w = if w.dtype() != act { w.try_astype(act)? } else { w };
-            Ok(Linear::Dense { w, bias: None })
+            Ok(Linear::Dense { w: detach(w)?, bias: None })
         };
 
         let load_norm = |name: &str| -> Result<RmsNorm> {
@@ -151,7 +162,7 @@ impl Gguf {
             } else {
                 w
             };
-            Ok(RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None })
+            Ok(RmsNorm { weight: detach(w)?, eps: c.rms_norm_eps, zc_raw: None })
         };
 
         let load_dense_3d = |name: &str| -> Result<Array> {
@@ -165,7 +176,8 @@ impl Gguf {
                 return w.try_dequantize(act);
             }
             let a = self.array(name)?;
-            if a.dtype() != act { a.try_astype(act) } else { Ok(a) }
+            let a = if a.dtype() != act { a.try_astype(act)? } else { a };
+            detach(a)
         };
 
         let load_experts = |name: &str| -> Result<Experts> {
@@ -180,7 +192,7 @@ impl Gguf {
             }
             let w = self.array(name)?;
             let w = if w.dtype() != act { w.try_astype(act)? } else { w };
-            Ok(Experts::Dense { w })
+            Ok(Experts::Dense { w: detach(w)? })
         };
 
         let embed = Embedding(load_linear("token_embd.weight")?, opts.f32_residual);
@@ -217,12 +229,36 @@ impl Gguf {
                 // attn_v_b is [H, d_v, d_c] -> transpose to [H, d_c, d_v].
                 let kb = load_dense_3d(&format!("{p}.attn_k_b.weight"))?;
                 let vb = load_dense_3d(&format!("{p}.attn_v_b.weight"))?;
-                (kb.try_transpose(&[0, 2, 1])?.try_contiguous()?, vb.try_transpose(&[0, 2, 1])?.try_contiguous()?)
+                if kb.shape() != [h, d_c, d_nope] {
+                    return Err(Error::InvalidArgument(format!(
+                        "{p}.attn_k_b.weight shape {:?}, expected [{h}, {d_c}, {d_nope}]",
+                        kb.shape()
+                    )));
+                }
+                if vb.shape() != [h, d_v, d_c] {
+                    return Err(Error::InvalidArgument(format!(
+                        "{p}.attn_v_b.weight shape {:?}, expected [{h}, {d_v}, {d_c}]",
+                        vb.shape()
+                    )));
+                }
+                let uk = kb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                let uv = vb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                crate::eval(&[&uk, &uv])?;
+                (uk, uv)
             } else {
                 // Legacy unified attn_kv_b: [H * (d_nope + d_v), d_c] -> [H, d_nope + d_v, d_c]
-                let kvb = load_dense_3d(&format!("{p}.attn_kv_b.weight"))?.try_reshape(&[h, d_nope + d_v, d_c])?;
+                let kvb_raw = load_dense_3d(&format!("{p}.attn_kv_b.weight"))?;
+                if kvb_raw.shape() != [h * (d_nope + d_v), d_c] {
+                    return Err(Error::InvalidArgument(format!(
+                        "{p}.attn_kv_b.weight shape {:?}, expected [{}, {d_c}]",
+                        kvb_raw.shape(),
+                        h * (d_nope + d_v)
+                    )));
+                }
+                let kvb = kvb_raw.try_reshape(&[h, d_nope + d_v, d_c])?;
                 let uk = kvb.try_slice(1, 0, d_nope)?.try_contiguous()?;
                 let uv = kvb.try_slice(1, d_nope, d_nope + d_v)?.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                crate::eval(&[&uk, &uv])?;
                 (uk, uv)
             };
 
@@ -235,7 +271,7 @@ impl Gguf {
                 let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
                 let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
                 let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
-                    Some(self.array(&format!("{p}.exp_probs_b.bias"))?)
+                    Some(detach(self.array(&format!("{p}.exp_probs_b.bias"))?)?)
                 } else {
                     None
                 };

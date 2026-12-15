@@ -95,7 +95,14 @@ pub(crate) fn try_encode_gpu(
         if !p.k.is_multiple_of(32) {
             return Ok(false);
         }
-        let kname = format!("t1_gguf_qmv_{}_{}", fmt.name(), node.dtype().name());
+        let mtag = if p.m == 1 {
+            "m1"
+        } else if p.m <= 4 {
+            "m4"
+        } else {
+            "m7"
+        };
+        let kname = format!("t1_gguf_qmv_{mtag}_{}_{}", fmt.name(), node.dtype().name());
         let pso = ctx.pipeline(&kname)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -127,8 +134,8 @@ pub(crate) fn try_encode_gpu(
     Ok(true)
 }
 
-/// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[1, 1, K] @ [2*N, K]^T` + SwiGLU|GeGLU)
-/// via `t1_gguf_qmv_act_<fmt>_<dt>`.
+/// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[rows, K] @ [2*N, K]^T` + SwiGLU|GeGLU,
+/// `rows in 1..=4`, contiguous row-major `x`) via `t1_gguf_qmv_act_<fmt>_<dt>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_act_gpu(
     ctx: &kernels::Context,
@@ -144,8 +151,10 @@ pub(crate) fn encode_act_gpu(
     let n = node.shape()[node.ndim() - 1];
     let k = x.shape()[x.ndim() - 1];
     let batch: usize = x.shape()[..x.ndim() - 1].iter().product();
-    let a_cs = x.strides()[x.ndim() - 1] as i64;
-    let a_bs = if x.ndim() >= 2 { x.strides()[x.ndim() - 2] as i64 } else { k as i64 };
+    // `try_fast_gguf_act` guarantees `x` is row-major (`try_contiguous()`), so rows are spaced
+    // by `k` elements regardless of size-1 dimension strides (e.g., transposed `[2, 1, K]`).
+    let a_bs = k as i64;
+    let a_cs = 1i64;
     let gp = T1GgufParams {
         m: u32::from(is_geglu),
         n: n as u32,

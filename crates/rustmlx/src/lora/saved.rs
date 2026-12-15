@@ -383,6 +383,46 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             v.extend([ml.post_attn_norm.weight.clone(), ml.post_ffn_norm.weight.clone()]);
         }
     }
+    if let Some(ds) = &model.deepseek2 {
+        for l in &ds.layers {
+            push_norm(&l.input_norm, &mut v);
+            match &l.q_proj {
+                crate::deepseek2::MlaQueryProj::Direct(q) => lin(q, &mut v),
+                crate::deepseek2::MlaQueryProj::LowRank { q_a, q_a_norm, q_b } => {
+                    lin(q_a, &mut v);
+                    push_norm(q_a_norm, &mut v);
+                    lin(q_b, &mut v);
+                }
+            }
+            lin(&l.kv_a, &mut v);
+            push_norm(&l.kv_a_norm, &mut v);
+            v.extend([l.w_uk.clone(), l.w_uv.clone()]);
+            lin(&l.o_proj, &mut v);
+            push_norm(&l.post_attn_norm, &mut v);
+            match &l.mlp {
+                FeedForward::Dense(m) => {
+                    proj(&m.gate_up, &mut v);
+                    lin(&m.down, &mut v);
+                }
+                FeedForward::Moe(m) => {
+                    lin(&m.router, &mut v);
+                    for e in [&m.gate, &m.up, &m.down] {
+                        v.extend(e.arrays());
+                    }
+                    if let Some(b) = &m.exp_probs_b {
+                        v.push(b.clone());
+                    }
+                    if let Some(sh) = &m.shared {
+                        proj(&sh.mlp.gate_up, &mut v);
+                        lin(&sh.mlp.down, &mut v);
+                        if let Some(g) = &sh.gate {
+                            lin(g, &mut v);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(g4) = &model.gemma4 {
         for gl in &g4.layers {
             v.extend([gl.post_attn_norm.weight.clone(), gl.post_ffn_norm.weight.clone()]);

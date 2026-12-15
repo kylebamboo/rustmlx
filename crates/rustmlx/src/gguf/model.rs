@@ -30,7 +30,7 @@ pub enum Arch {
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 16] = [
+const ARCH_NAMES: [(&str, Arch); 18] = [
     ("llama", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
@@ -47,6 +47,8 @@ const ARCH_NAMES: [(&str, Arch); 16] = [
     ("phi3", Arch::Phi3),
     ("deepseek2", Arch::DeepSeek2),
     ("kimi_k2", Arch::DeepSeek2),
+    ("glm_moe_dsa", Arch::DeepSeek2),
+    ("glm4_moe_lite", Arch::DeepSeek2),
 ];
 
 impl Arch {

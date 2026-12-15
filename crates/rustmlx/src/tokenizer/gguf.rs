@@ -135,7 +135,7 @@ impl Tokenizer {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
                 _ if model == "llama" => true,
-                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p)) => false,
+                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p) || p == "glm4") => false,
                 Some(p) if model == "gemma4" && GEMMA4_PRES.contains(&p) => false,
                 Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
@@ -201,10 +201,11 @@ impl Tokenizer {
                 "qwen35" if !is_gemma4 => (Some(Pattern::Qwen35), false, false),
                 "qwen4" if !is_gemma4 => (Some(Pattern::Qwen35), true, false),
                 _ if !is_gemma4 && LLAMA3_PRES.contains(&pre) => (Some(Pattern::Llama3), true, false),
+                "glm4" if !is_gemma4 => (Some(Pattern::Llama3), false, false),
                 _ if !is_gemma4 && LLAMA4_PRES.contains(&pre) => (Some(Pattern::Gpt4o), false, false),
                 _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
                 _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
-                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, llama4, inkling2, gemma4)"))),
+                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, glm4, llama4, inkling2, gemma4)"))),
             }
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture

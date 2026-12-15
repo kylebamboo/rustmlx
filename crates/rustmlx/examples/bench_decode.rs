@@ -39,7 +39,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual]"
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--tq=N] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual]"
         );
         return Ok(());
     }
@@ -72,6 +72,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         Some(v) => rustmlx::kvcache::parse_kv_quant(v)?,
         None => None,
     };
+    let tq: usize = match args.iter().find_map(|a| a.strip_prefix("--tq=")) {
+        Some(v) => v.parse::<usize>().map_err(|_| rustmlx::Error::InvalidArgument(format!("invalid --tq={v}")))?.max(1),
+        None => 1,
+    };
     if let Some(bad) = args.iter().find(|a| {
         a.starts_with("--")
             && *a != "--profile"
@@ -86,6 +90,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             && !a.starts_with("--matmul=")
             && !a.starts_with("--kv-dtype=")
             && !a.starts_with("--kv-quant=")
+            && !a.starts_with("--tq=")
     }) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
@@ -123,10 +128,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     println!("prefill {} tokens: {:.2?}", prompt.len(), t.elapsed());
     let mut ts: Vec<Duration> = vec![];
     let (mut builds, mut gpus, mut disp, mut bars) = (vec![], vec![], vec![], vec![]);
+    let step_toks: Vec<u32> = (0..tq).map(|i| 1234 + i as u32).collect();
     for _ in 0..steps {
         let (g0, d0, b0) = (alloc::gpu_seconds(), alloc::dispatches(), alloc::barriers());
         let t = Instant::now();
-        let y = m.forward(&[1234], &mut cache, true)?.try_argmax(-1)?;
+        let y = m.forward(&step_toks, &mut cache, true)?.try_argmax(-1)?;
         builds.push(t.elapsed().as_secs_f64());
         y.to_bits()?;
         ts.push(t.elapsed());
@@ -136,7 +142,16 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     ts.sort();
     let med = ts[ts.len() / 2];
-    println!("decode: median {med:.2?}/token ({:.1} tok/s), best {:.2?}", 1.0 / med.as_secs_f64(), ts[0]);
+    if tq == 1 {
+        println!("decode: median {med:.2?}/token ({:.1} tok/s), best {:.2?}", 1.0 / med.as_secs_f64(), ts[0]);
+    } else {
+        println!(
+            "decode (tq={tq}): median {med:.2?}/step ({:.1} steps/s, {:.1} tok/s), best {:.2?}",
+            1.0 / med.as_secs_f64(),
+            tq as f64 / med.as_secs_f64(),
+            ts[0]
+        );
+    }
     println!(
         "  per step: graph build {:.2} ms, gpu {:.2} ms, {} dispatches, {} barriers (medians)",
         median(&mut builds) * 1e3,
@@ -147,13 +162,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let logits = m.forward(&[1234], &mut cache, true)?;
     println!("  logits hash {:016x}", fnv(&logits.to_bits()?));
     if timeline {
-        print_timeline(&m, &mut cache)?;
+        print_timeline(&m, &mut cache, &step_toks)?;
     }
     if profile {
         alloc::set_kernel_trace(trace);
         alloc::set_kernel_profile(true);
         let _ = alloc::kernel_profile();
-        m.forward(&[1234], &mut cache, true)?.try_argmax(-1)?.to_bits()?;
+        m.forward(&step_toks, &mut cache, true)?.try_argmax(-1)?.to_bits()?;
         alloc::set_kernel_profile(false);
         let tab = alloc::kernel_profile();
         if trace {
@@ -249,7 +264,7 @@ fn print_empty_floor() -> Result<()> {
 }
 
 /// Record 20 steps' timelines and print the median step's split (`--timeline`).
-fn print_timeline(m: &LlamaModel, cache: &mut rustmlx::nn::KvCache) -> Result<()> {
+fn print_timeline(m: &LlamaModel, cache: &mut rustmlx::nn::KvCache, step_toks: &[u32]) -> Result<()> {
     print_empty_floor()?;
     let mut steps = vec![];
     let (h0, m0, _) = rustmlx::plan_cache_stats();
@@ -257,7 +272,7 @@ fn print_timeline(m: &LlamaModel, cache: &mut rustmlx::nn::KvCache) -> Result<()
         alloc::set_timeline(true);
         let _ = alloc::timeline();
         alloc::timeline_mark("step");
-        let y = m.forward(&[1234], cache, true)?.try_argmax(-1)?;
+        let y = m.forward(step_toks, cache, true)?.try_argmax(-1)?;
         y.to_bits()?;
         alloc::timeline_mark("read");
         alloc::set_timeline(false);

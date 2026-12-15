@@ -224,7 +224,13 @@ pub fn verify_draft_logits(
         let p_d = &proposal.draft_probs[j];
         let pt_d = p_t.get(d_tok as usize).copied().unwrap_or(0.0);
         let pd_d = p_d.get(d_tok as usize).copied().unwrap_or(0.0);
-        let ratio = if pd_d <= 0.0 { 1.0 } else { (pt_d / pd_d).min(1.0) };
+        let ratio = if pt_d <= 0.0 {
+            0.0
+        } else if pd_d <= 0.0 {
+            1.0
+        } else {
+            (pt_d / pd_d).min(1.0)
+        };
         let u = rng.uniform(0.0, 1.0);
         if u < ratio {
             emitted.push(d_tok);
