@@ -414,6 +414,7 @@ pub fn handle_messages(
         .unwrap_or(&sched.alias)
         .to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
     let prompt_len = enc.tokens.len();
 

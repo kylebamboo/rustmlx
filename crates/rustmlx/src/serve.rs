@@ -17,6 +17,7 @@ pub mod params;
 mod radix;
 pub mod stream;
 pub mod tools;
+mod watcher;
 
 use crate::json::{self, Json};
 use crate::kvcache::KvCacheConfig;
@@ -162,13 +163,17 @@ pub fn serve_with_listener(
     );
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
 
-    let max_conns = (cfg.slots.saturating_mul(16)).max(64);
+    let max_conns = (cfg.slots.saturating_mul(64)).max(1024);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let prefill_chunk = cfg.prefill_chunk;
     let mut kv_cfg = cfg.kv_config;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
 
     let engine_res = std::thread::scope(|scope| {
+        if let Some(watcher) = sched.watcher() {
+            let sched_watch = Arc::clone(&sched);
+            scope.spawn(move || watcher.run_loop(|| sched_watch.is_shutdown()));
+        }
         let sched_accept = Arc::clone(&sched);
         let active_accept = Arc::clone(&active_conns);
         scope.spawn(move || {
@@ -180,6 +185,7 @@ pub fn serve_with_listener(
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
                 let cur = active_accept.fetch_add(1, Ordering::AcqRel);
                 if cur >= max_conns {
                     active_accept.fetch_sub(1, Ordering::AcqRel);
@@ -419,6 +425,7 @@ fn handle_chat_completions(
     let chat_id = format!("chatcmpl-rx-{req_id}");
     let created = unix_secs();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
 
     sched
@@ -617,6 +624,7 @@ fn handle_raw_completions(
     let cmpl_id = format!("cmpl-rx-{req_id}");
     let created = unix_secs();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
 
     sched

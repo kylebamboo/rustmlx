@@ -3,11 +3,21 @@
 
 use crate::{Error, Result};
 use core::ffi::{CStr, c_char, c_int, c_void};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 #[link(name = "System")]
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn kqueue() -> c_int;
+    fn kevent(
+        kq: c_int,
+        changelist: *const Kevent,
+        nchanges: c_int,
+        eventlist: *mut Kevent,
+        nevents: c_int,
+        timeout: *const Timespec,
+    ) -> c_int;
     fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
@@ -137,4 +147,172 @@ pub fn sysctl_string(name: &CStr) -> Option<String> {
         buf.pop();
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// ---------------------------------------------------------------------------------------
+// Safe Darwin `kqueue` event poller (zero external crates; FFI confined to `crates/metal`)
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Kevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+const EVFILT_READ: i16 = -1;
+const EV_ADD: u16 = 0x0001;
+const EV_DELETE: u16 = 0x0002;
+const EV_CLEAR: u16 = 0x0020;
+const EV_ERROR: u16 = 0x4000;
+const EV_EOF: u16 = 0x8000;
+
+/// Event returned by [`Poller::poll`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PollEvent {
+    pub token: usize,
+    pub readable: bool,
+    pub eof: bool,
+    pub error: bool,
+}
+
+/// Safe RAII wrapper over a macOS `kqueue` file descriptor.
+pub struct Poller {
+    kq: RawFd,
+}
+
+// SAFETY: `kqueue` descriptors are kernel-synchronized for concurrent `kevent` registration and
+// polling from separate threads on Darwin.
+unsafe impl Send for Poller {}
+// SAFETY: same kernel-synchronized `kqueue` descriptor guarantee as `Send`.
+unsafe impl Sync for Poller {}
+
+impl Poller {
+    /// Create a new Darwin `kqueue` poller.
+    pub fn new() -> Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a fresh fd or -1.
+        let kq = unsafe { kqueue() };
+        if kq < 0 {
+            return Err(Error::Io(format!("kqueue: {}", std::io::Error::last_os_error())));
+        }
+        Ok(Poller { kq })
+    }
+
+    /// Register `fd` for edge-triggered read / peer-disconnect (`EVFILT_READ | EV_CLEAR`) events.
+    pub fn register_read(&self, fd: RawFd, token: usize) -> Result<()> {
+        let ev = Kevent {
+            ident: usize::try_from(fd).map_err(|_| Error::InvalidArgument("negative fd".into()))?,
+            filter: EVFILT_READ,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: token as *mut c_void,
+        };
+        // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
+        let r = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+        if r < 0 {
+            return Err(Error::Io(format!("kevent register_read: {}", std::io::Error::last_os_error())));
+        }
+        Ok(())
+    }
+
+    /// Remove `fd` from the poller (ignores `ENOENT` if the fd was already closed/removed).
+    pub fn deregister_read(&self, fd: RawFd) {
+        let Ok(ident) = usize::try_from(fd) else {
+            return;
+        };
+        let ev = Kevent {
+            ident,
+            filter: EVFILT_READ,
+            flags: EV_DELETE,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        };
+        // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
+        let _ = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+    }
+
+    /// Wait up to `timeout_ms` (`None` = block indefinitely) for ready events, appending them into `out`.
+    pub fn poll(&self, out: &mut Vec<PollEvent>, timeout_ms: Option<u32>) -> Result<usize> {
+        let mut raw = [Kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        }; 64];
+        let ts = timeout_ms.map(|ms| Timespec {
+            tv_sec: i64::from(ms / 1000),
+            tv_nsec: i64::from(ms % 1000) * 1_000_000,
+        });
+        let ts_ptr = ts.as_ref().map_or(core::ptr::null(), |t| &raw const *t);
+        // SAFETY: `raw` is a valid 64-element output buffer; `ts_ptr` is either null or valid.
+        let n = unsafe { kevent(self.kq, core::ptr::null(), 0, raw.as_mut_ptr(), 64, ts_ptr) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(Error::Io(format!("kevent poll: {err}")));
+        }
+        let count = n as usize;
+        out.clear();
+        for ev in &raw[..count] {
+            out.push(PollEvent {
+                token: ev.udata as usize,
+                readable: ev.filter == EVFILT_READ,
+                eof: (ev.flags & EV_EOF) != 0,
+                error: (ev.flags & EV_ERROR) != 0,
+            });
+        }
+        Ok(count)
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        // SAFETY: `self.kq` is an owned descriptor created by `kqueue()`, closed once in `Drop`.
+        let _ = unsafe { close(self.kq) };
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod poller_tests {
+    use super::Poller;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn kqueue_poller_detects_peer_disconnect_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+
+        let poller = Poller::new().expect("kqueue");
+        poller.register_read(server.as_raw_fd(), 42).expect("register");
+
+        let mut events = Vec::new();
+        assert_eq!(poller.poll(&mut events, Some(5)).expect("poll idle"), 0);
+
+        drop(client);
+        let n = poller.poll(&mut events, Some(200)).expect("poll eof");
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token, 42);
+        assert!(events[0].eof, "expected EV_EOF on peer disconnect");
+        poller.deregister_read(server.as_raw_fd());
+    }
 }

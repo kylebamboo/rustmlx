@@ -226,6 +226,7 @@ pub fn handle_chat(
 
     let req_id = sched.alloc_req_id();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
     sched
         .enqueue(GenerationJob {
@@ -337,6 +338,7 @@ pub fn handle_generate(
 
     let req_id = sched.alloc_req_id();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
     sched
         .enqueue(GenerationJob {

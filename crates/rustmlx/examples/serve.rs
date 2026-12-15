@@ -5,11 +5,14 @@
 //! cache slots on `http://<host>:<port>`.
 
 use rustmlx::nn::LlamaModel;
-use rustmlx::serve::{ServeConfig, serve_blocking};
+use rustmlx::serve::http::{read_request, write_error};
+use rustmlx::serve::{ServeConfig, serve_with_listener};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{AttnImpl, Device, Error, MatmulImpl, Result};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const HELP: &str = "\
@@ -199,13 +202,27 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     cfg.validate()?;
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
 
-    // Pre-flight TCP port availability check before loading multi-GB weights.
-    if cfg.port != 0 {
-        let probe_addr = format!("{}:{}", cfg.host, cfg.port);
-        let probe = TcpListener::bind(&probe_addr)
-            .map_err(|e| Error::Io(format!("cannot bind {probe_addr}: {e}")))?;
-        drop(probe);
-    }
+    // Bind the live TCP listener at t = 0 ms and serve `503 Loading model` until weights and
+    // warmup complete (matches `llama-server` readiness probing, avoiding ECONNREFUSED windows).
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
+    let local_addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
+    let loading_done = Arc::new(AtomicBool::new(false));
+    let loading_handle = listener.try_clone().ok().map(|clone_listener| {
+        let done = Arc::clone(&loading_done);
+        std::thread::spawn(move || {
+            for incoming in clone_listener.incoming() {
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = incoming {
+                    let _ = read_request(&stream);
+                    let _ = write_error(&mut stream, 503, "unavailable_error", "Loading model");
+                }
+            }
+        })
+    });
 
     let path = Path::new(&model_str);
     cfg.alias = alias_opt.unwrap_or_else(|| default_alias(path));
@@ -287,5 +304,32 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         cfg.slots
     );
 
-    serve_blocking(&model, &tok, cfg)
+    // Startup PSO & fusion warmup (`T = 16` prefill + `T = 1` decode on a throwaway cache)
+    // so the first client request avoids Metal pipeline JIT compilation stalls.
+    if device == Device::Gpu
+        && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
+    {
+        let warm_tok = 0u32;
+        let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
+        let tw = Instant::now();
+        if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
+            let _ = logits.eval();
+            if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
+                let _ = dec.eval();
+            }
+        }
+        eprintln!("warmed up GPU pipelines in {:.2?}", tw.elapsed());
+    }
+
+    loading_done.store(true, Ordering::Release);
+    let _ = TcpStream::connect(local_addr);
+    if let Some(h) = loading_handle {
+        let _ = h.join();
+    }
+    eprintln!(
+        "rustmlx serve listening on http://{local_addr} (alias={:?}, slots={}, ctx_size={}, prefill_chunk={})",
+        cfg.alias, cfg.slots, cfg.ctx_size, cfg.prefill_chunk
+    );
+    let (_handle, res) = serve_with_listener(listener, &model, &tok, cfg, None)?;
+    res
 }

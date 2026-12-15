@@ -14,6 +14,7 @@ use super::radix::{
     select_idle_slot, step_slot,
 };
 use super::tools::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily, ToolStreamParser};
+use super::watcher::{DisconnectGuard, DisconnectWatcher};
 use crate::grammar::{Grammar, GrammarActivation, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
@@ -138,6 +139,7 @@ pub struct SharedScheduler {
     inner: Mutex<QueueInner>,
     cv: Condvar,
     slots: Vec<AtomicSlotStatus>,
+    watcher: Option<Arc<DisconnectWatcher>>,
     next_req_id: AtomicU64,
     pub alias: String,
     pub ctx_size: usize,
@@ -173,6 +175,7 @@ impl SharedScheduler {
             }),
             cv: Condvar::new(),
             slots,
+            watcher: DisconnectWatcher::new(),
             next_req_id: AtomicU64::new(1),
             alias,
             ctx_size,
@@ -184,6 +187,18 @@ impl SharedScheduler {
             exec_mode,
             chat_render,
         })
+    }
+
+    pub(crate) fn watch_disconnect(
+        &self,
+        stream: &std::net::TcpStream,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Option<DisconnectGuard> {
+        self.watcher.as_ref()?.watch(stream, cancelled)
+    }
+
+    pub(crate) fn watcher(&self) -> Option<Arc<DisconnectWatcher>> {
+        self.watcher.clone()
     }
 
     pub fn alloc_req_id(&self) -> u64 {
