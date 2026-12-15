@@ -251,6 +251,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     };
     let proj = |p: &Projections, v: &mut Vec<Array>| match p {
         Projections::Fused { layer, .. } => lin(layer, v),
+        Projections::Grouped { groups, .. } => groups.iter().for_each(|(l, _)| lin(l, v)),
         Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
     };
     let hc = |m: &crate::qwen4::HcMixer, v: &mut Vec<Array>| {

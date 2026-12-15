@@ -367,6 +367,7 @@ fn real_deepseek_r1_qwen_inference_and_lora_gpu() {
         let qkv_row = |i: usize| -> Vec<u32> {
             match &m.layers[i].attn().unwrap().qkv {
                 Projections::Fused { layer, .. } => first_row(layer),
+                Projections::Grouped { groups, .. } => first_row(&groups[0].0),
                 Projections::Separate(ls) => first_row(&ls[0]),
             }
         };

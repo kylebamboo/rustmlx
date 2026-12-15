@@ -286,6 +286,35 @@ impl Array {
         Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
     }
 
+    /// `geglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (Gemma 4 MoE,
+    /// `0-ULP` T2): one fused dispatch when `T * slots <= GATHER_QMV_MAX_ROWS` and gate/up share
+    /// format and shape, otherwise falls back to separate matmuls + `geglu`.
+    pub fn try_gather_gguf_geglu(
+        &self,
+        idx: &Array,
+        gate: &GgufWeight,
+        up: &GgufWeight,
+        mm: crate::MatmulImpl,
+    ) -> Result<Array> {
+        let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
+        let (ui, _) = self.gguf_gather_inputs(idx, up)?;
+        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+            let g = if mm == crate::MatmulImpl::Fast {
+                self.try_fast_gather_gguf_matmul(idx, gate)?
+            } else {
+                self.try_gather_gguf_matmul(idx, gate)?
+            };
+            let u = if mm == crate::MatmulImpl::Fast {
+                self.try_fast_gather_gguf_matmul(idx, up)?
+            } else {
+                self.try_gather_gguf_matmul(idx, up)?
+            };
+            return crate::gemma4::geglu(&g, &u);
+        }
+        let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
+        Array::op(Prim::GatherGgufGeglu(gate.format()), self.dtype(), shape, self.device(), ins)
+    }
+
     /// The inputs [x, idx, qs, meta] and output shape [T, slots, N] of a GGUF gathered matmul.
     fn gguf_gather_inputs(&self, idx: &Array, w: &GgufWeight) -> Result<(Vec<Array>, Vec<usize>)> {
         let &[e, n, k] = w.shape() else {

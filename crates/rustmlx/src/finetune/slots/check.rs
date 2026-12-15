@@ -127,6 +127,7 @@ fn check_dense_model_inner(
     let check_proj = |p: &Projections, what: &str| -> Result<()> {
         match p {
             Projections::Fused { layer, .. } => check_lin(layer, what),
+            Projections::Grouped { groups, .. } => groups.iter().try_for_each(|(l, _)| check_lin(l, what)),
             Projections::Separate(ls) => ls.iter().try_for_each(|l| check_lin(l, what)),
         }
     };
@@ -230,6 +231,9 @@ pub(in crate::finetune) fn collect_slots(model: &LlamaModel, freeze_embed: bool)
                             }
                         }
                     }
+                    Projections::Grouped { .. } => {
+                        return Err(Error::Unsupported(format!("full fine-tuning does not support grouped projections (layer {i} qkv)")));
+                    }
                 }
                 if a.q_norm.is_some() {
                     slots.push(Slot::QNorm(i));
@@ -257,6 +261,9 @@ pub(in crate::finetune) fn collect_slots(model: &LlamaModel, freeze_embed: bool)
                                 slots.push(Slot::LinProjPartB(i, j));
                             }
                         }
+                    }
+                    Projections::Grouped { .. } => {
+                        return Err(Error::Unsupported(format!("full fine-tuning does not support grouped projections (layer {i} linear_attn)")));
                     }
                 }
                 slots.push(Slot::LinConvW(i));
@@ -287,6 +294,9 @@ pub(in crate::finetune) fn collect_slots(model: &LlamaModel, freeze_embed: bool)
                         slots.push(Slot::GateUpPartB(i, j));
                     }
                 }
+            }
+            Projections::Grouped { .. } => {
+                return Err(Error::Unsupported(format!("full fine-tuning does not support grouped projections (layer {i} gate_up)")));
             }
         }
         slots.push(Slot::DownW(i));

@@ -31,6 +31,7 @@ fn push_lin_bits(l: &Linear, out: &mut Vec<Vec<u32>>) {
 fn push_proj_bits(p: &Projections, out: &mut Vec<Vec<u32>>) {
     match p {
         Projections::Fused { layer, .. } => push_lin_bits(layer, out),
+        Projections::Grouped { groups, .. } => groups.iter().for_each(|(l, _)| push_lin_bits(l, out)),
         Projections::Separate(ls) => ls.iter().for_each(|l| push_lin_bits(l, out)),
     }
 }

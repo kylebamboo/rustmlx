@@ -135,37 +135,37 @@ impl Slot {
             Slot::EmbedW => Self::dense_w(&m.embed.0, "embed_tokens"),
             Slot::QkvFusedW(i) => match &attn(i)?.qkv {
                 Projections::Fused { layer, .. } => Self::dense_w(layer, "qkv"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
             },
             Slot::QkvFusedB(i) => match &attn(i)?.qkv {
                 Projections::Fused { layer, .. } => Self::dense_b(layer, "qkv"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
             },
             Slot::QkvPartW(i, j) => match &attn(i)?.qkv {
                 Projections::Separate(ps) => Self::dense_w(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} qkv[{j}] missing")))?, "qkv"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
             },
             Slot::QkvPartB(i, j) => match &attn(i)?.qkv {
                 Projections::Separate(ps) => Self::dense_b(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} qkv[{j}] missing")))?, "qkv"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
             },
             Slot::OW(i) => Self::dense_w(&attn(i)?.o, "o_proj"),
             Slot::OB(i) => Self::dense_b(&attn(i)?.o, "o_proj"),
             Slot::LinProjFusedW(i) => match &lin(i)?.proj {
                 Projections::Fused { layer, .. } => Self::dense_w(layer, "linear_attn.proj"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
             },
             Slot::LinProjFusedB(i) => match &lin(i)?.proj {
                 Projections::Fused { layer, .. } => Self::dense_b(layer, "linear_attn.proj"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
             },
             Slot::LinProjPartW(i, j) => match &lin(i)?.proj {
                 Projections::Separate(ps) => Self::dense_w(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} linear_attn.proj[{j}] missing")))?, "linear_attn.proj"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
             },
             Slot::LinProjPartB(i, j) => match &lin(i)?.proj {
                 Projections::Separate(ps) => Self::dense_b(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} linear_attn.proj[{j}] missing")))?, "linear_attn.proj"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
             },
             Slot::LinConvW(i) => Ok(&lin(i)?.conv_w),
             Slot::LinDtBias(i) => Ok(&lin(i)?.dt_bias_raw),
@@ -175,19 +175,19 @@ impl Slot {
             Slot::LinOutB(i) => Self::dense_b(&lin(i)?.out, "linear_attn.out_proj"),
             Slot::GateUpFusedW(i) => match &mlp(i)?.gate_up {
                 Projections::Fused { layer, .. } => Self::dense_w(layer, "gate_up"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
             },
             Slot::GateUpFusedB(i) => match &mlp(i)?.gate_up {
                 Projections::Fused { layer, .. } => Self::dense_b(layer, "gate_up"),
-                Projections::Separate(_) => Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
+                Projections::Separate(_) | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
             },
             Slot::GateUpPartW(i, j) => match &mlp(i)?.gate_up {
                 Projections::Separate(ps) => Self::dense_w(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} gate_up[{j}] missing")))?, "gate_up"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
             },
             Slot::GateUpPartB(i, j) => match &mlp(i)?.gate_up {
                 Projections::Separate(ps) => Self::dense_b(ps.get(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} gate_up[{j}] missing")))?, "gate_up"),
-                Projections::Fused { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
+                Projections::Fused { .. } | Projections::Grouped { .. } => Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
             },
             Slot::DownW(i) => Self::dense_w(&mlp(i)?.down, "down_proj"),
             Slot::DownB(i) => Self::dense_b(&mlp(i)?.down, "down_proj"),
@@ -247,28 +247,28 @@ impl Slot {
                 let a = m.layers.get_mut(i).and_then(|b| b.attn_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not attention")))?;
                 match &mut a.qkv {
                     Projections::Fused { layer, .. } => Self::dense_w_mut(layer, "qkv")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
                 }
             }
             Slot::QkvFusedB(i) => {
                 let a = m.layers.get_mut(i).and_then(|b| b.attn_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not attention")))?;
                 match &mut a.qkv {
                     Projections::Fused { layer, .. } => Self::dense_b_mut(layer, "qkv")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is not fused"))),
                 }
             }
             Slot::QkvPartW(i, j) => {
                 let a = m.layers.get_mut(i).and_then(|b| b.attn_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not attention")))?;
                 match &mut a.qkv {
                     Projections::Separate(ps) => Self::dense_w_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} qkv[{j}] missing")))?, "qkv")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
                 }
             }
             Slot::QkvPartB(i, j) => {
                 let a = m.layers.get_mut(i).and_then(|b| b.attn_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not attention")))?;
                 match &mut a.qkv {
                     Projections::Separate(ps) => Self::dense_b_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} qkv[{j}] missing")))?, "qkv")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} qkv is fused"))),
                 }
             }
             Slot::OW(i) => {
@@ -283,28 +283,28 @@ impl Slot {
                 let la = m.layers.get_mut(i).and_then(|b| b.linear_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not linear attention")))?;
                 match &mut la.proj {
                     Projections::Fused { layer, .. } => Self::dense_w_mut(layer, "linear_attn.proj")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
                 }
             }
             Slot::LinProjFusedB(i) => {
                 let la = m.layers.get_mut(i).and_then(|b| b.linear_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not linear attention")))?;
                 match &mut la.proj {
                     Projections::Fused { layer, .. } => Self::dense_b_mut(layer, "linear_attn.proj")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is not fused"))),
                 }
             }
             Slot::LinProjPartW(i, j) => {
                 let la = m.layers.get_mut(i).and_then(|b| b.linear_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not linear attention")))?;
                 match &mut la.proj {
                     Projections::Separate(ps) => Self::dense_w_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} linear_attn.proj[{j}] missing")))?, "linear_attn.proj")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
                 }
             }
             Slot::LinProjPartB(i, j) => {
                 let la = m.layers.get_mut(i).and_then(|b| b.linear_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not linear attention")))?;
                 match &mut la.proj {
                     Projections::Separate(ps) => Self::dense_b_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} linear_attn.proj[{j}] missing")))?, "linear_attn.proj")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} linear_attn.proj is fused"))),
                 }
             }
             Slot::LinNorm(i) => &mut m.layers.get_mut(i).and_then(|b| b.linear_mut()).ok_or_else(|| Error::InvalidArgument(format!("layer {i} not linear attention")))?.norm_w,
@@ -321,7 +321,7 @@ impl Slot {
                 let FeedForward::Dense(mlp) = &mut b.mlp else { return Err(Error::Unsupported(format!("layer {i} is MoE"))) };
                 match &mut mlp.gate_up {
                     Projections::Fused { layer, .. } => Self::dense_w_mut(layer, "gate_up")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
                 }
             }
             Slot::GateUpFusedB(i) => {
@@ -329,7 +329,7 @@ impl Slot {
                 let FeedForward::Dense(mlp) = &mut b.mlp else { return Err(Error::Unsupported(format!("layer {i} is MoE"))) };
                 match &mut mlp.gate_up {
                     Projections::Fused { layer, .. } => Self::dense_b_mut(layer, "gate_up")?,
-                    Projections::Separate(_) => return Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
+                    Projections::Separate(_) | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is not fused"))),
                 }
             }
             Slot::GateUpPartW(i, j) => {
@@ -337,7 +337,7 @@ impl Slot {
                 let FeedForward::Dense(mlp) = &mut b.mlp else { return Err(Error::Unsupported(format!("layer {i} is MoE"))) };
                 match &mut mlp.gate_up {
                     Projections::Separate(ps) => Self::dense_w_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} gate_up[{j}] missing")))?, "gate_up")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
                 }
             }
             Slot::GateUpPartB(i, j) => {
@@ -345,7 +345,7 @@ impl Slot {
                 let FeedForward::Dense(mlp) = &mut b.mlp else { return Err(Error::Unsupported(format!("layer {i} is MoE"))) };
                 match &mut mlp.gate_up {
                     Projections::Separate(ps) => Self::dense_b_mut(ps.get_mut(j).ok_or_else(|| Error::InvalidArgument(format!("layer {i} gate_up[{j}] missing")))?, "gate_up")?,
-                    Projections::Fused { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
+                    Projections::Fused { .. } | Projections::Grouped { .. } => return Err(Error::InvalidArgument(format!("layer {i} gate_up is fused"))),
                 }
             }
             Slot::DownW(i) => {

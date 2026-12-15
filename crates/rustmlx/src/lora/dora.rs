@@ -143,6 +143,18 @@ fn from_projections(proj: &Projections, slot: usize) -> Result<(DoraBase, Option
             let off: usize = sizes[..slot].iter().sum();
             from_linear_slice(layer, off, len, None)
         }
+        Projections::Grouped { groups, .. } => {
+            for (layer, meta) in groups {
+                let mut off = 0usize;
+                for &(idx, len) in meta {
+                    if idx == slot {
+                        return from_linear_slice(layer, off, len, None);
+                    }
+                    off += len;
+                }
+            }
+            Err(Error::Internal(format!("DoRA grouped slot {slot} out of bounds")))
+        }
     }
 }
 

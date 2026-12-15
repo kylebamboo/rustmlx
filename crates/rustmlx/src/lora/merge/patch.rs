@@ -104,6 +104,7 @@ pub(super) fn plan_projections(p: &Projections, loras: &[Option<&LoraLayer>], ta
             }
             Ok(ProjPatch::Separate(ls.iter().zip(loras).map(|(l, lo)| plan_linear(l, *lo, target_dt)).collect::<Result<_>>()?))
         }
+        Projections::Grouped { .. } => Err(Error::Unsupported("lora-merge does not support grouped mixed-quant projections".into())),
         Projections::Fused { layer, sizes } => {
             if sizes.len() != loras.len() {
                 return Err(Error::Internal("fused sizes count != lora count".into()));

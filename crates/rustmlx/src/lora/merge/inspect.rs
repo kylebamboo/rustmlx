@@ -102,6 +102,11 @@ impl LlamaModel {
         ) {
             match p {
                 Projections::Fused { layer, .. } => inspect_lin(layer, has_gguf, mlx_bits, dense_dt),
+                Projections::Grouped { groups, .. } => {
+                    for (l, _) in groups {
+                        inspect_lin(l, has_gguf, mlx_bits, dense_dt);
+                    }
+                }
                 Projections::Separate(ls) => {
                     for l in ls {
                         inspect_lin(l, has_gguf, mlx_bits, dense_dt);
@@ -200,6 +205,7 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
     let check_proj = |p: &Projections, what: &str| -> Result<()> {
         match p {
             Projections::Fused { layer, .. } => check_lin(layer, what),
+            Projections::Grouped { groups, .. } => groups.iter().try_for_each(|(l, _)| check_lin(l, what)),
             Projections::Separate(ls) => ls.iter().try_for_each(|l| check_lin(l, what)),
         }
     };

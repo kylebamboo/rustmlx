@@ -347,7 +347,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
-        | Prim::GatherGgufSwiGlu(_) => {
+        | Prim::GatherGgufSwiGlu(_)
+        | Prim::GatherGgufGeglu(_) => {
             let need_x = inputs.first().is_some_and(|a| active.contains(&a.ptr_id()));
             let need_w = inputs.get(2).is_some_and(|a| active.contains(&a.ptr_id()));
             crate::moe::vjp(prim, inputs, g, need_x, need_w)?

@@ -225,6 +225,19 @@ fn proj_parts_f32(p: &Projections) -> Vec<(Vec<f32>, usize, usize)> {
                 })
                 .collect()
         }
+        Projections::Grouped { groups, count } => {
+            let mut slots = vec![None; *count];
+            for (layer, meta) in groups {
+                let (all, _, inp) = linear_rows_f32(layer);
+                let mut off = 0usize;
+                for &(idx, sz) in meta {
+                    let sub = all[off * inp..(off + sz) * inp].to_vec();
+                    off += sz;
+                    slots[idx] = Some((sub, sz, inp));
+                }
+            }
+            slots.into_iter().map(Option::unwrap).collect()
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use super::{Quantization, Weights};
 use crate::{Array, Device, Error, GgufWeight, Result};
 
 /// `y = x @ W^T (+ b)`: dense `W` [out, in], MLX-quantised, or GGUF block-quantised.
+#[derive(Clone)]
 pub enum Linear {
     Dense { w: Array, bias: Option<Array> },
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32, bias: Option<Array> },
@@ -67,6 +68,44 @@ impl Linear {
     /// bit-identical to running the parts separately; it only makes fewer, larger
     /// dispatches. `None` if the parts differ in kind, dtype, quantisation or bias presence.
     /// The stacked weights are evaluated (materialised) here.
+    /// Whether `self` and `other` can be concatenated along output rows by [`Linear::fuse`] without
+    /// changing any bit of output. Zero allocations.
+    pub(crate) fn can_fuse(&self, other: &Linear) -> bool {
+        let same_bias = |a: &Option<Array>, b: &Option<Array>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.dtype() == y.dtype() && x.device() == y.device() && x.ndim() == 1 && y.ndim() == 1,
+            _ => false,
+        };
+        match (self, other) {
+            (Linear::Gguf { w, bias }, Linear::Gguf { w: w2, bias: b2 }) => {
+                w.shape().len() == 2
+                    && w2.shape().len() == 2
+                    && w2.format() == w.format()
+                    && w2.cols() == w.cols()
+                    && w2.device() == w.device()
+                    && same_bias(b2, bias)
+            }
+            (Linear::Dense { w, bias }, Linear::Dense { w: w2, bias: b2 }) => {
+                w2.dtype() == w.dtype() && w2.device() == w.device() && w2.shape()[1..] == w.shape()[1..] && same_bias(b2, bias)
+            }
+            (
+                Linear::Quantized { wq, scales, group, bits, bias, .. },
+                Linear::Quantized { wq: q2, scales: s2, biases: b2, group: g2, bits: n2, bias: bias2 },
+            ) => {
+                g2 == group
+                    && n2 == bits
+                    && q2.device() == wq.device()
+                    && s2.dtype() == scales.dtype()
+                    && b2.dtype() == scales.dtype()
+                    && s2.device() == wq.device()
+                    && b2.device() == wq.device()
+                    && q2.shape()[1..] == wq.shape()[1..]
+                    && same_bias(bias2, bias)
+            }
+            _ => false,
+        }
+    }
+
     pub fn fuse(parts: &[&Linear]) -> Result<Option<Linear>> {
         // biases must be all absent or all of one dtype and device to be concatenated
         let same_bias = |a: &Option<Array>, b: &Option<Array>| match (a, b) {
@@ -294,20 +333,65 @@ pub struct Mlp {
     pub down: Linear,
 }
 
-/// Several projections of one input: one stacked layer (outputs split as views) or the
-/// separate layers. Both give identical bits.
+/// Several projections of one input: one stacked layer (outputs split as views), grouped
+/// subsets (for mixed-quant GGUFs where e.g. Q/K share Q4_K and V is Q6_K), or separate layers.
+/// All three give 0-ULP identical bits.
 pub enum Projections {
     Fused { layer: Linear, sizes: Vec<usize> },
+    Grouped { groups: Vec<(Linear, Vec<(usize, usize)>)>, count: usize },
     Separate(Vec<Linear>),
 }
 
 impl Projections {
     pub fn new(parts: Vec<Linear>) -> Result<Projections> {
         let refs: Vec<&Linear> = parts.iter().collect();
-        Ok(match Linear::fuse(&refs)? {
-            Some(layer) => Projections::Fused { layer, sizes: parts.iter().map(Linear::out_features).collect() },
-            None => Projections::Separate(parts),
-        })
+        if let Some(layer) = Linear::fuse(&refs)? {
+            return Ok(Projections::Fused {
+                layer,
+                sizes: parts.iter().map(Linear::out_features).collect(),
+            });
+        }
+        // For mixed-quant GGUFs with >= 3 projections (e.g. GDN in_proj_{qkv,z,b,a}, Inkling2
+        // q_rel_sink_gate, mixed Q/K/V), greedily group compatible GGUF parts into fused stacks.
+        if parts.len() >= 3 && parts.iter().all(|p| matches!(p, Linear::Gguf { .. })) {
+            let n = parts.len();
+            let mut used = vec![false; n];
+            let mut groups: Vec<(Linear, Vec<(usize, usize)>)> = Vec::new();
+            let mut any_merged = false;
+            for i in 0..n {
+                if used[i] {
+                    continue;
+                }
+                used[i] = true;
+                let mut idxs = vec![i];
+                for j in (i + 1)..n {
+                    if used[j] {
+                        continue;
+                    }
+                    if parts[i].can_fuse(&parts[j]) {
+                        used[j] = true;
+                        idxs.push(j);
+                    }
+                }
+                if idxs.len() > 1 {
+                    let sub_refs: Vec<&Linear> = idxs.iter().map(|&k| &parts[k]).collect();
+                    if let Some(fused) = Linear::fuse(&sub_refs)? {
+                        let meta = idxs.iter().map(|&k| (k, parts[k].out_features())).collect();
+                        groups.push((fused, meta));
+                        any_merged = true;
+                        continue;
+                    }
+                }
+                for k in idxs {
+                    let sz = parts[k].out_features();
+                    groups.push((parts[k].clone(), vec![(k, sz)]));
+                }
+            }
+            if any_merged {
+                return Ok(Projections::Grouped { groups, count: n });
+            }
+        }
+        Ok(Projections::Separate(parts))
     }
 
     /// Each projection of `x`, in order.
@@ -346,6 +430,29 @@ impl Projections {
                     start += n;
                 }
                 Ok(out)
+            }
+            Projections::Grouped { groups, count } => {
+                if first_idx >= *count {
+                    return Ok(Vec::new());
+                }
+                let mut slots: Vec<Option<Array>> = vec![None; count - first_idx];
+                for (layer, meta) in groups {
+                    if meta.iter().all(|&(idx, _)| idx < first_idx) {
+                        continue;
+                    }
+                    let y = layer.forward_with(x, mm)?;
+                    let mut start = 0usize;
+                    for &(idx, sz) in meta {
+                        if idx >= first_idx {
+                            slots[idx - first_idx] = Some(y.try_slice(-1, start, start + sz)?);
+                        }
+                        start += sz;
+                    }
+                }
+                slots
+                    .into_iter()
+                    .map(|o| o.ok_or_else(|| Error::Internal("grouped projection missing output slot".into())))
+                    .collect()
             }
         }
     }

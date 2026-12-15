@@ -374,9 +374,14 @@ fn run_gemma4_moe(
     let (idx, w_route) = route(&logits, top_k, true, dt)?;
 
     let h2 = moe.pre_ffw_norm_2.forward(&u2)?.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
-    let g_exp = moe.gate_exps.forward_with(&h2, &idx, mm)?;
-    let u_exp = moe.up_exps.forward_with(&h2, &idx, mm)?;
-    let a_exp = geglu(&g_exp, &u_exp)?;
+    let a_exp = match (&moe.gate_exps, &moe.up_exps) {
+        (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => h2.try_gather_gguf_geglu(&idx, g, u, mm)?,
+        _ => {
+            let g_exp = moe.gate_exps.forward_with(&h2, &idx, mm)?;
+            let u_exp = moe.up_exps.forward_with(&h2, &idx, mm)?;
+            geglu(&g_exp, &u_exp)?
+        }
+    };
     let mut d_exp = moe.down_exps.forward_with(&a_exp, &idx, mm)?;
     if let Some(ds) = &moe.down_exps_scale {
         let idx_flat = idx.try_reshape(&[rows * top_k])?;

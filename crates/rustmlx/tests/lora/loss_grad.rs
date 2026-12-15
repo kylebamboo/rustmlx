@@ -185,7 +185,7 @@ fn zero_b_gradients() {
                 }
                 _ => panic!(),
             },
-            Projections::Fused { layer: Linear::Dense { .. }, .. } => vec![],
+            Projections::Fused { layer: Linear::Dense { .. }, .. } | Projections::Grouped { .. } => vec![],
         };
         let all: Vec<Array> = params.iter().chain(&frozen).cloned().collect();
         let (_, g) = value_and_grad(|_| lora::loss(&m, &TOKENS, &mask), &all).unwrap();

@@ -82,6 +82,9 @@ fn push_proj_export(out: &mut Vec<ExportTensor>, names: &[String], p: &Projectio
                 push_linear_export(out, name, l)?;
             }
         }
+        Projections::Grouped { .. } => {
+            return Err(Error::Unsupported("checkpoint export does not support grouped mixed-quant projections".into()));
+        }
         Projections::Fused { layer, sizes } => {
             if sizes.len() != names.len() {
                 return Err(Error::Internal(format!("fused sizes {} != names {}", sizes.len(), names.len())));

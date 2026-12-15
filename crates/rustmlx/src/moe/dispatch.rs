@@ -111,12 +111,12 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
             Ok(1)
         }
-        Prim::GatherGgufSwiGlu(fmt) => {
+        Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (n, k) = (node.shape()[2], x.shape()[2]);
             let rows = x.shape()[0] * x.shape()[1];
             let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
-            p.aux = (-1.0f32).to_bits();
+            p.aux = if matches!(prim, Prim::GatherGgufGeglu(_)) { 1u32 } else { (-1.0f32).to_bits() };
             let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;
             let (kname, cols, tpg) = if use_n8 {
                 let nseg = k.div_ceil(reference::linalg::QSEG);
@@ -481,14 +481,18 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let (g, u) = (part(2)?, part(5)?);
             Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
         }
-        Prim::GatherGgufSwiGlu(fmt) => {
-            // the unfused definition: both gathered matmuls (stored), then swiglu
+        Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
+            // the unfused definition: both gathered matmuls (stored), then swiglu or geglu
             let part = |j: usize| {
                 let (i, s) = ([inputs[0].clone(), inputs[1].clone(), inputs[j].clone(), inputs[j + 1].clone()], [ins[0].clone(), ins[1].clone(), ins[j].clone(), ins[j + 1].clone()]);
                 run_cpu(Prim::GatherGgufMatmul(fmt), node, &i, &s)
             };
             let (g, u) = (part(2)?, part(4)?);
-            Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
+            if matches!(prim, Prim::GatherGgufGeglu(_)) {
+                Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(geglu_f32_cpu(odt.load(a), odt.load(b)))).collect())
+            } else {
+                Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
+            }
         }
         Prim::GatherMatmulDw { e } => {
             let (x, idx, g) = (&inputs[0], &inputs[1], &inputs[2]);
@@ -617,4 +621,25 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
     }
+}
+
+/// Exact 0-ULP CPU twin of `rx_geglu_f32` (`docs/FP_CONTRACT_GEMMA4.md` §1).
+fn geglu_f32_cpu(g: f32, u: f32) -> f32 {
+    use reference::fp::flush;
+    use reference::ops::{add, div, mul, sub};
+    let x2 = mul(g, g);
+    let poly = add(1.0, mul(0.044_715, x2));
+    let arg = mul(mul(0.797_884_6, g), poly);
+    let a = arg.abs();
+    let z = mul(arg, arg);
+    let mut p = add(mul(z, -5.704_988_7e-3), 2.063_909e-2);
+    for c in [-5.373_971_6e-2, 1.333_144_2e-1, -3.333_328e-1] {
+        p = add(mul(z, p), c);
+    }
+    let t_poly = add(arg, mul(arg, mul(z, p)));
+    let e = reference::math::exp_f32(mul(a, -2.0));
+    let mag = div(sub(1.0, e), add(1.0, e));
+    let rat = if flush(arg) < 0.0 { -mag } else { mag };
+    let t = if flush(a) < 0.625 { t_poly } else { rat };
+    mul(mul(mul(0.5, g), add(1.0, t)), u)
 }

@@ -34,12 +34,35 @@ template <typename T, typename F>
     if (lt.x < 32u && n0 + lt.x < P.n) C[ulong(r) * P.n + n0 + lt.x] = T::store(tot[0]);
 }
 
-// Decode gate + up + SwiGLU of the MoE layer in one dispatch: grid (ceil(N / 32), T * kk);
-// 32 * nsg threads. The two qmatvec rows of the row's expert over one staged x (each its own
-// segment chains and left fold, `rx_qmv_rows`), each fold stored to T, then `rx_swiglu_f32` on
-// the stored values: equal to swiglu(gather_gguf_qmatvec(gate), gather_gguf_qmatvec(up)) bit
-// for bit. Buffers: x 0, gate QS 1, gate META 2, up QS 3, Y 4, params 5 (aux = bits of -1.0,
-// SwiGLU's run-time `neg_one`), idx 6, up META 7.
+// Owned 0-ULP tanh_f32 and geglu_f32 matching `crate::gemma4::geglu` (docs/FP_CONTRACT_GEMMA4.md §1).
+static inline float rx_moe_tanh_f32(float x) {
+    const float a = fabs(x);
+    const float z = x * x;
+    float p = z * (-5.7049887e-3f) + 2.063909e-2f;
+    p = p * z + (-5.3739716e-2f);
+    p = p * z + 1.3331442e-1f;
+    p = p * z + (-3.333328e-1f);
+    const float poly = x + x * (z * p);
+    const float e = rx_exp(a * (-2.0f));
+    const float mag = (1.0f - e) / (1.0f + e);
+    const float rat = (rx_flush(x) < 0.0f) ? (-mag) : mag;
+    return (rx_flush(a) < 0.625f) ? poly : rat;
+}
+
+static inline float rx_geglu_f32(float g, float u) {
+    const float x2 = g * g;
+    const float poly = 1.0f + 0.044715f * x2;
+    const float arg = (0.7978846f * g) * poly;
+    const float one_plus_t = 1.0f + rx_moe_tanh_f32(arg);
+    const float gelu = (0.5f * g) * one_plus_t;
+    return gelu * u;
+}
+
+// Decode gate + up + SwiGLU (or GeGLU when P.aux == 1u) of the MoE layer in one dispatch: grid
+// (ceil(N / 32), T * kk); 32 * nsg threads. The two qmatvec rows of the row's expert over one staged x (each its own
+// segment chains and left fold, `rx_qmv_rows`), each fold stored to T, then `rx_swiglu_f32` or
+// `rx_geglu_f32` on the stored values: equal bit for bit to the unfused ops. Buffers: x 0, gate QS 1,
+// gate META 2, up QS 3, Y 4, params 5 (aux = bits of -1.0 for SwiGLU, or 1u for GeGLU), idx 6, up META 7.
 template <typename T, typename F>
 [[kernel]] void gather_gguf_qmatvec_swiglu(device const typename T::bits* A   [[buffer(0)]],
                                            device const uint*             GQ  [[buffer(1)]],
@@ -65,7 +88,11 @@ template <typename T, typename F>
     const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
     float tot[2];
     Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
-    if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
+    if (out) {
+        const float g = T::load(T::store(tot[0])), u = T::load(T::store(tot[1]));
+        const float y = (P.aux == 1u) ? rx_geglu_f32(g, u) : rx_swiglu_f32(g, u, as_type<float>(P.aux));
+        C[ulong(r) * P.n + n0 + lt.x] = T::store(y);
+    }
 }
 
 // Narrow 8-column/TG gathered GGUF matvec & gate+up+SwiGLU schedules (`4 * nsg` K-segments/round,
@@ -122,7 +149,11 @@ template <typename T, typename F>
     const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
     float tot[2];
     Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
-    if (out) C[ulong(r) * P.n + n0 + col_l] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
+    if (out) {
+        const float g = T::load(T::store(tot[0])), u = T::load(T::store(tot[1]));
+        const float y = (P.aux == 1u) ? rx_geglu_f32(g, u) : rx_swiglu_f32(g, u, as_type<float>(P.aux));
+        C[ulong(r) * P.n + n0 + col_l] = T::store(y);
+    }
 }
 
 // Grid (ceil(N / BN), max_items); WX x WY threads. Item = (expert, up to BM rows), from

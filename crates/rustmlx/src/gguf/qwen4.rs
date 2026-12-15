@@ -281,7 +281,11 @@ impl Gguf {
             } else {
                 let down = lin_2d(&down_name, lr, hc_dim)?;
                 let inj = lin_2d(&inj_name, hc, hc_dim)?;
-                Ok(HcMixer { norm_w, down_inject: None, down: Some(down), inject: Some(inj), up, hc_count: hc, low_rank: lr, eps })
+                if let Some(di) = Linear::fuse(&[&down, &inj])? {
+                    Ok(HcMixer { norm_w, down_inject: Some(di), down: None, inject: None, up, hc_count: hc, low_rank: lr, eps })
+                } else {
+                    Ok(HcMixer { norm_w, down_inject: None, down: Some(down), inject: Some(inj), up, hc_count: hc, low_rank: lr, eps })
+                }
             }
         };
 

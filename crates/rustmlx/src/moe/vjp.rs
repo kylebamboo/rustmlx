@@ -36,14 +36,21 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
             let (_, gx) = crate::grad::vjp(f, std::slice::from_ref(x), std::slice::from_ref(g))?;
             Ok(vec![gx.into_iter().next(), None, None, None, None, None, None, None])
         }
-        Prim::GatherGgufSwiGlu(fmt) => {
+        Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
             if !need_x {
                 return Ok(vec![None; 6]);
             }
-            // the unfused graph's VJP (both gathered matmuls, then swiglu)
+            let is_geglu = matches!(prim, Prim::GatherGgufGeglu(_));
+            // the unfused graph's VJP (both gathered matmuls, then swiglu or geglu)
             let (x, idx) = (&inputs[0], &inputs[1]);
             let mk = |p: &Array, j: usize| Array::op(Prim::GatherGgufMatmul(fmt), g.dtype(), g.shape().to_vec(), g.device(), vec![p.clone(), idx.clone(), inputs[j].clone(), inputs[j + 1].clone()]);
-            let f = |p: &[Array]| Ok(vec![Array::try_swiglu(&mk(&p[0], 2)?, &mk(&p[0], 4)?)?]);
+            let f = |p: &[Array]| {
+                if is_geglu {
+                    Ok(vec![crate::gemma4::geglu(&mk(&p[0], 2)?, &mk(&p[0], 4)?)?])
+                } else {
+                    Ok(vec![Array::try_swiglu(&mk(&p[0], 2)?, &mk(&p[0], 4)?)?])
+                }
+            };
             let (_, gx) = crate::grad::vjp(f, std::slice::from_ref(x), std::slice::from_ref(g))?;
             Ok(vec![gx.into_iter().next(), None, None, None, None, None])
         }
