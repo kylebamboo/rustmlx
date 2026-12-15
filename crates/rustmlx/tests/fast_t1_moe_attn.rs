@@ -439,3 +439,60 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         check_close(&fast_geg, &exact_geg, 1e-3, 1e-3, &format!("T1 MoE QMV GeGLU {fmt:?}"));
     }
 }
+
+#[test]
+fn t1_flash_decode_dense_and_q8_kv_match_exact() {
+    use rustmlx::kvcache::KvQuant;
+
+    let (b, h, hkv, tk) = (1usize, 8usize, 2usize, 512usize);
+    for d in [64usize, 128usize, 256usize, 512usize] {
+        let scale = (d as f32).recip().sqrt();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.053 + 0.1).cos() * 0.6).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.071 - 0.1).sin() * 0.6).collect();
+        let q_vals: Vec<f32> = (0..b * h * d).map(|i| ((i as f32) * 0.037).sin() * 0.6).collect();
+        let mask = AttnMask::Causal { offset: (tk - 1) as u32, window: 0 };
+
+        for (dt, abs_tol, rel_tol) in [
+            (Dtype::F32, 3e-3, 3e-3),
+            (Dtype::BF16, 2e-2, 2e-2),
+        ] {
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let q = Array::from_slice(&q_vals, &[b, h, 1, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
+
+            // 1. Dense KV: T1 FlashDecoding vs T2 exact
+            let fast_dense = Array::try_fast_flash_attention(&q, &k, &v, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let exact_dense = Array::try_attention(&q, &k, &v, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(&fast_dense, &exact_dense, abs_tol, rel_tol, &format!("T1 Dense FlashDecode D={d} {dt:?}"));
+
+            // 2. Packed Q8 KV: T1 FlashDecoding directly over U32 Q8 rows vs dequantized exact
+            let k_q8 = k.try_kv_quantize(KvQuant::Q8).unwrap();
+            let v_q8 = v.try_kv_quantize(KvQuant::Q8).unwrap();
+            let fast_q8 = Array::try_fast_flash_attention_q8(&q, &k_q8, &v_q8, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let k_deq = Array::try_kv_dequantize(&k_q8, d, KvQuant::Q8, dt).unwrap();
+            let v_deq = Array::try_kv_dequantize(&v_q8, d, KvQuant::Q8, dt).unwrap();
+            let exact_q8 = Array::try_attention(&q, &k_deq, &v_deq, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(&fast_q8, &exact_q8, abs_tol, rel_tol, &format!("T1 Q8 FlashDecode D={d} {dt:?}"));
+        }
+    }
+}

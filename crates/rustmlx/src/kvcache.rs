@@ -646,7 +646,7 @@ impl KvCache {
                     _ => 0,
                 };
                 let use_t1_prefill = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512);
-                let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && d == 512 && tk_eff >= 512;
+                let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && matches!(d, 64 | 128 | 256 | 512) && tk_eff >= 256;
                 let use_t1 = use_t1_prefill || use_t1_decode_splitk;
                 let w0 = match (layer_window as usize, eff) {
                     (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
@@ -663,13 +663,28 @@ impl KvCache {
                     eff.attend(q, &ks, &vs, scale, mask)?
                 }
             }
+            // T1 FlashDecoding directly over packed KvQuant::Q8 rows (zero dequant copy)
+            (None, Some(KvQuant::Q8))
+                if fast_attn
+                    && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+                    && matches!(d, 64 | 128 | 256 | 512) =>
+            {
+                let ks = kb.try_slice(2, 0, need)?;
+                let vs = vb.try_slice(2, 0, need)?;
+                Array::try_fast_flash_attention_q8(q, &ks, &vs, scale, AttnMask::Causal { offset: off32, window: layer_window })?
+            }
             // flash over the 8-bit cache: one node reading the packed rows, any T
             (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
             (None, Some(qz)) if t > 1 => {
-                // multi-row calls: attention over the dequantised rows (FP_CONTRACT)
+                // multi-row calls: attention over the dequantised rows (T1 flash prefill when fast)
                 let dk = Array::try_kv_dequantize(&kb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
                 let dv = Array::try_kv_dequantize(&vb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
-                Array::try_attention(q, &dk, &dv, scale, AttnMask::Causal { offset: off32, window: 0 })?
+                let mask = AttnMask::Causal { offset: off32, window: layer_window };
+                if fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512) {
+                    Array::try_fast_flash_attention(q, &dk, &dv, scale, mask)?
+                } else {
+                    Array::try_attention(q, &dk, &dv, scale, mask)?
+                }
             }
             // flash over the window (+ sinks) cache: one node, any T (docs/FP_CONTRACT_FLASH_KV.md)
             (Some(_), None) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, None, attn)?,

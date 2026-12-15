@@ -7,7 +7,6 @@ use crate::array::{Array, AttnMask};
 use crate::layout::kv_head_stride;
 use crate::{Error, Result};
 use kernels::metal::MTLSize;
-use kernels::THREADGROUP;
 use std::sync::Arc;
 
 /// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` flash prefill.
@@ -51,41 +50,54 @@ impl T1FlashAttnParams {
     }
 }
 
-struct T1SplitKPvParams {
+struct T1FlashDecodeParams {
     b: u32,
     h: u32,
     hkv: u32,
     tq: u32,
     tk: u32,
     d: u32,
-    r0: u32,
-    rows_in_pass: u32,
+    offset: u32,
+    window: u32,
+    causal: u32,
     splits: u32,
-    v_hs: u64,
+    row_words: u32,
+    group: u32,
+    scale: f32,
+    kv_hs: u64,
+    k_off: u64,
     v_off: u64,
 }
 
-impl T1SplitKPvParams {
-    fn to_bytes(&self) -> [u8; 56] {
-        let mut out = [0u8; 56];
+impl T1FlashDecodeParams {
+    fn to_bytes(&self) -> [u8; 80] {
+        let mut out = [0u8; 80];
         out[0..4].copy_from_slice(&self.b.to_ne_bytes());
         out[4..8].copy_from_slice(&self.h.to_ne_bytes());
         out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
         out[12..16].copy_from_slice(&self.tq.to_ne_bytes());
         out[16..20].copy_from_slice(&self.tk.to_ne_bytes());
         out[20..24].copy_from_slice(&self.d.to_ne_bytes());
-        out[24..28].copy_from_slice(&self.r0.to_ne_bytes());
-        out[28..32].copy_from_slice(&self.rows_in_pass.to_ne_bytes());
-        out[32..36].copy_from_slice(&self.splits.to_ne_bytes());
-        // 36..40: _pad0
-        out[40..48].copy_from_slice(&self.v_hs.to_ne_bytes());
-        out[48..56].copy_from_slice(&self.v_off.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
+        out[28..32].copy_from_slice(&self.window.to_ne_bytes());
+        out[32..36].copy_from_slice(&self.causal.to_ne_bytes());
+        out[36..40].copy_from_slice(&self.splits.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.row_words.to_ne_bytes());
+        out[44..48].copy_from_slice(&self.group.to_ne_bytes());
+        out[48..52].copy_from_slice(&self.scale.to_ne_bytes());
+        // 52..56: _pad
+        out[56..64].copy_from_slice(&self.kv_hs.to_ne_bytes());
+        out[64..72].copy_from_slice(&self.k_off.to_ne_bytes());
+        out[72..80].copy_from_slice(&self.v_off.to_ne_bytes());
         out
     }
 }
 
+/// 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
+/// and packed `KvQuant::Q8` (`U32`) across all `D in {64, 128, 256, 512}`, with zero `P_scores`
+/// global scratch buffer.
 #[allow(clippy::too_many_arguments)]
-fn encode_decode_splitk(
+fn encode_flash_decode(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
     scale_bits: u32,
@@ -97,85 +109,85 @@ fn encode_decode_splitk(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
-    let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
-    let dt = crate::kvcache::kernel_dt(node.dtype(), k.dtype());
-    let rows = (p.b as usize) * (p.h as usize) * (p.tq as usize);
-    let (tk, d, es) = (p.tk as usize, p.d as usize, node.dtype().size());
-    let row_bytes = tk.checked_mul(es).ok_or_else(|| Error::Unsupported("attention scratch size".into()))?;
-    let Some(n) = super::attention::decode_pass_rows(rows, row_bytes, super::attention::decode_cap(ctx.max_buffer_length)) else {
-        return super::attention::encode_fused((ctx, enc), &p, node, inputs, ins, out);
-    };
-    let splits = (tk / 512).clamp(2, 16);
-    let sc = Arc::new(Storage::alloc(row_bytes * n)?);
-    let part_bytes = n * splits * d * 4;
-    let partials = Arc::new(Storage::alloc(part_bytes)?);
-    let [qb, kb, vb] = [0, 1, 2].map(|idx| inputs[idx].offset() * inputs[idx].dtype().size());
-    let pbytes = p.to_bytes();
-    let Some(v_hs) = kv_head_stride(v.shape(), v.strides()) else {
+    let (qs, ks) = (q.shape(), k.shape());
+    let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
+    let (hkv, tk) = (ks[1], ks[2]);
+    let is_q8 = k.dtype() == crate::Dtype::U32;
+
+    let Some(kv_hs) = kv_head_stride(k.shape(), k.strides()).filter(|&ks_| kv_head_stride(v.shape(), v.strides()) == Some(ks_)) else {
+        if is_q8 {
+            return Err(Error::Internal("FastFlashAttention Q8 K/V not head-strided".into()));
+        }
         return super::attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask);
     };
-    let v_hs = v_hs as u64;
+    let (causal, offset, window) = match mask {
+        AttnMask::None => (0u32, 0u32, 0u32),
+        AttnMask::Causal { offset, window } => (1u32, offset, window),
+    };
+    let rows = b * h * tq;
+    let vis_est = if window > 0 { tk.min(window as usize) } else { tk };
+    // Target >= 256 TGs on 80-core M3 Ultra while keeping >= 64 keys/split
+    let splits = (vis_est / 64).clamp(1, (256usize.div_ceil(rows.max(1))).clamp(2, 32));
+    let part_stride = d + 2;
+    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
 
-    let scores_pso = ctx.pipeline(&format!("attn_scores_{dt}"))?;
-    let softmax_pso = ctx.pipeline(&format!("attn_softmax_{dt}"))?;
-    let pv_splitk_pso = ctx.pipeline(&format!("t1_attn_pv_splitk_{dt}"))?;
-    let pv_reduce_pso = ctx.pipeline(&format!("t1_attn_pv_reduce_{}", node.dtype().name()))?;
+    let (row_words, group, dec_kname) = if is_q8 {
+        let grp = crate::kvcache::KvQuant::Q8.group;
+        (
+            ks[3] as u32,
+            grp,
+            format!("t1_attn_flash_decode_q8_d{d}_{}", node.dtype().name()),
+        )
+    } else {
+        let dt = crate::kvcache::kernel_dt(node.dtype(), k.dtype());
+        (d as u32, 0u32, format!("t1_attn_flash_decode_d{d}_{dt}"))
+    };
 
-    let mut dispatches = 0usize;
-    for r0 in (0..rows).step_by(n) {
-        let c = n.min(rows - r0);
-        let r0u = r0 as u32;
-        enc.set_pipeline(&scores_pso);
-        enc.set_buffer(0, ins[0].buffer(), qb);
-        enc.set_buffer(1, ins[1].buffer(), kb);
-        enc.set_buffer(2, sc.buffer(), 0);
-        enc.set_bytes(3, &pbytes);
-        enc.set_value(4, r0u);
-        enc.dispatch_threads(MTLSize::new(tk, c, 1), MTLSize::x(THREADGROUP));
+    let fp = T1FlashDecodeParams {
+        b: b as u32,
+        h: h as u32,
+        hkv: hkv as u32,
+        tq: tq as u32,
+        tk: tk as u32,
+        d: d as u32,
+        offset,
+        window,
+        causal,
+        splits: splits as u32,
+        row_words,
+        group,
+        scale: f32::from_bits(scale_bits),
+        kv_hs: kv_hs as u64,
+        k_off: k.offset() as u64,
+        v_off: v.offset() as u64,
+    };
+    let fp_bytes = fp.to_bytes();
 
-        enc.set_pipeline(&softmax_pso);
-        enc.set_buffer(0, sc.buffer(), 0);
-        enc.set_bytes(1, &pbytes);
-        enc.dispatch_threadgroups(MTLSize::x(c), MTLSize::x(THREADGROUP));
+    let dec_pso = ctx.pipeline(&dec_kname)?;
+    let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce_{}", node.dtype().name()))?;
 
-        let sp = T1SplitKPvParams {
-            b: p.b,
-            h: p.h,
-            hkv: p.hkv,
-            tq: p.tq,
-            tk: p.tk,
-            d: p.d,
-            r0: r0u,
-            rows_in_pass: c as u32,
-            splits: splits as u32,
-            v_hs,
-            v_off: 0, // vb byte offset already applied on buffer(1)
-        };
-        let sp_bytes = sp.to_bytes();
+    enc.set_pipeline(&dec_pso);
+    enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
+    enc.set_buffer(1, ins[1].buffer(), 0);
+    enc.set_buffer(2, ins[2].buffer(), 0);
+    enc.set_buffer(3, partials.buffer(), 0);
+    enc.set_bytes(4, &fp_bytes);
+    enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
 
-        enc.set_pipeline(&pv_splitk_pso);
-        enc.set_buffer(0, sc.buffer(), 0);
-        enc.set_buffer(1, ins[2].buffer(), vb);
-        enc.set_buffer(2, partials.buffer(), 0);
-        enc.set_bytes(3, &sp_bytes);
-        enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(32), c, splits), MTLSize::x(32));
+    enc.set_pipeline(&red_pso);
+    enc.set_buffer(0, partials.buffer(), 0);
+    enc.set_buffer(1, out.buffer(), 0);
+    enc.set_bytes(2, &fp_bytes);
+    enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(32), rows, 1), MTLSize::x(32));
 
-        enc.set_pipeline(&pv_reduce_pso);
-        enc.set_buffer(0, partials.buffer(), 0);
-        enc.set_buffer(1, out.buffer(), 0);
-        enc.set_bytes(2, &sp_bytes);
-        enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(32), c, 1), MTLSize::x(32));
-
-        dispatches += 4;
-    }
-    scratch.push(sc);
     scratch.push(partials);
-    Ok(dispatches)
+    Ok(2)
 }
 
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
-/// - Decode (`Tq <= 4`, `Tk >= 512`, `D == 512`): `t1_attn_pv_splitk` + `t1_attn_pv_reduce`
+/// - Decode (`Tq <= 4`, `D in {64, 128, 256, 512}`, dense `Tk >= 256` or packed `KvQuant::Q8`):
+///   2-dispatch register-resident `t1_attn_flash_decode` + `t1_attn_flash_decode_reduce`
 /// - Otherwise falls back cleanly to T2 `flash::encode_gpu` (`D <= 256`) or `attention::encode_decode`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
@@ -193,9 +205,14 @@ pub(crate) fn encode_gpu(
     let (qs, ks) = (q.shape(), k.shape());
     let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
     let (hkv, tk) = (ks[1], ks[2]);
+    let is_q8 = k.dtype() == crate::Dtype::U32;
 
-    if ctx.caps.simdgroup_f16_f32 && tq <= super::ATTN_DECODE_MAX_TQ && tk >= 512 && d <= 512 {
-        return encode_decode_splitk(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch);
+    if ctx.caps.simdgroup_f16_f32
+        && tq <= super::ATTN_DECODE_MAX_TQ
+        && matches!(d, 64 | 128 | 256 | 512)
+        && (is_q8 || tk >= 256)
+    {
+        return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch);
     }
 
     if !ctx.caps.simdgroup_f16_f32 || tq < T1_FLASH_MIN_TQ || !matches!(d, 64 | 128 | 256 | 512) {

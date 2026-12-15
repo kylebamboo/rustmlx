@@ -192,7 +192,7 @@ impl Domain {
             Domain::FastMoe => (&["gguf_policies_t1.metal"], &["moe_mm_t1.metal", "moe_qmv_t1.metal"]),
             Domain::FastAttn => (
                 &[],
-                &["flash_attn_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal"],
+                &["flash_attn_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal"],
             ),
         }
     }

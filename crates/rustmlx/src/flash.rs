@@ -153,6 +153,38 @@ impl Array {
         )
     }
 
+    /// Tier T1 register-resident Split-K FlashDecoding directly over packed `KvQuant::Q8` `U32`
+    /// K/V stores (`ExecMode::Fast`, `Tq <= 4`, `D in {64, 128, 256, 512}`).
+    pub fn try_fast_flash_attention_q8(q: &Array, k_q8: &Array, v_q8: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        let (qs, ks) = (q.shape(), k_q8.shape());
+        if q.ndim() != 4 || k_q8.ndim() != 4 || v_q8.shape() != ks || k_q8.dtype() != Dtype::U32 || v_q8.dtype() != Dtype::U32 {
+            return Err(invalid("fast Q8 flash decode expects 4-D Q and U32 Q8 K/V stores".into()));
+        }
+        let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
+        if ks[0] != b || hkv == 0 || h % hkv != 0 || !matches!(d, 64 | 128 | 256 | 512) || !scale.is_finite() {
+            return Err(invalid("fast Q8 flash decode shape or head_dim unsupported".into()));
+        }
+        let expected_words = KvQuant::Q8.row_words(d, q.dtype());
+        if ks[3] != expected_words {
+            return Err(invalid(format!("fast Q8 flash decode row_words {} != expected {expected_words}", ks[3])));
+        }
+        if tq > 4 {
+            return Err(invalid("fast Q8 flash decode requires Tq <= 4".into()));
+        }
+        let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
+        let (k, v) = match (hs(k_q8), hs(v_q8)) {
+            (Some(a), Some(b)) if a == b && k_q8.strides() == v_q8.strides() => (k_q8.clone(), v_q8.clone()),
+            _ => (k_q8.try_contiguous()?, v_q8.try_contiguous()?),
+        };
+        Array::op(
+            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask },
+            q.dtype(),
+            qs.to_vec(),
+            q.device(),
+            vec![q.try_contiguous()?, k, v],
+        )
+    }
+
     /// # Panics
     /// As [`Array::try_flash_attention`].
     pub fn flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {
