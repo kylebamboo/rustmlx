@@ -17,6 +17,7 @@ mod qsa_select;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use ple::*;
 pub use qsa::*;
+pub use qsa_attn::try_fast_qsa_attention;
 pub(crate) use qsa_attn::{choose_qsa_gc, encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
 pub(crate) use qsa_select::{encode_gpu as encode_qsa_select_gpu, run_cpu as run_qsa_select_cpu};
 
@@ -324,9 +325,11 @@ pub(crate) fn forward_hidden(
                 let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
                 let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
                 let v = heads(yv, c.num_kv_heads, &None)?;
+                let fast_attn = model.exec_mode == crate::ExecMode::Fast;
                 let o = match cache.as_deref() {
                     None => match &sel {
                         Some(sm) => sparse_gqa_attention_gathered(&q, &k, &v, t, scale, sm, off32)?,
+                        None if fast_attn => Array::try_fast_flash_attention(&q, &k, &v, scale, causal_mask)?,
                         None => AttnImpl::Exact.attend(&q, &k, &v, scale, causal_mask)?,
                     },
                     Some(ca) => {
@@ -336,7 +339,14 @@ pub(crate) fn forward_hidden(
                         let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                         let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
                         let out = match &sel {
-                            Some(sm) => sparse_gqa_attention_cached(&q, &kb, &vb, need, scale, sm, off32)?,
+                            Some(sm) => sparse_gqa_attention_cached_with(&q, &kb, &vb, need, scale, sm, off32, fast_attn)?,
+                            None if fast_attn => Array::try_fast_flash_attention(
+                                &q,
+                                &kb.try_slice(2, 0, need)?,
+                                &vb.try_slice(2, 0, need)?,
+                                scale,
+                                causal_mask,
+                            )?,
                             None => AttnImpl::Exact.attend(
                                 &q,
                                 &kb.try_slice(2, 0, need)?,

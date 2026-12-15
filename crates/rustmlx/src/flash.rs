@@ -127,7 +127,7 @@ impl Array {
         }
         let (qs, ks) = (q.shape(), k.shape());
         let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
-        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 512 || !scale.is_finite() {
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d == 0 || d > 512 || !scale.is_finite() {
             return Err(invalid(format!(
                 "fast flash attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 512, finite scale",
                 v.shape()

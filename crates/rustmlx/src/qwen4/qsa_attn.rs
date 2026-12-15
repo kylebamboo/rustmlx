@@ -77,6 +77,30 @@ pub(crate) fn try_qsa_attention(
     key_idx: &Array,
     counts: &Array,
 ) -> Result<Array> {
+    build_qsa_attention(q, k_store, v_store, scale, key_idx, counts, false)
+}
+
+/// Construct a Tier T1 `simdgroup_matrix` [`Prim::FastQsaAttention`] node (`ExecMode::Fast`).
+pub fn try_fast_qsa_attention(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    scale: f32,
+    key_idx: &Array,
+    counts: &Array,
+) -> Result<Array> {
+    build_qsa_attention(q, k_store, v_store, scale, key_idx, counts, true)
+}
+
+fn build_qsa_attention(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    scale: f32,
+    key_idx: &Array,
+    counts: &Array,
+    fast: bool,
+) -> Result<Array> {
     let (&[b, h, tq, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
         return Err(Error::InvalidArgument(format!(
             "qsa_attention expects 4-D Q/K/V, got Q {:?}, K {:?}",
@@ -139,13 +163,12 @@ pub(crate) fn try_qsa_attention(
     let (vc, _) = ensure_head_strided(v_store)?;
     let ic = key_idx.try_contiguous()?;
     let cc = counts.try_contiguous()?;
-    Array::op(
-        Prim::QsaAttention { scale_bits: scale.to_bits() },
-        dt,
-        vec![b, h, tq, d],
-        dev,
-        vec![qc, kc, vc, ic, cc],
-    )
+    let prim = if fast {
+        Prim::FastQsaAttention { scale_bits: scale.to_bits() }
+    } else {
+        Prim::QsaAttention { scale_bits: scale.to_bits() }
+    };
+    Array::op(prim, dt, vec![b, h, tq, d], dev, vec![qc, kc, vc, ic, cc])
 }
 
 /// GPU Metal encoder for [`Prim::QsaAttention`].

@@ -456,9 +456,9 @@ pub(super) fn encode_gpu(
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {
             dispatches = crate::linear::encode_gpu((ctx, enc), prim, inputs, ins, out)?;
         }
-        Prim::GdnPreT1 { hk, hv, dk, dv, kk, write_conv_f32 } => {
+        Prim::GdnPreT1 { hk, hv, dk, dv, kk } => {
             dispatches = crate::linear::fused_t1::encode_pre_gpu(
-                (ctx, enc), hk, hv, dk, dv, kk, write_conv_f32, inputs, ins, out,
+                (ctx, enc), hk, hv, dk, dv, kk, inputs, ins, out,
             )?;
         }
         Prim::GdnPostNormT1 { hv, dv, out_tiled_hk, sigmoid_gate, eps_bits } => {
@@ -482,8 +482,14 @@ pub(super) fn encode_gpu(
         Prim::QsaAttention { scale_bits } => {
             dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;
         }
+        Prim::FastQsaAttention { scale_bits } => {
+            dispatches = super::fast_attn::encode_qsa_gpu(ctx, enc, scale_bits, node, inputs, ins, out, scratch)?;
+        }
         Prim::RelSinkAttention { tk, offset, window, extent } => {
             dispatches = crate::inkling2::encode_rel_sink_gpu((ctx, enc), (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
+        }
+        Prim::FastRelSinkAttention { tk, offset, window, extent } => {
+            dispatches = super::fast_attn::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
         }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }

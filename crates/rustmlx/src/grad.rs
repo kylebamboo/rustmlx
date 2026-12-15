@@ -316,7 +316,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGgufMatmul(_)
         | Prim::FastGatherMatmul
         | Prim::FastGatherGgufMatmul(_)
-        | Prim::FastFlashAttention { .. } => {
+        | Prim::FastFlashAttention { .. }
+        | Prim::FastQsaAttention { .. }
+        | Prim::FastRelSinkAttention { .. } => {
             return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
         }
         Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),

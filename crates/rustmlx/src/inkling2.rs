@@ -16,7 +16,7 @@ use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result
 mod forward;
 mod rel_attn;
 pub use forward::forward_hidden;
-pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_rel_sink_attention};
+pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};
 pub(crate) use rel_attn::{
     encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, unfused_rel_sink_attention,
 };

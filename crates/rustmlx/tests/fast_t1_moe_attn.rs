@@ -235,3 +235,154 @@ fn t1_flash_attention_alpha_underflow_and_nonzero_q_offset_regression() {
         .unwrap();
     check_close(&fast2, &exact2, 3e-3, 3e-3, "T1 Flash non-zero q.offset() regression");
 }
+
+#[test]
+fn t1_qsa_attention_simdgroup_matrix_matches_exact() {
+    use rustmlx::qwen4::{QsaSelection, sparse_gqa_attention_cached_with, try_fast_qsa_attention};
+
+    let cap = 96usize;
+    let max_keys = 70usize;
+    for (b, h, hkv, tq, d) in [
+        (1usize, 16usize, 2usize, 20usize, 256usize), // Qwen4 exact G=8, D=256
+        (1usize, 12usize, 1usize, 18usize, 128usize), // G=12 -> 2 tg.z slices (8 + 4)
+        (2usize, 8usize, 2usize, 16usize, 64usize),   // D=64, B=2
+        (1usize, 16usize, 2usize, 1usize, 256usize),  // Tq=1 -> T2 decode fallback
+    ] {
+        let scale = (d as f32).recip().sqrt();
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.041).sin() * 0.6).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * cap * d).map(|i| ((i as f32) * 0.059 + 0.1).cos() * 0.6).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * cap * d).map(|i| ((i as f32) * 0.073 - 0.2).sin() * 0.6).collect();
+
+        let mut ki_vals = vec![0u32; b * tq * max_keys];
+        let mut cnt_vals = vec![0u32; b * tq];
+        for bi in 0..b {
+            for qi in 0..tq {
+                // Row 0 of batch 0 tests cnt == 0 (must output 0.0, not NaN)
+                let cnt = if bi == 0 && qi == 0 && tq > 1 { 0 } else { (17 + (qi * 11) % (max_keys - 17)).min(max_keys) };
+                cnt_vals[bi * tq + qi] = cnt as u32;
+                for m in 0..cnt {
+                    ki_vals[(bi * tq + qi) * max_keys + m] = ((m * 3 + qi) % cap) as u32;
+                }
+            }
+        }
+        let ki = Array::from_indices(&ki_vals, &[b, tq, max_keys], Device::Gpu).unwrap();
+        let cs = Array::from_indices(&cnt_vals, &[b, tq], Device::Gpu).unwrap();
+        let row_counts: Vec<usize> = cnt_vals.iter().take(tq).map(|&c| c as usize).collect();
+        let sel = QsaSelection::Gathered { key_idx: ki.clone(), counts: cs.clone(), row_counts, max_keys };
+
+        for (q_dt, kv_dt, abs_tol, rel_tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2, 2e-2),
+            (Dtype::F32, Dtype::BF16, 2e-2, 2e-2),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, cap, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, cap, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+
+            let fast = sparse_gqa_attention_cached_with(&q, &k, &v, cap, scale, &sel, 0, true)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let exact = sparse_gqa_attention_cached_with(&q, &k, &v, cap, scale, &sel, 0, false)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                abs_tol,
+                rel_tol,
+                &format!("T1 QSA B={b} H={h} Hkv={hkv} Tq={tq} D={d} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+
+    // Autodiff refusal on FastQsaAttention
+    let q = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let k = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let v = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let ki = Array::from_indices(&[0u32; 16 * 4], &[1, 16, 4], Device::Gpu).unwrap();
+    let cs = Array::from_indices(&[4u32; 16], &[1, 16], Device::Gpu).unwrap();
+    let err = rustmlx::grad::value_and_grad(
+        |xs| {
+            try_fast_qsa_attention(&xs[0], &xs[1], &xs[2], 0.125, &ki, &cs)?
+                .try_sum(-1)?
+                .try_sum(-1)?
+                .try_sum(-1)?
+                .try_sum(-1)
+        },
+        &[q, k, v],
+    );
+    assert!(err.is_err(), "FastQsaAttention must reject autodiff");
+}
+
+#[test]
+fn t1_rel_sink_attention_simdgroup_matrix_matches_exact() {
+    use rustmlx::inkling2::{try_fast_rel_sink_attention, try_rel_sink_attention};
+
+    let (b, h, hkv) = (2usize, 8usize, 2usize);
+    for (d, tq, tk, offset, window, extent) in [
+        (64usize, 33usize, 33usize, 0u32, 0u32, 16usize),
+        (128usize, 48usize, 80usize, 32u32, 24u32, 24usize),
+        (256usize, 35usize, 67usize, 32u32, 0u32, 32usize),
+    ] {
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.037).sin() * 0.6).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.053 + 0.2).cos() * 0.6).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.071 - 0.1).sin() * 0.6).collect();
+        let rt_vals: Vec<f32> = (0..b * h * tq * (extent + 1)).map(|i| ((i as f32) * 0.029).cos() * 0.5 - 0.2).collect();
+        let rt = Array::from_slice(&rt_vals, &[b, h, tq, extent + 1], Device::Gpu).unwrap();
+
+        for (q_dt, kv_dt, abs_tol, rel_tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2, 2e-2),
+            (Dtype::F32, Dtype::BF16, 2e-2, 2e-2),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+
+            let fast = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let exact = try_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                abs_tol,
+                rel_tol,
+                &format!("T1 RelSink D={d} Tq={tq} Tk={tk} off={offset} win={window} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+
+    // Autodiff refusal on FastRelSinkAttention
+    let q = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let k = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let v = Array::from_slice(&vec![0.1f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+    let rt = Array::from_slice(&vec![0.0f32; 16 * 9], &[1, 1, 16, 9], Device::Gpu).unwrap();
+    let err = rustmlx::grad::value_and_grad(
+        |xs| {
+            try_fast_rel_sink_attention(&xs[0], &xs[1], &xs[2], &rt, 16, 0, 0, 8)?
+                .try_sum(-1)?
+                .try_sum(-1)?
+                .try_sum(-1)?
+                .try_sum(-1)
+        },
+        &[q, k, v],
+    );
+    assert!(err.is_err(), "FastRelSinkAttention must reject autodiff");
+}

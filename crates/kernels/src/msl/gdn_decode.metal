@@ -78,29 +78,26 @@ static inline float rx_gdn_softplus(float x) {
     return (rx_flush(x) > 20.0f) ? x : rx_log(1.0f + rx_exp(x));
 }
 
-// Collapses B=1, T=1 GDN pre-GDR stages (conv_next shift, causal conv + SiLU, q/k L2 norm +
-// q_scale, v cast, beta sigmoid, alpha exp(neg_a * softplus(al + dt_bias))) into 1 dispatch.
+// Collapses B=1, T=1 GDN pre-GDR stages (causal conv + SiLU, q/k L2 norm + q_scale, v cast,
+// beta sigmoid, alpha exp(neg_a * softplus(al + dt_bias))) into 1 dispatch.
 // Grid: (2 * Hk + Hv, 1, 1), 256 threads/TG.
 template <typename T>
-[[kernel]] void rx_gdn_pre_t1(device const typename T::bits* st_conv [[buffer(0)]],
-                              device const typename T::bits* qkv     [[buffer(1)]],
-                              device const typename T::bits* conv_w  [[buffer(2)]],
-                              device const typename T::bits* bl      [[buffer(3)]],
-                              device const typename T::bits* al      [[buffer(4)]],
-                              device const float*            dt_bias [[buffer(5)]],
-                              device const float*            neg_a   [[buffer(6)]],
-                              device float*                  out     [[buffer(7)]],
-                              constant RxGdnPreParams&       P       [[buffer(8)]],
+[[kernel]] void rx_gdn_pre_t1(device const typename T::bits* xp      [[buffer(0)]],
+                              device const typename T::bits* conv_w  [[buffer(1)]],
+                              device const typename T::bits* bl      [[buffer(2)]],
+                              device const typename T::bits* al      [[buffer(3)]],
+                              device const float*            dt_bias [[buffer(4)]],
+                              device const float*            neg_a   [[buffer(5)]],
+                              device float*                  out     [[buffer(6)]],
+                              constant RxGdnPreParams&       P       [[buffer(7)]],
                               uint tg_x [[threadgroup_position_in_grid]],
                               uint tid  [[thread_position_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    const uint k_prev = P.kk - 1u;
-    const uint conv_off = P.write_conv_f32 != 0u ? (k_prev * P.c_total) : 0u;
     const uint nk = P.hk * P.dk;
     const uint nv = P.hv * P.dv;
-    device float* q_out = out + conv_off;
+    device float* q_out = out;
     device float* k_out = q_out + nk;
     device float* v_out = k_out + nk;
     device float* a_out = v_out + nv;
@@ -114,15 +111,9 @@ template <typename T>
         float u_val = 0.0f;
         if (tid < P.dk) {
             const uint c = c_base + tid;
-            if (P.write_conv_f32 != 0u) {
-                for (uint j = 0u; j + 1u < k_prev; ++j) {
-                    out[j * P.c_total + c] = T::load(st_conv[(j + 1u) * P.c_total + c]);
-                }
-                if (k_prev > 0u) out[(k_prev - 1u) * P.c_total + c] = T::load(qkv[c]);
-            }
             float conv_acc = 0.0f;
             for (uint j = 0u; j < P.kk; ++j) {
-                const float xj = (j < k_prev) ? T::load(st_conv[j * P.c_total + c]) : T::load(qkv[c]);
+                const float xj = T::load(xp[j * P.c_total + c]);
                 const float wj = T::load(conv_w[c * P.kk + j]);
                 const float prod = xj * wj;
                 conv_acc = (j == 0u) ? prod : (conv_acc + prod);
@@ -147,15 +138,9 @@ template <typename T>
         const uint c_base = 2u * nk + h * P.dv;
         for (uint d = tid; d < P.dv; d += RX_TG) {
             const uint c = c_base + d;
-            if (P.write_conv_f32 != 0u) {
-                for (uint j = 0u; j + 1u < k_prev; ++j) {
-                    out[j * P.c_total + c] = T::load(st_conv[(j + 1u) * P.c_total + c]);
-                }
-                if (k_prev > 0u) out[(k_prev - 1u) * P.c_total + c] = T::load(qkv[c]);
-            }
             float conv_acc = 0.0f;
             for (uint j = 0u; j < P.kk; ++j) {
-                const float xj = (j < k_prev) ? T::load(st_conv[j * P.c_total + c]) : T::load(qkv[c]);
+                const float xj = T::load(xp[j * P.c_total + c]);
                 const float wj = T::load(conv_w[c * P.kk + j]);
                 const float prod = xj * wj;
                 conv_acc = (j == 0u) ? prod : (conv_acc + prod);

@@ -503,19 +503,51 @@ pub fn sparse_gqa_attention_cached(
     sel: &QsaSelection,
     offset: u32,
 ) -> Result<Array> {
-    if let QsaSelection::Gathered { key_idx, counts, .. } = sel
-        && q.shape().get(3).is_some_and(|&d| d > 0 && d <= super::qsa_attn::QSA_ATTN_MAX_D)
-    {
-        let (&[b, h, _, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
-            return Err(Error::InvalidArgument("sparse_gqa_attention_cached expects 4-D Q/K/V".into()));
-        };
-        if bk != b || dk != d || v_store.shape() != [b, hkv, cap, d] || cap < t_k {
-            return Err(Error::InvalidArgument("sparse_gqa_attention_cached shape mismatch".into()));
+    sparse_gqa_attention_cached_with(q, k_store, v_store, t_k, scale, sel, offset, false)
+}
+
+/// Cached inference sparse GQA attention with explicit `fast` (Tier T1 `simdgroup_matrix`) toggle.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gqa_attention_cached_with(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    t_k: usize,
+    scale: f32,
+    sel: &QsaSelection,
+    offset: u32,
+    fast: bool,
+) -> Result<Array> {
+    match sel {
+        QsaSelection::AllCausal => {
+            let ks = k_store.try_slice(2, 0, t_k)?;
+            let vs = v_store.try_slice(2, 0, t_k)?;
+            let mask = AttnMask::Causal { offset, window: 0 };
+            return if fast {
+                Array::try_fast_flash_attention(q, &ks, &vs, scale, mask)
+            } else {
+                AttnImpl::Exact.attend(q, &ks, &vs, scale, mask)
+            };
         }
-        let ks = if cap == t_k { k_store.clone() } else { k_store.try_slice(2, 0, t_k)? };
-        let vs = if cap == t_k { v_store.clone() } else { v_store.try_slice(2, 0, t_k)? };
-        let _ = h;
-        return super::qsa_attn::try_qsa_attention(q, &ks, &vs, scale, key_idx, counts);
+        QsaSelection::Gathered { key_idx, counts, .. }
+            if q.shape().get(3).is_some_and(|&d| d > 0 && d <= super::qsa_attn::QSA_ATTN_MAX_D) =>
+        {
+            let (&[b, h, _, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
+                return Err(Error::InvalidArgument("sparse_gqa_attention_cached expects 4-D Q/K/V".into()));
+            };
+            if bk != b || dk != d || v_store.shape() != [b, hkv, cap, d] || cap < t_k {
+                return Err(Error::InvalidArgument("sparse_gqa_attention_cached shape mismatch".into()));
+            }
+            let ks = if cap == t_k { k_store.clone() } else { k_store.try_slice(2, 0, t_k)? };
+            let vs = if cap == t_k { v_store.clone() } else { v_store.try_slice(2, 0, t_k)? };
+            let _ = h;
+            return if fast {
+                super::qsa_attn::try_fast_qsa_attention(q, &ks, &vs, scale, key_idx, counts)
+            } else {
+                super::qsa_attn::try_qsa_attention(q, &ks, &vs, scale, key_idx, counts)
+            };
+        }
+        _ => {}
     }
     sparse_gqa_attention_gathered(q, k_store, v_store, t_k, scale, sel, offset)
 }

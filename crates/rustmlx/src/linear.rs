@@ -520,6 +520,14 @@ impl GatedDeltaNet {
             && !capture_steps
             && lora.iter().all(Option::is_none)
             && self.conv_w.dtype() == dt
+            && st.conv.dtype() == dt
+            && qkv.dtype() == dt
+            && bl.dtype() == dt
+            && al.dtype() == dt
+            && z.dtype() == dt
+            && self.dt_bias.dtype() == Dtype::F32
+            && self.neg_a.dtype() == Dtype::F32
+            && (self.norm_w.dtype() == dt || self.norm_w.dtype() == Dtype::F32)
             && dk <= 256
             && kk >= 1
         {

@@ -149,9 +149,9 @@ pub(crate) enum Prim {
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
-    /// Single-token (B=1, T=1) fused GatedDeltaNet pre-GDR (0-ULP T2): conv shift + causal conv +
+    /// Single-token (B=1, T=1) fused GatedDeltaNet pre-GDR (0-ULP T2): causal conv +
     /// SiLU + q/k L2 norm & q_scale + v cast + beta sigmoid + alpha exp.
-    GdnPreT1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32, write_conv_f32: bool },
+    GdnPreT1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32 },
     /// Single-token (B=1, T=1) fused GatedDeltaNet post-GDR (0-ULP T2): R_dt + RmsNorm(ones, eps)
     /// + norm_w * (sigmoid|silu)(z) + out_tiled head reorder.
     GdnPostNormT1 { hv: u32, dv: u32, out_tiled_hk: u32, sigmoid_gate: bool, eps_bits: u32 },
@@ -182,10 +182,14 @@ pub(crate) enum Prim {
     /// Qwen4 indirect-indexed sparse GQA attention (`docs/FP_CONTRACT_QWEN4.md` §3.5);
     /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], key_idx U32 [B, Tq, max_keys], counts U32 [B, Tq]]`.
     QsaAttention { scale_bits: u32 },
+    /// Tier T1 fast `simdgroup_matrix` QSA sparse attention (`ExecMode::Fast`).
+    FastQsaAttention { scale_bits: u32 },
     /// Inkling 2 fused relative-position + dynamic zero-sink + causal/SWA GQA attention
     /// (`docs/FP_CONTRACT_INKLING2.md` §2.3);
     /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], rel_table F32 [B, H, Tq, E + 1]]`.
     RelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
+    /// Tier T1 fast `simdgroup_matrix` Inkling 2 relative-position + zero-sink Flash prefill (`ExecMode::Fast`).
+    FastRelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }

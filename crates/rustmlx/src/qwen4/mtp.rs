@@ -3,7 +3,7 @@
 
 use super::{
     HcMixer, QsaIndexer, append_kv_4d, grouped_rms_norm_with, hc_combine,
-    sparse_gqa_attention_cached, sparse_gqa_attention_gathered,
+    sparse_gqa_attention_cached_with, sparse_gqa_attention_gathered,
 };
 use crate::kvcache::KvCacheConfig;
 use crate::linear::sigmoid_f32;
@@ -237,9 +237,11 @@ impl Qwen4MtpHead {
         let k = heads(yk, c.num_kv_heads, &self.attn.k_norm)?.try_rope(&cos, &sin, false)?;
         let v = heads(yv, c.num_kv_heads, &None)?;
 
+        let fast_attn = model.exec_mode == crate::ExecMode::Fast;
         let o = match state {
             None => match &sel {
                 Some(sm) => sparse_gqa_attention_gathered(&q, &k, &v, t, scale, sm, off32)?,
+                None if fast_attn => Array::try_fast_flash_attention(&q, &k, &v, scale, causal_mask)?,
                 None => AttnImpl::Exact.attend(&q, &k, &v, scale, causal_mask)?,
             },
             Some(st) => {
@@ -255,7 +257,14 @@ impl Qwen4MtpHead {
                     append_kv_4d(pv, &vn, offset, target)?,
                 );
                 let out = match &sel {
-                    Some(sm) => sparse_gqa_attention_cached(&q, &kb, &vb, need, scale, sm, off32)?,
+                    Some(sm) => sparse_gqa_attention_cached_with(&q, &kb, &vb, need, scale, sm, off32, fast_attn)?,
+                    None if fast_attn => Array::try_fast_flash_attention(
+                        &q,
+                        &kb.try_slice(2, 0, need)?,
+                        &vb.try_slice(2, 0, need)?,
+                        scale,
+                        causal_mask,
+                    )?,
                     None => AttnImpl::Exact.attend(
                         &q,
                         &kb.try_slice(2, 0, need)?,

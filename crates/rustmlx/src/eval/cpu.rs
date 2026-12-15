@@ -329,8 +329,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
-        Prim::GdnPreT1 { hk, hv, dk, dv, kk, write_conv_f32 } => {
-            crate::linear::fused_t1::run_pre_cpu(hk, hv, dk, dv, kk, write_conv_f32, inputs, ins)?
+        Prim::GdnPreT1 { hk, hv, dk, dv, kk } => {
+            crate::linear::fused_t1::run_pre_cpu(hk, hv, dk, dv, kk, inputs, ins)?
         }
         Prim::GdnPostNormT1 { hv, dv, out_tiled_hk, sigmoid_gate, eps_bits } => {
             crate::linear::fused_t1::run_post_cpu(hv, dv, out_tiled_hk, sigmoid_gate, eps_bits, node, inputs, ins)?
@@ -340,8 +340,11 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::QsaSelect(params) => crate::qwen4::run_qsa_select_cpu(&params, inputs, ins)?,
-        Prim::QsaAttention { scale_bits } => crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?,
-        Prim::RelSinkAttention { tk, offset, window, extent } => {
+        Prim::QsaAttention { scale_bits } | Prim::FastQsaAttention { scale_bits } => {
+            crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?
+        }
+        Prim::RelSinkAttention { tk, offset, window, extent }
+        | Prim::FastRelSinkAttention { tk, offset, window, extent } => {
             crate::inkling2::run_rel_sink_cpu((tk, offset, window, extent), node, inputs, ins)?
         }
         Prim::View => return Err(Error::Internal("views are not computed".into())),

@@ -71,7 +71,6 @@ pub(crate) fn encode_pre_gpu(
     dk: u32,
     dv: u32,
     kk: u32,
-    write_conv_f32: bool,
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
@@ -82,7 +81,7 @@ pub(crate) fn encode_pre_gpu(
     for (j, (a, s)) in inputs.iter().zip(ins).enumerate() {
         enc.set_buffer(j, s.buffer(), a.offset() * a.dtype().size());
     }
-    enc.set_buffer(7, out.buffer(), 0);
+    enc.set_buffer(6, out.buffer(), 0);
     let c_total = 2 * hk * dk + hv * dv;
     let params = GdnPreParams {
         hk,
@@ -91,11 +90,11 @@ pub(crate) fn encode_pre_gpu(
         dv,
         kk,
         c_total,
-        write_conv_f32: u32::from(write_conv_f32),
+        write_conv_f32: 0,
         eps: 1e-6,
         q_scale: reference::ops::rsqrt(dk as f32),
     };
-    enc.set_bytes(8, &params.to_bytes());
+    enc.set_bytes(7, &params.to_bytes());
     let grid = MTLSize::x((2 * hk + hv) as usize);
     enc.dispatch_threadgroups(grid, MTLSize::x(THREADGROUP));
     Ok(1)
@@ -164,47 +163,38 @@ pub(crate) fn run_pre_cpu(
     dk: u32,
     dv: u32,
     kk: u32,
-    write_conv_f32: bool,
     inputs: &[Array],
     ins: &[Arc<Storage>],
 ) -> Result<Vec<u32>> {
     use reference::ops::{add, mul, rsqrt};
     let (hk, hv, dk, dv, kk) = (hk as usize, hv as usize, dk as usize, dv as usize, kk as usize);
     let dt = inputs[0].dtype();
-    let (st_b, qkv_b, cw_b, bl_b, al_b, dtb_b, na_b) = (
+    let (xp_b, cw_b, bl_b, al_b, dtb_b, na_b) = (
         read_bits(&ins[0], &inputs[0])?,
         read_bits(&ins[1], &inputs[1])?,
         read_bits(&ins[2], &inputs[2])?,
         read_bits(&ins[3], &inputs[3])?,
         read_bits(&ins[4], &inputs[4])?,
         read_bits(&ins[5], &inputs[5])?,
-        read_bits(&ins[6], &inputs[6])?,
     );
-    let (so, qo, wo, bo, ao, dtbo, nao) = (
+    let (xpo, wo, bo, ao, dtbo, nao) = (
         inputs[0].offset(),
         inputs[1].offset(),
         inputs[2].offset(),
         inputs[3].offset(),
         inputs[4].offset(),
         inputs[5].offset(),
-        inputs[6].offset(),
     );
     let nk = hk * dk;
     let nv = hv * dv;
     let c_total = 2 * nk + nv;
-    let k_prev = kk - 1;
-    let conv_off = if write_conv_f32 { k_prev * c_total } else { 0 };
-    let mut out = vec![0u32; conv_off + 2 * nk + nv + 2 * hv];
+    let mut out = vec![0u32; 2 * nk + nv + 2 * hv];
     let q_scale = rsqrt(dk as f32);
 
     let conv_silu = |c: usize| -> f32 {
         let mut acc = 0.0f32;
         for j in 0..kk {
-            let xj = if j < k_prev {
-                dt.load(st_b[so + j * c_total + c])
-            } else {
-                dt.load(qkv_b[qo + c])
-            };
+            let xj = dt.load(xp_b[xpo + j * c_total + c]);
             let wj = dt.load(cw_b[wo + c * kk + j]);
             let prod = mul(xj, wj);
             acc = if j == 0 { prod } else { add(acc, prod) };
@@ -212,17 +202,6 @@ pub(crate) fn run_pre_cpu(
         let c_dt = dt.load(dt.store(acc));
         dt.load(dt.store(silu_cpu(c_dt)))
     };
-
-    if write_conv_f32 {
-        for c in 0..c_total {
-            for j in 0..k_prev.saturating_sub(1) {
-                out[j * c_total + c] = Dtype::F32.store(dt.load(st_b[so + (j + 1) * c_total + c]));
-            }
-            if k_prev > 0 {
-                out[(k_prev - 1) * c_total + c] = Dtype::F32.store(dt.load(qkv_b[qo + c]));
-            }
-        }
-    }
 
     // Q and K heads
     for tg in 0..2 * hk {
@@ -238,7 +217,7 @@ pub(crate) fn run_pre_cpu(
         }
         let ss = reference::reduce::sum_row_f32(&sq_vals);
         let inv = rsqrt(add(ss, 1e-6));
-        let dst_off = conv_off + (if is_q { 0 } else { nk }) + head * dk;
+        let dst_off = (if is_q { 0 } else { nk }) + head * dk;
         for d in 0..dk {
             let normed = mul(u_vals[d], inv);
             let v = if is_q { mul(normed, q_scale) } else { normed };
@@ -249,7 +228,7 @@ pub(crate) fn run_pre_cpu(
     // V heads + alpha/beta
     for h in 0..hv {
         let c_base = 2 * nk + h * dv;
-        let v_off = conv_off + 2 * nk + h * dv;
+        let v_off = 2 * nk + h * dv;
         for d in 0..dv {
             out[v_off + d] = Dtype::F32.store(conv_silu(c_base + d));
         }
@@ -257,8 +236,8 @@ pub(crate) fn run_pre_cpu(
         let beta_v = dt.load(dt.store(sigmoid_cpu(bf)));
         let af = add(dt.load(al_b[ao + h]), f32::from_bits(dtb_b[dtbo + h]));
         let alpha_v = reference::math::exp_f32(mul(f32::from_bits(na_b[nao + h]), softplus_cpu(af)));
-        out[conv_off + 2 * nk + nv + h] = Dtype::F32.store(alpha_v);
-        out[conv_off + 2 * nk + nv + hv + h] = Dtype::F32.store(beta_v);
+        out[2 * nk + nv + h] = Dtype::F32.store(alpha_v);
+        out[2 * nk + nv + hv + h] = Dtype::F32.store(beta_v);
     }
 
     Ok(out)
@@ -348,15 +327,12 @@ pub(crate) fn forward_t1_fused(
     let dev = st_conv.device();
     let nk = hk * dk;
     let nv = hv * dv;
-    let c_total = 2 * nk + nv;
-    let k_prev = kk - 1;
-    let write_conv_f32 = dt == Dtype::F32;
-    let conv_off = if write_conv_f32 { k_prev * c_total } else { 0 };
-    let pre_len = conv_off + 2 * nk + nv + 2 * hv;
+    let pre_len = 2 * nk + nv + 2 * hv;
+    let xp = Array::try_concatenate(&[st_conv, qkv], 1)?;
+    let conv_next = xp.try_slice(1, 1, kk)?.try_copy()?;
 
     let pre_ins = vec![
-        st_conv.try_contiguous()?,
-        qkv.try_contiguous()?,
+        xp.try_contiguous()?,
         conv_w.try_contiguous()?,
         bl.try_contiguous()?,
         al.try_contiguous()?,
@@ -370,7 +346,6 @@ pub(crate) fn forward_t1_fused(
             dk: dk as u32,
             dv: dv as u32,
             kk: kk as u32,
-            write_conv_f32,
         },
         Dtype::F32,
         vec![pre_len],
@@ -378,17 +353,11 @@ pub(crate) fn forward_t1_fused(
         pre_ins,
     )?;
 
-    let conv_next = if write_conv_f32 {
-        pre.try_slice(0, 0, conv_off)?.try_reshape(&[1, k_prev, c_total])?
-    } else {
-        let xp = Array::try_concatenate(&[st_conv, qkv], 1)?;
-        xp.try_slice(1, 1, kk)?.try_copy()?
-    };
-    let q = pre.try_slice(0, conv_off, conv_off + nk)?.try_reshape(&[1, 1, hk, dk])?;
-    let k = pre.try_slice(0, conv_off + nk, conv_off + 2 * nk)?.try_reshape(&[1, 1, hk, dk])?;
-    let v = pre.try_slice(0, conv_off + 2 * nk, conv_off + 2 * nk + nv)?.try_reshape(&[1, 1, hv, dv])?;
-    let alpha = pre.try_slice(0, conv_off + 2 * nk + nv, conv_off + 2 * nk + nv + hv)?.try_reshape(&[1, 1, hv])?;
-    let beta = pre.try_slice(0, conv_off + 2 * nk + nv + hv, pre_len)?.try_reshape(&[1, 1, hv])?;
+    let q = pre.try_slice(0, 0, nk)?.try_reshape(&[1, 1, hk, dk])?;
+    let k = pre.try_slice(0, nk, 2 * nk)?.try_reshape(&[1, 1, hk, dk])?;
+    let v = pre.try_slice(0, 2 * nk, 2 * nk + nv)?.try_reshape(&[1, 1, hv, dv])?;
+    let alpha = pre.try_slice(0, 2 * nk + nv, 2 * nk + nv + hv)?.try_reshape(&[1, 1, hv])?;
+    let beta = pre.try_slice(0, 2 * nk + nv + hv, pre_len)?.try_reshape(&[1, 1, hv])?;
 
     let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, st_s)?;
 

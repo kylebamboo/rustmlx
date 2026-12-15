@@ -89,6 +89,36 @@ pub fn try_rel_sink_attention(
     window: u32,
     extent: usize,
 ) -> Result<Array> {
+    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, false)
+}
+
+/// Construct a Tier T1 `simdgroup_matrix` [`Prim::FastRelSinkAttention`] node (`ExecMode::Fast`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_fast_rel_sink_attention(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    rel_table: &Array,
+    tk: usize,
+    offset: u32,
+    window: u32,
+    extent: usize,
+) -> Result<Array> {
+    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rel_sink_attention(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    rel_table: &Array,
+    tk: usize,
+    offset: u32,
+    window: u32,
+    extent: usize,
+    fast: bool,
+) -> Result<Array> {
     let (&[b, h, tq, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
         return Err(Error::InvalidArgument(format!(
             "rel_sink_attention expects 4-D Q/K/V, got Q {:?}, K {:?}",
@@ -151,6 +181,11 @@ pub fn try_rel_sink_attention(
     let ext32 = u32_of(extent, "rel_sink_attention extent")?;
     let _ = u32_of(extent + 1, "rel_sink_attention rel_table width")?;
 
+    let prim = if fast {
+        Prim::FastRelSinkAttention { tk: tk32, offset, window, extent: ext32 }
+    } else {
+        Prim::RelSinkAttention { tk: tk32, offset, window, extent: ext32 }
+    };
     let qc = q.try_contiguous()?;
     let (kc, khs) = ensure_head_strided(k_store)?;
     let (vc, vhs) = ensure_head_strided(v_store)?;
@@ -158,22 +193,10 @@ pub fn try_rel_sink_attention(
         let kc = k_store.try_contiguous()?;
         let vc = v_store.try_contiguous()?;
         let rtc = rel_table.try_contiguous()?;
-        return Array::op(
-            Prim::RelSinkAttention { tk: tk32, offset, window, extent: ext32 },
-            dt,
-            vec![b, h, tq, d],
-            dev,
-            vec![qc, kc, vc, rtc],
-        );
+        return Array::op(prim, dt, vec![b, h, tq, d], dev, vec![qc, kc, vc, rtc]);
     }
     let rtc = rel_table.try_contiguous()?;
-    Array::op(
-        Prim::RelSinkAttention { tk: tk32, offset, window, extent: ext32 },
-        dt,
-        vec![b, h, tq, d],
-        dev,
-        vec![qc, kc, vc, rtc],
-    )
+    Array::op(prim, dt, vec![b, h, tq, d], dev, vec![qc, kc, vc, rtc])
 }
 
 /// GPU Metal encoder for [`Prim::RelSinkAttention`].

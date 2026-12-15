@@ -4,7 +4,8 @@
 
 use super::{
     Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2LoopLayer, depth_mix,
-    l2_clip_f32, loop_control, shortconv, tau_table, try_rel_sink_attention,
+    l2_clip_f32, loop_control, shortconv, tau_table, try_fast_rel_sink_attention,
+    try_rel_sink_attention,
 };
 use crate::kvcache::KvCache;
 use crate::linear::sigmoid_f32;
@@ -170,15 +171,26 @@ fn run_layer(
     } else {
         (0, cfg.relative_extent)
     };
+    let use_fast_rel = model.exec_mode == crate::ExecMode::Fast && t >= 16;
     let attn_ctx = match state.cache {
-        None => try_rel_sink_attention(&q_heads, &k_heads, &v_heads, &rel_table, t, state.off32, window, extent)?,
+        None => {
+            if use_fast_rel {
+                try_fast_rel_sink_attention(&q_heads, &k_heads, &v_heads, &rel_table, t, state.off32, window, extent)?
+            } else {
+                try_rel_sink_attention(&q_heads, &k_heads, &v_heads, &rel_table, t, state.off32, window, extent)?
+            }
+        }
         Some(ca) => {
             let need = state.offset + t;
             let target = ca.config().rows_at(need);
             let (kn, vn) = (ca.store_rows(&k_heads)?, ca.store_rows(&v_heads)?);
             let (pk, pv) = ca.stores(il).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
             let (kb, vb) = (append_kv_4d(pk, &kn, state.offset, target)?, append_kv_4d(pv, &vn, state.offset, target)?);
-            let o = try_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, state.off32, window, extent)?;
+            let o = if use_fast_rel {
+                try_fast_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, state.off32, window, extent)?
+            } else {
+                try_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, state.off32, window, extent)?
+            };
             state.new_kv[il] = Some((kb, vb));
             o
         }
