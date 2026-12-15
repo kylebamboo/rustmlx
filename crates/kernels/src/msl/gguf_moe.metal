@@ -64,6 +64,59 @@ template <typename T, typename F>
     if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
 }
 
+// Narrow 8-column/TG gathered GGUF matvec & gate+up+SwiGLU schedules (`4 * nsg` K-segments/round):
+// saturates all 80 GPU cores when `ceil(N / 32) * T * kk` is small (e.g. Qwen4 `I_moe = 512, k_exp = 8`).
+template <typename T, typename F>
+[[kernel]] void gather_gguf_qmatvec_n8(device const typename T::bits* A   [[buffer(0)]],
+                                       device const uint*             QS  [[buffer(1)]],
+                                       device const uint*             MT  [[buffer(2)]],
+                                       device typename T::bits*       C   [[buffer(4)]],
+                                       constant RxGatherParams&       P   [[buffer(5)]],
+                                       device const uint*             idx [[buffer(6)]],
+                                       uint3 tg [[threadgroup_position_in_grid]],
+                                       uint3 lt [[thread_position_in_threadgroup]],
+                                       uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvN8Smem sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 8u;
+    const uint e = idx[P.idx_off + r];
+    if (e >= P.e) {
+        if ((lt.x >> 3) == 0u && n0 + (lt.x & 7u) < P.n) {
+            C[ulong(r) * P.n + n0 + (lt.x & 7u)] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        }
+        return;
+    }
+    const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    const RxQmvGguf<T, F> src{QS, MT, P.k, e * P.n};
+    rx_qmv_row_n8<T>(A, a_base, P.x_cs, src, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
+}
+
+template <typename T, typename F>
+[[kernel]] void gather_gguf_qmatvec_swiglu_n8(device const typename T::bits* A   [[buffer(0)]],
+                                              device const uint*             GQ  [[buffer(1)]],
+                                              device const uint*             GM  [[buffer(2)]],
+                                              device const uint*             UQ  [[buffer(3)]],
+                                              device typename T::bits*       C   [[buffer(4)]],
+                                              constant RxGatherParams&       P   [[buffer(5)]],
+                                              device const uint*             idx [[buffer(6)]],
+                                              device const uint*             UM  [[buffer(7)]],
+                                              uint3 tg [[threadgroup_position_in_grid]],
+                                              uint3 lt [[thread_position_in_threadgroup]],
+                                              uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvN8Smem sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 8u, col_l = lt.x & 7u;
+    const uint e = idx[P.idx_off + r];
+    const bool out = (lt.x >> 3) == 0u && n0 + col_l < P.n;
+    if (e >= P.e) {
+        if (out) C[ulong(r) * P.n + n0 + col_l] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        return;
+    }
+    const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
+    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
+    float tot[2];
+    rx_qmv_rows_n8<T, RxQmvGguf<T, F>, 2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    if (out) C[ulong(r) * P.n + n0 + col_l] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
+}
+
 // Grid (ceil(N / BN), max_items); WX x WY threads. Item = (expert, up to BM rows), from
 // `moe_bucket`: the tiled core with the gathered-row A loader and the dequantising GGUF B tile.
 template <typename T, typename F, typename C, bool PF = false>
@@ -109,7 +162,9 @@ template <typename T, typename F, typename C>
 
 #define RX_INST_GATHER_GGUF1(FN, F, TN, T)                                                                          \
     RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                                   \
+    RX_INSTANTIATE("gather_gguf_qmatvec_n8_" #FN "_" #TN, gather_gguf_qmatvec_n8, T, F)                             \
     RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)                     \
+    RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_n8_" #FN "_" #TN, gather_gguf_qmatvec_swiglu_n8, T, F)               \
     RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSeg64, false)                 \
     RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall, true)            \
     RX_INSTANTIATE("gather_gguf_qmatmul_t_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmBig)                      \

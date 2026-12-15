@@ -289,9 +289,128 @@ template <typename T, typename KV>
     }
 }
 
-#define RX_INST_REL_SINK_KV(N, T, KV)                                  \
-    RX_INSTANTIATE("rel_sink_scores_" N, rel_sink_scores, T, KV)       \
-    RX_INSTANTIATE("rel_sink_pv_" N, rel_sink_pv, T, KV)
+// Single-simdgroup (`32` keys/TG) Stage 1 decode kernel (`gc_cur <= 8, D <= 256`): expands key-tile
+// parallelism 8x so all GQA query heads share one `K` load (`gc = G`) across all 80 GPU cores.
+template <typename T, typename KV>
+[[kernel]] void rel_sink_scores_k32(device const typename T::bits*  Q  [[buffer(0)]],
+                                    device const typename KV::bits* K  [[buffer(1)]],
+                                    device const float*             RT [[buffer(2)]],
+                                    device float*                   S  [[buffer(3)]],
+                                    constant RxRelSinkAttnParams&   P  [[buffer(4)]],
+                                    uint3 tg   [[threadgroup_position_in_grid]],
+                                    uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup typename T::bits qs[8][256];
+    const uint G = P.h / P.hkv, g_base = P.g0 + tg.z * P.gc;
+    if (g_base >= G) return;
+    const uint gc_cur = min(P.gc, G - g_base);
+    const uint l = tg.x * RX_SIMD + lane, q_grp = tg.y;
+    const uint il = q_grp % P.q_c, bhk = q_grp / P.q_c, hk = bhk % P.hkv, b = bhk / P.hkv;
+    const uint i = P.q_i0 + il;
+    const RxRelSinkVis vis = rx_rel_sink_vis(i, P);
+    if (tg.x * RX_SIMD >= vis.n_vis) return;
+    for (uint g = 0u; g < gc_cur; ++g) {
+        device const typename T::bits* q_ptr = Q + ((ulong(b) * P.h + hk * G + g_base + g) * P.tq + i) * P.d;
+        for (uint dd = lane; dd < P.d; dd += RX_SIMD) qs[g][dd] = q_ptr[dd];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (l >= vis.n_vis) return;
+    const uint pk = vis.w0 + l;
+    device const typename KV::bits* k_row = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(pk) * P.d;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint dd = 0u; dd < P.d; ++dd) {
+        const float kv = KV::load(k_row[dd]);
+        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+            if (g < gc_cur) acc[g] = fma(T::load(qs[g][dd]), kv, acc[g]);
+        }
+    }
+    const float scale = as_type<float>(P.scale_bits);
+    const uint dist = (P.offset + i) - pk;
+    const uint bucket = dist < P.extent ? dist : P.extent;
+    const uint rt_width = P.extent + 1u;
+    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+        if (g < gc_cur) {
+            const uint h = hk * G + g_base + g;
+            const float qk = rx_round<T>(acc[g]) * scale;
+            const float rb = RT[((ulong(b) * P.h + h) * P.tq + i) * rt_width + bucket];
+            S[((ulong(b) * P.h + h) * P.q_c + il) * P.max_vis + l] = (qk + rb) + 0.0f;
+        }
+    }
+}
+
+// Wide 256-thread (`8` simdgroups covering `D <= 256` in one TG) Stage 3 for multi-query prefill
+// (`gc_cur > 1`): stages `p_s[8][32]` once per 32-key step across all 8 `dd` tiles (`0-ULP`).
+template <typename T, typename KV>
+[[kernel]] void rel_sink_pv_wide(device const float*             S [[buffer(0)]],
+                                 device const typename KV::bits* V [[buffer(1)]],
+                                 device typename T::bits*        O [[buffer(2)]],
+                                 constant RxRelSinkAttnParams&   P [[buffer(3)]],
+                                 uint3 tg   [[threadgroup_position_in_grid]],
+                                 uint  lane [[thread_index_in_simdgroup]],
+                                 uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float p_s[8][RX_SIMD];
+    const uint dd = sg * RX_SIMD + lane, q_grp = tg.y, G = P.h / P.hkv, g_base = P.g0 + tg.z * P.gc;
+    if (q_grp >= P.b * P.hkv * P.q_c || g_base >= G) return;
+    const uint gc_cur = min(P.gc, G - g_base);
+    const uint il = q_grp % P.q_c, bhk = q_grp / P.q_c, hk = bhk % P.hkv, b = bhk / P.hkv;
+    const uint i = P.q_i0 + il;
+    const RxRelSinkVis vis = rx_rel_sink_vis(i, P);
+    if (vis.n_vis == 0u) {
+        if (dd < P.d) {
+            for (uint g = 0u; g < gc_cur; ++g) {
+                O[((ulong(b) * P.h + hk * G + g_base + g) * P.tq + i) * P.d + dd] = T::store(0.0f);
+            }
+        }
+        return;
+    }
+    device const typename KV::bits* v_win = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(vis.w0) * P.d;
+    const ulong p_stride = ulong(P.q_c) * P.max_vis;
+    device const float* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_vis;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint l0 = 0u; l0 < vis.n_vis; l0 += RX_SIMD) {
+        const uint l_lane = l0 + lane;
+        if (sg < gc_cur) p_s[sg][lane] = l_lane < vis.n_vis ? p0[ulong(sg) * p_stride + l_lane] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint chunk = min(uint(RX_SIMD), vis.n_vis - l0);
+        if (dd < P.d) {
+            if (chunk == RX_SIMD) {
+                _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                    float vv_b[8];
+                    const ulong base_row = ulong(l0 + batch * 8u);
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        vv_b[u] = KV::load(v_win[(base_row + u) * P.d + dd]);
+                    }
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const uint mu = batch * 8u + u;
+                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                            if (g < gc_cur) acc[g] = fma(p_s[g][mu], vv_b[u], acc[g]);
+                        }
+                    }
+                }
+            } else {
+                for (uint u = 0u; u < chunk; ++u) {
+                    const float vv = KV::load(v_win[ulong(l0 + u) * P.d + dd]);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(p_s[g][u], vv, acc[g]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (dd < P.d) {
+        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+            if (g < gc_cur) {
+                O[((ulong(b) * P.h + hk * G + g_base + g) * P.tq + i) * P.d + dd] = T::store(acc[g]);
+            }
+        }
+    }
+}
+
+#define RX_INST_REL_SINK_KV(N, T, KV)                                           \
+    RX_INSTANTIATE("rel_sink_scores_" N, rel_sink_scores, T, KV)                \
+    RX_INSTANTIATE("rel_sink_scores_k32_" N, rel_sink_scores_k32, T, KV)        \
+    RX_INSTANTIATE("rel_sink_pv_" N, rel_sink_pv, T, KV)                        \
+    RX_INSTANTIATE("rel_sink_pv_wide_" N, rel_sink_pv_wide, T, KV)
 
 RX_INST_REL_SINK_KV("f32", RxF32, RxF32)
 RX_INST_REL_SINK_KV("f16", RxF16, RxF16)

@@ -114,9 +114,25 @@ pub(crate) fn encode_gpu(
         Prim::GatherGgufSwiGlu(fmt) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (n, k) = (node.shape()[2], x.shape()[2]);
+            let rows = x.shape()[0] * x.shape()[1];
             let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
             p.aux = (-1.0f32).to_bits();
-            enc.set_pipeline(&*ctx.pipeline(&format!("gather_gguf_qmatvec_swiglu_{}_{}", fmt.name(), dt.name()))?);
+            let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;
+            let (kname, cols, tpg) = if use_n8 {
+                let nseg = k.div_ceil(reference::linalg::QSEG);
+                (
+                    format!("gather_gguf_qmatvec_swiglu_n8_{}_{}", fmt.name(), dt.name()),
+                    8usize,
+                    32 * nseg.div_ceil(4).clamp(1, 2),
+                )
+            } else {
+                (
+                    format!("gather_gguf_qmatvec_swiglu_{}_{}", fmt.name(), dt.name()),
+                    32usize,
+                    crate::eval::qmv_threads(k),
+                )
+            };
+            enc.set_pipeline(&*ctx.pipeline(&kname)?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             for (slot, j) in [(1, 2), (2, 3), (3, 4), (7, 5)] {
                 enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
@@ -124,7 +140,7 @@ pub(crate) fn encode_gpu(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(6, ins[1].buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(cols), rows, 1), MTLSize::x(tpg));
             Ok(1)
         }
         Prim::GatherMatmulDw { e } => {
@@ -231,13 +247,28 @@ pub(crate) fn encode_gpu(
             if let Prim::GatherGgufMatmul(fmt) = prim
                 && rows <= GATHER_QMV_MAX_ROWS
             {
-                enc.set_pipeline(&*ctx.pipeline(&format!("gather_gguf_qmatvec_{}_{}", fmt.name(), dt.name()))?);
+                let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;
+                let (kname, cols, tpg) = if use_n8 {
+                    let nseg = k.div_ceil(reference::linalg::QSEG);
+                    (
+                        format!("gather_gguf_qmatvec_n8_{}_{}", fmt.name(), dt.name()),
+                        8usize,
+                        32 * nseg.div_ceil(4).clamp(1, 2),
+                    )
+                } else {
+                    (
+                        format!("gather_gguf_qmatvec_{}_{}", fmt.name(), dt.name()),
+                        32usize,
+                        crate::eval::qmv_threads(k),
+                    )
+                };
+                enc.set_pipeline(&*ctx.pipeline(&kname)?);
                 enc.set_buffer(0, ins[0].buffer(), 0);
                 planes(enc);
                 enc.set_buffer(4, out.buffer(), 0);
                 enc.set_bytes(5, &p.to_bytes());
                 enc.set_buffer(6, ins[1].buffer(), 0);
-                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(crate::eval::qmv_threads(k)));
+                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(cols), rows, 1), MTLSize::x(tpg));
                 return Ok(1);
             }
             if let Prim::GatherQMatmul { group, bits } = prim

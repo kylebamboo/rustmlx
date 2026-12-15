@@ -104,12 +104,17 @@ impl HcMixer {
         };
         let lo_act = silu_f32(&lo.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let gate = self.up.forward_with(&lo_act, mm)?;
-        let sig = sigmoid_f32(&gate.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-        let gated = xn.try_binary(&sig, BinaryOp::Mul)?.try_reshape(&[b, t, hc, d])?;
-        let mut acc = gated.try_slice(2, 0, 1)?.try_reshape(&[b, t, d])?;
+        let xn_4d = xn.try_reshape(&[b, t, hc, d])?;
+        let gate_4d = gate.try_reshape(&[b, t, hc, d])?;
+        let stream_gated = |s: usize| -> Result<Array> {
+            let xs = xn_4d.try_slice(2, s, s + 1)?.try_reshape(&[b, t, d])?;
+            let gs = gate_4d.try_slice(2, s, s + 1)?.try_reshape(&[b, t, d])?;
+            let sig_s = sigmoid_f32(&gs.try_astype(Dtype::F32)?)?.try_astype(dt)?;
+            xs.try_binary(&sig_s, BinaryOp::Mul)
+        };
+        let mut acc = stream_gated(0)?;
         for s in 1..hc {
-            let gs = gated.try_slice(2, s, s + 1)?.try_reshape(&[b, t, d])?;
-            acc = acc.try_binary(&gs, BinaryOp::Add)?;
+            acc = acc.try_binary(&stream_gated(s)?, BinaryOp::Add)?;
         }
         Ok((acc.try_binary(&inv_hc, BinaryOp::Mul)?, inj))
     }

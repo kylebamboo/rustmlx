@@ -341,43 +341,48 @@ struct RxGgufTile {
     enum : uint {
         PER = F::PER,
         WPT = C::BK / PER,
+        TP_COL = C::NT / C::BN,
+        GRP = WPT < TP_COL ? WPT : TP_COL,
+        W_SUB = WPT / GRP,
     };
-    static_assert(C::BK == 16u && C::NT >= C::BN && 16u % F::PER == 0u,
-                  "each of the first BN threads stages one column's 16-element segment");
+    static_assert(C::BK == 16u && C::NT >= C::BN && (C::NT % C::BN) == 0u && 16u % F::PER == 0u && (WPT % GRP) == 0u,
+                  "GRP threads per column partition each 16-element GGUF segment");
     typedef typename F::Meta Meta;
     device const uint* QS;
     device const uint* MT;
     uint n_lim, K;
     uint c0; // first stored row (the gathered kernels: expert e's rows start at e * N)
-    uint w[WPT];
+    uint w[W_SUB];
     Meta m;
 
     void fetch(uint col0, uint k0, uint tid) thread {
-        const uint col = col0 + tid;
-        const bool ok = tid < C::BN && col < n_lim;
-        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER;
+        const uint col_l = tid % C::BN, sub = tid / C::BN, jj0 = sub * W_SUB;
+        const uint col = col0 + col_l;
+        const bool ok = sub < GRP && col < n_lim;
+        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER + jj0;
         if (ok) {
-            if (WPT == 4u) {
+            if (W_SUB == 4u) {
                 const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
-                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = v[jj];
-            } else if (WPT == 2u) {
+                _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = v[jj];
+            } else if (W_SUB == 2u) {
                 const packed_uint2 v = *(device const packed_uint2*)(QS + wi);
-                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = v[jj];
+                _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = v[jj];
             } else {
-                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = QS[wi + jj];
+                _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = QS[wi + jj];
             }
             m = F::seg(MT, c0 + col, k0, K);
         } else {
-            _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = 0u;
+            _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = 0u;
             m = F::none();
         }
     }
     void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
-        if (tid < C::BN) {
-            _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) {
-                const Meta mw = F::word(m, jj);
+        const uint col_l = tid % C::BN, sub = tid / C::BN, jj0 = sub * W_SUB;
+        if (sub < GRP) {
+            _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) {
+                const Meta mw = F::word(m, jj0 + jj);
                 _Pragma("unroll") for (uint e = 0; e < PER; ++e) {
-                    S[jj * PER + e][tid] = F::deq(w[jj], e, mw);
+                    S[(jj0 + jj) * PER + e][col_l] = F::deq(w[jj], e, mw);
                 }
             }
         }

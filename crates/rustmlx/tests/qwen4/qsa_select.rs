@@ -108,6 +108,7 @@ fn qsa_select_14k_small_and_17k_large_pool_paths_match_cpu_0_ulp() {
                     w: Array::from_slice(&kw_v, &[d_idx, d_model], dev).unwrap(),
                     bias: None,
                 },
+                qk_proj: None,
                 q_norm: Array::from_slice(&qn_v, &[d_idx], dev).unwrap(),
                 k_norm: Array::from_slice(&kn_v, &[d_idx], dev).unwrap(),
                 num_heads: h_idx,
@@ -219,6 +220,60 @@ fn qsa_pv_32lane_simd_shuffle_handles_unaligned_head_dim_and_multi_chunk_keys_0_
             let g_gath = run(Device::Gpu, false);
             assert_eq!(g_cached, c_cached, "32-lane qsa_pv GPU != CPU for ({dt:?}, {kv_dt:?}), tq={tq}");
             assert_eq!(g_cached, g_gath, "32-lane qsa_pv != gathered for ({dt:?}, {kv_dt:?}), tq={tq}");
+        }
+    }
+}
+
+#[test]
+fn qsa_scores_k32_and_pv_g8_decode_and_mtp_verify_match_cpu_and_gathered_0_ulp() {
+    let mut rng = Rng(0x9a51_2027_8877_4411);
+    let (b, h, hkv, tk, max_keys, d) = (1usize, 16usize, 2usize, 160usize, 103usize, 256usize);
+    for tq in [1usize, 4usize] {
+        let q_v = (0..b * h * tq * d).map(|_| rng.next_f32(0.5)).collect::<Vec<_>>();
+        let k_v = (0..b * hkv * tk * d).map(|_| rng.next_f32(0.5)).collect::<Vec<_>>();
+        let v_v = (0..b * hkv * tk * d).map(|_| rng.next_f32(0.5)).collect::<Vec<_>>();
+
+        let mut idx_v = vec![0u32; b * tq * max_keys];
+        let mut cnt_v = vec![0u32; b * tq];
+        let row_counts: Vec<usize> = (0..tq).map(|i| 103 - i * 17).collect();
+        for (i, &c) in row_counts.iter().enumerate() {
+            cnt_v[i] = c as u32;
+            for m in 0..c {
+                idx_v[i * max_keys + m] = ((m + i * 5) % tk) as u32;
+            }
+        }
+
+        for (dt, kv_dt) in [
+            (Dtype::F32, Dtype::F32),
+            (Dtype::F32, Dtype::BF16),
+            (Dtype::F32, Dtype::F16),
+            (Dtype::BF16, Dtype::BF16),
+            (Dtype::F16, Dtype::F16),
+        ] {
+            let run = |dev: Device, cached: bool| -> Vec<u32> {
+                let q = Array::from_slice(&q_v, &[b, h, tq, d], dev).unwrap().astype(dt);
+                let k = Array::from_slice(&k_v, &[b, hkv, tk, d], dev).unwrap().astype(kv_dt);
+                let v = Array::from_slice(&v_v, &[b, hkv, tk, d], dev).unwrap().astype(kv_dt);
+                let key_idx = Array::from_indices(&idx_v, &[b, tq, max_keys], dev).unwrap();
+                let counts = Array::from_indices(&cnt_v, &[b, tq], dev).unwrap();
+                let sel = QsaSelection::Gathered {
+                    key_idx,
+                    counts,
+                    row_counts: row_counts.clone(),
+                    max_keys,
+                };
+                let out = if cached {
+                    sparse_gqa_attention_cached(&q, &k, &v, tk, 0.0625, &sel, 0).unwrap()
+                } else {
+                    sparse_gqa_attention_gathered(&q, &k, &v, tk, 0.0625, &sel, 0).unwrap()
+                };
+                bits(&out)
+            };
+            let g_cached = run(Device::Gpu, true);
+            let c_cached = run(Device::Cpu, true);
+            let g_gath = run(Device::Gpu, false);
+            assert_eq!(g_cached, c_cached, "qsa_scores_k32/qsa_pv_g8 GPU != CPU for ({dt:?}, {kv_dt:?}), tq={tq}");
+            assert_eq!(g_cached, g_gath, "qsa_scores_k32/qsa_pv_g8 != gathered for ({dt:?}, {kv_dt:?}), tq={tq}");
         }
     }
 }

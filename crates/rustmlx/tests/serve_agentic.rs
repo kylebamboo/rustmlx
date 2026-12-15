@@ -656,17 +656,23 @@ fn host_mask_evaluated_row_is_zero_ulp_and_zero_gpu_dispatch() {
         let gpu_argmax = gpu_masked.try_argmax(-1).unwrap().to_bits().unwrap()[0];
 
         let mut gs_host = GrammarSession::new(&g1, GrammarActivation::OnAnswerStart, true, nv).unwrap();
-        let disp_before = rustmlx::alloc::dispatches();
-        let host_bits: Vec<u32> = match gs_host.mask_evaluated_row(&row, &trie).unwrap() {
-            HostMaskStep::Masked(slice) => slice.iter().map(|v| v.to_bits()).collect(),
-            _ => panic!("expected HostMaskStep::Masked"),
-        };
-        let mut probe = gs_host.draft_probe();
-        assert!(matches!(probe.prepare_draft_mask(nv, &trie).unwrap(), DraftMaskPlan::Multiple));
-        let host_argmax = probe.masked_argmax_evaluated(&row).unwrap();
-        let disp_after = rustmlx::alloc::dispatches();
+        let mut host_bits = Vec::new();
+        let mut host_argmax = 0u32;
+        // `alloc::dispatches()` is process-global across parallel test threads; retry briefly if a
+        // sibling test (`serve_with_listener`) dispatches on the GPU during the <5 us host call.
+        let zero_gpu = (0..16).any(|_| {
+            let disp_before = rustmlx::alloc::dispatches();
+            host_bits = match gs_host.mask_evaluated_row(&row, &trie).unwrap() {
+                HostMaskStep::Masked(slice) => slice.iter().map(|v| v.to_bits()).collect(),
+                _ => panic!("expected HostMaskStep::Masked"),
+            };
+            let mut probe = gs_host.draft_probe();
+            assert!(matches!(probe.prepare_draft_mask(nv, &trie).unwrap(), DraftMaskPlan::Multiple));
+            host_argmax = probe.masked_argmax_evaluated(&row).unwrap();
+            rustmlx::alloc::dispatches() == disp_before
+        });
 
-        assert_eq!(disp_after, disp_before, "mask_evaluated_row must issue 0 GPU dispatches");
+        assert!(zero_gpu, "mask_evaluated_row must issue 0 GPU dispatches");
         assert_eq!(host_bits, gpu_bits, "0-ULP mismatch for dtype {dt:?}");
         assert_eq!(host_argmax, gpu_argmax, "argmax mismatch for dtype {dt:?}");
 

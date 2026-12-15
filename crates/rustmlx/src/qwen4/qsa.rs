@@ -35,6 +35,9 @@ pub enum QsaSelection {
 pub struct QsaIndexer {
     pub q_proj: Linear,
     pub k_proj: Linear,
+    /// Optional row-stacked `[q_proj; k_proj]` (`[num_heads * head_dim + head_dim, D]`) sharing
+    /// the same underlying `Storage` as `q_proj` and `k_proj` (`0` extra RAM, 1 fused wave).
+    pub qk_proj: Option<Linear>,
     pub q_norm: Array,
     pub k_norm: Array,
     pub num_heads: usize,
@@ -132,6 +135,7 @@ impl QsaIndexer {
     fn update_caches_and_pool(
         &self,
         cur: &Array,
+        k_new_pre: Option<Array>,
         prev_k_buf: Option<&Array>,
         prev_pool_buf: Option<&Array>,
         cache_cfg: Option<&KvCacheConfig>,
@@ -145,7 +149,10 @@ impl QsaIndexer {
         let (b, t_q, r) = (cur.shape()[0], cur.shape()[1], self.kpool);
         let t_k = offset + t_q;
         let n_pool = t_k / r;
-        let k_new = self.k_proj.forward_with(cur, mm)?.try_astype(Dtype::F32)?;
+        let k_new = match k_new_pre {
+            Some(kn) => kn,
+            None => self.k_proj.forward_with(cur, mm)?.try_astype(Dtype::F32)?,
+        };
         let (k_store, next_k_buf) = match cache_cfg {
             Some(cfg) => {
                 let buf = append_rows_3d(prev_k_buf, &k_new, offset, cfg.rows_at(t_k))?;
@@ -175,9 +182,9 @@ impl QsaIndexer {
                     rope_end,
                 )?;
                 // `append_kv_4d` zero-fills unused capacity slots `n_pool..pool_cap` whenever a
-                // fresh bucketed buffer is allocated (`prev_pool_buf` absent or grown), so
-                // `head_scores` can multiply against fixed-shape `[B, 1, pool_cap, head_dim]`
-                // during decode (`t_q == 1`) and hit the fusion plan cache on every token.
+                // fresh bucketed buffer is allocated (`prev_pool_buf` absent or grown). Slicing to
+                // 64-block (`256`-token) granularity during decode trims wasted padding rows while
+                // hitting the plan cache on 255 of every 256 tokens (`0-ULP`).
                 append_kv_4d(prev_pool_buf, &delta_blocks, prev_pool_n, pool_cap)?
             } else {
                 prev_pool_buf
@@ -185,7 +192,12 @@ impl QsaIndexer {
                     .ok_or_else(|| Error::Internal("missing cached QSA pool buffer".into()))?
             };
             let view = if t_q == 1 {
-                pool_buf.clone()
+                let aligned = n_pool.next_multiple_of(64).min(pool_cap);
+                if aligned < pool_cap {
+                    pool_buf.try_slice(2, 0, aligned)?
+                } else {
+                    pool_buf.clone()
+                }
             } else {
                 pool_buf.try_slice(2, 0, n_pool)?
             };
@@ -207,17 +219,21 @@ impl QsaIndexer {
     fn head_scores(
         &self,
         cur: &Array,
+        q_raw_pre: Option<Array>,
         k_pool: &Array,
         cos_q: &Array,
         sin_q: &Array,
         mm: crate::MatmulImpl,
     ) -> Result<Array> {
         let (b, t_q, n_pool, dev) = (cur.shape()[0], cur.shape()[1], k_pool.shape()[2], cur.device());
-        let q_raw = self
-            .q_proj
-            .forward_with(cur, mm)?
-            .try_astype(Dtype::F32)?
-            .try_reshape(&[b, t_q, self.num_heads, self.head_dim])?;
+        let q_raw = match q_raw_pre {
+            Some(qr) => qr.try_reshape(&[b, t_q, self.num_heads, self.head_dim])?,
+            None => self
+                .q_proj
+                .forward_with(cur, mm)?
+                .try_astype(Dtype::F32)?
+                .try_reshape(&[b, t_q, self.num_heads, self.head_dim])?,
+        };
         let q_idx = q_raw
             .try_transpose(&[0, 2, 1, 3])?
             .try_rms_norm(&self.q_norm, self.eps)?
@@ -271,6 +287,7 @@ impl QsaIndexer {
         u32::try_from(t_k).map_err(|_| Error::Unsupported("QSA key length beyond 2^32-1".into()))?;
         let (_, next_k_buf, next_pool_buf) = self.update_caches_and_pool(
             cur,
+            None,
             prev_k_buf,
             prev_pool_buf,
             Some(cache_cfg),
@@ -320,8 +337,20 @@ impl QsaIndexer {
         }
         u32::try_from(t_k).map_err(|_| Error::Unsupported("QSA key length beyond 2^32-1".into()))?;
 
+        let q_out = self.num_heads * self.head_dim;
+        let (q_pre, k_pre) = match self.qk_proj.as_ref().filter(|_| n_pool > b_top) {
+            Some(qk) => {
+                let qk_f32 = qk.forward_with(cur, mm)?.try_astype(Dtype::F32)?;
+                (
+                    Some(qk_f32.try_slice(-1, 0, q_out)?),
+                    Some(qk_f32.try_slice(-1, q_out, q_out + self.head_dim)?),
+                )
+            }
+            None => (None, None),
+        };
         let (k_pool, next_k, next_pool) = self.update_caches_and_pool(
             cur,
+            k_pre,
             prev_k_buf,
             prev_pool_buf,
             cache_cfg,
@@ -336,7 +365,7 @@ impl QsaIndexer {
             return Ok((QsaSelection::AllCausal, next_k, next_pool));
         };
 
-        let s_vis = self.head_scores(cur, &k_pool, cos_q, sin_q, mm)?;
+        let s_vis = self.head_scores(cur, q_pre, &k_pool, cos_q, sin_q, mm)?;
         let mut row_counts = Vec::with_capacity(t_q);
         let mut max_keys = b_top * r;
         for i in 0..t_q {

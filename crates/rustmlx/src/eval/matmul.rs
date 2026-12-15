@@ -50,7 +50,7 @@ pub(crate) fn kernel(p: &MatmulParams) -> &'static str {
 /// Ultra (`bench_matvec`, chained, K = 2048): a narrow layer has too few threadgroups to cover
 /// the tile round trips, e.g. the MoE router (F32 [128, 2048]: 35.8 -> 27.9 us per node on the
 /// 30B; docs/MATMUL_TUNING.md "the MoE router"). On bf16 the chain is the floor (no gain, no loss).
-pub(crate) const NARROW_MAX_N: u32 = 256;
+pub(crate) const NARROW_MAX_N: u32 = 640;
 
 /// Whether a plain dense matmul runs `matvec1n` by the rule (same bits as `matvec1`: the
 /// schedule only); [`plain_pipeline`] may still fall back to `matvec1`.

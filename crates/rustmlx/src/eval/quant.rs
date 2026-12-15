@@ -124,18 +124,20 @@ pub(super) fn affine_profile_label(x: &Array, wq: &Array) -> &'static str {
     }
 }
 
-/// Rows (`M * batch`) above which `Prim::GgufMatmul` (`F32` input/output, `[N, K]` f32 weight
-/// `<= 128 MiB`) transiently dequantises one projection at a time into `GpuBatch::dequant_scratch`
-/// via `gguf_dequantize_seg16_<fmt>_f32` and runs `seg_matmul_f32`.
-///
-/// Measured on M3 Ultra (`Qwen4-35B-A3B` `UD-Q6_K_XL` `Q8_0` dense projections, `323` nodes):
-/// because `Q8_0` (`1.0625 B/elem`) is 3.76x smaller in DRAM than an `[N, K]` `f32` buffer (`4 B/elem`),
-/// writing + re-reading `[N, K]` `f32` only beats `RxGgufTile`'s single-read `Q8_0` streaming once
-/// `M` exceeds ~`4096` (`64` 64-row `M`-tiles, where `64 * 1.0625 = 68 B` > `4 + 64 * 4` amortized
-/// with `vec4` `float4` loads vs scalar `QS` loads, or on heavier K/IQ super-block formats at large
-/// `M`). Setting `GGUF_PREFILL_DEQUANT_MIN_M = 4096` keeps `M <= 4096` on zero-scratch `gguf_qmatmul`
-/// (with `RxGgufTile` deduplicated `F::seg` + contiguous `[1, T, K] -> [T, K]` batch collapse).
-pub(crate) const GGUF_PREFILL_DEQUANT_MIN_M: usize = 4096;
+/// Format-aware row threshold (`M * batch`) above which `Prim::GgufMatmul` (`F32` input/output,
+/// `[N, K]` f32 weight `<= 128 MiB`) transiently dequantises once into `GpuBatch::dequant_scratch`
+/// via `gguf_dequantize_seg16_<fmt>_f32` and runs `seg_matmul_f32`:
+/// - `Q8_0` / `Q4_0` / `Q4_1` / `Q5_0` / `Q5_1`: `4096` (cheap 32-elem blocks; streaming wins at `M <= 4096`),
+/// - `Q4_K`: `1024`,
+/// - `Q6_K` / `Q5_K` / `Q3_K` / `Q2_K` / `IQ*`: `512` (dequantise once per `2048` prefill chunk instead of `32x`).
+pub(crate) const fn gguf_prefill_dequant_min_m(fmt: reference::gguf::GgufFormat) -> usize {
+    use reference::gguf::GgufFormat::{Q4_0, Q4_1, Q4K, Q5_0, Q5_1, Q8_0};
+    match fmt {
+        Q8_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 => 4096,
+        Q4K => 1024,
+        _ => 512,
+    }
+}
 
 /// Maximum transient `[N, K]` f32 weight scratch (`128 MiB`, half of `BATCH_MAX_BYTES`; `0 B`
 /// persistent dequant cache).
@@ -156,7 +158,7 @@ pub(crate) fn gguf_prefill_dequant_bytes(prim: Prim, node: &Array, inputs: &[Arr
     }
     let k = x.shape()[nd - 1];
     let total_rows = x.shape()[..nd - 1].iter().try_fold(1usize, |a, &d| a.checked_mul(d))?;
-    if total_rows <= GGUF_PREFILL_DEQUANT_MIN_M {
+    if total_rows <= gguf_prefill_dequant_min_m(fmt) {
         return None;
     }
     let wq = inputs.get(1)?;
@@ -513,7 +515,9 @@ mod tests {
     fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
         use crate::gguf::GgmlType;
         use crate::{Device, GgufFormat, GgufWeight};
-        assert_eq!(GGUF_PREFILL_DEQUANT_MIN_M, 4096);
+        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q8_0), 4096);
+        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q4K), 1024);
+        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q6K), 512);
         assert_eq!(GGUF_PREFILL_DEQUANT_CAP, 128 << 20);
         let (n, k) = (16usize, 256usize);
         let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 1.25).collect();
@@ -524,17 +528,18 @@ mod tests {
             (GgufFormat::Q2K, GgmlType::Q2_K),
             (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
         ] {
+            let min_m = gguf_prefill_dequant_min_m(fmt);
             let raw = crate::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
             let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
             let wc = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
-            for m in [4096usize, 4112] {
+            for m in [min_m, min_m + 16] {
                 let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.071).cos() * 0.9).collect();
                 for shape in [vec![m, k], vec![2, m / 2, k]] {
                     let xg = Array::from_slice(&x_vals, &shape, Device::Gpu).unwrap();
                     let xc = Array::from_slice(&x_vals, &shape, Device::Cpu).unwrap();
                     let yg = xg.try_gguf_matmul(&wg).unwrap();
                     if let Some((p, ins)) = yg.pending() {
-                        assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins).is_some(), m > 4096);
+                        assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins).is_some(), m > min_m);
                     }
                     let yc = xc.try_gguf_matmul(&wc).unwrap();
                     assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");

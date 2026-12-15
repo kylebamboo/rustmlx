@@ -258,9 +258,9 @@ static inline float rx_qmv_seg(threadgroup const float* xs, thread const Src& sr
     return acc;
 }
 
-template <typename T>
+template <typename T, uint ROWS, uint COLS>
 static inline void rx_qmv_fold_part(float p, thread float& tot, uint sg, uint lane, uint nsg, uint nseg, uint s0,
-                                    threadgroup float (&part)[RX_QMV_SG_MAX][32]) {
+                                    threadgroup float (&part)[ROWS][COLS]) {
     part[sg][lane] = p;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
@@ -488,24 +488,26 @@ static inline void rx_qmv_row(device const typename T::bits* A, long a_base, lon
 }
 
 // Narrow-N single-row schedule (`COLS = 8`, `4 * nsg` K-segments per round, 0-ULP identical).
-template <typename T, typename Src>
-static inline void rx_qmv_row_n8(device const typename T::bits* A, long a_base, long a_cs, thread const Src& src,
-                                 uint N, uint K, device typename T::bits* C, ulong c_base, uint n0, uint tid, uint nsg,
-                                 threadgroup RxQmvN8Smem& sm) {
+template <typename T, typename Src, uint NS>
+static inline void rx_qmv_rows_n8(device const typename T::bits* A, long a_base, long a_cs, thread const Src* src,
+                                  uint N, uint K, uint n0, uint tid, uint nsg, threadgroup RxQmvN8Smem& sm,
+                                  thread float (&tot)[NS]) {
     const uint col_l = tid & 7u, seg_slot = tid >> 3, col = n0 + col_l;
     const bool live = col < N;
     const uint nseg = (K + RX_QSEG - 1u) / RX_QSEG, spr = nsg * 4u;
-    float tot = -0.0f;
+    _Pragma("unroll") for (uint u = 0; u < NS; ++u) tot[u] = -0.0f;
 #if RX_MUTANT == 6
-    float carry = 0.0f;
+    float carry[NS];
+    _Pragma("unroll") for (uint u = 0; u < NS; ++u) carry[u] = 0.0f;
 #endif
     for (uint s0 = 0; s0 < nseg; s0 += spr) {
         const uint s = s0 + seg_slot, k0 = s * RX_QSEG;
         const bool seg_ok = s < nseg;
         const uint len = seg_ok ? min(K - k0, RX_QSEG) : 0u;
-        float pp = 0.0f;
+        float pp[NS];
+        _Pragma("unroll") for (uint u = 0; u < NS; ++u) pp[u] = 0.0f;
 #if RX_MUTANT == 6
-        if (seg_ok && live) pp = carry;
+        if (seg_ok && live) _Pragma("unroll") for (uint u = 0; u < NS; ++u) pp[u] = carry[u];
 #endif
         for (uint s_off = 0; s_off < RX_QSEG; s_off += 128u) {
             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
@@ -514,37 +516,29 @@ static inline void rx_qmv_row_n8(device const typename T::bits* A, long a_base, 
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (seg_ok && live && s_off < len) {
-                pp = rx_qmv_seg(sm.buf[seg_slot], src, col, k0 + s_off, min(len - s_off, 128u), pp);
+                const uint sub_len = min(len - s_off, 128u);
+                _Pragma("unroll") for (uint u = 0; u < NS; ++u) {
+                    pp[u] = rx_qmv_seg(sm.buf[seg_slot], src[u], col, k0 + s_off, sub_len, pp[u]);
+                }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 #if RX_MUTANT == 6
-        if (seg_ok && live) carry = pp;
+        if (seg_ok && live) _Pragma("unroll") for (uint u = 0; u < NS; ++u) carry[u] = pp[u];
 #endif
-        sm.buf[seg_slot][col_l] = pp;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (seg_slot == 0u) {
-            const uint ns = min(spr, nseg - s0);
-#if RX_MUTANT == 0 || RX_MUTANT == 6
-            for (uint j = 0; j < ns; ++j) tot = tot + sm.buf[j][col_l];
-#elif RX_MUTANT == 1
-            for (uint j = ns; j > 0u; --j) tot = tot + sm.buf[j - 1u][col_l];
-#elif RX_MUTANT == 2
-            for (uint j = 0; j < ns; j += 2u) tot = tot + (j + 1u < ns ? sm.buf[j][col_l] + sm.buf[j + 1u][col_l] : sm.buf[j][col_l]);
-#elif RX_MUTANT == 3
-            for (uint j = 0; j < ns; ++j) tot = s0 + j == 1u ? tot : tot + sm.buf[j][col_l];
-#elif RX_MUTANT == 4
-            for (uint j = 0; j < ns; ++j) {
-                const uint sv = s0 + j, tv = nseg < 3u ? sv : sv == 1u ? 2u : sv == 2u ? 1u : sv;
-                tot = tot + sm.buf[tv - s0][col_l];
-            }
-#elif RX_MUTANT == 5
-            for (uint j = 0; j < ns; ++j) tot = T::load(T::store(tot + sm.buf[j][col_l]));
-#endif
+        for (uint u = 0; u < NS; ++u) {
+            rx_qmv_fold_part<T>(pp[u], tot[u], seg_slot, col_l, spr, nseg, s0, sm.buf);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (seg_slot == 0u && live) C[c_base + col] = T::store(tot);
+}
+
+template <typename T, typename Src>
+static inline void rx_qmv_row_n8(device const typename T::bits* A, long a_base, long a_cs, thread const Src& src,
+                                 uint N, uint K, device typename T::bits* C, ulong c_base, uint n0, uint tid, uint nsg,
+                                 threadgroup RxQmvN8Smem& sm) {
+    float tot[1];
+    rx_qmv_rows_n8<T, Src, 1>(A, a_base, a_cs, &src, N, K, n0, tid, nsg, sm, tot);
+    if ((tid >> 3) == 0u && n0 + (tid & 7u) < N) C[c_base + n0 + (tid & 7u)] = T::store(tot[0]);
 }
 
 // The affine row (qmatvec, gather_qmatvec): weight planes WQ/S/Bz already offset to the

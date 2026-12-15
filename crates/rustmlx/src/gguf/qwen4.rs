@@ -327,9 +327,20 @@ impl Gguf {
             let indexer = if r > 0 {
                 let (nh, kd) = (q4.indexer_head_count, q4.indexer_key_length);
                 let q_out = nh.checked_mul(kd).ok_or_else(|| Error::Format("Qwen4 indexer head_count * key_length overflow".into()))?;
+                let q_raw = lin_2d(&format!("blk.{i}.indexer.q_proj.weight"), q_out, d)?;
+                let k_raw = lin_2d(&format!("blk.{i}.indexer.k_proj.weight"), kd, d)?;
+                let (q_proj, k_proj, qk_proj) = match Linear::fuse(&[&q_raw, &k_raw])? {
+                    Some(qk) => (
+                        qk.try_slice_rows(0, q_out)?,
+                        qk.try_slice_rows(q_out, q_out + kd)?,
+                        Some(qk),
+                    ),
+                    None => (q_raw, k_raw, None),
+                };
                 Some(QsaIndexer {
-                    q_proj: lin_2d(&format!("blk.{i}.indexer.q_proj.weight"), q_out, d)?,
-                    k_proj: lin_2d(&format!("blk.{i}.indexer.k_proj.weight"), kd, d)?,
+                    q_proj,
+                    k_proj,
+                    qk_proj,
                     q_norm: norm_f32(&format!("blk.{i}.indexer.q_norm.weight"), &[kd])?,
                     k_norm: norm_f32(&format!("blk.{i}.indexer.k_norm.weight"), &[kd])?,
                     num_heads: nh,
@@ -468,9 +479,20 @@ impl Gguf {
             let indexer = if r_mtp > 0 {
                 let (nh, kd) = (q4.indexer_head_count, q4.indexer_key_length);
                 let q_out = nh * kd;
+                let q_raw = lin_2d(&format!("blk.{im}.indexer.q_proj.weight"), q_out, d)?;
+                let k_raw = lin_2d(&format!("blk.{im}.indexer.k_proj.weight"), kd, d)?;
+                let (q_proj, k_proj, qk_proj) = match Linear::fuse(&[&q_raw, &k_raw])? {
+                    Some(qk) => (
+                        qk.try_slice_rows(0, q_out)?,
+                        qk.try_slice_rows(q_out, q_out + kd)?,
+                        Some(qk),
+                    ),
+                    None => (q_raw, k_raw, None),
+                };
                 Some(QsaIndexer {
-                    q_proj: lin_2d(&format!("blk.{im}.indexer.q_proj.weight"), q_out, d)?,
-                    k_proj: lin_2d(&format!("blk.{im}.indexer.k_proj.weight"), kd, d)?,
+                    q_proj,
+                    k_proj,
+                    qk_proj,
                     q_norm: norm_f32(&format!("blk.{im}.indexer.q_norm.weight"), &[kd])?,
                     k_norm: norm_f32(&format!("blk.{im}.indexer.k_norm.weight"), &[kd])?,
                     num_heads: nh,

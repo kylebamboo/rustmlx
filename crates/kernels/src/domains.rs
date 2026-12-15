@@ -113,7 +113,7 @@ impl Domain {
                     "sort.metal",
                     "moe.metal",
                 ],
-                &["qsa_attention.metal"],
+                &["qsa_select.metal", "qsa_attention.metal"],
             ),
             Domain::LinearAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],

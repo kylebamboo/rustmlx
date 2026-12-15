@@ -235,13 +235,26 @@ pub(crate) fn encode_gpu(
         params.q_c = qc as u32;
         let q_groups = b * hkv * qc;
 
-        let scores_gc = choose_qsa_gc(key_tiles.saturating_mul(q_groups), g_total, QSA_SCORES_MIN_TGS);
+        let use_scores_k32 = q_groups <= 8 && g_total <= 8 && d <= 256 && max_keys >= 64;
+        let (scores_gc, scores_tiles, scores_tpg) = if use_scores_k32 {
+            (g_total, max_keys.div_ceil(QSA_PV_SIMD), QSA_PV_SIMD)
+        } else {
+            (
+                choose_qsa_gc(key_tiles.saturating_mul(q_groups), g_total, QSA_SCORES_MIN_TGS),
+                key_tiles,
+                THREADGROUP,
+            )
+        };
         params.kv_bs = kbs32;
         params.kv_hs = khs32;
         params.g0 = 0;
         params.gc = scores_gc as u32;
         let pbytes = params.to_bytes();
-        enc.set_pipeline(&p_scores);
+        if use_scores_k32 {
+            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_scores_k32_{suffix}"))?);
+        } else {
+            enc.set_pipeline(&p_scores);
+        }
         enc.set_buffer(0, ins[0].buffer(), q.offset() * es_q);
         enc.set_buffer(1, ins[1].buffer(), k.offset() * es_kv);
         enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
@@ -249,8 +262,8 @@ pub(crate) fn encode_gpu(
         enc.set_buffer(4, sc.buffer(), 0);
         enc.set_bytes(5, &pbytes);
         enc.dispatch_threadgroups(
-            MTLSize::new(key_tiles, q_groups, g_total.div_ceil(scores_gc)),
-            MTLSize::new(THREADGROUP, 1, 1),
+            MTLSize::new(scores_tiles, q_groups, g_total.div_ceil(scores_gc)),
+            MTLSize::new(scores_tpg, 1, 1),
         );
         dispatches += 1;
 
@@ -264,14 +277,21 @@ pub(crate) fn encode_gpu(
         enc.dispatch_threadgroups(MTLSize::x(b * h * qc), MTLSize::x(THREADGROUP));
         dispatches += 1;
 
-        let pv_gc = choose_qsa_gc(d_tiles.saturating_mul(q_groups), g_total, QSA_PV_MIN_TGS);
+        let use_pv_g8 = g_total == 8 && d > 0 && d.is_multiple_of(4) && qc <= 8;
+        let pv_gc = if use_pv_g8 {
+            8
+        } else {
+            choose_qsa_gc(d_tiles.saturating_mul(q_groups), g_total, QSA_PV_MIN_TGS)
+        };
         params.kv_bs = vbs32;
         params.kv_hs = vhs32;
         params.g0 = 0;
         params.gc = pv_gc as u32;
         let pbytes_pv = params.to_bytes();
-        let use_wide = pv_gc > 1 && d <= THREADGROUP;
-        if use_wide {
+        let use_wide = !use_pv_g8 && pv_gc > 1 && d <= THREADGROUP;
+        if use_pv_g8 {
+            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_pv_g8_{suffix}"))?);
+        } else if use_wide {
             enc.set_pipeline(&*ctx.pipeline(&format!("qsa_pv_wide_{suffix}"))?);
         } else {
             enc.set_pipeline(&p_pv);
@@ -282,7 +302,12 @@ pub(crate) fn encode_gpu(
         enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
         enc.set_buffer(4, out.buffer(), 0);
         enc.set_bytes(5, &pbytes_pv);
-        if use_wide {
+        if use_pv_g8 {
+            enc.dispatch_threadgroups(
+                MTLSize::new(d / 4, q_groups, 1),
+                MTLSize::new(QSA_PV_SIMD, 1, 1),
+            );
+        } else if use_wide {
             enc.dispatch_threadgroups(
                 MTLSize::new(1, q_groups, g_total.div_ceil(pv_gc)),
                 MTLSize::new(THREADGROUP, 1, 1),

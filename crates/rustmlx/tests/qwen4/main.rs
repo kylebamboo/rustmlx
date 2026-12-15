@@ -111,6 +111,7 @@ fn qsa_lightning_indexer_reference_and_gpu_cpu_bit_exact() {
     let make_idx = |dev: Device| QsaIndexer {
         q_proj: Linear::Dense { w: Array::from_slice(&wq_v, &[nh * kd, d], dev).unwrap(), bias: None },
         k_proj: Linear::Dense { w: Array::from_slice(&wk_v, &[kd, d], dev).unwrap(), bias: None },
+        qk_proj: None,
         q_norm: Array::from_slice(&nq_v, &[kd], dev).unwrap(),
         k_norm: Array::from_slice(&nk_v, &[kd], dev).unwrap(),
         num_heads: nh,
@@ -386,6 +387,7 @@ fn qsa_incremental_pool_cache_and_gathered_sparse_attention_reference_parity() {
     let make_idx = |dev: Device| QsaIndexer {
         q_proj: Linear::Dense { w: Array::from_slice(&wq_v, &[nh * kd, d], dev).unwrap(), bias: None },
         k_proj: Linear::Dense { w: Array::from_slice(&wk_v, &[kd, d], dev).unwrap(), bias: None },
+        qk_proj: None,
         q_norm: Array::from_slice(&nq_v, &[kd], dev).unwrap(),
         k_norm: Array::from_slice(&nk_v, &[kd], dev).unwrap(),
         num_heads: nh,

@@ -265,21 +265,34 @@ pub(crate) fn encode_gpu(
         params.q_c = qc as u32;
         let q_groups = b * hkv * qc;
 
-        let scores_gc = crate::qwen4::choose_qsa_gc(key_tiles.saturating_mul(q_groups), g_total, REL_SCORES_MIN_TGS);
+        let use_scores_k32 = q_groups <= 16 && g_total <= 8 && d <= 256 && max_vis >= 64;
+        let (scores_gc, scores_tiles, scores_tpg) = if use_scores_k32 {
+            (g_total, max_vis.div_ceil(REL_PV_SIMD), REL_PV_SIMD)
+        } else {
+            (
+                crate::qwen4::choose_qsa_gc(key_tiles.saturating_mul(q_groups), g_total, REL_SCORES_MIN_TGS),
+                key_tiles,
+                THREADGROUP,
+            )
+        };
         params.kv_bs = kbs32;
         params.kv_hs = khs32;
         params.g0 = 0;
         params.gc = scores_gc as u32;
         let pbytes = params.to_bytes();
-        enc.set_pipeline(&p_scores);
+        if use_scores_k32 {
+            enc.set_pipeline(&*ctx.pipeline(&format!("rel_sink_scores_k32_{suffix}"))?);
+        } else {
+            enc.set_pipeline(&p_scores);
+        }
         enc.set_buffer(0, ins[0].buffer(), q.offset() * es_q);
         enc.set_buffer(1, ins[1].buffer(), k.offset() * es_kv);
         enc.set_buffer(2, ins[3].buffer(), rel_table.offset() * 4);
         enc.set_buffer(3, sc.buffer(), 0);
         enc.set_bytes(4, &pbytes);
         enc.dispatch_threadgroups(
-            MTLSize::new(key_tiles, q_groups, g_total.div_ceil(scores_gc)),
-            MTLSize::new(THREADGROUP, 1, 1),
+            MTLSize::new(scores_tiles, q_groups, g_total.div_ceil(scores_gc)),
+            MTLSize::new(scores_tpg, 1, 1),
         );
         dispatches += 1;
 
@@ -298,15 +311,27 @@ pub(crate) fn encode_gpu(
         params.g0 = 0;
         params.gc = pv_gc as u32;
         let pbytes_pv = params.to_bytes();
-        enc.set_pipeline(&p_pv);
+        let use_wide = pv_gc > 1 && d <= THREADGROUP;
+        if use_wide {
+            enc.set_pipeline(&*ctx.pipeline(&format!("rel_sink_pv_wide_{suffix}"))?);
+        } else {
+            enc.set_pipeline(&p_pv);
+        }
         enc.set_buffer(0, sc.buffer(), 0);
         enc.set_buffer(1, ins[2].buffer(), v.offset() * es_kv);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &pbytes_pv);
-        enc.dispatch_threadgroups(
-            MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
-            MTLSize::new(REL_PV_SIMD, 1, 1),
-        );
+        if use_wide {
+            enc.dispatch_threadgroups(
+                MTLSize::new(1, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(THREADGROUP, 1, 1),
+            );
+        } else {
+            enc.dispatch_threadgroups(
+                MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(REL_PV_SIMD, 1, 1),
+            );
+        }
         dispatches += 1;
 
         i0 += qc;

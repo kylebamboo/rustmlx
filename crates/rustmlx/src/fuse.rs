@@ -41,7 +41,7 @@ mod rope;
 /// Buffer slots: head inputs (<= 4) + externals + member outputs (at most one per member)
 /// + 1 layout must stay within Metal's 31.
 const MAX_SLOTS: usize = 31;
-const MAX_MEMBERS: usize = 24;
+const MAX_MEMBERS: usize = 36;
 
 /// A region head: a producer whose kernel hands each stored output to the region epilogue.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
