@@ -5,7 +5,7 @@ reference (T2), with zero external crates. M3 first.
 
 Rules for every phase:
 - No new primitive without a `reference` twin and a test that fails if the bits differ.
-- The default path stays T2. Fast paths that cannot be proven exact are opt-in (T1).
+- Library APIs, training, and the test suite default to T2 (`ExecMode::Exact`); production inference CLIs default to T1 (`ExecMode::Fast`) with `--exact` / `--t2` routing to T2.
 - Re-run `fpcheck --full` after every macOS/Xcode update before trusting results.
 - Scope discipline: if a small Llama forward + decode doesn't need it, it waits.
 - Engineering rules: see the README (enforced by workspace lints).
@@ -325,10 +325,10 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 
 ## What remains (prioritised)
 
-1. **Raw `T_q = 1` single-token decode & opt-in `T1` prefill MMA kernels (compute headroom):**
-   - With `--mtp=3` / Flash / `0-ULP` sampling, long-context (~14k) `serve` decode sits at `1.0x–1.37x` of `llama.cpp` (`52.2–59.3 tok/s` on Qwen4-35B, `51.9–78.6 tok/s` on Gemma 4-26B, `15.3–18.6 tok/s` on Inkling 2). Closing the remaining raw `T_q = 1` (`--no-mtp` `35.6 tok/s`) and prefill (`1.6x–3.0x`) gap:
+1. **Raw `T_q = 1` single-token decode & remaining `T1` attention/decode headroom:**
+   - Dual-mode `ExecMode::Fast` (`simdgroup_matrix` dense, 12-format fused GGUF, batched MoE, and Flash Attention prefill) shipped (`1.36×–1.56×` GPU prefill speedup; `KLD = 7.24e-7`, `100.0%` top-1 match vs `--exact`). Remaining compute headroom:
      - Fuse `GatedDeltaNet` recurrent decode steps (`30` linear layers/tok on Qwen4/Qwen3.5) and merge remaining unstacked GGUF projections (`0-ULP` T2).
-     - Opt-in (`T1`, separately contracted like `--attn flash`) `simdgroup_matrix` prefill GEMM and split-K decode attention P·V reduction, plus resident cross-chunk score scratch at 128k.
+     - Extend T1 `simdgroup_matrix` prefill to Qwen4 QSA (`qsa_attention`) and Inkling 2 `rel_sink_attention`, add split-K decode attention P·V reduction, and resident cross-chunk score scratch at 128k.
 2. **True `B > 1` continuous batching, block-table paged KV pool (Plan E), & `kqueue` HTTP ingress:**
    - Replace thread-per-connection sockets in `rustmlx::serve` with a zero-dependency `kqueue` event loop + non-blocking admission tokenization, while keeping `kernels`/`eval`/`reference` synchronous.
    - Add ragged multi-slot batched decode (`B > 1` sharing one weight read per step) over a refcounted block-table `KvPool` (`[blocks, Hkv, 256, D]`), preserving `0-ULP` single-sequence equivalence.

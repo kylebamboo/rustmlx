@@ -229,7 +229,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 ## Not promised
 
 - The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an
-  opt-in T1 fast path with its own empirical characterisation, never T2.
+  isolated T1 fast path (`crates/kernels/src/msl/fast/`, `ExecMode::Fast`) with its own empirical characterisation, never T2.
 - Any Metal math-library transcendental (`exp`, `log`, `tanh`, ...), even with precise functions enabled.
 - Behaviour under fast or relaxed math, or with contraction enabled.
 - Stability across OS, Xcode or GPU changes without re-running `fpcheck --full`.
