@@ -478,9 +478,10 @@ impl crate::kvcache::KvCache {
         let end = off + t;
         let existing = self.mla_kv[layer].as_ref();
         let updated = match existing {
-            Some(buf) if buf.shape()[2] >= end && !buf.is_shared_storage() => {
-                Array::try_write_slice(buf, &z, 2, off)?
-            }
+            // `Prim::WriteSlice` is CoW-safe at eval time: `eval.rs` checks `donatable(2, 2)`
+            // after `KvGraphUndo` drops, donating in place when uniquely owned and copying into a
+            // fresh buffer whenever a `KvSharedPrefix` shares `buf`'s storage.
+            Some(buf) if buf.shape()[2] >= end => Array::try_write_slice(buf, &z, 2, off)?,
             Some(buf) => {
                 let cap = next_mla_cap(buf.shape()[2], end);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);
