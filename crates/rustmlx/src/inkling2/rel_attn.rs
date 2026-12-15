@@ -21,6 +21,10 @@ const REL_PV_SIMD: usize = 32;
 const REL_SCORES_MIN_TGS: usize = 64;
 /// Minimum total 32-lane threadgroups targeted by `rel_sink_pv` before grouping `gc >= 2` heads.
 const REL_PV_MIN_TGS: usize = 512;
+/// Minimum total 256-thread threadgroups required before switching from 32-lane `rel_sink_pv` to
+/// 256-thread `rel_sink_pv_wide` (`>= 3.2` full waves on 80-core M3 Ultra, with `d > 128` so over
+/// half of the 8 simdgroups actively compute output columns).
+const REL_PV_WIDE_MIN_TGS: usize = 256;
 
 fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")))
@@ -227,8 +231,10 @@ pub(crate) fn encode_gpu(
         format!("{}_kv{}", dt.name(), kv_dt.name())
     };
     let p_scores = ctx.pipeline(&format!("rel_sink_scores_{suffix}"))?;
+    let p_scores_k32 = ctx.pipeline(&format!("rel_sink_scores_k32_{suffix}"))?;
     let p_softmax = ctx.pipeline(&format!("rel_sink_softmax_{}", dt.name()))?;
     let p_pv = ctx.pipeline(&format!("rel_sink_pv_{suffix}"))?;
+    let p_pv_wide = ctx.pipeline(&format!("rel_sink_pv_wide_{suffix}"))?;
 
     let scale_bits = reference::ops::rsqrt(d as f32).to_bits();
     let mut params = RelSinkAttnParams {
@@ -281,7 +287,7 @@ pub(crate) fn encode_gpu(
         params.gc = scores_gc as u32;
         let pbytes = params.to_bytes();
         if use_scores_k32 {
-            enc.set_pipeline(&*ctx.pipeline(&format!("rel_sink_scores_k32_{suffix}"))?);
+            enc.set_pipeline(&p_scores_k32);
         } else {
             enc.set_pipeline(&p_scores);
         }
@@ -306,14 +312,18 @@ pub(crate) fn encode_gpu(
         dispatches += 1;
 
         let pv_gc = crate::qwen4::choose_qsa_gc(d_tiles.saturating_mul(q_groups), g_total, REL_PV_MIN_TGS);
+        let pv_z = g_total.div_ceil(pv_gc);
         params.kv_bs = vbs32;
         params.kv_hs = vhs32;
         params.g0 = 0;
         params.gc = pv_gc as u32;
         let pbytes_pv = params.to_bytes();
-        let use_wide = pv_gc > 1 && d <= THREADGROUP;
+        let use_wide = pv_gc > 1
+            && d > 128
+            && d <= THREADGROUP
+            && q_groups.saturating_mul(pv_z) >= REL_PV_WIDE_MIN_TGS;
         if use_wide {
-            enc.set_pipeline(&*ctx.pipeline(&format!("rel_sink_pv_wide_{suffix}"))?);
+            enc.set_pipeline(&p_pv_wide);
         } else {
             enc.set_pipeline(&p_pv);
         }
@@ -323,12 +333,12 @@ pub(crate) fn encode_gpu(
         enc.set_bytes(3, &pbytes_pv);
         if use_wide {
             enc.dispatch_threadgroups(
-                MTLSize::new(1, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(1, q_groups, pv_z),
                 MTLSize::new(THREADGROUP, 1, 1),
             );
         } else {
             enc.dispatch_threadgroups(
-                MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(d_tiles, q_groups, pv_z),
                 MTLSize::new(REL_PV_SIMD, 1, 1),
             );
         }

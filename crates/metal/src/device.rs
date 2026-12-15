@@ -321,10 +321,14 @@ impl ArchiveShard {
         }
     }
 
-    fn flush_blocking(&self, dirty: &std::sync::atomic::AtomicUsize) {
+    fn flush_blocking(&self, device: &Device, dirty: &std::sync::atomic::AtomicUsize) {
         let Ok(mut guard) = self.inner.lock() else { return };
         let pending = guard.1;
         if pending > 0 && guard.0.serialize_to_path(&self.path) {
+            // Reopen from the serialized `.metallib` URL so Metal drops in-memory AIR collection state.
+            if let Some(reopened) = self.path.to_str().and_then(|p| device.new_binary_archive(Some(p))) {
+                guard.0 = reopened;
+            }
             guard.1 = 0;
             Self::sub_dirty(dirty, pending);
         }
@@ -343,6 +347,7 @@ impl ArchiveShard {
 /// Sharded, synchronized persistent `MTLBinaryArchive` set backed by `ARCHIVE_SHARDS` on-disk
 /// `.metallib` files so parallel threads compile and read disjoint shards without contention.
 pub struct PipelineArchive {
+    device: Device,
     shards: Vec<ArchiveShard>,
     hits: std::sync::atomic::AtomicUsize,
     misses: std::sync::atomic::AtomicUsize,
@@ -351,6 +356,8 @@ pub struct PipelineArchive {
 
 impl PipelineArchive {
     pub fn open(device: &Device, base_path: std::path::PathBuf) -> Option<Self> {
+        // SAFETY: `device` is a live `MTLDevice`; `Id::retain` acquires an independent +1 reference.
+        let dev_owned = unsafe { Id::retain(device.as_ptr()) }.map(Device)?;
         let parent = base_path.parent()?;
         let stem = base_path.file_stem()?.to_str()?;
         let mut shards = Vec::with_capacity(ARCHIVE_SHARDS);
@@ -361,6 +368,7 @@ impl PipelineArchive {
             shards.push(ArchiveShard { inner: std::sync::Mutex::new((arch, 0)), path });
         }
         Some(Self {
+            device: dev_owned,
             shards,
             hits: std::sync::atomic::AtomicUsize::new(0),
             misses: std::sync::atomic::AtomicUsize::new(0),
@@ -395,7 +403,7 @@ impl PipelineArchive {
             return;
         }
         for s in &self.shards {
-            s.flush_blocking(&self.dirty);
+            s.flush_blocking(&self.device, &self.dirty);
         }
     }
 

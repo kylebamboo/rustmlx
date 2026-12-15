@@ -222,9 +222,23 @@ fn schedule_background_archive_flush() {
     }
 }
 
+fn os_build_version() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| metal::sys::sysctl_string(c"kern.osversion").unwrap_or_default())
+}
+
 fn open_pipeline_archive(device: &Device, tag: &str, source: &str) -> Option<Arc<PipelineArchive>> {
     let dev_name = device.name();
-    let digest = fnv1a_128(&[dev_name.as_bytes(), b"|v3.2-safe-precise-s8|", tag.as_bytes(), b"|", source.as_bytes()]);
+    let os_build = os_build_version();
+    let digest = fnv1a_128(&[
+        dev_name.as_bytes(),
+        b"|",
+        os_build.as_bytes(),
+        b"|v3.2-safe-precise-s8|",
+        tag.as_bytes(),
+        b"|",
+        source.as_bytes(),
+    ]);
     let mut map = archive_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(&digest) {
         return Some(existing.clone());

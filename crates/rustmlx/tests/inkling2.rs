@@ -768,3 +768,23 @@ fn inkling2_loop_qlora_qdora_and_ia3_gpu_eq_cpu() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn rel_sink_pv_wide_and_scores_k32_gpu_eq_cpu() {
+    use rustmlx::inkling2::try_rel_sink_attention;
+    let (b, h, hkv, d, tk, ext) = (1usize, 16usize, 4usize, 256usize, 96usize, 32usize);
+    let mk = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| (((i.wrapping_mul(37) + seed) % 101) as f32 - 50.0) * 0.03).collect()
+    };
+    let k = Array::from_slice(&mk(b * hkv * tk * d, 3), &[b, hkv, tk, d], Device::Gpu).unwrap();
+    let v = Array::from_slice(&mk(b * hkv * tk * d, 7), &[b, hkv, tk, d], Device::Gpu).unwrap();
+    for &(tq, off) in &[(1usize, 95u32), (64usize, 32u32)] {
+        let q = Array::from_slice(&mk(b * h * tq * d, 11), &[b, h, tq, d], Device::Gpu).unwrap();
+        let rt = Array::from_slice(&mk(b * h * tq * (ext + 1), 19), &[b, h, tq, ext + 1], Device::Gpu).unwrap();
+        let yg = try_rel_sink_attention(&q, &k, &v, &rt, tk, off, 64, ext).unwrap();
+        let yc = try_rel_sink_attention(
+            &q.on(Device::Cpu), &k.on(Device::Cpu), &v.on(Device::Cpu), &rt.on(Device::Cpu), tk, off, 64, ext,
+        ).unwrap();
+        assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "tq={tq} off={off}");
+    }
+}

@@ -84,6 +84,7 @@ pub(super) struct ActiveJob {
     pub(super) tool_parser: ToolStreamParser,
     pub(super) started_at: Instant,
     pub(super) prefill_done_at: Option<Instant>,
+    pub(super) pld_miss: bool,
 }
 
 pub(super) struct EngineSlot {
@@ -204,7 +205,7 @@ fn sample_one(
     sample_chain(logits, params, sampler, key)
 }
 
-fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>) -> Result<()> {
+pub(super) fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>) -> Result<()> {
     if let Some(ms) = mtp_state {
         let roots = ms.arrays();
         if roots.iter().any(|a| !a.is_evaluated()) {
@@ -639,10 +640,12 @@ pub(super) fn step_slot(
         && rem_budget > 1
     {
         slot.cached_tokens.push(sampled);
+        let min_ng = if act.pld_miss && model.config.moe.is_some() { 3 } else { 2 };
         let draft = propose_prompt_lookup(
             &slot.cached_tokens,
             stop_ids,
             (rem_budget - 1).min(MAX_DRAFT_TOKENS),
+            min_ng,
         );
         slot.cached_tokens.pop();
         if !draft.is_empty() && slot.cache.config().chunk().is_none_or(|c| c > draft.len()) {
@@ -678,6 +681,7 @@ pub(super) fn step_slot(
                     return Ok(true);
                 }
                 if v_tok != d_tok {
+                    act.pld_miss = i == 0;
                     let keep = base_len + 1 + i;
                     slot.cache.truncate_stateless(keep)?;
                     slot.cached_tokens.truncate(keep);
@@ -686,6 +690,7 @@ pub(super) fn step_slot(
                 }
                 slot.cached_tokens.push(v_tok);
             }
+            act.pld_miss = false;
             act.next_logits = Some(all_logits.try_slice(0, draft.len(), draft.len() + 1)?);
             return Ok(false);
         }

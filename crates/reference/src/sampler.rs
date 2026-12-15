@@ -23,6 +23,11 @@ use crate::sort::sort_key;
 pub const XTC_FOLD_TAG: u32 = 0x5854_4300;
 /// Philox `fold_in` domain tag for Mirostat v2's inverse-CDF uniform draw (`"MIR2"`).
 pub const MIROSTAT_V2_FOLD_TAG: u32 = 0x4D49_5232;
+/// Strict upper bound on `gumbel_from_uniform(uniform_from_bits(b))` across all `2^23` grid
+/// points (`max = 16.635532 < 16.7`; verified exhaustively in `random::tests::uniform_and_gumbel_ranges`).
+/// Monotonicity of `reference::ops::add` guarantees `add(logit, g) <= add(logit, GUMBEL_MAX_UPPER)`,
+/// so any candidate with `add(logit, GUMBEL_MAX_UPPER) < best_floor` cannot tie or beat `best_floor`.
+const GUMBEL_MAX_UPPER: f32 = 16.7;
 
 /// Default DRY sequence breakers matching `llama.cpp`.
 pub fn default_dry_breakers() -> Vec<String> {
@@ -346,6 +351,24 @@ fn sample_mirostat_v2(
 /// order. Identical bit-for-bit to full-vocabulary `argmax(x + gumbel(k_step))` where omitted
 /// entries are `-inf`.
 fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> u32 {
+    let mut max_entry: Option<(u32, f32)> = None;
+    for &(id, logit) in surviving {
+        if logit.is_nan() {
+            return id;
+        }
+        if logit > max_entry.map_or(f32::NEG_INFINITY, |(_, v)| v) {
+            max_entry = Some((id, logit));
+        }
+    }
+    let Some((m_id, m_val)) = max_entry else {
+        return 0;
+    };
+    let m_words = philox4x32([m_id / 4, 0, 0, DOMAIN_BITS], k_step);
+    let mut best_floor = add(
+        m_val,
+        gumbel_from_uniform(uniform_from_bits(m_words[(m_id % 4) as usize])),
+    );
+
     let mut best_id = 0u32;
     let mut best_score = f32::NEG_INFINITY;
     let mut has_finite_or_pos_inf = false;
@@ -353,10 +376,7 @@ fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> 
     let mut cached_words = [0u32; 4];
 
     for &(id, logit) in surviving {
-        if logit.is_nan() {
-            return id;
-        }
-        if logit == f32::NEG_INFINITY {
+        if logit == f32::NEG_INFINITY || add(logit, GUMBEL_MAX_UPPER) < best_floor {
             continue;
         }
         let blk = id / 4;
@@ -370,6 +390,9 @@ fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> 
             has_finite_or_pos_inf = true;
             best_score = score;
             best_id = id;
+            if score > best_floor {
+                best_floor = score;
+            }
         }
     }
     if has_finite_or_pos_inf { best_id } else { 0 }
@@ -436,16 +459,33 @@ pub fn sample_token(
     let xtc_on = xtc_prob > 0.0 && xtc_thresh <= 0.5;
 
     if !(k_on || typical_on || p_on || min_p_on || xtc_on) {
+        let mut max_idx: Option<usize> = None;
+        let mut max_val = f32::NEG_INFINITY;
+        for (i, &logit) in x.iter().enumerate() {
+            if logit.is_nan() {
+                return Ok(i as u32);
+            }
+            if logit > max_val {
+                max_val = logit;
+                max_idx = Some(i);
+            }
+        }
+        let Some(mi) = max_idx else {
+            return Ok(0);
+        };
+        let m_id = mi as u32;
+        let m_words = philox4x32([m_id / 4, 0, 0, DOMAIN_BITS], k_step);
+        let mut best_floor = add(
+            x[mi],
+            gumbel_from_uniform(uniform_from_bits(m_words[(m_id % 4) as usize])),
+        );
         let mut best_id = 0u32;
         let mut best_score = f32::NEG_INFINITY;
         let mut any = false;
         let mut cached_blk = u32::MAX;
         let mut cached_words = [0u32; 4];
         for (i, &logit) in x.iter().enumerate() {
-            if logit.is_nan() {
-                return Ok(i as u32);
-            }
-            if logit == f32::NEG_INFINITY {
+            if logit == f32::NEG_INFINITY || add(logit, GUMBEL_MAX_UPPER) < best_floor {
                 continue;
             }
             let id = i as u32;
@@ -460,6 +500,9 @@ pub fn sample_token(
                 any = true;
                 best_score = score;
                 best_id = id;
+                if score > best_floor {
+                    best_floor = score;
+                }
             }
         }
         return Ok(if any { best_id } else { 0 });

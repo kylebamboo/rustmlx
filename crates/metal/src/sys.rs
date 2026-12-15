@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
 }
@@ -44,6 +45,7 @@ pub fn host_time() -> f64 {
 const PROT_READ: c_int = 0x01;
 const PROT_WRITE: c_int = 0x02;
 const MAP_PRIVATE: c_int = 0x0002;
+const MADV_WILLNEED: c_int = 3;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
 /// The kernel's VM page size (`hw.pagesize`).
@@ -90,6 +92,24 @@ pub(crate) fn map_readonly(file: &std::fs::File, len: usize) -> Result<*const u8
         return Err(Error::Io(format!("readonly mmap of {len} bytes: {}", std::io::Error::last_os_error())));
     }
     Ok(p.cast())
+}
+
+/// Advisory asynchronous kernel page-in hint (`madvise(..., MADV_WILLNEED)`) for `[off, off + len)`
+/// inside a live `[ptr, ptr + map_len)` mapping. Out-of-range spans are clamped safely.
+pub(crate) fn advise_willneed(ptr: *const u8, map_len: usize, off: usize, len: usize) {
+    if len == 0 || off >= map_len {
+        return;
+    }
+    let page = crate::PAGE_SIZE;
+    let aligned_off = off & !(page - 1);
+    let end = off.saturating_add(len).min(map_len);
+    let aligned_end = end.div_ceil(page).saturating_mul(page).min(map_len);
+    if aligned_end <= aligned_off {
+        return;
+    }
+    // SAFETY: `[aligned_off, aligned_end)` is page-aligned and strictly within `[0, map_len)` of
+    // the caller's live `mmap` allocation; `MADV_WILLNEED` is a non-mutating advisory VM hint.
+    let _ = unsafe { madvise(ptr.add(aligned_off) as *mut c_void, aligned_end - aligned_off, MADV_WILLNEED) };
 }
 
 /// Release a mapping created by [`map_private`]. Never panics (also used from the

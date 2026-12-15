@@ -202,21 +202,23 @@ impl RadixPrefixCache {
     }
 }
 
-/// Prompt-Lookup Decoding (PLD): find the most recent N-gram (`n = 4, 3, 2`) in `history` matching
-/// the trailing `n` tokens of `history`, and return up to `max_draft` (`<= 3`) continuation tokens
-/// (excluding `stop_ids`).
+/// Prompt-Lookup Decoding (PLD): find the most recent N-gram (`n = 4` down to `min_ngram`) in
+/// `history` matching the trailing `n` tokens of `history`, and return up to `max_draft` (`<= 3`)
+/// continuation tokens (excluding `stop_ids`).
 pub(in crate::serve) fn propose_prompt_lookup(
     history: &[u32],
     stop_ids: &[u32],
     max_draft: usize,
+    min_ngram: usize,
 ) -> Vec<u32> {
     let k_max = max_draft.min(MAX_DRAFT_TOKENS);
-    if k_max == 0 || history.len() < 4 {
+    let lo_ng = min_ngram.clamp(2, 4);
+    if k_max == 0 || history.len() < lo_ng + 2 {
         return Vec::new();
     }
     let search_start = history.len().saturating_sub(4096);
     let win = &history[search_start..];
-    for ngram in (2..=4).rev() {
+    for ngram in (lo_ng..=4).rev() {
         if win.len() <= ngram + 1 {
             continue;
         }

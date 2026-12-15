@@ -32,6 +32,7 @@ fn pow2i(k: i32) -> f32 {
 /// 5. k1 = k >> 1 (floor), k2 = k - k1; return (p * 2^k1) * 2^k2
 ///
 /// All arithmetic uses [`crate::ops`] (GPU FTZ semantics), so results below 2^-126 are 0.
+#[inline]
 pub fn exp_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::from_bits(CANONICAL_NAN_F32);
@@ -82,6 +83,7 @@ const LG4: f32 = f32::from_bits(0x3e78_9e26); // 0.242790788
 /// significand (7 trailing zero mantissa bits) and |k| <= 127 needs 7 bits (k = ±128 is a power
 /// of two), so the product fits in 24 bits. All 2^32 inputs agree. Fusing
 /// `s*(hfsq+R) + k*LN2_LO` instead is caught.)
+#[inline]
 pub fn log_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::from_bits(CANONICAL_NAN_F32);

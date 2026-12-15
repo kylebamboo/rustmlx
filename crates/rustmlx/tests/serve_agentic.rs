@@ -759,3 +759,34 @@ fn incremental_token_stream_decoder_matches_whole_sequence_across_split_utf8_and
     assert_eq!(r_acc, "café € 日本 🦀");
     assert_eq!(c_acc, "Ans 🚀 \u{fffd}x <tool_call>{\"a\":1}");
 }
+
+#[test]
+fn sample_chain_gpu_fast_path_matches_cpu_across_temps_and_filters() {
+    use rustmlx::random::{DryBreakers, Key, SamplerChainParams, SamplerState, sample_chain};
+    let v = 1024usize;
+    let raw: Vec<f32> = (0..v).map(|i| ((i.wrapping_mul(73) % 199) as f32) * 0.1 - 9.0).collect();
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let gpu_arr = Array::from_slice(&raw, &[1, v], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let cpu_arr = gpu_arr.on(Device::Cpu);
+        for &(temp, top_k, top_p) in &[
+            (0.0f32, 0usize, 1.0f32),
+            (0.3, 0, 1.0),
+            (1.0, 5, 1.0),
+            (0.8, 0, 0.85),
+            (0.6, 12, 0.0),
+            (1e-37, 0, 1.0),
+        ] {
+            let params = SamplerChainParams { temperature: temp, top_k, top_p, ..Default::default() };
+            for step in 0..8u32 {
+                let k = Key::new(98765).fold_in(step);
+                let mut sg = SamplerState::new(&params, DryBreakers::default(), &[]);
+                let mut sc = SamplerState::new(&params, DryBreakers::default(), &[]);
+                assert_eq!(
+                    sample_chain(&gpu_arr, &params, &mut sg, k).unwrap(),
+                    sample_chain(&cpu_arr, &params, &mut sc, k).unwrap(),
+                    "mismatch dt={dt:?} T={temp} k={top_k} p={top_p} step={step}"
+                );
+            }
+        }
+    }
+}

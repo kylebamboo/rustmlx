@@ -47,7 +47,7 @@ struct RxQsaSelectParams {
         atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         if (pass == 0u && tid == 0u) rad_state = uint3(0u, 0u, kb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint cur_pfx = rad_state.x, cur_msk = rad_state.y;
+        const uint cur_pfx = rad_state.x, cur_msk = rad_state.y, cur_rem = rad_state.z;
         for (uint bl = tid; bl < nv; bl += RX_TG) {
             const uint k = keys[bl];
             if ((k & cur_msk) == cur_pfx) {
@@ -62,7 +62,6 @@ struct RxQsaSelectParams {
                 s8 += c8[j];
             }
             const uint base8 = simd_prefix_exclusive_sum(s8);
-            const uint cur_rem = rad_state.z;
             if (base8 <= cur_rem && cur_rem < base8 + s8) {
                 uint acc = base8;
                 for (uint j = 0u; j < 8u; ++j) {

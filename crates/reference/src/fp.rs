@@ -11,6 +11,7 @@ pub fn canon(x: f32) -> f32 {
 }
 
 /// Exact widening f16 -> f32 (NaN canonicalised).
+#[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -31,6 +32,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// f32 -> f16, round-to-nearest-even, overflow to inf, NaN -> canonical.
+#[inline]
 pub fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
@@ -70,11 +72,13 @@ pub fn f32_to_f16(x: f32) -> u16 {
 }
 
 /// Exact widening bf16 -> f32 (NaN canonicalised).
+#[inline]
 pub fn bf16_to_f32(h: u16) -> f32 {
     canon(f32::from_bits((h as u32) << 16))
 }
 
 /// f32 -> bf16, round-to-nearest-even, NaN -> canonical.
+#[inline]
 pub fn f32_to_bf16(x: f32) -> u16 {
     let b = x.to_bits();
     if (b & 0x7fff_ffff) > 0x7f80_0000 {

@@ -218,6 +218,11 @@ impl ReadOnlyMap {
         // the lifetime of `self`, never mutated by CPU or GPU.
         unsafe { core::slice::from_raw_parts(self.ptr, self.file_len) }
     }
+
+    /// Issue an asynchronous `MADV_WILLNEED` kernel page-in hint on `[byte_offset, +byte_len)`.
+    pub fn advise_willneed(&self, byte_offset: usize, byte_len: usize) {
+        sys::advise_willneed(self.ptr, self.map_len, byte_offset, byte_len);
+    }
 }
 
 impl Drop for ReadOnlyMap {

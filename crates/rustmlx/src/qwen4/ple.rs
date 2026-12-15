@@ -13,9 +13,12 @@ use kernels::metal::ReadOnlyMap;
 use std::path::Path;
 
 /// Minimum gathered N-gram rows (`B * T * n_heads`) to fan out across host worker threads.
-const PAR_PLE_MIN_ROWS: usize = 64;
+const PAR_PLE_MIN_ROWS: usize = 16;
 /// Upper bound on concurrent host worker threads for `PleTable::gather` (QD=16 NVMe sweet spot).
 const PAR_PLE_MAX_THREADS: usize = 16;
+/// Minimum table size (`64 MiB`) and chunk size (`32 MiB`) for background clean page-cache warmup.
+const PLE_WARMUP_MIN_BYTES: usize = 64 << 20;
+const PLE_WARMUP_CHUNK_BYTES: usize = 32 << 20;
 
 /// N-gram hashed Per-Layer Embedding (PLE) hyper-parameters (`qwen4exp.ple.*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +81,7 @@ impl PleConfig {
 }
 
 enum PleBytes {
-    Mapped(ReadOnlyMap),
+    Mapped(std::sync::Arc<ReadOnlyMap>),
     Owned(Box<[u8]>),
 }
 
@@ -89,6 +92,12 @@ impl PleBytes {
             PleBytes::Owned(b) => b,
         }
     }
+
+    fn advise_willneed(&self, byte_offset: usize, byte_len: usize) {
+        if let PleBytes::Mapped(m) = self {
+            m.advise_willneed(byte_offset, byte_len);
+        }
+    }
 }
 
 enum PleBacking {
@@ -97,6 +106,7 @@ enum PleBacking {
         offset: usize,
         ty: GgmlType,
         scale: Option<f32>,
+        warm_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     Dense(Vec<f32>),
 }
@@ -185,7 +195,7 @@ impl PleTable {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let file = std::fs::File::open(path).map_err(io)?;
         let data = match ReadOnlyMap::map_file(&file) {
-            Ok(m) => PleBytes::Mapped(m),
+            Ok(m) => PleBytes::Mapped(std::sync::Arc::new(m)),
             Err(Error::InvalidArgument(m)) => return Err(Error::Format(format!("{}: {m}", path.display()))),
             Err(Error::Unsupported(_)) => PleBytes::Owned(std::fs::read(path).map_err(io)?.into_boxed_slice()),
             Err(e) => return Err(e),
@@ -194,9 +204,11 @@ impl PleTable {
         let rb = (cols / bs)
             .checked_mul(ty.type_size())
             .ok_or_else(|| Error::Format("per_layer_token_embd row_bytes overflow".into()))?;
-        let end = rows
+        let table_bytes = rows
             .checked_mul(rb)
-            .and_then(|n| offset.checked_add(n))
+            .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
+        let end = offset
+            .checked_add(table_bytes)
             .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
         if end > file_len {
             return Err(Error::Format(format!(
@@ -204,8 +216,45 @@ impl PleTable {
                 path.display()
             )));
         }
+        let is_owned = matches!(data, PleBytes::Owned(_));
+        let warm_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(is_owned));
+        // When system RAM comfortably holds the model + clean read-only PLE shard (`RAM >= 3x`
+        // PLE bytes, e.g. 64-192 GiB Macs for a 21.76 GiB shard), stream the shard sequentially
+        // into clean evictable OS page-cache pages in the background so decode never stalls on
+        // random 16-KB NVMe page faults. Holds only `Weak<ReadOnlyMap>` so dropping `PleTable`
+        // stops warmup and unmaps immediately.
+        if let PleBytes::Mapped(ref map_arc) = data
+            && table_bytes >= PLE_WARMUP_MIN_BYTES
+            && kernels::metal::sys::physical_memory()
+                .is_some_and(|ram| ram >= (table_bytes as u64).saturating_mul(3))
+        {
+            let weak = std::sync::Arc::downgrade(map_arc);
+            let done_bg = std::sync::Arc::clone(&warm_done);
+            let _ = std::thread::Builder::new()
+                .name("rustmlx-ple-warm".into())
+                .spawn(move || {
+                    let mut pos = offset;
+                    while pos < end {
+                        let Some(map) = weak.upgrade() else {
+                            return;
+                        };
+                        let chunk = (end - pos).min(PLE_WARMUP_CHUNK_BYTES);
+                        map.advise_willneed(pos, chunk);
+                        let slice = &map.as_bytes()[pos..pos + chunk];
+                        let mut acc = 0u8;
+                        let mut p = 0usize;
+                        while p < slice.len() {
+                            acc ^= slice[p];
+                            p += kernels::metal::PAGE_SIZE;
+                        }
+                        std::hint::black_box(acc);
+                        pos += chunk;
+                    }
+                    done_bg.store(true, std::sync::atomic::Ordering::Release);
+                });
+        }
         Ok(PleTable {
-            backing: PleBacking::HostMap { data, offset, ty, scale },
+            backing: PleBacking::HostMap { data, offset, ty, scale, warm_done },
             rows,
             cols,
         })
@@ -278,7 +327,7 @@ impl PleTable {
                     vals[ri * cols..(ri + 1) * cols].copy_from_slice(&data[r * cols..(r + 1) * cols]);
                 }
             }
-            PleBacking::HostMap { data, offset, ty, scale } => {
+            PleBacking::HostMap { data, offset, ty, scale, warm_done } => {
                 let bytes = data.as_bytes();
                 let rb = (cols / ty.block_size()) * ty.type_size();
                 let fmt = if ty.dtype().is_none() {
@@ -290,6 +339,13 @@ impl PleTable {
                     None
                 };
                 let (off, ty_v, sc_v) = (*offset, *ty, *scale);
+                // Issue asynchronous `MADV_WILLNEED` across all N-gram row pages up front while
+                // cold; skip the syscall loop once `"rustmlx-ple-warm"` has faulted the shard.
+                if !warm_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for &r in &row_ids {
+                        data.advise_willneed(off + r * rb, rb);
+                    }
+                }
                 let threads = if total >= PAR_PLE_MIN_ROWS {
                     std::thread::available_parallelism()
                         .map_or(4, |p| p.get().clamp(1, PAR_PLE_MAX_THREADS))

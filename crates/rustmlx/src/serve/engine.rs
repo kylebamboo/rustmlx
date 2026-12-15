@@ -459,6 +459,7 @@ pub fn run_engine_loop(
                     tool_parser,
                     started_at: Instant::now(),
                     prefill_done_at: None,
+                    pld_miss: false,
                 });
             }
             (embed_jobs, rerank_jobs)
@@ -510,6 +511,13 @@ pub fn run_engine_loop(
             };
             if act.job.cancelled.load(Ordering::Relaxed) {
                 eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
+                if let Err(e) = super::radix::flush_pending_mtp(slot.mtp_state.as_ref()) {
+                    eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
+                    if let Some(ms) = slot.mtp_state.as_mut() {
+                        ms.clear();
+                    }
+                    slot.mtp_last_hc = None;
+                }
                 clock += 1;
                 publish_completed_anchors(
                     slot,

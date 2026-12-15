@@ -123,6 +123,20 @@ pub fn sample_chain(
             logits.dtype()
         )));
     }
+    params.validate().map_err(Error::InvalidArgument)?;
+    if params.is_basic() && logits.device() == crate::Device::Gpu && v <= kernels::MAX_ROW {
+        let sp = SamplingParams {
+            temperature: params.temperature,
+            top_k: params.top_k,
+            top_p: params.top_p,
+        };
+        let sampled = super::sample(logits, &sp, k_step)?;
+        let bits = sampled.to_bits()?;
+        return bits
+            .first()
+            .copied()
+            .ok_or_else(|| Error::Internal("GPU sample returned empty output".into()));
+    }
     let row = logits.to_vec()?;
     if row.len() != v {
         return Err(Error::Internal(format!(

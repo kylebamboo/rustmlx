@@ -302,11 +302,27 @@ impl GrammarDraftProbe<'_> {
     /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
     /// + `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory.
     pub fn masked_argmax_evaluated(&mut self, logits: &Array) -> Result<u32> {
-        let vocab = *logits
-            .shape()
-            .last()
-            .filter(|&&v| v > 0)
-            .ok_or_else(|| Error::InvalidArgument("masked_argmax_evaluated expects V >= 1".into()))?;
+        let shape = logits.shape();
+        let vocab = match shape {
+            [v] | [1, v] if *v > 0 => *v,
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "masked_argmax_evaluated expects [V] or [1, V] logits with V >= 1, got {shape:?}"
+                )));
+            }
+        };
+        if !logits.dtype().is_float() {
+            return Err(Error::InvalidArgument(format!(
+                "masked_argmax_evaluated expects float logits, got {:?}",
+                logits.dtype()
+            )));
+        }
+        if self.keep_buf.len() < vocab {
+            return Err(Error::InvalidArgument(format!(
+                "masked_argmax_evaluated keep_buf len {} < vocab {vocab}",
+                self.keep_buf.len()
+            )));
+        }
         apply_keep_mask_into(logits, &self.keep_buf[..vocab], self.masked_buf, vocab)?;
         Ok(reference::reduce::argmax_row_f32(&self.masked_buf[..vocab]))
     }

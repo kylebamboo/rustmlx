@@ -21,6 +21,7 @@ fn mulhilo(a: u32, b: u32) -> (u32, u32) {
 }
 
 /// Philox-4x32 with `rounds` rounds (the key is bumped between rounds).
+#[inline]
 pub fn philox4x32_r(rounds: u32, ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
     let (mut c, mut k) = (ctr, key);
     for r in 0..rounds {

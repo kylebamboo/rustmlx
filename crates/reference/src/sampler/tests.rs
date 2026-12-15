@@ -163,3 +163,30 @@ fn xtc_removes_top_choices_except_lowest_above_threshold() {
         assert!(tok == 1 || tok == 2);
     }
 }
+
+#[test]
+fn large_vocab_gumbel_upper_bound_pruning_is_zero_ulp() {
+    let mut rng = Rng::new(0x1234_abcd);
+    let root = key_from_seed(1337);
+    let v = 4096usize;
+    for step in 0..24u32 {
+        let mut row: Vec<f32> = (0..v).map(|_| rng.uniform(-12.0, 4.0)).collect();
+        // Inject sharp realistic LLM peaks and ties near the winner
+        let p0 = (step as usize * 131) % v;
+        let p1 = (p0 + 7) % v;
+        row[p0] = 18.5;
+        row[p1] = 18.5;
+        for &(temp, top_p) in &[(0.3f32, 1.0f32), (0.8, 1.0), (1.0, 0.95)] {
+            let params = SamplerChainParams {
+                temperature: temp,
+                top_p,
+                ..SamplerChainParams::default()
+            };
+            let mut st = SamplerState::new(&params, DryBreakers::default(), &[]);
+            let k_step = fold_in(root, step);
+            let got = sample_token(&row, &params, &mut st, k_step).unwrap();
+            let want = base_contract_oracle(&row, temp, 0, top_p, k_step);
+            assert_eq!(got, want, "step={step} temp={temp} top_p={top_p}");
+        }
+    }
+}
