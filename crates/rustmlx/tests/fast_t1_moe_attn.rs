@@ -129,6 +129,8 @@ fn t1_flash_attention_simdgroup_matrix_matches_exact_across_dims_masks_and_gqa()
         (128usize, 65usize, 97usize, AttnMask::Causal { offset: 32, window: 0 }),
         (128usize, 48usize, 80usize, AttnMask::Causal { offset: 32, window: 24 }),
         (256usize, 35usize, 67usize, AttnMask::Causal { offset: 32, window: 0 }),
+        (512usize, 35usize, 67usize, AttnMask::Causal { offset: 32, window: 0 }),
+        (512usize, 1usize, 1024usize, AttnMask::Causal { offset: 1023, window: 0 }), // Split-K decode P.V!
         (64usize, 20usize, 45usize, AttnMask::None),
     ];
 

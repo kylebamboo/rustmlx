@@ -274,7 +274,7 @@ impl Storage {
         fault::check()?;
         let prev = prefill_scratch_slot().take();
         let buf = match prev {
-            Some(b) if b.len() == size => b,
+            Some(b) if b.len() >= size && b.len() <= size.saturating_mul(2) => b,
             other => {
                 drop(other);
                 context()?.device.new_buffer(size, ResourceOptions::SHARED)?

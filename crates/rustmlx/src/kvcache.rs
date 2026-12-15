@@ -640,7 +640,14 @@ impl KvCache {
         let o = match (cfg.window, cfg.quant) {
             (None, None) => {
                 let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
-                let use_t1 = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256);
+                let tk_eff = need - match (layer_window as usize, eff) {
+                    (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
+                    (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
+                    _ => 0,
+                };
+                let use_t1_prefill = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512);
+                let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && d == 512 && tk_eff >= 512;
+                let use_t1 = use_t1_prefill || use_t1_decode_splitk;
                 let w0 = match (layer_window as usize, eff) {
                     (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
                     (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,

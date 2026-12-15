@@ -112,14 +112,45 @@ impl Array {
         Array::op(Prim::FlashAttention { scale_bits: scale.to_bits(), mask }, q.dtype(), qs.to_vec(), q.device(), vec![q.try_contiguous()?, k, v])
     }
 
-    /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16`,
-    /// `D in {64, 128, 256}`; falls back to T2 flash for decode `Tq < 16` or unsupported `D`).
+    /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16` for
+    /// `D in {64, 128, 256, 512}`, and split-K decode P·V for `Tq <= 4, Tk >= 512`).
     pub fn try_fast_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
-        let base = Array::try_flash_attention(q, k, v, scale, mask)?;
-        let Some((Prim::FlashAttention { scale_bits, mask }, ins)) = base.pending() else {
-            return Ok(base);
+        q.require_float("fast flash attention")?;
+        let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
+        if q.ndim() != 4 || !same(k) || !same(v) {
+            return Err(invalid(format!(
+                "fast flash attention needs rank-4 q/k/v on one device, k/v of q's dtype (or 16-bit under f32 q), got {:?} {:?} {:?}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        let (qs, ks) = (q.shape(), k.shape());
+        let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 512 || !scale.is_finite() {
+            return Err(invalid(format!(
+                "fast flash attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 512, finite scale",
+                v.shape()
+            )));
+        }
+        kernels::row_len(ks[2])?;
+        if let AttnMask::Causal { offset, .. } = mask
+            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
+        {
+            return Err(invalid(format!("fast flash attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
+        }
+        let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
+        let (k, v) = match (hs(k), hs(v)) {
+            (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
+            _ => (k.try_contiguous()?, v.try_contiguous()?),
         };
-        Array::op(Prim::FastFlashAttention { scale_bits, mask }, base.dtype(), base.shape().to_vec(), base.device(), ins)
+        Array::op(
+            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask },
+            q.dtype(),
+            qs.to_vec(),
+            q.device(),
+            vec![q.try_contiguous()?, k, v],
+        )
     }
 
     /// # Panics
