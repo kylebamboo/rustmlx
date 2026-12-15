@@ -37,8 +37,9 @@ pub const MAX_EXPERTS: usize = 4096;
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
 /// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use `moe_bucket`
-/// + `t1_moe_*` (covers `M = 4` MTP verify `rows = 32`, avoiding 2-4x duplicate expert reads).
-pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 16;
+/// and `t1_moe_*`. Keep `<= 32` (`M = 1..4` decode & MTP verify with `k = 8`) on the fused
+/// coalesced `t1_moe_gguf_qmv_act` and `t1_moe_gguf_qmv` kernels (2 dispatches/layer, zero empty TGs).
+pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 33;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
 /// (`RxMmSmall`) instead of 64-row ones (`RxMmBig`). Measured on M3 Ultra (`Qwen4-35B-A3B`

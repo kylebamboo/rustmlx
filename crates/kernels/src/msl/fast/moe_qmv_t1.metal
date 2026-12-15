@@ -172,9 +172,9 @@ template <typename T, typename F>
             float act;
             if (P.aux != 0u) {
                 const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-                act = 0.5f * g * (1.0f + fast::tanh(inner));
+                act = 0.5f * g * (1.0f + fast::tanh(clamp(inner, -15.0f, 15.0f)));
             } else {
-                act = g / (1.0f + fast::exp(-g));
+                act = (g >= -80.0f) ? (g / (1.0f + fast::exp(-g))) : 0.0f;
             }
             Y[ulong(row) * P.n + col] = t1_from_f32<T>(act * u);
         }

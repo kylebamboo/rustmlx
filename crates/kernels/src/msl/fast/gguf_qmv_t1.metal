@@ -69,7 +69,64 @@ template <typename T, typename F>
         return;
     }
 
-    // M in 2..7: dequantize each 16-elem weight sub-segment once and dot across all M rows
+    // M in 2..7: dequantize each 16-elem weight sub-segment once and dot across all M rows.
+    // Fully unroll the M loop with compile-time indices so `acc` stays in registers (no stack spill).
+    if (p.m <= 4u) {
+        constexpr uint M4 = 4;
+        const uint m_cnt = p.m;
+        const long a_b = p.a_off + long(b) * p.a_bs;
+        const bool contig = (p.a_cs == 1);
+        float acc[NR][M4];
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+            _Pragma("unroll") for (uint m = 0; m < M4; ++m) acc[r][m] = 0.0f;
+        }
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg * 16u;
+            _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+                const uint col = n_base + r;
+                if (col < p.n) {
+                    const typename F::Meta ms = F::seg(MT, ulong(col), k0, p.k);
+                    const ulong qbase = ulong(col) * words_per_row + ulong(seg) * W_PER_SEG;
+                    float wv[16];
+                    _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                        const uint w = QS[qbase + j];
+                        const typename F::Meta mw = F::word(ms, j);
+                        _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
+                            wv[j * F::PER + e] = F::deq(w, e, mw);
+                        }
+                    }
+                    _Pragma("unroll") for (uint m = 0; m < M4; ++m) {
+                        if (m < m_cnt) {
+                            const long a_row = a_b + long(m) * p.a_rs;
+                            float s = acc[r][m];
+                            if (contig) {
+                                device const T* ap = A + a_row + k0;
+                                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
+                            } else {
+                                _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
+                                    s = fma(t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]), wv[i], s);
+                                }
+                            }
+                            acc[r][m] = s;
+                        }
+                    }
+                }
+            }
+        }
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+            const uint col = n_base + r;
+            _Pragma("unroll") for (uint m = 0; m < M4; ++m) {
+                if (m < m_cnt) {
+                    const float sum = simd_sum(acc[r][m]);
+                    if (lane == 0u && col < p.n) {
+                        C[(ulong(b) * p.m + m) * p.n + col] = t1_from_f32<T>(sum);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     constexpr uint MAX_M = 7;
     const uint m_cnt = min(p.m, MAX_M);
     const long a_b = p.a_off + long(b) * p.a_bs;
@@ -94,18 +151,20 @@ template <typename T, typename F>
                         wv[j * F::PER + e] = F::deq(w, e, mw);
                     }
                 }
-                for (uint m = 0; m < m_cnt; ++m) {
-                    const long a_row = a_b + long(m) * p.a_rs;
-                    float s = acc[r][m];
-                    if (contig) {
-                        device const T* ap = A + a_row + k0;
-                        _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
-                    } else {
-                        _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                            s = fma(t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]), wv[i], s);
+                _Pragma("unroll") for (uint m = 0; m < MAX_M; ++m) {
+                    if (m < m_cnt) {
+                        const long a_row = a_b + long(m) * p.a_rs;
+                        float s = acc[r][m];
+                        if (contig) {
+                            device const T* ap = A + a_row + k0;
+                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
+                        } else {
+                            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
+                                s = fma(t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]), wv[i], s);
+                            }
                         }
+                        acc[r][m] = s;
                     }
-                    acc[r][m] = s;
                 }
             }
         }
@@ -113,10 +172,12 @@ template <typename T, typename F>
 
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const uint col = n_base + r;
-        for (uint m = 0; m < m_cnt; ++m) {
-            const float sum = simd_sum(acc[r][m]);
-            if (lane == 0u && col < p.n) {
-                C[(ulong(b) * p.m + m) * p.n + col] = t1_from_f32<T>(sum);
+        _Pragma("unroll") for (uint m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) {
+                const float sum = simd_sum(acc[r][m]);
+                if (lane == 0u && col < p.n) {
+                    C[(ulong(b) * p.m + m) * p.n + col] = t1_from_f32<T>(sum);
+                }
             }
         }
     }
@@ -198,9 +259,9 @@ template <typename T, typename F>
             float act;
             if (p.m != 0u) {
                 const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-                act = 0.5f * g * (1.0f + fast::tanh(inner));
+                act = 0.5f * g * (1.0f + fast::tanh(clamp(inner, -15.0f, 15.0f)));
             } else {
-                act = g / (1.0f + fast::exp(-g));
+                act = (g >= -80.0f) ? (g / (1.0f + fast::exp(-g))) : 0.0f;
             }
             C[ulong(b) * p.n + col] = t1_from_f32<T>(act * u);
         }

@@ -338,6 +338,14 @@ pub(crate) fn encode_qsa_gpu(
         _ => return crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch),
     };
 
+    let g = h / hkv;
+    let total_tgs = tq.saturating_mul(b).saturating_mul(hkv).saturating_mul(g.div_ceil(8));
+    // T1 QSA tiles keys inside one TG per (tq, b, hkv, g_block); at decode/MTP (tq <= 4 on
+    // Qwen4 hkv=2 -> 2..8 TGs), fall back to key-parallel T2 QSA which saturates the GPU.
+    if total_tgs < 32 {
+        return crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch);
+    }
+
     let params = T1QsaAttnParams {
         b: b as u32,
         h: h as u32,
@@ -363,7 +371,6 @@ pub(crate) fn encode_qsa_gpu(
     enc.set_buffer(4, ins[4].buffer(), 0);
     enc.set_buffer(5, out.buffer(), 0);
     enc.set_bytes(6, &params.to_bytes());
-    let g = h / hkv;
     let grid = MTLSize::new(tq, b * hkv, g.div_ceil(8));
     enc.dispatch_threadgroups(grid, MTLSize::x(128));
     Ok(1)

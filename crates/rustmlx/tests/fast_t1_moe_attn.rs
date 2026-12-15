@@ -455,6 +455,35 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         let fast_d_geg = x1.try_fast_gguf_act(&w_gu, true).unwrap().to_vec().unwrap();
         let exact_d_geg = rustmlx::gemma4::geglu(&g_ex, &u_ex).unwrap().to_vec().unwrap();
         check_close(&fast_d_geg, &exact_d_geg, 1e-3, 1e-3, &format!("T1 Dense QMV GeGLU {fmt:?}"));
+
+        // Regression test: large |g| (> 10.67 -> inner > 44.36) must never NaN under MathMode::Fast
+        // fast::tanh (Gemma 4 26B long-context GeGLU overflow regression).
+        let x_big_vals = vec![50.0f32; k];
+        let x_big1 = Array::from_slice(&x_big_vals, &[1, 1, k], Device::Gpu).unwrap();
+        let big_d_geg = x_big1.try_fast_gguf_act(&w_gu, true).unwrap().to_vec().unwrap();
+        let big_gu = x_big1.try_gguf_matmul(&w_gu).unwrap();
+        let big_d_exact = rustmlx::gemma4::geglu(
+            &big_gu.try_slice(-1, 0, n).unwrap(),
+            &big_gu.try_slice(-1, n, 2 * n).unwrap(),
+        )
+        .unwrap()
+        .to_vec()
+        .unwrap();
+        check_close(&big_d_geg, &big_d_exact, 1e-1, 1e-3, &format!("T1 Dense QMV GeGLU large-g {fmt:?}"));
+
+        let x_big_moe = Array::from_slice(&vec![50.0f32; slots * k], &[1, slots, k], Device::Gpu).unwrap();
+        let idx_valid = Array::from_indices(&[0u32, 2u32], &[1, slots], Device::Gpu).unwrap();
+        let big_m_geg = x_big_moe
+            .try_gather_gguf_geglu(&idx_valid, &wg, &wu, rustmlx::MatmulImpl::Fast)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let big_m_exact = x_big_moe
+            .try_gather_gguf_geglu(&idx_valid, &wg, &wu, rustmlx::MatmulImpl::Exact)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        check_close(&big_m_geg, &big_m_exact, 1e-1, 1e-3, &format!("T1 MoE QMV GeGLU large-g {fmt:?}"));
     }
 }
 
