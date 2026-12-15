@@ -29,6 +29,7 @@
 //! and normalisation (none); see the `gguf` submodule.
 
 mod gguf;
+pub mod jinja;
 mod llama_cpp_tables;
 mod load;
 mod nfc;
@@ -62,6 +63,18 @@ struct AddedToken {
     /// Split out even without `parse_special` (llama.cpp's user-defined tokens; unused for
     /// tokenizer.json, where `parse_special = false` is not supported).
     user_defined: bool,
+}
+
+/// Chat-template and special-token strings extracted from GGUF metadata or HF checkpoint files.
+#[derive(Clone, Debug, Default)]
+pub struct ChatTemplateMeta {
+    pub chat_template: Option<String>,
+    pub named_templates: Vec<(String, String)>,
+    pub bos_token: Option<String>,
+    pub eos_token: Option<String>,
+    pub unk_token: Option<String>,
+    pub sep_token: Option<String>,
+    pub pad_token: Option<String>,
 }
 
 /// A loaded tokenizer. Immutable; `encode`/`decode` take `&self`.
@@ -108,6 +121,8 @@ pub struct Tokenizer {
     spm_bpe: Option<spm_bpe::SpmBpe>,
     /// BERT / `nomic-bert` WordPiece (`tokenizer.json` `"WordPiece"` or GGUF `"bert"` / `"wpm"`).
     wordpiece: Option<wordpiece::WordPiece>,
+    /// Embedded `tokenizer.chat_template` + special-token strings for Jinja2 rendering.
+    pub(crate) chat_meta: ChatTemplateMeta,
 }
 
 fn fmt_err(m: impl std::fmt::Display) -> Error {
@@ -125,6 +140,49 @@ impl Tokenizer {
     /// no BOS is added, and for tokenizer.json (whose post-processor template decides).
     pub fn adds_bos(&self) -> Option<u32> {
         self.bos
+    }
+
+    /// Primary embedded Jinja2 chat template (`tokenizer.chat_template` or HF `chat_template`), if present.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_meta.chat_template.as_deref()
+    }
+
+    /// Look up a named chat template variant (e.g. `"tool_use"` or `"default"`).
+    pub fn chat_template_variant(&self, variant: &str) -> Option<&str> {
+        if variant == "default" && self.chat_meta.chat_template.is_some() {
+            return self.chat_meta.chat_template.as_deref();
+        }
+        self.chat_meta
+            .named_templates
+            .iter()
+            .find(|(k, _)| k == variant)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Special-token & chat-template metadata attached to this tokenizer.
+    pub fn chat_meta(&self) -> &ChatTemplateMeta {
+        &self.chat_meta
+    }
+
+    /// Tokenize an already-rendered Jinja2 chat prompt following `llama-server` invariants:
+    /// parses special tokens (`parse_special = true`), suppresses automatic post-processor
+    /// BOS/EOS wrapping (`add_special_tokens = false`), and prepends a single BOS token iff
+    /// the tokenizer is configured to add BOS and `rendered` did not already emit it at token 0.
+    pub fn encode_rendered_chat(&self, rendered: &str) -> Result<Vec<u32>> {
+        let mut ids = self.encode_with(rendered, false, true)?;
+        let auto_bos = self.bos.or_else(|| {
+            if self.wordpiece.is_none() && self.prefix.len() == 1 {
+                Some(self.prefix[0])
+            } else {
+                None
+            }
+        });
+        if let Some(bos_id) = auto_bos
+            && ids.first() != Some(&bos_id)
+        {
+            ids.insert(0, bos_id);
+        }
+        Ok(ids)
     }
 
     /// Largest id + 1.

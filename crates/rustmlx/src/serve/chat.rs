@@ -163,5 +163,8 @@ pub struct EncodedChat {
 }
 
 
+mod canonicalize;
+pub mod render;
 pub mod template;
+pub use render::{ChatRenderConfig, encode_cli_chat_prompt};
 pub use template::encode_chat_messages;

@@ -1,0 +1,25 @@
+{% if messages[0].role == 'system' %}
+{% set system_message = messages[0].content %}
+{% set loop_messages = messages[1:] %}
+{% else %}
+{% set system_message = 'You are a helpful assistant.' %}
+{% set loop_messages = messages %}
+{% endif %}
+{% if tools %}
+{{ system_message }}
+
+# Tools
+You have access to the following tools:
+{% for tool in tools %}
+{{ tool | tojson }}
+{% endfor %}
+{% else %}
+{{ system_message }}
+{% endif %}
+{% for message in loop_messages %}
+<|im_start|>{{ message.role }}
+{{ message.content }}<|im_end|>
+{% endfor %}
+{% if add_generation_prompt %}
+<|im_start|>assistant
+{% endif %}

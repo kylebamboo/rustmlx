@@ -2,16 +2,14 @@
 //! `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`) for `rustmlx serve`.
 
 use super::chat::{
-    ChatMessage, ThoughtProtocol, encode_chat_messages, json_quote, parse_messages,
-    thinking_disabled,
+    ChatMessage, ThoughtProtocol, json_quote, parse_messages, thinking_disabled,
 };
 use super::embed::EmbedJob;
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_ndjson, write_json, write_ndjson_line};
 use super::params::{ParsedGenOpts, parse_gen_opts};
 use super::tools::{
-    ParsedToolCall, ToolChoice, ToolFamily, apply_tools_to_messages, compile_tool_grammar,
-    parse_tools_and_choice,
+    ParsedToolCall, ToolChoice, ToolFamily, compile_tool_grammar, parse_tools_and_choice,
 };
 use crate::embed::{EmbedOptions, EmbedPooling};
 use crate::grammar::{
@@ -186,13 +184,6 @@ pub fn handle_chat(
     let (tool_defs, tool_choice) =
         parse_tools_and_choice(&root).map_err(|e| (400u16, e.to_string()))?;
     let active_tools = !tool_defs.is_empty() && tool_choice != ToolChoice::None;
-    let messages = apply_tools_to_messages(
-        &raw_messages,
-        root.get("messages"),
-        if active_tools { &tool_defs } else { &[] },
-        &tool_choice,
-        family,
-    );
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, GrammarActivation::OnAnswerStart)),
         None if active_tools => {
@@ -201,7 +192,17 @@ pub fn handle_chat(
         None => None,
     };
 
-    let enc = encode_chat_messages(tok, &messages, sched.is_qwen4, disable_think)
+    let enc = sched
+        .chat_render
+        .encode_openai_request(
+            tok,
+            &root,
+            &raw_messages,
+            &tool_defs,
+            &tool_choice,
+            family,
+            disable_think,
+        )
         .map_err(|e| (400u16, e.to_string()))?;
     if enc.tokens.is_empty() {
         return Err((400u16, "encoded prompt is empty".into()));
@@ -301,7 +302,18 @@ pub fn handle_generate(
             reasoning: String::new(),
             cache_prefix_bytes: None,
         });
-        let enc = encode_chat_messages(tok, &msgs, sched.is_qwen4, disable_think)
+        let family = ToolFamily::detect(tok, sched.is_qwen4);
+        let enc = sched
+            .chat_render
+            .encode_openai_request(
+                tok,
+                &root,
+                &msgs,
+                &[],
+                &ToolChoice::None,
+                family,
+                disable_think,
+            )
             .map_err(|e| (400u16, e.to_string()))?;
         (enc.tokens, enc.system_prefix_len, enc.protocol)
     };

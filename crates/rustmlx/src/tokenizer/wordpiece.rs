@@ -458,6 +458,7 @@ impl WordPiece {
                 decoder_prefix,
                 cleanup,
             }),
+            chat_meta: super::ChatTemplateMeta::default(),
         }))
     }
 
@@ -580,12 +581,8 @@ impl WordPiece {
         for (i, t) in added.iter().enumerate() {
             added_by_first.entry(t.content.as_bytes()[0]).or_default().push(i);
         }
-        let special_ids: HashSet<u32> = (0..n as u32)
-            .filter(|&i| matches!(types[i as usize], TYPE_CONTROL | TYPE_UNKNOWN))
-            .collect();
-        let empty_ids: HashSet<u32> = (0..n as u32)
-            .filter(|&i| types[i as usize] == TYPE_UNUSED)
-            .collect();
+        let special_ids: HashSet<u32> = (0..n as u32).filter(|&i| matches!(types[i as usize], TYPE_CONTROL | TYPE_UNKNOWN)).collect();
+        let empty_ids: HashSet<u32> = (0..n as u32).filter(|&i| types[i as usize] == TYPE_UNUSED).collect();
         let verbatim_ids: HashSet<u32> = added.iter().map(|t| t.id).collect();
 
         // Detect llama.cpp `▁`-prefixed WPM tokens vs raw HF `##`-prefixed tokens.
@@ -641,6 +638,7 @@ impl WordPiece {
                 decoder_prefix: "##".into(),
                 cleanup: clean_spaces,
             }),
+            chat_meta: super::gguf::extract_gguf_chat_meta(h, tokens),
         }))
     }
 }

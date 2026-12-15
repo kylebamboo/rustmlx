@@ -2,7 +2,10 @@
 //! post-processor template.
 
 use super::pretokenize::{LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN};
-use super::{AddedToken, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars, fmt_err, unsupported};
+use super::{
+    AddedToken, ChatTemplateMeta, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars, fmt_err,
+    unsupported,
+};
 use crate::json::{self, Json};
 use crate::{Error, Result};
 use std::collections::HashMap;
@@ -12,7 +15,11 @@ impl Tokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        Tokenizer::from_json(&json::parse_bytes(&bytes)?)
+        let mut tok = Tokenizer::from_json(&json::parse_bytes(&bytes)?)?;
+        if let Some(dir) = path.parent() {
+            load_hf_dir_chat_meta(dir, &mut tok);
+        }
+        Ok(tok)
     }
 
     pub fn from_json(j: &Json) -> Result<Tokenizer> {
@@ -191,8 +198,82 @@ impl Tokenizer {
             bos: None,
             spm_bpe: None,
             wordpiece: None,
+            chat_meta: ChatTemplateMeta::default(),
         })
     }
+}
+
+fn apply_json_chat_template(val: &Json, meta: &mut ChatTemplateMeta) {
+    match val {
+        Json::String(s) if !s.is_empty() => {
+            meta.chat_template = Some(s.clone());
+        }
+        Json::Array(items) => {
+            for item in items {
+                if let (Some(name), Some(tmpl)) = (
+                    item.get("name").and_then(Json::as_str),
+                    item.get("template").and_then(Json::as_str),
+                ) && !tmpl.is_empty()
+                {
+                    if (name == "default" || meta.chat_template.is_none()) && name != "tool_use" {
+                        meta.chat_template = Some(tmpl.to_string());
+                    }
+                    meta.named_templates.push((name.to_string(), tmpl.to_string()));
+                }
+            }
+            if meta.chat_template.is_none()
+                && let Some((_, first)) = meta.named_templates.first()
+            {
+                meta.chat_template = Some(first.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_hf_tok_str(val: Option<&Json>) -> Option<String> {
+    let v = val?;
+    v.as_str()
+        .map(str::to_string)
+        .or_else(|| v.get("content").and_then(Json::as_str).map(str::to_string))
+}
+
+fn load_hf_dir_chat_meta(dir: &Path, tok: &mut Tokenizer) {
+    let mut meta = ChatTemplateMeta::default();
+    let tc_path = dir.join("tokenizer_config.json");
+    if let Ok(bytes) = std::fs::read(&tc_path)
+        && let Ok(tc) = json::parse_bytes(&bytes)
+    {
+        if let Some(ct) = tc.get("chat_template") {
+            apply_json_chat_template(ct, &mut meta);
+        }
+        meta.bos_token = extract_hf_tok_str(tc.get("bos_token"));
+        meta.eos_token = extract_hf_tok_str(tc.get("eos_token"));
+        meta.unk_token = extract_hf_tok_str(tc.get("unk_token"));
+        meta.sep_token = extract_hf_tok_str(tc.get("sep_token"));
+        meta.pad_token = extract_hf_tok_str(tc.get("pad_token"));
+    }
+    let ct_json_path = dir.join("chat_template.json");
+    if let Ok(bytes) = std::fs::read(&ct_json_path)
+        && let Ok(ctj) = json::parse_bytes(&bytes)
+        && let Some(ct) = ctj.get("chat_template")
+    {
+        apply_json_chat_template(ct, &mut meta);
+    }
+    let jinja_path = dir.join("chat_template.jinja");
+    if let Ok(s) = std::fs::read_to_string(&jinja_path)
+        && !s.is_empty()
+    {
+        meta.chat_template = Some(s);
+    }
+    if meta.bos_token.is_none()
+        && tok.wordpiece.is_none()
+        && tok.prefix.len() == 1
+        && let Some(s) = tok.id_to_token(tok.prefix[0])
+    {
+        meta.bos_token = Some(s.to_string());
+    }
+    tok.chat_meta = meta;
 }
 
 /// (prefix ids, suffix ids) of the single-sequence template.

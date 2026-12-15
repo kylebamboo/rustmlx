@@ -24,8 +24,7 @@ use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use chat::{
-    ChatMessage, ThoughtProtocol, encode_chat_messages, json_quote, parse_messages,
-    thinking_disabled,
+    ChatMessage, ChatRenderConfig, ThoughtProtocol, json_quote, parse_messages, thinking_disabled,
 };
 use engine::{GenerationJob, JobEvent, SharedScheduler, run_engine_loop};
 use http::{
@@ -54,6 +53,12 @@ pub struct ServeConfig {
     /// Optional Qwen4 NextN/MTP speculative draft depth override (`None` = `QWEN4_MTP_DEFAULT_K` (`3`);
     /// `Some(0)` disables MTP speculation).
     pub mtp_draft_k: Option<usize>,
+    /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`, matching `llama-server`).
+    pub jinja: bool,
+    /// Optional Jinja2 template source or preset name override (`--chat-template` / `--chat-template-file`).
+    pub chat_template: Option<String>,
+    /// Optional JSON object of default Jinja2 context kwargs (`--chat-template-kwargs`).
+    pub chat_template_kwargs: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -70,6 +75,9 @@ impl Default for ServeConfig {
             reasoning_split: true,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            jinja: true,
+            chat_template: None,
+            chat_template_kwargs: None,
         }
     }
 }
@@ -133,6 +141,14 @@ pub fn serve_with_listener(
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
+    let is_qwen4 = model.qwen4.is_some();
+    let chat_render = Arc::new(ChatRenderConfig::build(
+        tok,
+        is_qwen4,
+        cfg.jinja,
+        cfg.chat_template.as_deref(),
+        cfg.chat_template_kwargs.as_deref(),
+    )?);
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.ctx_size,
@@ -140,7 +156,8 @@ pub fn serve_with_listener(
         cfg.default_max_tokens,
         cfg.reasoning_split,
         cfg.api_key.clone(),
-        model.qwen4.is_some(),
+        is_qwen4,
+        chat_render,
     );
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
 
@@ -348,15 +365,18 @@ fn handle_chat_completions(
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
     let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&root)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
-    let messages = tools::apply_tools_to_messages(
-        &raw_messages,
-        root.get("messages"),
-        &tool_defs,
-        &tool_choice,
-        family,
-    );
     let disable_think = thinking_disabled(&root);
-    let enc = encode_chat_messages(tok, &messages, sched.is_qwen4, disable_think)
+    let enc = sched
+        .chat_render
+        .encode_openai_request(
+            tok,
+            &root,
+            &raw_messages,
+            &tool_defs,
+            &tool_choice,
+            family,
+            disable_think,
+        )
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),

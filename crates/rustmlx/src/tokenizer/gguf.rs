@@ -27,7 +27,7 @@
 //!   true for Llama 3, false for Qwen2) and EOS appended if `add_eos_token`;
 //! - decoding: control and user-defined tokens decode to their raw text.
 
-use super::{AddedToken, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars};
+use super::{AddedToken, ChatTemplateMeta, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars};
 use crate::gguf::{Gguf, Header, Value};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -410,8 +410,43 @@ impl Tokenizer {
             bos,
             spm_bpe,
             wordpiece: None,
+            chat_meta: extract_gguf_chat_meta(h, tokens),
         })
     }
+}
+
+pub(super) fn extract_gguf_chat_meta(h: &Header, tokens: &[String]) -> ChatTemplateMeta {
+    let mut meta = ChatTemplateMeta::default();
+    let tok_str = |key: &str| -> Option<String> {
+        let id = h
+            .metadata
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.as_u64())
+            .and_then(|x| usize::try_from(x).ok())?;
+        tokens.get(id).cloned()
+    };
+    for (k, v) in &h.metadata {
+        if k == "tokenizer.chat_template" {
+            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                meta.chat_template = Some(s.to_string());
+            }
+        } else if let Some(variant) = k.strip_prefix("tokenizer.chat_template.")
+            && let Some(s) = v.as_str().filter(|s| !s.is_empty())
+        {
+            if variant == "default" && meta.chat_template.is_none() {
+                meta.chat_template = Some(s.to_string());
+            }
+            meta.named_templates.push((variant.to_string(), s.to_string()));
+        }
+    }
+    meta.bos_token = tok_str("tokenizer.ggml.bos_token_id");
+    meta.eos_token = tok_str("tokenizer.ggml.eos_token_id");
+    meta.unk_token = tok_str("tokenizer.ggml.unknown_token_id");
+    meta.sep_token = tok_str("tokenizer.ggml.seperator_token_id")
+        .or_else(|| tok_str("tokenizer.ggml.separator_token_id"));
+    meta.pad_token = tok_str("tokenizer.ggml.padding_token_id");
+    meta
 }
 
 #[cfg(test)]

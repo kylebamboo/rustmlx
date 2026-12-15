@@ -1,0 +1,17 @@
+{%- macro render_content(content) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- else -%}
+{%- for item in content -%}
+{{- item.text | default(item) -}}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- for message in messages %}
+<|im_start|>{{ message.role }}
+{{ render_content(message.content) }}<|im_end|>
+{%- endfor %}
+{%- if add_generation_prompt %}
+<|im_start|>assistant
+{%- endif %}

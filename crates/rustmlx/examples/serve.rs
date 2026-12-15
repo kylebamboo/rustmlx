@@ -30,6 +30,10 @@ server & slot options:
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
   --api-key KEY                    Optional Bearer API key required on HTTP requests
   --reasoning-format deepseek|none Split <think>...</think> into reasoning_content (default: deepseek)
+  --jinja / --no-jinja             Render GGUF/HF Jinja chat_template (default: --jinja on)
+  --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
+  --chat-template-file PATH        Load override Jinja2 chat template from file
+  --chat-template-kwargs JSON      Default JSON object kwargs passed to Jinja2 chat template
 
 adapter, attention & KV cache options:
   --adapter DIR                    Attach a PEFT / Unsloth / rustmlx LoRA, DoRA, or IA3 adapter
@@ -119,6 +123,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.mtp_draft_k = Some(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K);
         } else if a == "--no-mtp" {
             cfg.mtp_draft_k = Some(0);
+        } else if a == "--jinja" {
+            cfg.jinja = true;
+        } else if a == "--no-jinja" {
+            cfg.jinja = false;
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -145,6 +153,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--max-tokens" | "-n" => cfg.default_max_tokens = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--alias" => alias_opt = Some(val),
                 "--api-key" => cfg.api_key = Some(val),
+                "--chat-template" => cfg.chat_template = Some(val),
+                "--chat-template-file" => {
+                    let tmpl_str = std::fs::read_to_string(&val)
+                        .map_err(|e| Error::Io(format!("read --chat-template-file {val}: {e}")))?;
+                    cfg.chat_template = Some(tmpl_str);
+                }
+                "--chat-template-kwargs" => cfg.chat_template_kwargs = Some(val),
                 "--reasoning-format" => match val.as_str() {
                     "deepseek" | "auto" => cfg.reasoning_split = true,
                     "none" => cfg.reasoning_split = false,

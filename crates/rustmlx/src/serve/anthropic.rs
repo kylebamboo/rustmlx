@@ -1,14 +1,13 @@
 //! Anthropic Messages API (`POST /v1/messages` and `POST /v1/messages/count_tokens`) for
 //! drop-in compatibility with Anthropic SDKs, Claude Code, and IDE agents.
 
-use super::chat::{ChatMessage, encode_chat_messages, json_quote};
+use super::chat::{ChatMessage, json_quote};
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_sse, write_json};
 use super::params::parse_gen_opts;
 use super::parse_json_body;
 use super::tools::{
-    ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages, compile_tool_grammar,
-    serialize_json,
+    ToolChoice, ToolDef, ToolFamily, compile_tool_grammar, serialize_json,
 };
 use crate::grammar::cached_compile_json_schema;
 use crate::json::Json;
@@ -341,8 +340,9 @@ pub fn handle_count_tokens(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
     let (msgs, disable_think) = parse_anthropic_messages(&root, family)?;
-    let with_tools = apply_tools_to_messages(&msgs, None, &tools, &choice, family);
-    let enc = encode_chat_messages(tok, &with_tools, sched.is_qwen4, disable_think)
+    let enc = sched
+        .chat_render
+        .encode_anthropic_request(tok, &root, &msgs, &tools, &choice, family, disable_think)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let body = format!("{{\"input_tokens\":{}}}", enc.tokens.len());
     let _ = write_json(stream, 200, &body);
@@ -382,8 +382,9 @@ pub fn handle_messages(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
     let (msgs, disable_think) = parse_anthropic_messages(&root, family)?;
-    let with_tools = apply_tools_to_messages(&msgs, None, &tools, &choice, family);
-    let enc = encode_chat_messages(tok, &with_tools, sched.is_qwen4, disable_think)
+    let enc = sched
+        .chat_render
+        .encode_anthropic_request(tok, &root, &msgs, &tools, &choice, family, disable_think)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
 
     if enc.tokens.len() >= sched.ctx_size {

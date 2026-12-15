@@ -68,6 +68,11 @@ sampling & prompt options:
   --mirostat-ent, --mirostat-tau T Mirostat v2 target surprise tau > 0 (default: 5.0)
   --mirostat-lr, --mirostat-eta E  Mirostat v2 learning rate eta >= 0 (default: 0.1)
   --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
+  --jinja / --no-jinja             Render GGUF/HF Jinja2 chat_template (default: --jinja on)
+  --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
+  --chat-template-file PATH        Load override Jinja2 chat template from file
+  --chat-template-kwargs JSON      Extra JSON object kwargs passed to Jinja2 chat template
+  --system PROMPT                  Optional system message prepended in chat mode
   --raw                            Skip automatic chat template wrapping
   --add-special                    Prepend configured BOS/special tokens (requires --raw)
 
@@ -107,6 +112,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut attn: Option<rustmlx::AttnImpl> = None;
     let mut matmul = rustmlx::MatmulImpl::Exact;
     let mut mtp_draft_k: Option<usize> = None;
+    let mut use_jinja = true;
+    let mut chat_template: Option<String> = None;
+    let mut chat_template_kwargs: Option<String> = None;
+    let mut system_prompt: Option<String> = None;
     let mut low_mem = false;
     let mut only_pos = false;
     let mut args = raw_args.into_iter();
@@ -126,6 +135,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             mtp_draft_k = Some(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K);
         } else if a == "--no-mtp" {
             mtp_draft_k = Some(0);
+        } else if a == "--jinja" {
+            use_jinja = true;
+        } else if a == "--no-jinja" {
+            use_jinja = false;
         } else if a == "--no-dry-breakers" {
             custom_breakers = Some(Vec::new());
         } else {
@@ -183,6 +196,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => mtp_draft_k = Some(value.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
+                "--chat-template" => chat_template = Some(value),
+                "--chat-template-file" => {
+                    let s = std::fs::read_to_string(&value).map_err(|e| {
+                        rustmlx::Error::Io(format!("read --chat-template-file {value}: {e}"))
+                    })?;
+                    chat_template = Some(s);
+                }
+                "--chat-template-kwargs" => chat_template_kwargs = Some(value),
+                "--system" => system_prompt = Some(value),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -266,54 +288,77 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     );
     let weight_bytes = model.weight_bytes();
 
-    let text = if flags.iter().any(|a| a == "--raw") {
-        prompt.to_string()
-    } else if tok.token_to_id("<|im_start|>").is_some() {
-        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
-    } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
-        let bos = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜>" } else { "" };
-        let think = if tok.token_to_id("<think>").is_some() { "<think>\n" } else { "" };
-        format!("{bos}<｜User｜>{prompt}<｜Assistant｜>{think}")
-    } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
-        let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
-        format!("{bos}<|header_start|>user<|header_end|>\n\n{prompt}<|eot|><|header_start|>assistant<|header_end|>\n\n")
-    } else if tok.token_to_id("<|start_header_id|>").is_some() {
-        format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
-    } else if tok.token_to_id("<|message_user|>").is_some()
-        && tok.token_to_id("<|message_model|>").is_some()
-        && tok.token_to_id("<|content_text|>").is_some()
-        && tok.token_to_id("<|end_message|>").is_some()
-    {
-        format!("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>{prompt}<|end_message|>")
-    } else if tok.token_to_id("<|start|>").is_some()
-        && tok.token_to_id("<|message|>").is_some()
-        && tok.token_to_id("<|eot|>").is_some()
-    {
-        let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
-        format!(
-            "{bos}<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>{prompt}<|eot|><|start|>assistant"
-        )
-    } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
-        let bos = if tok.token_to_id("<bos>").is_some() { "<bos>" } else { "" };
-        let no_think = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
-            "<|channel>thought\n<channel|>"
-        } else {
-            ""
-        };
-        format!("{bos}<|turn>user\n{prompt}<turn|>\n<|turn>model\n{no_think}")
-    } else {
-        eprintln!("unknown chat format: pass --raw");
-        std::process::exit(2);
-    };
-    // --add-special: the tokenizer's BOS/EOS rules (as llama.cpp's llama-simple applies them,
-    // with no chat template); only with --raw: a chat wrapper already writes its own BOS, and
-    // an EOS after the assistant header would end the turn
+    let is_raw = flags.iter().any(|a| a == "--raw");
     let add_special = flags.iter().any(|a| a == "--add-special");
-    if add_special && !flags.iter().any(|a| a == "--raw") {
+    if add_special && !is_raw {
         eprintln!("--add-special needs --raw (a chat-wrapped prompt already has its special tokens)");
         std::process::exit(2);
     }
-    let ids = tok.encode(&text, add_special)?;
+    let jinja_ids = if !is_raw && use_jinja {
+        rustmlx::serve::chat::encode_cli_chat_prompt(
+            &tok,
+            model.qwen4.is_some(),
+            system_prompt.as_deref(),
+            prompt,
+            chat_template.as_deref(),
+            chat_template_kwargs.as_deref(),
+        )?
+    } else {
+        None
+    };
+    let ids = if let Some(j_ids) = jinja_ids {
+        j_ids
+    } else {
+        let text = if is_raw {
+            prompt.to_string()
+        } else if tok.token_to_id("<|im_start|>").is_some() {
+            match system_prompt.as_deref() {
+                Some(sys) => format!("<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"),
+                None => format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"),
+            }
+        } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
+            let bos = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜>" } else { "" };
+            let think = if tok.token_to_id("<think>").is_some() { "<think>\n" } else { "" };
+            let sys_part = system_prompt.as_deref().map_or_else(String::new, |s| format!("{s}\n"));
+            format!("{bos}{sys_part}<｜User｜>{prompt}<｜Assistant｜>{think}")
+        } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
+            let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
+            let sys_part = system_prompt.as_deref().map_or_else(String::new, |s| format!("<|header_start|>system<|header_end|>\n\n{s}<|eot|>"));
+            format!("{bos}{sys_part}<|header_start|>user<|header_end|>\n\n{prompt}<|eot|><|header_start|>assistant<|header_end|>\n\n")
+        } else if tok.token_to_id("<|start_header_id|>").is_some() {
+            let sys_part = system_prompt.as_deref().map_or_else(String::new, |s| format!("<|start_header_id|>system<|end_header_id|>\n\n{s}<|eot_id|>"));
+            format!("<|begin_of_text|>{sys_part}<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+        } else if tok.token_to_id("<|message_user|>").is_some()
+            && tok.token_to_id("<|message_model|>").is_some()
+            && tok.token_to_id("<|content_text|>").is_some()
+            && tok.token_to_id("<|end_message|>").is_some()
+        {
+            let sys_part = system_prompt.as_deref().map_or_else(String::new, |s| format!("<|message_system|><|content_text|>{s}<|end_message|>"));
+            format!("{sys_part}<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>{prompt}<|end_message|>")
+        } else if tok.token_to_id("<|start|>").is_some()
+            && tok.token_to_id("<|message|>").is_some()
+            && tok.token_to_id("<|eot|>").is_some()
+        {
+            let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
+            let sys_body = system_prompt.as_deref().unwrap_or("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.");
+            format!(
+                "{bos}<|start|>system<|message|>{sys_body}\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>{prompt}<|eot|><|start|>assistant"
+            )
+        } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
+            let bos = if tok.token_to_id("<bos>").is_some() { "<bos>" } else { "" };
+            let no_think = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
+                "<|channel>thought\n<channel|>"
+            } else {
+                ""
+            };
+            let sys_part = system_prompt.as_deref().map_or_else(String::new, |s| format!("<|turn>system\n{s}<turn|>\n"));
+            format!("{bos}{sys_part}<|turn>user\n{prompt}<turn|>\n<|turn>model\n{no_think}")
+        } else {
+            eprintln!("unknown chat format: pass --raw or --chat-template <preset>");
+            std::process::exit(2);
+        };
+        tok.encode(&text, add_special)?
+    };
     let mut stop: Vec<u32> = [
         "<|im_end|>",
         "<|endoftext|>",

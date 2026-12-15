@@ -415,6 +415,7 @@ pub struct TokenStreamDecoder {
     reason_buf: IncrementalTokenText,
     reason_emitted: usize,
     gemma_stripped_header: bool,
+    inkling_saw_model: bool,
     inkling_saw_content: bool,
     answer_buf: IncrementalTokenText,
     stop_matcher: StopMatcher,
@@ -437,6 +438,7 @@ impl TokenStreamDecoder {
             reason_buf: IncrementalTokenText::new(false),
             reason_emitted: 0,
             gemma_stripped_header: false,
+            inkling_saw_model: false,
             inkling_saw_content: false,
             answer_buf: IncrementalTokenText::new(true),
             stop_matcher: StopMatcher::new(stop_strings),
@@ -550,16 +552,24 @@ impl TokenStreamDecoder {
                 ChannelState::InklingAwaitBlock,
             ) => {
                 if sampled == thought_id {
+                    self.inkling_saw_model = false;
                     self.state = ChannelState::InklingThought;
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
-                if sampled == model_id || content_id == Some(sampled) {
+                if sampled == model_id && !self.inkling_saw_model {
+                    self.inkling_saw_model = true;
+                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
+                }
+                if content_id == Some(sampled) {
+                    self.inkling_saw_model = false;
+                    self.inkling_saw_content = true;
                     self.state = ChannelState::InklingAnswer;
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
                 if end_sample_id == Some(sampled) || sampled == end_msg_id || stop_ids.contains(&sampled) {
                     return self.finish_on_eos();
                 }
+                self.inkling_saw_model = false;
                 self.state = ChannelState::InklingAnswer;
             }
             (

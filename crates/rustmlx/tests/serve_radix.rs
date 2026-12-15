@@ -173,6 +173,7 @@ fn radix_retains_full_prompt_and_body_anchors_over_short_learned_prefix_across_i
             reasoning_split: false,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            ..ServeConfig::default()
         };
         let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
     });
@@ -289,6 +290,7 @@ fn stateless_radix_slices_arbitrary_lcp_on_interleaved_validation_retry() {
             reasoning_split: false,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            ..ServeConfig::default()
         };
         let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
     });
@@ -346,6 +348,7 @@ fn select_idle_slot_prefers_native_body_anchor_rewind_without_evicting_unrelated
             reasoning_split: false,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            ..ServeConfig::default()
         };
         let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
     });

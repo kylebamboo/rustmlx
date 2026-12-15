@@ -1,0 +1,13 @@
+{% for message in messages %}
+{% if message.role == 'tool' %}
+<tool_response>
+{{ message.content }}
+</tool_response>
+{% else %}
+<|im_start|>{{ message.role }}
+{{ message.content }}<|im_end|>
+{% endif %}
+{% endfor %}
+{% if add_generation_prompt %}
+<|im_start|>assistant
+{% endif %}

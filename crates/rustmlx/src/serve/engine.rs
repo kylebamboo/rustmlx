@@ -6,7 +6,7 @@
 //! round-robin, materializing `slot.cache.arrays()` via [`crate::eval`] on every tick, with
 //! automatic multi-turn prefix KV cache reuse and LRU slot eviction.
 
-use super::chat::{ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
+use super::chat::{ChatRenderConfig, ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
 use super::embed::{EmbedJob, RerankJob};
 use super::radix::{
     ActiveJob, BODY_TAIL_SLACK, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache,
@@ -100,9 +100,11 @@ pub struct SharedScheduler {
     pub reasoning_split: bool,
     pub api_key: Option<String>,
     pub is_qwen4: bool,
+    pub chat_render: Arc<ChatRenderConfig>,
 }
 
 impl SharedScheduler {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         alias: String,
         ctx_size: usize,
@@ -111,6 +113,7 @@ impl SharedScheduler {
         reasoning_split: bool,
         api_key: Option<String>,
         is_qwen4: bool,
+        chat_render: Arc<ChatRenderConfig>,
     ) -> Arc<Self> {
         let slots = (0..num_slots)
             .map(|id| SlotStatus {
@@ -139,6 +142,7 @@ impl SharedScheduler {
             reasoning_split,
             api_key,
             is_qwen4,
+            chat_render,
         })
     }
 
