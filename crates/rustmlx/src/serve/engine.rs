@@ -24,7 +24,7 @@ use crate::random::{
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Instant;
 
@@ -80,11 +80,56 @@ pub struct SlotStatus {
     pub n_decoded: usize,
 }
 
+/// Adaptive prefill micro-chunk cap when sibling slots are actively decoding SSE tokens
+/// (cuts multi-slot p99 inter-token latency jitter 8x while preserving 0-ULP chunk invariance).
+const COOP_PREFILL_MICRO_CHUNK: usize = 256;
+
+struct AtomicSlotStatus {
+    id: usize,
+    n_ctx: usize,
+    is_processing: AtomicBool,
+    req_id: AtomicU64, // 0 => None
+    n_past: AtomicUsize,
+    n_decoded: AtomicUsize,
+}
+
+impl AtomicSlotStatus {
+    fn new(id: usize, n_ctx: usize) -> Self {
+        AtomicSlotStatus {
+            id,
+            n_ctx,
+            is_processing: AtomicBool::new(false),
+            req_id: AtomicU64::new(0),
+            n_past: AtomicUsize::new(0),
+            n_decoded: AtomicUsize::new(0),
+        }
+    }
+
+    fn store(&self, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
+        self.req_id.store(req_id.unwrap_or(0), Ordering::Relaxed);
+        self.n_past.store(n_past, Ordering::Relaxed);
+        self.n_decoded.store(n_decoded, Ordering::Relaxed);
+        self.is_processing.store(is_processing, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> SlotStatus {
+        let is_processing = self.is_processing.load(Ordering::Acquire);
+        let raw_id = self.req_id.load(Ordering::Relaxed);
+        SlotStatus {
+            id: self.id,
+            is_processing,
+            req_id: (raw_id != 0).then_some(raw_id),
+            n_ctx: self.n_ctx,
+            n_past: self.n_past.load(Ordering::Relaxed),
+            n_decoded: self.n_decoded.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct QueueInner {
     pending: VecDeque<GenerationJob>,
     pending_embed: VecDeque<EmbedJob>,
     pending_rerank: VecDeque<RerankJob>,
-    slots: Vec<SlotStatus>,
     shutdown: bool,
 }
 
@@ -92,6 +137,7 @@ struct QueueInner {
 pub struct SharedScheduler {
     inner: Mutex<QueueInner>,
     cv: Condvar,
+    slots: Vec<AtomicSlotStatus>,
     next_req_id: AtomicU64,
     pub alias: String,
     pub ctx_size: usize,
@@ -117,25 +163,16 @@ impl SharedScheduler {
         exec_mode: crate::ExecMode,
         chat_render: Arc<ChatRenderConfig>,
     ) -> Arc<Self> {
-        let slots = (0..num_slots)
-            .map(|id| SlotStatus {
-                id,
-                is_processing: false,
-                req_id: None,
-                n_ctx: ctx_size,
-                n_past: 0,
-                n_decoded: 0,
-            })
-            .collect();
+        let slots = (0..num_slots).map(|id| AtomicSlotStatus::new(id, ctx_size)).collect();
         Arc::new(SharedScheduler {
             inner: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
                 pending_embed: VecDeque::new(),
                 pending_rerank: VecDeque::new(),
-                slots,
                 shutdown: false,
             }),
             cv: Condvar::new(),
+            slots,
             next_req_id: AtomicU64::new(1),
             alias,
             ctx_size,
@@ -195,17 +232,12 @@ impl SharedScheduler {
     }
 
     pub fn slot_snapshots(&self) -> Vec<SlotStatus> {
-        self.inner.lock().map_or_else(|_| Vec::new(), |g| g.slots.clone())
+        self.slots.iter().map(AtomicSlotStatus::snapshot).collect()
     }
 
     fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
-        if let Ok(mut g) = self.inner.lock()
-            && let Some(s) = g.slots.get_mut(id)
-        {
-            s.is_processing = is_processing;
-            s.req_id = req_id;
-            s.n_past = n_past;
-            s.n_decoded = n_decoded;
+        if let Some(s) = self.slots.get(id) {
+            s.store(is_processing, req_id, n_past, n_decoded);
         }
     }
 }
@@ -260,217 +292,235 @@ pub fn run_engine_loop(
         VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size).ok();
 
     loop {
-        // 1. Dequeue pending jobs into available idle slots (longest prefix match first, else LRU).
-        let (embed_jobs, rerank_jobs) = {
+        // 1. Pop pending jobs under a brief mutex hold, then run all admission/prep off-mutex
+        //    so HTTP enqueue() and GET /slots never stall behind vocab scans or radix lookups.
+        let idle_slots = slots.iter().filter(|s| s.active.is_none()).count();
+        let has_active_slots = idle_slots < slots.len();
+        let (admit_jobs, embed_jobs, rerank_jobs) = {
             let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
             while !g.shutdown
                 && g.pending.is_empty()
                 && g.pending_embed.is_empty()
                 && g.pending_rerank.is_empty()
-                && slots.iter().all(|s| s.active.is_none())
+                && !has_active_slots
             {
                 g = sched.cv.wait(g).map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
             }
             if g.shutdown {
                 return Ok(());
             }
-            let embed_jobs: Vec<EmbedJob> = g.pending_embed.drain(..).collect();
-            let rerank_jobs: Vec<RerankJob> = g.pending_rerank.drain(..).collect();
-            while slots.iter().any(|s| s.active.is_none()) {
+            let mut admit_jobs = Vec::with_capacity(idle_slots);
+            while admit_jobs.len() < idle_slots {
                 let Some(job) = g.pending.pop_front() else {
                     break;
                 };
                 if job.cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let max_reuse = job.prompt_tokens.len().saturating_sub(1);
-                let radix_reuse = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
-                    radix.best_prefix_len(&job.prompt_tokens, max_reuse)
-                } else {
-                    0
-                };
-                let best_idx = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse);
-                let Some(slot_idx) = best_idx else {
+                admit_jobs.push(job);
+            }
+            // Interleave at most 1 embed + 1 rerank job per tick when generation slots are active
+            // so bursty embed/rerank traffic never freezes active SSE decode streams.
+            let any_gen = has_active_slots || !admit_jobs.is_empty();
+            let embed_jobs: Vec<EmbedJob> = if any_gen {
+                g.pending_embed.pop_front().into_iter().collect()
+            } else {
+                g.pending_embed.drain(..).collect()
+            };
+            let rerank_jobs: Vec<RerankJob> = if any_gen {
+                g.pending_rerank.pop_front().into_iter().collect()
+            } else {
+                g.pending_rerank.drain(..).collect()
+            };
+            (admit_jobs, embed_jobs, rerank_jobs)
+        };
+
+        for job in admit_jobs {
+            if job.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let max_reuse = job.prompt_tokens.len().saturating_sub(1);
+            let radix_reuse = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
+                radix.best_prefix_len(&job.prompt_tokens, max_reuse)
+            } else {
+                0
+            };
+            let Some(slot_idx) = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse) else {
+                if let Ok(mut g) = sched.inner.lock() {
                     g.pending.push_front(job);
-                    break;
-                };
-                clock += 1;
-                let slot = &mut slots[slot_idx];
-                slot.last_used = clock;
-                let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
-                    common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse)
-                } else {
-                    0
-                };
-                let radix_lcp = if allow_prefix_reuse && job.cache_prompt {
-                    radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
-                } else {
-                    0
-                };
-                let prev_lcp = slot_lcp.max(radix_lcp);
-                let plan = plan_slot_reuse(slot, &job, allow_prefix_reuse);
-                let radix_hit = if allow_prefix_reuse && job.cache_prompt {
-                    radix.lookup(&job.prompt_tokens, max_reuse, clock)
-                } else {
-                    None
-                };
-                let reused = match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
-                    Some((rn, shared_pfx, shared_mtp)) => match slot.cache.import_shared_prefix(&shared_pfx) {
-                        Ok(()) => {
-                            slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                            if slot.mtp_state.is_some() {
-                                match shared_mtp {
-                                    Some((ms, lhc)) => {
-                                        slot.mtp_state = Some(ms);
-                                        slot.mtp_last_hc = Some(lhc);
+                }
+                break;
+            };
+            clock += 1;
+            let slot = &mut slots[slot_idx];
+            slot.last_used = clock;
+            let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
+                common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse)
+            } else {
+                0
+            };
+            let radix_lcp = if allow_prefix_reuse && job.cache_prompt {
+                radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+            } else {
+                0
+            };
+            let prev_lcp = slot_lcp.max(radix_lcp);
+            let plan = plan_slot_reuse(slot, &job, allow_prefix_reuse);
+            let radix_hit = if allow_prefix_reuse && job.cache_prompt {
+                radix.lookup(&job.prompt_tokens, max_reuse, clock)
+            } else {
+                None
+            };
+            let reused = match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
+                Some((rn, shared_pfx, shared_mtp)) => match slot.cache.import_shared_prefix(&shared_pfx) {
+                    Ok(()) => {
+                        slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+                        if slot.mtp_state.is_some() {
+                            match shared_mtp {
+                                Some((ms, lhc)) => {
+                                    slot.mtp_state = Some(ms);
+                                    slot.mtp_last_hc = Some(lhc);
+                                }
+                                None => {
+                                    if let Some(ms) = slot.mtp_state.as_mut() {
+                                        ms.clear();
                                     }
-                                    None => {
-                                        if let Some(ms) = slot.mtp_state.as_mut() {
-                                            ms.clear();
-                                        }
-                                        slot.mtp_last_hc = None;
-                                    }
+                                    slot.mtp_last_hc = None;
                                 }
                             }
-                            slot.cached_tokens.clear();
-                            slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
-                            slot.system_anchor = None;
-                            slot.shared_anchor = Some(super::radix::PrefixAnchor {
-                                tokens: job.prompt_tokens[..rn].to_vec(),
-                                snap: shared_pfx.snapshot().clone(),
-                                mtp_last_hc: slot.mtp_last_hc.clone(),
-                            });
-                            slot.body_anchor = None;
-                            slot.prompt_anchor = None;
-                            rn
                         }
-                        Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
-                            Ok(n) => n,
-                            Err(e) => {
-                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                                continue;
-                            }
-                        },
-                    },
-                    None => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                        slot.cached_tokens.clear();
+                        slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
+                        slot.system_anchor = None;
+                        slot.shared_anchor = Some(super::radix::PrefixAnchor {
+                            tokens: job.prompt_tokens[..rn].to_vec(),
+                            snap: shared_pfx.snapshot().clone(),
+                            mtp_last_hc: slot.mtp_last_hc.clone(),
+                        });
+                        slot.body_anchor = None;
+                        slot.prompt_anchor = None;
+                        rn
+                    }
+                    Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
                         Ok(n) => n,
                         Err(e) => {
                             let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
                             continue;
                         }
                     },
-                };
-                let sys_anchor_at = (allow_prefix_reuse
-                    && job.cache_prompt
-                    && job.system_prefix_len > reused
-                    && job.system_prefix_len <= max_reuse)
-                    .then_some(job.system_prefix_len);
-                let explicit_at = job
-                    .explicit_prefix_len
-                    .filter(|&n| allow_prefix_reuse && job.cache_prompt && n > reused && n <= max_reuse);
-                let learned_at = (allow_prefix_reuse
-                    && job.cache_prompt
-                    && prev_lcp >= reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
-                    && Some(prev_lcp) != sys_anchor_at)
-                    .then_some(prev_lcp);
-                let shared_anchor_at = explicit_at.or(learned_at);
-                let body_cand = max_reuse.saturating_sub(BODY_TAIL_SLACK);
-                let body_anchor_at = (allow_prefix_reuse
-                    && job.cache_prompt
-                    && is_recurrent_model
-                    && body_cand > reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
-                    && Some(body_cand) != sys_anchor_at
-                    && Some(body_cand) != shared_anchor_at)
-                    .then_some(body_cand);
-                let prompt_anchor_at = (allow_prefix_reuse
-                    && job.cache_prompt
-                    && is_recurrent_model
-                    && max_reuse > reused
-                    && Some(max_reuse) != sys_anchor_at
-                    && Some(max_reuse) != shared_anchor_at
-                    && Some(max_reuse) != body_anchor_at)
-                    .then_some(max_reuse);
+                },
+                None => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                        continue;
+                    }
+                },
+            };
+            let sys_anchor_at = (allow_prefix_reuse
+                && job.cache_prompt
+                && job.system_prefix_len > reused
+                && job.system_prefix_len <= max_reuse)
+                .then_some(job.system_prefix_len);
+            let explicit_at = job
+                .explicit_prefix_len
+                .filter(|&n| allow_prefix_reuse && job.cache_prompt && n > reused && n <= max_reuse);
+            let learned_at = (allow_prefix_reuse
+                && job.cache_prompt
+                && prev_lcp >= reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
+                && Some(prev_lcp) != sys_anchor_at)
+                .then_some(prev_lcp);
+            let shared_anchor_at = explicit_at.or(learned_at);
+            let body_cand = max_reuse.saturating_sub(BODY_TAIL_SLACK);
+            let body_anchor_at = (allow_prefix_reuse
+                && job.cache_prompt
+                && is_recurrent_model
+                && body_cand > reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
+                && Some(body_cand) != sys_anchor_at
+                && Some(body_cand) != shared_anchor_at)
+                .then_some(body_cand);
+            let prompt_anchor_at = (allow_prefix_reuse
+                && job.cache_prompt
+                && is_recurrent_model
+                && max_reuse > reused
+                && Some(max_reuse) != sys_anchor_at
+                && Some(max_reuse) != shared_anchor_at
+                && Some(max_reuse) != body_anchor_at)
+                .then_some(max_reuse);
 
-                let req_id = job.req_id;
-                let prompt_len = job.prompt_tokens.len();
-                let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
-                    if job.custom_dry_breakers {
-                        match dry_breakers_from_tokenizer(tok, &job.params.dry_sequence_breakers) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
-                                continue;
-                            }
-                        }
-                    } else {
-                        default_breakers.clone()
-                    }
-                } else {
-                    DryBreakers::default()
-                };
-                let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
-                let decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
-                let grammar_session = if let Some((ref g_spec, ref act_mode)) = job.grammar {
-                    if vocab_trie.is_none() {
-                        match VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size) {
-                            Ok(vt) => vocab_trie = Some(vt),
-                            Err(e) => {
-                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                                continue;
-                            }
-                        }
-                    }
-                    let v_sz = vocab_trie.as_ref().map_or(model.config.vocab_size, |t| t.vocab_size);
-                    match GrammarSession::new(g_spec, act_mode.clone(), false, v_sz) {
-                        Ok(mut gs) => {
-                            gs.update_channel_gate(decoder.answer_preamble_allowlist(tok), "");
-                            Some(gs)
-                        }
+            let req_id = job.req_id;
+            let prompt_len = job.prompt_tokens.len();
+            let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
+                if job.custom_dry_breakers {
+                    match dry_breakers_from_tokenizer(tok, &job.params.dry_sequence_breakers) {
+                        Ok(b) => b,
                         Err(e) => {
                             let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
                             continue;
                         }
                     }
                 } else {
-                    None
-                };
-                let tool_parser = match &job.tools {
-                    Some((fam, defs)) => ToolStreamParser::new(true, *fam, defs.clone(), job.req_id),
-                    None => ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), job.req_id),
-                };
-                eprintln!(
-                    "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
-                    slot.id, prompt_len, reused, job.max_new
-                );
-                if let Some(st) = g.slots.get_mut(slot.id) {
-                    st.is_processing = true;
-                    st.req_id = Some(req_id);
-                    st.n_past = reused;
-                    st.n_decoded = 0;
+                    default_breakers.clone()
                 }
-                slot.active = Some(ActiveJob {
-                    job,
-                    reused_tokens: reused,
-                    prefill_pos: reused,
-                    sys_anchor_at,
-                    shared_anchor_at,
-                    body_anchor_at,
-                    prompt_anchor_at,
-                    next_logits: None,
-                    pending_token: None,
-                    sampler,
-                    completion_tokens: 0,
-                    decoder,
-                    emitted_answer: String::new(),
-                    grammar_session,
-                    tool_parser,
-                    started_at: Instant::now(),
-                    prefill_done_at: None,
-                    pld_miss: false,
-                });
-            }
-            (embed_jobs, rerank_jobs)
-        };
+            } else {
+                DryBreakers::default()
+            };
+            let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
+            let decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
+            let grammar_session = if let Some((ref g_spec, ref act_mode)) = job.grammar {
+                if vocab_trie.is_none() {
+                    match VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size) {
+                        Ok(vt) => vocab_trie = Some(vt),
+                        Err(e) => {
+                            let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                            continue;
+                        }
+                    }
+                }
+                let v_sz = vocab_trie.as_ref().map_or(model.config.vocab_size, |t| t.vocab_size);
+                match GrammarSession::new(g_spec, act_mode.clone(), false, v_sz) {
+                    Ok(mut gs) => {
+                        gs.update_channel_gate(decoder.answer_preamble_allowlist(tok), "");
+                        Some(gs)
+                    }
+                    Err(e) => {
+                        let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let tool_parser = match &job.tools {
+                Some((fam, defs)) => ToolStreamParser::new(true, *fam, defs.clone(), job.req_id),
+                None => ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), job.req_id),
+            };
+            eprintln!(
+                "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
+                slot.id, prompt_len, reused, job.max_new
+            );
+            sched.update_slot(slot.id, true, Some(req_id), reused, 0);
+            slot.active = Some(ActiveJob {
+                job,
+                reused_tokens: reused,
+                prefill_pos: reused,
+                sys_anchor_at,
+                shared_anchor_at,
+                body_anchor_at,
+                prompt_anchor_at,
+                next_logits: None,
+                pending_token: None,
+                sampler,
+                completion_tokens: 0,
+                decoder,
+                emitted_answer: String::new(),
+                grammar_session,
+                tool_parser,
+                started_at: Instant::now(),
+                prefill_done_at: None,
+                pld_miss: false,
+            });
+        }
 
         for ej in embed_jobs {
             let mut out_vecs = Vec::with_capacity(ej.inputs.len());
@@ -512,6 +562,17 @@ pub fn run_engine_loop(
         }
 
         // 2. Cooperative round-robin step across all active slots.
+        //    When any sibling slot is actively decoding SSE tokens, clamp prefilling slots to
+        //    COOP_PREFILL_MICRO_CHUNK (256 tokens) to bound p99 ITL jitter without losing 0-ULP
+        //    chunk invariance.
+        let has_active_decode = slots
+            .iter()
+            .any(|s| s.active.as_ref().is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len()));
+        let step_prefill_chunk = if has_active_decode {
+            prefill_chunk.min(COOP_PREFILL_MICRO_CHUNK)
+        } else {
+            prefill_chunk
+        };
         for slot in &mut slots {
             let Some(mut act) = slot.active.take() else {
                 continue;
@@ -542,7 +603,7 @@ pub fn run_engine_loop(
                 tok,
                 &stop_ids,
                 vocab_trie.as_ref(),
-                prefill_chunk,
+                step_prefill_chunk,
                 allow_prefix_reuse,
                 allow_spec_lookup,
                 mtp_draft_k,

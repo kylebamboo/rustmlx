@@ -509,6 +509,18 @@ impl Array {
         }
     }
 
+    /// True when another `Array` (e.g. a RadixPrefixCache CoW snapshot) shares this node or its
+    /// backing `Storage`, so `Prim::WriteSlice` cannot donate in place.
+    pub(crate) fn is_shared_storage(&self) -> bool {
+        if Arc::strong_count(&self.0) > 1 {
+            return true;
+        }
+        match &*self.0.state() {
+            State::Ready(s) => Arc::strong_count(s) > 1,
+            State::Pending { .. } => false,
+        }
+    }
+
     pub(crate) fn ptr_id(&self) -> *const Node {
         Arc::as_ptr(&self.0)
     }

@@ -593,7 +593,7 @@ impl KvCache {
         let target = cfg.rows_at(need);
         let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
             let mut store = match buf {
-                Some(b) if b.shape()[2] >= target => b.clone(),
+                Some(b) if b.shape()[2] >= target && (layout.ring > 0 || !b.is_shared_storage()) => b.clone(),
                 _ => {
                     // (re)allocate: zeros of the new capacity, then the old rows (identity map
                     // region: below S + R every position is at its own row)

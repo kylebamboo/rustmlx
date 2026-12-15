@@ -105,6 +105,40 @@ pub fn eval_with(roots: &[&Array], opts: EvalOptions) -> Result<()> {
     eval_in(None, roots, opts)
 }
 
+/// Handle to an already-committed Metal command-buffer batch (`eval_submit`). Calling
+/// [`EvalTicket::wait`] blocks until the GPU finishes and commits every node to `State::Ready`.
+/// Dropping a ticket without calling `wait` still awaits in-flight GPU work before releasing
+/// buffers (via `GpuBatch`'s `InFlight::drop`).
+pub(crate) struct EvalTicket {
+    batch: GpuBatch,
+    resolved: Resolved,
+}
+
+#[allow(dead_code)]
+impl EvalTicket {
+    pub(crate) fn wait(mut self) -> Result<()> {
+        autorelease_pool(|| {
+            flush(&mut self.batch, &mut self.resolved)?;
+            timeline::mark("flushed");
+            Ok(())
+        })
+    }
+}
+
+/// Encode and commit `roots` to the Metal command queue without blocking for GPU completion.
+/// Call [`EvalTicket::wait`] before reading results on the CPU or reusing donated buffers.
+#[allow(dead_code)]
+pub(crate) fn eval_submit(roots: &[&Array]) -> Result<EvalTicket> {
+    timeline::mark("eval");
+    let (order, pos) = order::ordered(roots);
+    timeline::mark("ordered");
+    if order.is_empty() {
+        return Ok(EvalTicket { batch: GpuBatch::new(), resolved: HashMap::default() });
+    }
+    let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
+    autorelease_pool(|| run_submit(None, order, &pos, &roots, EvalOptions::default()))
+}
+
 /// [`eval_with`] on `ctx`'s kernels (`None`: the process context).
 pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: EvalOptions) -> Result<()> {
     timeline::mark("eval");
@@ -114,7 +148,12 @@ pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: Ev
         return Ok(());
     }
     let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
-    autorelease_pool(|| run(ctx, order, &pos, &roots, opts))
+    autorelease_pool(|| {
+        let mut ticket = run_submit(ctx, order, &pos, &roots, opts)?;
+        flush(&mut ticket.batch, &mut ticket.resolved)?;
+        timeline::mark("flushed");
+        Ok(())
+    })
 }
 
 /// Unevaluated nodes reachable from `roots`, counted per primitive kind (diagnostics, e.g.
@@ -144,7 +183,7 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
-fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<()> {
+fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<EvalTicket> {
     let ctx = match ctx { Some(c) => c, None => crate::context()? };
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::default();
@@ -366,9 +405,8 @@ fn run(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions
         }
     }
     timeline::mark("encoded");
-    flush(&mut batch, &mut resolved)?;
-    timeline::mark("flushed");
-    Ok(())
+    batch.submit();
+    Ok(EvalTicket { batch, resolved })
 }
 
 fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
