@@ -149,6 +149,12 @@ pub(crate) enum Prim {
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
+    /// Single-token (B=1, T=1) fused GatedDeltaNet pre-GDR (0-ULP T2): conv shift + causal conv +
+    /// SiLU + q/k L2 norm & q_scale + v cast + beta sigmoid + alpha exp.
+    GdnPreT1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32, write_conv_f32: bool },
+    /// Single-token (B=1, T=1) fused GatedDeltaNet post-GDR (0-ULP T2): R_dt + RmsNorm(ones, eps)
+    /// + norm_w * (sigmoid|silu)(z) + out_tiled head reorder.
+    GdnPostNormT1 { hv: u32, dv: u32, out_tiled_hk: u32, sigmoid_gate: bool, eps_bits: u32 },
     /// Its VJP over one chunk (`crate::linear::grad`); inputs [q, k, v, alpha, beta, state, dy, dS] -> f32
     /// [Kc | Qc | dv | dbeta | dalpha | dS0] (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
     GatedDeltaRuleVjp,

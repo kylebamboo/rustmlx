@@ -309,6 +309,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::SegMatmul | Prim::GatherSegMatmul => {
             return Err(Error::Unsupported("autodiff is not defined for split-K matmul (train with MatmulImpl::Exact)".into()));
         }
+        Prim::GdnPreT1 { .. } | Prim::GdnPostNormT1 { .. } => {
+            return Err(Error::Unsupported("autodiff through fused T=1 GDN decode is not supported".into()));
+        }
         Prim::FastMatmul
         | Prim::FastGgufMatmul(_)
         | Prim::FastGatherMatmul

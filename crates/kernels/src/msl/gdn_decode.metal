@@ -1,0 +1,228 @@
+// Single-token (B = 1, T = 1) fused GatedDeltaNet decode kernels (0-ULP T2).
+// Kept separate from `linear_attention.metal` so the multi-token recurrence keeps its single
+// contracted schedule (`policy::gated_delta_rule_has_one_schedule`).
+
+// Single-token (T == 1) specialization of `rx_gdr_f32`: identical 0-ULP arithmetic without the
+// multi-token loop or shadow pipeline arrays `nk`/`nq` (24 -> 16 live floats/thread at Dk = 128).
+template <uint NE>
+[[kernel]] void rx_gdr_t1_f32(device const float*      q [[buffer(0)]],
+                              device const float*      k [[buffer(1)]],
+                              device const float*      v [[buffer(2)]],
+                              device const float*  alpha [[buffer(3)]],
+                              device const float*   beta [[buffer(4)]],
+                              device const float*   s_in [[buffer(5)]],
+                              device float*          out [[buffer(6)]],
+                              constant RxGdrParams&    P [[buffer(7)]],
+                              uint3 tg   [[threadgroup_position_in_grid]],
+                              uint  sg   [[simdgroup_index_in_threadgroup]],
+                              uint  lane [[thread_index_in_simdgroup]]) {
+    const uint j = tg.x * RX_GDR_COLS + sg;
+    if (j >= P.dv) return;
+    const uint h = tg.y, b = tg.z;
+    const uint kh = h / (P.hv / P.hk);
+    const ulong row = ((ulong(b) * P.hv + h) * P.dv + j) * P.dk;
+    device float* y = out + ulong(P.b) * P.hv * P.dv * P.dk;
+    const ulong qk = (ulong(b) * P.hk + kh) * P.dk;
+    const ulong g = ulong(b) * P.hv + h;
+
+    const float a = alpha[g];
+    const float bt = beta[g];
+    const float vj = v[g * P.dv + j];
+
+    float s[NE], kk[NE], qq[NE];
+    float p = 0.0f;
+    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+        const uint i = lane + RX_SIMD * e;
+        const bool ok = i < P.dk;
+        s[e] = ok ? s_in[row + i] : 0.0f;
+        kk[e] = ok ? k[qk + i] : 0.0f;
+        qq[e] = ok ? q[qk + i] : 0.0f;
+        if (ok) {
+            s[e] = s[e] * a;
+            p = fma(s[e], kk[e], p);
+        }
+    }
+    const float kv = rx_butterfly_sum(p);
+    const float d = (vj - kv) * bt;
+    float o = 0.0f;
+    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+        const uint i = lane + RX_SIMD * e;
+        if (i < P.dk) {
+            s[e] = fma(kk[e], d, s[e]);
+            o = fma(s[e], qq[e], o);
+            out[row + i] = canon(s[e]);
+        }
+    }
+    o = rx_butterfly_sum(o);
+    if (lane == 0) y[g * P.dv + j] = canon(o);
+}
+
+RX_INSTANTIATE("gdr_t1_f32_e1", rx_gdr_t1_f32, 1)
+RX_INSTANTIATE("gdr_t1_f32_e2", rx_gdr_t1_f32, 2)
+RX_INSTANTIATE("gdr_t1_f32_e3", rx_gdr_t1_f32, 3)
+RX_INSTANTIATE("gdr_t1_f32_e4", rx_gdr_t1_f32, 4)
+RX_INSTANTIATE("gdr_t1_f32_e5", rx_gdr_t1_f32, 5)
+RX_INSTANTIATE("gdr_t1_f32_e6", rx_gdr_t1_f32, 6)
+RX_INSTANTIATE("gdr_t1_f32_e7", rx_gdr_t1_f32, 7)
+RX_INSTANTIATE("gdr_t1_f32_e8", rx_gdr_t1_f32, 8)
+
+struct RxGdnPreParams {
+    uint hk, hv, dk, dv;
+    uint kk, c_total, write_conv_f32, _pad;
+    float eps, q_scale;
+};
+
+static inline float rx_gdn_silu(float x) { return x / (1.0f + rx_exp(-x)); }
+static inline float rx_gdn_sigmoid(float x) { return 1.0f / (1.0f + rx_exp(-x)); }
+static inline float rx_gdn_softplus(float x) {
+    return (rx_flush(x) > 20.0f) ? x : rx_log(1.0f + rx_exp(x));
+}
+
+// Collapses B=1, T=1 GDN pre-GDR stages (conv_next shift, causal conv + SiLU, q/k L2 norm +
+// q_scale, v cast, beta sigmoid, alpha exp(neg_a * softplus(al + dt_bias))) into 1 dispatch.
+// Grid: (2 * Hk + Hv, 1, 1), 256 threads/TG.
+template <typename T>
+[[kernel]] void rx_gdn_pre_t1(device const typename T::bits* st_conv [[buffer(0)]],
+                              device const typename T::bits* qkv     [[buffer(1)]],
+                              device const typename T::bits* conv_w  [[buffer(2)]],
+                              device const typename T::bits* bl      [[buffer(3)]],
+                              device const typename T::bits* al      [[buffer(4)]],
+                              device const float*            dt_bias [[buffer(5)]],
+                              device const float*            neg_a   [[buffer(6)]],
+                              device float*                  out     [[buffer(7)]],
+                              constant RxGdnPreParams&       P       [[buffer(8)]],
+                              uint tg_x [[threadgroup_position_in_grid]],
+                              uint tid  [[thread_position_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    const uint k_prev = P.kk - 1u;
+    const uint conv_off = P.write_conv_f32 != 0u ? (k_prev * P.c_total) : 0u;
+    const uint nk = P.hk * P.dk;
+    const uint nv = P.hv * P.dv;
+    device float* q_out = out + conv_off;
+    device float* k_out = q_out + nk;
+    device float* v_out = k_out + nk;
+    device float* a_out = v_out + nv;
+    device float* b_out = a_out + P.hv;
+
+    if (tg_x < 2u * P.hk) {
+        const bool is_q = tg_x < P.hk;
+        const uint head = is_q ? tg_x : (tg_x - P.hk);
+        const uint c_base = (is_q ? 0u : nk) + head * P.dk;
+        float acc_sq = 0.0f;
+        float u_val = 0.0f;
+        if (tid < P.dk) {
+            const uint c = c_base + tid;
+            if (P.write_conv_f32 != 0u) {
+                for (uint j = 0u; j + 1u < k_prev; ++j) {
+                    out[j * P.c_total + c] = T::load(st_conv[(j + 1u) * P.c_total + c]);
+                }
+                if (k_prev > 0u) out[(k_prev - 1u) * P.c_total + c] = T::load(qkv[c]);
+            }
+            float conv_acc = 0.0f;
+            for (uint j = 0u; j < P.kk; ++j) {
+                const float xj = (j < k_prev) ? T::load(st_conv[j * P.c_total + c]) : T::load(qkv[c]);
+                const float wj = T::load(conv_w[c * P.kk + j]);
+                const float prod = xj * wj;
+                conv_acc = (j == 0u) ? prod : (conv_acc + prod);
+            }
+            const float c_dt = T::load(T::store(conv_acc));
+            u_val = T::load(T::store(rx_gdn_silu(c_dt)));
+            acc_sq = u_val * u_val;
+        }
+        const float ss = rx_tg_sum(acc_sq, partial, lane, sg);
+        const float inv = rsqrt(ss + P.eps);
+        if (tid < P.dk) {
+            const float normed = u_val * inv;
+            if (is_q) {
+                q_out[head * P.dk + tid] = canon(normed * P.q_scale);
+            } else {
+                k_out[head * P.dk + tid] = canon(normed);
+            }
+        }
+    } else {
+        const uint h = tg_x - 2u * P.hk;
+        if (h >= P.hv) return;
+        const uint c_base = 2u * nk + h * P.dv;
+        for (uint d = tid; d < P.dv; d += RX_TG) {
+            const uint c = c_base + d;
+            if (P.write_conv_f32 != 0u) {
+                for (uint j = 0u; j + 1u < k_prev; ++j) {
+                    out[j * P.c_total + c] = T::load(st_conv[(j + 1u) * P.c_total + c]);
+                }
+                if (k_prev > 0u) out[(k_prev - 1u) * P.c_total + c] = T::load(qkv[c]);
+            }
+            float conv_acc = 0.0f;
+            for (uint j = 0u; j < P.kk; ++j) {
+                const float xj = (j < k_prev) ? T::load(st_conv[j * P.c_total + c]) : T::load(qkv[c]);
+                const float wj = T::load(conv_w[c * P.kk + j]);
+                const float prod = xj * wj;
+                conv_acc = (j == 0u) ? prod : (conv_acc + prod);
+            }
+            const float c_dt = T::load(T::store(conv_acc));
+            v_out[h * P.dv + d] = canon(T::load(T::store(rx_gdn_silu(c_dt))));
+        }
+        if (tid == 0u) {
+            const float bf = T::load(bl[h]);
+            b_out[h] = canon(T::load(T::store(rx_gdn_sigmoid(bf))));
+            const float af = T::load(al[h]) + dt_bias[h];
+            a_out[h] = canon(rx_exp(neg_a[h] * rx_gdn_softplus(af)));
+        }
+    }
+}
+
+RX_INSTANTIATE("gdn_pre_t1_f32", rx_gdn_pre_t1, RxF32)
+RX_INSTANTIATE("gdn_pre_t1_f16", rx_gdn_pre_t1, RxF16)
+RX_INSTANTIATE("gdn_pre_t1_bf16", rx_gdn_pre_t1, RxBF16)
+
+struct RxGdnPostParams {
+    uint hv, dv, out_tiled_hk, norm_w_f32;
+    uint sigmoid_gate, _pad0, _pad1, _pad2;
+    float eps, _pad3;
+};
+
+// Collapses B=1, T=1 GDN post-GDR stages (y -> R_dt -> RmsNorm(ones, eps) -> *norm_w * gate(z) ->
+// R_dt -> out_tiled head reorder) into 1 dispatch with zero intermediate copy buffer.
+// Grid: (Hv, 1, 1), 256 threads/TG.
+template <typename T>
+[[kernel]] void rx_gdn_post_norm_t1(device const float*            y      [[buffer(0)]],
+                                    device const uint*             norm_w [[buffer(1)]],
+                                    device const typename T::bits* z      [[buffer(2)]],
+                                    device typename T::bits*       out    [[buffer(3)]],
+                                    constant RxGdnPostParams&      P      [[buffer(4)]],
+                                    uint h    [[threadgroup_position_in_grid]],
+                                    uint tid  [[thread_position_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg   [[simdgroup_index_in_threadgroup]]) {
+    if (h >= P.hv) return;
+    threadgroup float partial[RX_TG / RX_SIMD];
+    const ulong base = ulong(h) * P.dv;
+    float acc = 0.0f;
+    for (uint d = tid; d < P.dv; d += RX_TG) {
+        const float o = T::load(T::store(y[base + d]));
+        acc = acc + o * o;
+    }
+    const float ss = rx_tg_sum(acc, partial, lane, sg);
+    const float r = rsqrt(ss / float(P.dv) + P.eps);
+    const uint dst_h = (P.out_tiled_hk > 0u)
+        ? ((h % (P.hv / P.out_tiled_hk)) * P.out_tiled_hk + (h / (P.hv / P.out_tiled_hk)))
+        : h;
+    const ulong dst_base = ulong(dst_h) * P.dv;
+    device const float* nw_f32 = (device const float*)norm_w;
+    device const typename T::bits* nw_t = (device const typename T::bits*)norm_w;
+    for (uint d = tid; d < P.dv; d += RX_TG) {
+        const float o = T::load(T::store(y[base + d]));
+        const float n = T::load(T::store((o * r) * 1.0f));
+        const float m = (P.norm_w_f32 != 0u)
+            ? (n * nw_f32[d])
+            : T::load(T::store(n * T::load(nw_t[d])));
+        const float zf = T::load(z[base + d]);
+        const float gate = (P.sigmoid_gate != 0u) ? rx_gdn_sigmoid(zf) : rx_gdn_silu(zf);
+        out[dst_base + d] = T::store(m * gate);
+    }
+}
+
+RX_INSTANTIATE("gdn_post_norm_t1_f32", rx_gdn_post_norm_t1, RxF32)
+RX_INSTANTIATE("gdn_post_norm_t1_f16", rx_gdn_post_norm_t1, RxF16)
+RX_INSTANTIATE("gdn_post_norm_t1_bf16", rx_gdn_post_norm_t1, RxBF16)

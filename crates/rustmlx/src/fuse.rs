@@ -646,6 +646,8 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastGatherGgufMatmul(fmt) => [16, fmt as u8],
         Prim::FastFlashAttention { .. } => [17, 0],
         Prim::GatherGgufGeglu(fmt) => [18, fmt as u8],
+        Prim::GdnPreT1 { .. } => [19, 0],
+        Prim::GdnPostNormT1 { .. } => [20, 0],
         _ => [0xfe, 0],
     }
 }

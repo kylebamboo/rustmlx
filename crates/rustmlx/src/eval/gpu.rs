@@ -456,6 +456,16 @@ pub(super) fn encode_gpu(
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {
             dispatches = crate::linear::encode_gpu((ctx, enc), prim, inputs, ins, out)?;
         }
+        Prim::GdnPreT1 { hk, hv, dk, dv, kk, write_conv_f32 } => {
+            dispatches = crate::linear::fused_t1::encode_pre_gpu(
+                (ctx, enc), hk, hv, dk, dv, kk, write_conv_f32, inputs, ins, out,
+            )?;
+        }
+        Prim::GdnPostNormT1 { hv, dv, out_tiled_hk, sigmoid_gate, eps_bits } => {
+            dispatches = crate::linear::fused_t1::encode_post_gpu(
+                (ctx, enc), hv, dv, out_tiled_hk, sigmoid_gate, eps_bits, node, inputs, ins, out,
+            )?;
+        }
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;

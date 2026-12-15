@@ -94,7 +94,13 @@ fn u32_of(v: usize, what: &str) -> Result<u32> {
 pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), prim: Prim, inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
     let d = dims_of(inputs);
     let ne = d.dk.div_ceil(LANES);
-    let name = if prim == Prim::GatedDeltaRuleVjp { "gdr_vjp_f32" } else { "gdr_f32" };
+    let name = if prim == Prim::GatedDeltaRuleVjp {
+        "gdr_vjp_f32"
+    } else if d.t == 1 {
+        "gdr_t1_f32"
+    } else {
+        "gdr_f32"
+    };
     enc.set_pipeline(&*ctx.pipeline(&format!("{name}_e{ne}"))?);
     for (j, (a, s)) in inputs.iter().zip(ins).enumerate() {
         enc.set_buffer(j, s.buffer(), a.offset() * 4);
@@ -506,6 +512,41 @@ impl GatedDeltaNet {
                 &zero
             }
         };
+        // Single-token cached decode fast path (0-ULP T2): collapses 10-11 non-projection
+        // dispatches per GDN layer into 3 (`gdn_pre_t1`, `gdr_t1_f32`, `gdn_post_norm_t1`).
+        if state.is_some()
+            && b == 1
+            && t == 1
+            && !capture_steps
+            && lora.iter().all(Option::is_none)
+            && self.conv_w.dtype() == dt
+            && dk <= 256
+            && kk >= 1
+        {
+            let out_tiled_hk = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let (post, conv_next, s1) = fused_t1::forward_t1_fused(
+                &st.conv,
+                qkv,
+                &self.conv_w,
+                bl,
+                al,
+                &self.dt_bias,
+                &self.neg_a,
+                &st.s,
+                &self.norm_w,
+                z,
+                hk,
+                hv,
+                dk,
+                dv,
+                kk,
+                out_tiled_hk,
+                self.sigmoid_gate,
+                self.eps,
+            )?;
+            let out = self.out.forward_with(&post, mm)?;
+            return Ok((out, LinearState { conv: conv_next, s: s1 }, Vec::new()));
+        }
         // conv over [previous window | new rows], then SiLU; the next window is the last K-1 rows
         let xp = Array::try_concatenate(&[&st.conv, qkv], 1)?;
         let rows = (0..kk).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
@@ -671,6 +712,7 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
     }
 }
 
+pub(crate) mod fused_t1;
 mod spec;
 pub(crate) use spec::state_estimate;
 

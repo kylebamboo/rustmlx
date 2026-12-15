@@ -84,7 +84,7 @@ impl Domain {
             Domain::RelSinkAttn
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
-        } else if name.starts_with("gdr_") {
+        } else if name.starts_with("gdr_") || name.starts_with("gdn_") {
             Domain::LinearAttn
         } else if name.starts_with("attention_") || name.starts_with("attn_") || name.starts_with("kv_") {
             Domain::AttnKv
@@ -141,7 +141,7 @@ impl Domain {
             ),
             Domain::LinearAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
-                &["linear_attention.metal", "linear_attention_grad.metal"],
+                &["linear_attention.metal", "gdn_decode.metal", "linear_attention_grad.metal"],
             ),
             Domain::QuantAffine => (
                 &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal"],

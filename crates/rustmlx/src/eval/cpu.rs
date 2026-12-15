@@ -329,6 +329,12 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
+        Prim::GdnPreT1 { hk, hv, dk, dv, kk, write_conv_f32 } => {
+            crate::linear::fused_t1::run_pre_cpu(hk, hv, dk, dv, kk, write_conv_f32, inputs, ins)?
+        }
+        Prim::GdnPostNormT1 { hv, dv, out_tiled_hk, sigmoid_gate, eps_bits } => {
+            crate::linear::fused_t1::run_post_cpu(hv, dv, out_tiled_hk, sigmoid_gate, eps_bits, node, inputs, ins)?
+        }
         Prim::FlashAttention { scale_bits, mask } | Prim::FastFlashAttention { scale_bits, mask } => {
             crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?
         }
