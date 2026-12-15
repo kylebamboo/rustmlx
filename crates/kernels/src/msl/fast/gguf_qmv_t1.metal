@@ -122,9 +122,98 @@ template <typename T, typename F>
     }
 }
 
+// Fused dense GGUF `[gate; up]` + SwiGLU (p.m == 0) | GeGLU (p.m != 0) for T=1 decode:
+// Weight `QS/MT` has `[2 * p.n, p.k]` rows (rows `0..p.n` = gate, rows `p.n..2*p.n` = up).
+// Reads `xv[16]` once in registers across both gate and up, eliminating the `[1, 2*N]` write+read
+// and the standalone SwiGLU/GeGLU dispatch.
+template <typename T, typename F>
+[[kernel]] void t1_gguf_qmv_act(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NR = 2;
+    constexpr uint W_PER_SEG = 16u / F::PER;
+    const uint n_base = (tg.x * 4u + sg_id) * NR;
+    const uint b = tg.z;
+    if (n_base >= p.n || b >= p.batch) return;
+
+    const uint n_segs = p.k / 16u;
+    const ulong words_per_row = ulong(p.k / F::PER);
+    const long a_row = p.a_off + long(b) * p.a_bs;
+    const bool contig = (p.a_cs == 1);
+
+    float acc_g[NR];
+    float acc_u[NR];
+    _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+        acc_g[r] = 0.0f;
+        acc_u[r] = 0.0f;
+    }
+
+    for (uint seg = lane; seg < n_segs; seg += 32u) {
+        const uint k0 = seg * 16u;
+        float xv[16];
+        if (contig) {
+            device const T* ap = A + a_row + k0;
+            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(ap[i]);
+        } else {
+            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
+                xv[i] = t1_to_f32(A[a_row + long(k0 + i) * p.a_cs]);
+            }
+        }
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+            const uint col = n_base + r;
+            if (col < p.n) {
+                const ulong g_row = ulong(col);
+                const ulong u_row = ulong(col + p.n);
+                const typename F::Meta mg = F::seg(MT, g_row, k0, p.k);
+                const typename F::Meta mu = F::seg(MT, u_row, k0, p.k);
+                const ulong gbase = g_row * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong ubase = u_row * words_per_row + ulong(seg) * W_PER_SEG;
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint wg = QS[gbase + j];
+                    const uint wu = QS[ubase + j];
+                    const typename F::Meta mwg = F::word(mg, j);
+                    const typename F::Meta mwu = F::word(mu, j);
+                    _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
+                        const float xval = xv[j * F::PER + e];
+                        acc_g[r] = fma(xval, F::deq(wg, e, mwg), acc_g[r]);
+                        acc_u[r] = fma(xval, F::deq(wu, e, mwu), acc_u[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+        const float g = simd_sum(acc_g[r]);
+        const float u = simd_sum(acc_u[r]);
+        const uint col = n_base + r;
+        if (lane == 0u && col < p.n) {
+            float act;
+            if (p.m != 0u) {
+                const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+                act = 0.5f * g * (1.0f + fast::tanh(inner));
+            } else {
+                act = g / (1.0f + fast::exp(-g));
+            }
+            C[ulong(b) * p.n + col] = t1_from_f32<T>(act * u);
+        }
+    }
+}
+
 #define RX_T1_GGUF_QMV_INST(FTAG, FTYPE, DTAG, DTYPE)                                              \
     template [[host_name("t1_gguf_qmv_" #FTAG "_" #DTAG)]]                                         \
     [[kernel]] void t1_gguf_qmv<DTYPE, FTYPE>(                                                     \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, uint3, uint, uint);                                                \
+    template [[host_name("t1_gguf_qmv_act_" #FTAG "_" #DTAG)]]                                     \
+    [[kernel]] void t1_gguf_qmv_act<DTYPE, FTYPE>(                                                 \
         device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
         constant T1GgufParams&, uint3, uint, uint);
 

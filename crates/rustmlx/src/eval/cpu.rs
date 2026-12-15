@@ -246,6 +246,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             }
             y
         }
+        Prim::FastGgufAct { .. } => {
+            return Err(Error::Unsupported("FastGgufAct requires Device::Gpu".into()));
+        }
         Prim::Dequantize { .. }
         | Prim::QMatmul { .. }
         | Prim::QMatmulT { .. }

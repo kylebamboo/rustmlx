@@ -83,6 +83,8 @@ pub(crate) enum Prim {
     GgufMatmul(reference::gguf::GgufFormat),
     /// Tier T1 fast GGUF matmul (`ExecMode::Fast`, `simdgroup_matrix`); inputs [x view, qs, meta].
     FastGgufMatmul(reference::gguf::GgufFormat),
+    /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU|GeGLU for T=1 decode (`ExecMode::Fast`).
+    FastGgufAct { fmt: reference::gguf::GgufFormat, is_geglu: bool },
     /// g [.., M, N] @ gguf_dequantize(W [N, K]) (`SEG = 0` VJP); inputs [g view, qs, meta].
     GgufMatmulT(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims

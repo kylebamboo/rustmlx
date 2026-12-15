@@ -350,6 +350,9 @@ pub(super) fn encode_gpu(
         Prim::Attention { scale_bits, mask } => {
             dispatches = attention::encode_fused((ctx, enc), &attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?, node, inputs, ins, out)?;
         }
+        Prim::FastGgufAct { fmt, is_geglu } => {
+            dispatches = super::fast_quant::encode_act_gpu(ctx, enc, fmt, is_geglu, node, inputs, ins, out)?;
+        }
         Prim::Dequantize { .. }
         | Prim::QMatmul { .. }
         | Prim::QMatmulT { .. }

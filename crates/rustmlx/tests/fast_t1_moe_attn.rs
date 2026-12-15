@@ -437,6 +437,24 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         let fast_geg = x.try_gather_gguf_geglu(&idx, &wg, &wu, rustmlx::MatmulImpl::Fast).unwrap().to_vec().unwrap();
         let exact_geg = x.try_gather_gguf_geglu(&idx, &wg, &wu, rustmlx::MatmulImpl::Exact).unwrap().to_vec().unwrap();
         check_close(&fast_geg, &exact_geg, 1e-3, 1e-3, &format!("T1 MoE QMV GeGLU {fmt:?}"));
+
+        // Dense fused [gate; up] + SwiGLU / GeGLU (Phase 1D)
+        let gu_f32: Vec<f32> = w_f32.iter().chain(w_f32.iter().rev()).copied().collect();
+        let raw_gu = rustmlx::gguf_quantize::encode(ty, &gu_f32, k, 1, None).unwrap();
+        let w_gu = GgufWeight::from_blocks(&raw_gu, fmt, &[2 * n, k], Device::Gpu).unwrap();
+        let x1_vals: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.043).sin() * 0.5).collect();
+        let x1 = Array::from_slice(&x1_vals, &[1, 1, k], Device::Gpu).unwrap();
+        let gu_exact = x1.try_gguf_matmul(&w_gu).unwrap();
+        let g_ex = gu_exact.try_slice(-1, 0, n).unwrap();
+        let u_ex = gu_exact.try_slice(-1, n, 2 * n).unwrap();
+
+        let fast_d_swi = x1.try_fast_gguf_act(&w_gu, false).unwrap().to_vec().unwrap();
+        let exact_d_swi = Array::try_swiglu(&g_ex, &u_ex).unwrap().to_vec().unwrap();
+        check_close(&fast_d_swi, &exact_d_swi, 1e-3, 1e-3, &format!("T1 Dense QMV SwiGLU {fmt:?}"));
+
+        let fast_d_geg = x1.try_fast_gguf_act(&w_gu, true).unwrap().to_vec().unwrap();
+        let exact_d_geg = rustmlx::gemma4::geglu(&g_ex, &u_ex).unwrap().to_vec().unwrap();
+        check_close(&fast_d_geg, &exact_d_geg, 1e-3, 1e-3, &format!("T1 Dense QMV GeGLU {fmt:?}"));
     }
 }
 

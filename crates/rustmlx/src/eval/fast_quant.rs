@@ -121,3 +121,46 @@ pub(crate) fn try_encode_gpu(
     enc.dispatch_threadgroups(grid, MTLSize::x(128));
     Ok(true)
 }
+
+/// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[1, 1, K] @ [2*N, K]^T` + SwiGLU|GeGLU)
+/// via `t1_gguf_qmv_act_<fmt>_<dt>`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_act_gpu(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    fmt: GgufFormat,
+    is_geglu: bool,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let x = &inputs[0];
+    let n = node.shape()[node.ndim() - 1];
+    let k = x.shape()[x.ndim() - 1];
+    let batch: usize = x.shape()[..x.ndim() - 1].iter().product();
+    let a_cs = x.strides()[x.ndim() - 1] as i64;
+    let a_bs = if x.ndim() >= 2 { x.strides()[x.ndim() - 2] as i64 } else { k as i64 };
+    let gp = T1GgufParams {
+        m: u32::from(is_geglu),
+        n: n as u32,
+        k: k as u32,
+        batch: batch as u32,
+        a_bs,
+        a_rs: 0,
+        a_cs,
+        a_off: x.offset() as i64,
+    };
+    let kname = format!("t1_gguf_qmv_act_{}_{}", fmt.name(), node.dtype().name());
+    let pso = ctx.pipeline(&kname)?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), 0);
+    for j in 1..3 {
+        enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+    }
+    enc.set_buffer(3, out.buffer(), 0);
+    enc.set_bytes(4, &gp.to_bytes());
+    let grid = MTLSize::new(n.div_ceil(8), 1, batch);
+    enc.dispatch_threadgroups(grid, MTLSize::x(128));
+    Ok(1)
+}

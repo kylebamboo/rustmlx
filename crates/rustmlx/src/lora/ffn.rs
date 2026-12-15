@@ -30,6 +30,12 @@ pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Arra
     let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
     match &layer.mlp {
         FeedForward::Dense(mlp) => {
+            if lora(M::Gate).is_none()
+                && lora(M::Up).is_none()
+                && let Some(s) = mlp.gate_up.try_fast_gguf_act(h, false, mm)?
+            {
+                return linear_adapted(&mlp.down, &s, lora(M::Down), mm);
+            }
             let gu = adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[lora(M::Gate), lora(M::Up)])?;
             let [g, u] = gu.as_slice() else {
                 return Err(Error::Internal("gate_up yields two outputs".into()));

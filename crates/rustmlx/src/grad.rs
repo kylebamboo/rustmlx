@@ -314,6 +314,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::FastMatmul
         | Prim::FastGgufMatmul(_)
+        | Prim::FastGgufAct { .. }
         | Prim::FastGatherMatmul
         | Prim::FastGatherGgufMatmul(_)
         | Prim::FastGatherGgufAct { .. }

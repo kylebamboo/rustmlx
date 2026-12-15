@@ -403,6 +403,29 @@ impl Projections {
         self.forward_from(0, x, mm)
     }
 
+    /// Tier T1 fused `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`) for
+    /// single-token GPU decode (`ExecMode::Fast`). Returns `Ok(None)` when not eligible.
+    pub(crate) fn try_fast_gguf_act(&self, x: &Array, is_geglu: bool, mm: crate::MatmulImpl) -> Result<Option<Array>> {
+        if mm != crate::MatmulImpl::Fast || x.device() != crate::Device::Gpu || x.ndim() < 2 {
+            return Ok(None);
+        }
+        let batch: usize = x.shape()[..x.ndim() - 1].iter().product();
+        if batch != 1 {
+            return Ok(None);
+        }
+        let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = self else {
+            return Ok(None);
+        };
+        if sizes.len() != 2
+            || sizes[0] != sizes[1]
+            || !w.cols().is_multiple_of(32)
+            || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
+        {
+            return Ok(None);
+        }
+        x.try_fast_gguf_act(w, is_geglu).map(Some)
+    }
+
     /// Evaluate only projections `first_idx..` without computing earlier stacked rows (`0-ULP`
     /// identical to `self.forward_with(x, mm)?[first_idx..]`).
     pub fn forward_from(&self, first_idx: usize, x: &Array, mm: crate::MatmulImpl) -> Result<Vec<Array>> {
@@ -466,6 +489,9 @@ impl Mlp {
     }
 
     pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        if let Some(act) = self.gate_up.try_fast_gguf_act(x, false, mm)? {
+            return self.down.forward_with(&act, mm);
+        }
         let gu = self.gate_up.forward_with(x, mm)?;
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
         self.down.forward_with(&Array::try_swiglu(g, u)?, mm)

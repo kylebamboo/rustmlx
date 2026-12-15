@@ -317,11 +317,18 @@ pub(crate) fn forward_hidden_tapped(
             return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
         };
         let h_mlp = layer.post_attn_norm.forward(&u)?;
-        let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
-        let [yg, yu] = gu.as_slice() else {
-            return Err(Error::Internal("gate_up yields two outputs".into()));
+        let act_mlp = if lora(M::Gate).is_none()
+            && lora(M::Up).is_none()
+            && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
+        {
+            fused
+        } else {
+            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
+            let [yg, yu] = gu.as_slice() else {
+                return Err(Error::Internal("gate_up yields two outputs".into()));
+            };
+            geglu(yg, yu)?
         };
-        let act_mlp = geglu(yg, yu)?;
         let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
 
         let y_ffn = match &gl.moe {

@@ -651,6 +651,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastQsaAttention { .. } => [21, 0],
         Prim::FastRelSinkAttention { .. } => [22, 0],
         Prim::FastGatherGgufAct { fmt, .. } => [23, fmt as u8],
+        Prim::FastGgufAct { fmt, .. } => [24, fmt as u8],
         _ => [0xfe, 0],
     }
 }

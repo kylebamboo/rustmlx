@@ -75,6 +75,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::Matmul => super::matmul::label(ctx, inputs, node.dtype()),
         Prim::FastMatmul => "t1_dense_mm".into(),
         Prim::FastGgufMatmul(_) => "t1_gguf_mm".into(),
+        Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
         Prim::FastGatherGgufAct { .. } => "t1_moe_gguf_qmv_act".into(),
