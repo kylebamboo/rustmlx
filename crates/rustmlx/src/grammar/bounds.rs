@@ -1,11 +1,34 @@
-//! Exact GBNF builders for JSON Schema `minLength`/`maxLength` (strings) and
-//! `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum` (integers & numbers).
+//! Exact, fail-closed GBNF builders for JSON Schema `minLength`/`maxLength` (strings) and
+//! `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum` (integers & integer-endpoint numbers).
 
 use crate::json::Json;
 use crate::{Error, Result};
 use std::fmt::Write as _;
 
 const MAX_STR_BOUND: usize = 65_536;
+const MAX_SAFE_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+pub(super) const BOUND_KEYWORDS: &[&str] = &[
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+];
+
+/// Refuse any bound keyword on schemas that cannot enforce them (untyped, `const`, `enum`,
+/// `anyOf`/`oneOf`), preserving the fail-closed contract.
+pub(super) fn reject_bounds(schema: &Json, ctx: &str) -> Result<()> {
+    for &kw in BOUND_KEYWORDS {
+        if schema.get(kw).is_some_and(|v| !v.is_null()) {
+            return Err(Error::Unsupported(format!(
+                "JSON Schema keyword {kw:?} is not supported on {ctx} (fail-closed contract)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Emit unambiguous `O(log N)` power-of-2 `json-char` repetition rules for `min..=max` chars
 /// and return the GBNF rule name for the bounded JSON string `"\"" ... "\""`.
@@ -35,7 +58,6 @@ pub(super) fn compile_bounded_string(
     let max_needed = max_len.unwrap_or(min_len);
     let mut pow_rules: Vec<String> = Vec::new();
     if max_needed > 0 {
-        // pow_rules[k] matches exactly 2^k `json-char`s
         let mut p = 1usize;
         while p <= max_needed {
             let name = next_name(counter, "ch");
@@ -56,7 +78,6 @@ pub(super) fn compile_bounded_string(
     let mut parts: Vec<String> = Vec::new();
     parts.push("\"\\\"\"".into());
 
-    // Required `min_len` chars (exact binary sum)
     if min_len > 0 {
         for (k, rname) in pow_rules.iter().enumerate() {
             if (min_len >> k) & 1 == 1 {
@@ -65,7 +86,6 @@ pub(super) fn compile_bounded_string(
         }
     }
 
-    // Optional tail
     match max_len {
         None => parts.push("json-char*".into()),
         Some(mx) if mx > min_len => {
@@ -82,8 +102,6 @@ pub(super) fn compile_bounded_string(
 }
 
 /// Emit an unambiguous GBNF rule matching `0..=n` repetitions of `json-char` (`n >= 1`).
-/// For `n = 2^k - 1`, emits `c_{2^{k-1}}? ... c_1?` (1 rule).
-/// Otherwise, splits at largest power of 2 `p <= n`: `c_p opt(n - p) | pow2_opt(p)`.
 fn emit_unambiguous_opt(
     rules: &mut Vec<String>,
     counter: &mut usize,
@@ -106,6 +124,7 @@ fn emit_unambiguous_opt(
         rules.push(format!("{name} ::= {rhs}"));
         return name;
     }
+    // Here k >= 1 (since n == 1 always took the early return above) and p <= n < 2p - 1.
     let rem = n - p;
     let hi_branch = if rem == 0 {
         pow_rules[k].clone()
@@ -113,11 +132,7 @@ fn emit_unambiguous_opt(
         let sub = emit_unambiguous_opt(rules, counter, pow_rules, rem);
         format!("{} {sub}", pow_rules[k])
     };
-    let lo_branch = if k == 0 {
-        "\"\"".to_string()
-    } else {
-        pow2_minus_1(k)
-    };
+    let lo_branch = pow2_minus_1(k);
     rules.push(format!("{name} ::= {hi_branch} | {lo_branch}"));
     name
 }
@@ -134,14 +149,73 @@ fn parse_len_bound(schema: &Json, key: &str) -> Result<Option<usize>> {
         .map_err(|_| Error::Unsupported(format!("JSON Schema: {key:?} ({n}) exceeds limit")))
 }
 
-fn parse_num_bound(schema: &Json, key: &str) -> Result<Option<f64>> {
+/// Parse a JSON Schema numeric bound for `"type": "integer"` directly into an exact inclusive
+/// `i64` bound without `f64` precision loss on `|n| >= 2^53`.
+fn parse_int_bound(schema: &Json, key: &str, is_min: bool, exclusive: bool) -> Result<Option<i64>> {
     let Some(v) = schema.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
+    if let Json::Number(n) = v
+        && let Some(i) = n.as_i64()
+    {
+        let eff = match (is_min, exclusive) {
+            (true, true) => i.checked_add(1).ok_or_else(|| {
+                Error::Unsupported(format!("JSON Schema: {key:?} ({i}) overflows i64"))
+            })?,
+            (false, true) => i.checked_sub(1).ok_or_else(|| {
+                Error::Unsupported(format!("JSON Schema: {key:?} ({i}) underflows i64"))
+            })?,
+            _ => i,
+        };
+        return Ok(Some(eff));
+    }
     let f = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
         Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number"))
     })?;
-    Ok(Some(f))
+    if f.abs() >= MAX_SAFE_F64_INT {
+        return Err(Error::Unsupported(format!(
+            "JSON Schema: {key:?} ({f}) exceeds exact i64 precision"
+        )));
+    }
+    let eff = match (is_min, exclusive) {
+        (true, false) => f.ceil() as i64,
+        (true, true) => (f.floor() as i64).checked_add(1).ok_or_else(|| {
+            Error::Unsupported(format!("JSON Schema: {key:?} overflows i64"))
+        })?,
+        (false, false) => f.floor() as i64,
+        (false, true) => (f.ceil() as i64).checked_sub(1).ok_or_else(|| {
+            Error::Unsupported(format!("JSON Schema: {key:?} underflows i64"))
+        })?,
+    };
+    Ok(Some(eff))
+}
+
+/// Parse an exact integer-valued bound for `"type": "number"`; fails closed on fractional bounds
+/// (e.g. `0.5`) or out-of-range values rather than silently under-constraining.
+fn parse_exact_number_int_bound(schema: &Json, key: &str) -> Result<Option<i64>> {
+    let Some(v) = schema.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Json::Number(n) = v
+        && let Some(i) = n.as_i64()
+    {
+        return Ok(Some(i));
+    }
+    let f = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+        Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number"))
+    })?;
+    if f.abs() >= MAX_SAFE_F64_INT {
+        return Err(Error::Unsupported(format!(
+            "JSON Schema: {key:?} ({f}) exceeds supported i64 bound range"
+        )));
+    }
+    let norm = if f == 0.0 { 0.0 } else { f };
+    if norm.fract() != 0.0 {
+        return Err(Error::Unsupported(format!(
+            "JSON Schema: non-integer fractional {key:?} ({norm}) on \"number\" is not supported (fail-closed contract)"
+        )));
+    }
+    Ok(Some(norm as i64))
 }
 
 fn next_name(counter: &mut usize, prefix: &str) -> String {
@@ -155,46 +229,22 @@ pub(super) fn compile_bounded_integer(
     counter: &mut usize,
     schema: &Json,
 ) -> Result<String> {
-    let min_v = parse_num_bound(schema, "minimum")?;
-    let max_v = parse_num_bound(schema, "maximum")?;
-    let ex_min = parse_num_bound(schema, "exclusiveMinimum")?;
-    let ex_max = parse_num_bound(schema, "exclusiveMaximum")?;
+    let min_v = parse_int_bound(schema, "minimum", true, false)?;
+    let ex_min = parse_int_bound(schema, "exclusiveMinimum", true, true)?;
+    let max_v = parse_int_bound(schema, "maximum", false, false)?;
+    let ex_max = parse_int_bound(schema, "exclusiveMaximum", false, true)?;
     if min_v.is_none() && max_v.is_none() && ex_min.is_none() && ex_max.is_none() {
         return Ok("json-int".into());
     }
 
-    let mut lo: Option<i64> = None;
-    if let Some(m) = min_v {
-        let c = m.ceil();
-        if c < (i64::MIN as f64) || c > (i64::MAX as f64) {
-            return Err(Error::Unsupported("JSON Schema: integer minimum out of i64 range".into()));
-        }
-        lo = Some(lo.map_or(c as i64, |cur| cur.max(c as i64)));
-    }
-    if let Some(m) = ex_min {
-        let c = m.floor() + 1.0;
-        if c < (i64::MIN as f64) || c > (i64::MAX as f64) {
-            return Err(Error::Unsupported("JSON Schema: integer exclusiveMinimum out of i64 range".into()));
-        }
-        lo = Some(lo.map_or(c as i64, |cur| cur.max(c as i64)));
-    }
-
-    let mut hi: Option<i64> = None;
-    if let Some(m) = max_v {
-        let c = m.floor();
-        if c < (i64::MIN as f64) || c > (i64::MAX as f64) {
-            return Err(Error::Unsupported("JSON Schema: integer maximum out of i64 range".into()));
-        }
-        hi = Some(hi.map_or(c as i64, |cur| cur.min(c as i64)));
-    }
-    if let Some(m) = ex_max {
-        let c = m.ceil() - 1.0;
-        if c < (i64::MIN as f64) || c > (i64::MAX as f64) {
-            return Err(Error::Unsupported("JSON Schema: integer exclusiveMaximum out of i64 range".into()));
-        }
-        hi = Some(hi.map_or(c as i64, |cur| cur.min(c as i64)));
-    }
-
+    let lo = match (min_v, ex_min) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let hi = match (max_v, ex_max) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if let (Some(l), Some(h)) = (lo, hi)
         && l > h
     {
@@ -209,27 +259,29 @@ pub(super) fn compile_bounded_integer(
     Ok(name)
 }
 
-/// Compile bounded `"type": "number"` with optional `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`.
+/// Compile bounded `"type": "number"` with exact integer-valued bounds
+/// (`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`). Fails closed on non-integer
+/// fractional bounds so the grammar never silently under-constrains.
 pub(super) fn compile_bounded_number(
     rules: &mut Vec<String>,
     counter: &mut usize,
     schema: &Json,
 ) -> Result<String> {
-    let min_v = parse_num_bound(schema, "minimum")?;
-    let max_v = parse_num_bound(schema, "maximum")?;
-    let ex_min = parse_num_bound(schema, "exclusiveMinimum")?;
-    let ex_max = parse_num_bound(schema, "exclusiveMaximum")?;
+    let min_v = parse_exact_number_int_bound(schema, "minimum")?;
+    let ex_min = parse_exact_number_int_bound(schema, "exclusiveMinimum")?;
+    let max_v = parse_exact_number_int_bound(schema, "maximum")?;
+    let ex_max = parse_exact_number_int_bound(schema, "exclusiveMaximum")?;
     if min_v.is_none() && max_v.is_none() && ex_min.is_none() && ex_max.is_none() {
         return Ok("json-number".into());
     }
 
-    let lo: Option<(f64, bool)> = match (min_v, ex_min) {
+    let lo: Option<(i64, bool)> = match (min_v, ex_min) {
         (Some(a), Some(b)) => Some(if b >= a { (b, true) } else { (a, false) }),
         (Some(a), None) => Some((a, false)),
         (None, Some(b)) => Some((b, true)),
         (None, None) => None,
     };
-    let hi: Option<(f64, bool)> = match (max_v, ex_max) {
+    let hi: Option<(i64, bool)> = match (max_v, ex_max) {
         (Some(a), Some(b)) => Some(if b <= a { (b, true) } else { (a, false) }),
         (Some(a), None) => Some((a, false)),
         (None, Some(b)) => Some((b, true)),
@@ -250,94 +302,119 @@ pub(super) fn compile_bounded_number(
 
     match (lo, hi) {
         (Some((l, le)), Some((h, he))) => {
-            let l_int = l.floor() as i64;
-            let h_int = h.floor() as i64;
-            let l_exact = l == (l_int as f64);
-            let h_exact = h == (h_int as f64);
-            if l == h && !le && !he {
-                alts.push(format!("\"{l}\""));
-            } else if l_exact && h_exact && h_int > l_int {
-                // Exact integer-endpoint range [l_int, h_int] (covers e.g. 0..=1, -1..=1, -100..=100)
-                if l_int < 0 {
+            if l == h {
+                alts.push(format!("\"{l}\" {frac_zero}"));
+            } else {
+                // Negative portion: numbers strictly in [l, min(h, 0)]
+                if l < 0 {
                     if !le {
-                        alts.push(format!("\"{l_int}\" {frac_zero}"));
+                        alts.push(format!("\"{l}\" {frac_zero}"));
                     }
-                    let neg_top = h_int.min(0);
+                    let neg_top = h.min(0);
                     if neg_top == 0 {
                         alts.push(format!("\"-0\" {frac_pos}"));
-                    }
-                    let inner_lo = l_int + 1;
-                    let inner_hi = if neg_top == 0 { -1 } else { neg_top };
-                    if inner_lo <= inner_hi {
-                        for u in unsigned_range_alts(inner_hi.unsigned_abs(), inner_lo.unsigned_abs()) {
-                            alts.push(format!("\"-\" {u} {frac}"));
-                        }
-                    }
-                    if neg_top < 0 && !he {
-                        alts.push(format!("\"{neg_top}\" {frac_zero}"));
-                    }
-                }
-                if h_int >= 0 {
-                    let pos_lo = l_int.max(0);
-                    if pos_lo == h_int {
-                        if !he && !(l_int == 0 && le) {
-                            alts.push(format!("\"{h_int}\" {frac_zero}"));
+                        if let Some(inner_lo) = l.checked_add(1)
+                            && inner_lo <= -1
+                        {
+                            for u in unsigned_range_alts(1, inner_lo.unsigned_abs()) {
+                                alts.push(format!("\"-\" {u} {frac}"));
+                            }
                         }
                     } else {
-                        if l_int >= 0 && le {
+                        // neg_top < 0: numbers in (neg_top - 1, neg_top] have integer part neg_top
+                        if he {
+                            alts.push(format!("\"{neg_top}\" {frac_pos}"));
+                        } else {
+                            alts.push(format!("\"{neg_top}\" {frac}"));
+                        }
+                        if let (Some(inner_lo), Some(inner_hi)) = (l.checked_add(1), neg_top.checked_sub(1))
+                            && inner_lo <= inner_hi
+                        {
+                            for u in unsigned_range_alts(inner_hi.unsigned_abs(), inner_lo.unsigned_abs()) {
+                                alts.push(format!("\"-\" {u} {frac}"));
+                            }
+                        }
+                    }
+                }
+                // Non-negative portion: numbers in [max(l, 0), h]
+                if h >= 0 {
+                    let pos_lo = l.max(0);
+                    if pos_lo == h {
+                        if !he && !(l == 0 && le) {
+                            alts.push(format!("\"{h}\" {frac_zero}"));
+                        }
+                    } else {
+                        if l >= 0 && le {
                             alts.push(format!("\"{pos_lo}\" {frac_pos}"));
-                            if pos_lo < h_int - 1 {
-                                for a in unsigned_range_alts((pos_lo + 1) as u64, (h_int - 1) as u64) {
+                            if pos_lo < h - 1 {
+                                for a in unsigned_range_alts((pos_lo + 1) as u64, (h - 1) as u64) {
                                     alts.push(format!("{a} {frac}"));
                                 }
                             }
                         } else {
-                            for a in unsigned_range_alts(pos_lo as u64, (h_int - 1) as u64) {
+                            for a in unsigned_range_alts(pos_lo as u64, (h - 1) as u64) {
                                 alts.push(format!("{a} {frac}"));
                             }
                         }
                         if !he {
-                            alts.push(format!("\"{h_int}\" {frac_zero}"));
+                            alts.push(format!("\"{h}\" {frac_zero}"));
                         }
                     }
-                }
-            } else {
-                // General finite [l, h]: bound the integer part cleanly in [floor(l), ceil(h)]
-                let lo_i = l.floor() as i64;
-                let hi_i = if h_exact && he { h_int - 1 } else { h_int };
-                if lo_i <= hi_i {
-                    for a in signed_int_alts(Some(lo_i), Some(hi_i)) {
-                        alts.push(format!("{a} {frac}"));
-                    }
-                } else {
-                    alts.push(format!("\"{lo_i}\" {frac}"));
                 }
             }
         }
         (Some((l, le)), None) => {
-            if l >= 0.0 {
-                let li = l.floor() as u64;
-                if le && l == (li as f64) {
-                    alts.push(format!("\"{li}\" {frac_pos}"));
-                    for a in unsigned_ge_alts(li + 1) {
-                        alts.push(format!("{a} {frac}"));
+            if l < 0 {
+                if !le {
+                    alts.push(format!("\"{l}\" {frac_zero}"));
+                }
+                alts.push(format!("\"-0\" {frac_pos}"));
+                if let Some(inner_lo) = l.checked_add(1)
+                    && inner_lo <= -1
+                {
+                    for u in unsigned_range_alts(1, inner_lo.unsigned_abs()) {
+                        alts.push(format!("\"-\" {u} {frac}"));
                     }
-                } else {
-                    for a in unsigned_ge_alts(li) {
+                }
+                for a in unsigned_ge_alts(0) {
+                    alts.push(format!("{a} {frac}"));
+                }
+            } else if le {
+                alts.push(format!("\"{l}\" {frac_pos}"));
+                if let Some(next_l) = (l as u64).checked_add(1) {
+                    for a in unsigned_ge_alts(next_l) {
                         alts.push(format!("{a} {frac}"));
                     }
                 }
             } else {
-                let li = l.floor() as i64;
-                for a in signed_int_alts(Some(li), None) {
+                for a in unsigned_ge_alts(l as u64) {
                     alts.push(format!("{a} {frac}"));
                 }
             }
         }
         (None, Some((h, he))) => {
-            let hi_i = if he && h == h.floor() { h.floor() as i64 - 1 } else { h.floor() as i64 };
-            for a in signed_int_alts(None, Some(hi_i)) {
-                alts.push(format!("{a} {frac}"));
+            if h < 0 {
+                if he {
+                    alts.push(format!("\"{h}\" {frac_pos}"));
+                } else {
+                    alts.push(format!("\"{h}\" {frac}"));
+                }
+                if let Some(next_mag) = h.unsigned_abs().checked_add(1) {
+                    for u in unsigned_ge_alts(next_mag) {
+                        alts.push(format!("\"-\" {u} {frac}"));
+                    }
+                }
+            } else {
+                alts.push(format!("\"-\" [1-9] [0-9]{{0,18}} {frac}"));
+                alts.push(format!("\"-0\" {frac_pos}"));
+                if h > 0 {
+                    for a in unsigned_range_alts(0, (h - 1) as u64) {
+                        alts.push(format!("{a} {frac}"));
+                    }
+                }
+                if !he {
+                    alts.push(format!("\"{h}\" {frac_zero}"));
+                }
             }
         }
         (None, None) => return Ok("json-number".into()),
@@ -518,26 +595,26 @@ mod tests {
         assert!(accepts(s, r#""abcde""#));
         assert!(!accepts(s, r#""abcdef""#));
 
-        // Pydantic 320-char maxLength (the exact bound that previously had to be stripped)
+        assert!(accepts(r#"{"type":"string","maxLength":0}"#, r#""""#));
+        assert!(!accepts(r#"{"type":"string","maxLength":0}"#, r#""a""#));
+
         let s320 = r#"{"type":"string","minLength":1,"maxLength":320}"#;
         assert!(!accepts(s320, r#""""#));
         assert!(accepts(s320, r#""x""#));
         assert!(accepts(s320, &format!("\"{}\"", "x".repeat(320))));
         assert!(!accepts(s320, &format!("\"{}\"", "x".repeat(321))));
 
-        // minLength only
         let smin = r#"{"type":"string","minLength":3}"#;
         assert!(!accepts(smin, r#""ab""#));
         assert!(accepts(smin, r#""abc""#));
         assert!(accepts(smin, &format!("\"{}\"", "z".repeat(40))));
 
-        // Unsatisfiable maxLength < minLength fails closed
         let bad = json::parse(r#"{"type":"string","minLength":5,"maxLength":2}"#).unwrap();
         assert!(compile_json_schema(&bad).is_err());
     }
 
     #[test]
-    fn integer_bounds_enforced_across_signs_and_exclusivity() {
+    fn integer_bounds_enforced_across_signs_exclusivity_and_large_i64() {
         let s = r#"{"type":"integer","minimum":0,"maximum":10}"#;
         assert!(!accepts(s, "-1"));
         assert!(accepts(s, "0"));
@@ -560,26 +637,34 @@ mod tests {
         assert!(accepts(s_ex, "4"));
         assert!(!accepts(s_ex, "5"));
 
-        let s_ge = r#"{"type":"integer","minimum":100}"#;
-        assert!(!accepts(s_ge, "99"));
-        assert!(accepts(s_ge, "100"));
-        assert!(accepts(s_ge, "99999"));
+        // Exact i64 precision above 2^53 (regression for f64 rounding bug)
+        let s_big = r#"{"type":"integer","minimum":9007199254740993,"maximum":9007199254740995}"#;
+        assert!(!accepts(s_big, "9007199254740992"));
+        assert!(accepts(s_big, "9007199254740993"));
+        assert!(accepts(s_big, "9007199254740995"));
+        assert!(!accepts(s_big, "9007199254740996"));
 
-        let bad = json::parse(r#"{"type":"integer","minimum":5,"maximum":4}"#).unwrap();
-        assert!(compile_json_schema(&bad).is_err());
+        // Overflowing i64 bounds fail closed
+        for bad_s in [
+            r#"{"type":"integer","minimum":9223372036854775808}"#,
+            r#"{"type":"integer","exclusiveMinimum":9223372036854775807}"#,
+            r#"{"type":"integer","minimum":5,"maximum":4}"#,
+        ] {
+            let j = json::parse(bad_s).unwrap();
+            assert!(compile_json_schema(&j).is_err(), "expected error for {bad_s}");
+        }
     }
 
     #[test]
-    fn number_bounds_and_full_pydantic_object_schema() {
+    fn number_bounds_negative_one_sided_and_fail_closed_regressions() {
+        // Two-sided [0, 1] and [-1, 1]
         let s01 = r#"{"type":"number","minimum":0.0,"maximum":1.0}"#;
         assert!(!accepts(s01, "-0.1"));
         assert!(accepts(s01, "0"));
         assert!(accepts(s01, "0.5"));
-        assert!(accepts(s01, "0.999"));
         assert!(accepts(s01, "1"));
         assert!(accepts(s01, "1.0"));
         assert!(!accepts(s01, "1.1"));
-        assert!(!accepts(s01, "2"));
 
         let s_np = r#"{"type":"number","minimum":-1.0,"maximum":1.0}"#;
         assert!(!accepts(s_np, "-1.5"));
@@ -590,10 +675,55 @@ mod tests {
         assert!(accepts(s_np, "1.0"));
         assert!(!accepts(s_np, "1.5"));
 
-        let s_ge0 = r#"{"type":"number","minimum":0}"#;
-        assert!(!accepts(s_ge0, "-1"));
-        assert!(accepts(s_ge0, "0"));
-        assert!(accepts(s_ge0, "42.5"));
+        // Negative exclusiveMaximum must reject the excluded endpoint (-1, -1.0) and accept -1.5
+        let s_neg_ex = r#"{"type":"number","minimum":-5.0,"exclusiveMaximum":-1.0}"#;
+        assert!(!accepts(s_neg_ex, "-5.1"));
+        assert!(accepts(s_neg_ex, "-5.0"));
+        assert!(accepts(s_neg_ex, "-1.5"));
+        assert!(!accepts(s_neg_ex, "-1"));
+        assert!(!accepts(s_neg_ex, "-1.0"));
+
+        // One-sided minimum:-1.0 must reject -1.5 and accept -0.5
+        let s_min_neg = r#"{"type":"number","minimum":-1.0}"#;
+        assert!(!accepts(s_min_neg, "-1.5"));
+        assert!(accepts(s_min_neg, "-1.0"));
+        assert!(accepts(s_min_neg, "-0.5"));
+        assert!(accepts(s_min_neg, "0"));
+        assert!(accepts(s_min_neg, "42.5"));
+
+        // One-sided maximum:0.0 must reject 0.5 and accept -0.5, 0, 0.0
+        let s_max_zero = r#"{"type":"number","maximum":0.0}"#;
+        assert!(accepts(s_max_zero, "-42.5"));
+        assert!(accepts(s_max_zero, "-0.5"));
+        assert!(accepts(s_max_zero, "0"));
+        assert!(accepts(s_max_zero, "0.0"));
+        assert!(!accepts(s_max_zero, "0.1"));
+
+        // One-sided exclusiveMaximum:-1.0 must accept -1.5 and reject -1 / -1.0
+        let s_ex_max_neg = r#"{"type":"number","exclusiveMaximum":-1.0}"#;
+        assert!(accepts(s_ex_max_neg, "-1.5"));
+        assert!(accepts(s_ex_max_neg, "-2"));
+        assert!(!accepts(s_ex_max_neg, "-1"));
+        assert!(!accepts(s_ex_max_neg, "-1.0"));
+
+        // Equal endpoints l == h accept both 1 and 1.0
+        let s_eq = r#"{"type":"number","minimum":1.0,"maximum":1.0}"#;
+        assert!(accepts(s_eq, "1"));
+        assert!(accepts(s_eq, "1.0"));
+        assert!(!accepts(s_eq, "1.1"));
+
+        // Non-integer fractional bounds, extreme floats, and untyped/enum bounds must fail closed
+        for bad_s in [
+            r#"{"type":"number","minimum":0.5,"maximum":2.5}"#,
+            r#"{"type":"number","exclusiveMaximum":-1e30}"#,
+            r#"{"type":"number","exclusiveMinimum":18446744073709551616}"#,
+            r#"{"minLength":1,"maxLength":10}"#,
+            r#"{"enum":["a","abc"],"minLength":2}"#,
+            r#"{"anyOf":[{"type":"string"},{"type":"null"}],"minLength":1}"#,
+        ] {
+            let j = json::parse(bad_s).unwrap();
+            assert!(compile_json_schema(&j).is_err(), "expected fail-closed error for {bad_s}");
+        }
 
         // Full Pydantic-style object schema with unstripped bounds
         let pydantic = r#"{

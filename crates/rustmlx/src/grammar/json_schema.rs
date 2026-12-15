@@ -175,6 +175,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(c) = schema.get("const") {
+            super::bounds::reject_bounds(schema, "\"const\"")?;
             let lit = json_const_gbnf(c)?;
             let name = self.next_rule_name("const");
             self.add_rule(&name, &lit);
@@ -182,6 +183,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(en) = schema.get("enum") {
+            super::bounds::reject_bounds(schema, "\"enum\"")?;
             let arr = en
                 .as_array()
                 .ok_or_else(|| Error::InvalidArgument("JSON Schema: \"enum\" must be an array".into()))?;
@@ -201,6 +203,7 @@ impl<'a> SchemaCompiler<'a> {
 
         for comb in ["anyOf", "oneOf"] {
             if let Some(branches) = schema.get(comb) {
+                super::bounds::reject_bounds(schema, comb)?;
                 let arr = branches.as_array().ok_or_else(|| {
                     Error::InvalidArgument(format!("JSON Schema: {comb:?} must be an array"))
                 })?;
@@ -255,6 +258,7 @@ impl<'a> SchemaCompiler<'a> {
         if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
             return self.compile_array(schema, depth);
         }
+        super::bounds::reject_bounds(schema, "untyped schema")?;
         Ok("json-any".into())
     }
 
