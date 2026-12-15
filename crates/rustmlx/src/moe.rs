@@ -33,7 +33,12 @@ pub const MAX_EXPERTS: usize = 4096;
 /// Rows (tokens x slots) up to which a quantised gathered matmul uses the matrix-vector
 /// schedule (one row per threadgroup row, qmatvec's one lane per (column, K segment), folded
 /// in segment order); above, rows are bucketed by expert and tiled. Both give the same bits.
+/// Rows (`T * slots`) up to which T2 gathered matmuls use the decode matrix-vector schedule.
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
+
+/// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use `moe_bucket`
+/// + `t1_moe_*` (covers `M = 4` MTP verify `rows = 32`, avoiding 2-4x duplicate expert reads).
+pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 16;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
 /// (`RxMmSmall`) instead of 64-row ones (`RxMmBig`). Measured on M3 Ultra (`Qwen4-35B-A3B`
@@ -74,15 +79,24 @@ pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize,
         return Ok(None);
     }
     let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
-    if matches!(
-        prim,
-        Prim::GatherMatmul
-            | Prim::FastGatherMatmul
-            | Prim::GatherSegMatmul
-            | Prim::GatherQMatmul { .. }
-            | Prim::GatherGgufMatmul(_)
-            | Prim::FastGatherGgufMatmul(_)
-    ) && rows <= GATHER_QMV_MAX_ROWS
+    let is_fast_bucketed = match prim {
+        Prim::FastGatherMatmul => rows >= FAST_GATHER_BUCKET_MIN_ROWS,
+        Prim::FastGatherGgufMatmul(fmt) => {
+            rows >= FAST_GATHER_BUCKET_MIN_ROWS && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+        }
+        _ => false,
+    };
+    if !is_fast_bucketed
+        && matches!(
+            prim,
+            Prim::GatherMatmul
+                | Prim::FastGatherMatmul
+                | Prim::GatherSegMatmul
+                | Prim::GatherQMatmul { .. }
+                | Prim::GatherGgufMatmul(_)
+                | Prim::FastGatherGgufMatmul(_)
+        )
+        && rows <= GATHER_QMV_MAX_ROWS
     {
         return Ok(None);
     }
@@ -261,7 +275,12 @@ impl Array {
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
-        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+        let max_qmv = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
+            FAST_GATHER_BUCKET_MIN_ROWS - 1
+        } else {
+            GATHER_QMV_MAX_ROWS
+        };
+        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > max_qmv {
             return Array::try_swiglu(
                 &self.try_fast_gather_gguf_matmul(idx, gate)?,
                 &self.try_fast_gather_gguf_matmul(idx, up)?,

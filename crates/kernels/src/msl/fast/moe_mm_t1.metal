@@ -75,6 +75,61 @@ template <typename T, typename F, uint BM>
         return;
     }
 
+    const uint b_n  = tid >> 1;
+    const uint b_sh = tid & 1u;
+    const uint col_local = n0 + b_n;
+    const ulong col_global = ulong(e) * ulong(P.n) + ulong(col_local);
+    const ulong qs_row = col_global * ulong(P.k / F::PER);
+
+    // Hybrid len < 4 streaming micro-path (e.g. M=4 MTP verify buckets with 1..3 rows):
+    // reads each expert's GGUF blocks once across all `len` rows with zero 32-row padding waste
+    // and zero threadgroup barriers.
+    if (len < 4u) {
+        if (col_local < P.n) {
+            long a_base[3];
+            uint out_row[3];
+            _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
+                if (r < len) {
+                    const uint rid = rows[r];
+                    out_row[r] = rid;
+                    a_base[r] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
+                } else {
+                    out_row[r] = 0u;
+                    a_base[r] = 0;
+                }
+            }
+            float acc_s[3] = {0.0f, 0.0f, 0.0f};
+            for (uint k0 = 0; k0 < P.k; k0 += BK) {
+                const uint k_seg = k0 + b_sh * 16u;
+                if (k_seg < P.k) {
+                    const typename F::Meta seg_m = F::seg(MT, col_global, k_seg, P.k);
+                    const ulong wi = qs_row + k_seg / F::PER;
+                    _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
+                        const uint w = QS[wi + jj];
+                        const typename F::Meta mw = F::word(seg_m, jj);
+                        const uint k_word = k_seg + jj * F::PER;
+                        _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
+                            const float wf = F::deq(w, q, mw);
+                            const long ko = long(k_word + q) * P.x_cs;
+                            _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
+                                if (r < len) {
+                                    acc_s[r] = fma(t1_to_f32(A[a_base[r] + ko]), wf, acc_s[r]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
+                const float tot = acc_s[r] + simd_shuffle_xor(acc_s[r], 1);
+                if (r < len && b_sh == 0u) {
+                    Y[ulong(out_row[r]) * P.n + col_local] = t1_from_f32<T>(tot);
+                }
+            }
+        }
+        return;
+    }
+
     threadgroup half As[BM][STRIDE];
     threadgroup half Bs[BN][STRIDE];
     threadgroup float Cs[4][64];
@@ -91,11 +146,6 @@ template <typename T, typename F, uint BM>
 
     const uint a_r0 = tid >> 5;
     const uint a_c  = tid & 31u;
-    const uint b_n  = tid >> 1;
-    const uint b_sh = tid & 1u;
-    const uint col_local = n0 + b_n;
-    const ulong col_global = ulong(e) * ulong(P.n) + ulong(col_local);
-    const ulong qs_row = col_global * ulong(P.k / F::PER);
 
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
         const uint gk = k0 + a_c;

@@ -444,7 +444,7 @@ impl SparseMoe {
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let (logits, sh_gate_raw) = if t == 1
+        let (logits, sh_gate_raw) = if t <= 4
             && let Some(s) = &self.shared
             && let Some(g) = &s.gate
             && let Some(fused) = lookup_router_shared_gate(&self.router, g)
