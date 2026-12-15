@@ -156,6 +156,9 @@ impl Array {
     /// Tier T1 register-resident Split-K FlashDecoding directly over packed `KvQuant::Q8` `U32`
     /// K/V stores (`ExecMode::Fast`, `Tq <= 4`, `D in {64, 128, 256, 512}`).
     pub fn try_fast_flash_attention_q8(q: &Array, k_q8: &Array, v_q8: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        if q.device() != crate::Device::Gpu || k_q8.device() != crate::Device::Gpu || v_q8.device() != crate::Device::Gpu {
+            return Err(invalid("fast Q8 flash decode requires Device::Gpu inputs".into()));
+        }
         let (qs, ks) = (q.shape(), k_q8.shape());
         if q.ndim() != 4 || k_q8.ndim() != 4 || v_q8.shape() != ks || k_q8.dtype() != Dtype::U32 || v_q8.dtype() != Dtype::U32 {
             return Err(invalid("fast Q8 flash decode expects 4-D Q and U32 Q8 K/V stores".into()));

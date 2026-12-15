@@ -9,11 +9,11 @@ use rustmlx::serve::http::{read_request, write_error};
 use rustmlx::serve::{ServeConfig, serve_with_listener};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{AttnImpl, Device, Error, MatmulImpl, Result};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HELP: &str = "\
 rustmlx serve — zero-crate OpenAI-compatible multi-slot HTTP server (safetensors dir or .gguf)
@@ -217,6 +217,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     break;
                 }
                 if let Ok(mut stream) = incoming {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                     let _ = read_request(&stream);
                     let _ = write_error(&mut stream, 503, "unavailable_error", "Loading model");
                 }
@@ -322,7 +324,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     loading_done.store(true, Ordering::Release);
-    let _ = TcpStream::connect(local_addr);
+    let wake_addr = if local_addr.ip().is_unspecified() {
+        let lo = match local_addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        SocketAddr::new(lo, local_addr.port())
+    } else {
+        local_addr
+    };
+    let _ = TcpStream::connect(wake_addr);
     if let Some(h) = loading_handle {
         let _ = h.join();
     }

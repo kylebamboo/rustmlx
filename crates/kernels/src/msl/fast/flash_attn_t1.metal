@@ -158,18 +158,20 @@ template <typename QT, typename KVT, uint D>
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Rescale previous O accumulators via Ss[sg_r0..sg_r0+7][0..7] staging when needed
+        // Rescale previous O accumulators 4 tiles at a time via Ss[sg_r0..sg_r0+7][0..31] (4x fewer barriers)
         if (need_rescale) {
-            _Pragma("unroll") for (uint db = 0; db < DB; ++db) {
-                simdgroup_store(o_acc[db], &Ss[sg_r0][0], BC);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                    const uint lr = idx >> 3;
-                    const uint lc = idx & 7u;
-                    Ss[sg_r0 + lr][lc] *= alpha[lr];
+            _Pragma("unroll") for (uint db = 0; db < DB; db += 4u) {
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_store(o_acc[db + j], &Ss[sg_r0][j * 8u], BC);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(o_acc[db], &Ss[sg_r0][0], BC);
+                _Pragma("unroll") for (uint lr = 0; lr < 8u; ++lr) {
+                    Ss[sg_r0 + lr][lane] *= alpha[lr];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_load(o_acc[db + j], &Ss[sg_r0][j * 8u], BC);
+                }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
@@ -389,16 +391,18 @@ template <typename QT, typename KVT>
 
         if (need_rescale) {
             threadgroup float (*dst_s)[BC] = (sg_d == 0u) ? Ss0 : Ss1;
-            _Pragma("unroll") for (uint db = 0; db < DB_HALF; ++db) {
-                simdgroup_store(o_acc[db], &dst_s[sg_r0][0], BC);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                    const uint lr = idx >> 3;
-                    const uint lc = idx & 7u;
-                    dst_s[sg_r0 + lr][lc] *= alpha[lr];
+            _Pragma("unroll") for (uint db = 0; db < DB_HALF; db += 4u) {
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_store(o_acc[db + j], &dst_s[sg_r0][j * 8u], BC);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(o_acc[db], &dst_s[sg_r0][0], BC);
+                _Pragma("unroll") for (uint lr = 0; lr < 8u; ++lr) {
+                    dst_s[sg_r0 + lr][lane] *= alpha[lr];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_load(o_acc[db + j], &dst_s[sg_r0][j * 8u], BC);
+                }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }

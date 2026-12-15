@@ -11,6 +11,62 @@ struct T1GgufParams {
     long a_bs, a_rs, a_cs, a_off;
 };
 
+template <typename T>
+static inline void t1_gguf_store_tile(
+    simdgroup_float8x8 acc,
+    device T* C,
+    ulong c_base,
+    uint tile_m,
+    uint tile_n,
+    uint m_total,
+    uint n_total,
+    threadgroup float* cs,
+    uint lane
+) {
+    simdgroup_store(acc, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
+        const uint lr = idx >> 3;
+        const uint lc = idx & 7u;
+        const uint gm = tile_m + lr;
+        const uint gn = tile_n + lc;
+        if (gm < m_total && gn < n_total) {
+            C[c_base + ulong(gm) * n_total + gn] = t1_from_f32<T>(cs[idx]);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <>
+inline void t1_gguf_store_tile<float>(
+    simdgroup_float8x8 acc,
+    device float* C,
+    ulong c_base,
+    uint tile_m,
+    uint tile_n,
+    uint m_total,
+    uint n_total,
+    threadgroup float* cs,
+    uint lane
+) {
+    if (tile_m + 8u <= m_total && tile_n + 8u <= n_total) {
+        simdgroup_store(acc, C + c_base + ulong(tile_m) * n_total + tile_n, n_total);
+        return;
+    }
+    simdgroup_store(acc, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
+        const uint lr = idx >> 3;
+        const uint lc = idx & 7u;
+        const uint gm = tile_m + lr;
+        const uint gn = tile_n + lc;
+        if (gm < m_total && gn < n_total) {
+            C[c_base + ulong(gm) * n_total + gn] = cs[idx];
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 template <typename T, typename F, uint BM>
 [[kernel]] void t1_gguf_mm(
     device const T*          A  [[buffer(0)]],
@@ -36,7 +92,9 @@ template <typename T, typename F, uint BM>
 
     const long a_base = p.a_off + long(b) * p.a_bs;
     const ulong c_base = (ulong(b) * p.m) * p.n;
+    const bool a_contig = (p.a_cs == 1);
 
+    // Keep single-buffered 10 KiB SRAM (As + Bs) so M3 Ultra sustains 3 TGs/core occupancy
     threadgroup half As[BM][STRIDE];
     threadgroup half Bs[BN][STRIDE];
     threadgroup float Cs[4][64];
@@ -66,7 +124,10 @@ template <typename T, typename F, uint BM>
             const uint gm = m0 + r;
             half v = half(0.0h);
             if (gm < p.m && k_ok) {
-                v = half(t1_to_f32(A[a_base + long(gm) * p.a_rs + long(gk) * p.a_cs]));
+                const long idx_a = a_contig
+                    ? (a_base + long(gm) * p.a_rs + long(gk))
+                    : (a_base + long(gm) * p.a_rs + long(gk) * p.a_cs);
+                v = half(t1_to_f32(A[idx_a]));
             }
             As[r][a_c] = v;
         }
@@ -113,25 +174,14 @@ template <typename T, typename F, uint BM>
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Epilogue: store each 8x8 accumulator via per-SG staging buffer with exact bounds checks
+    // Epilogue: direct simdgroup_store on interior f32 tiles (0 barriers), staged on edge/16-bit
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
         const uint tile_m = m0 + sg_m + i * 8;
         if (tile_m >= p.m) break;
         _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
             const uint tile_n = n0 + sg_n + j * 8;
             if (tile_n >= p.n) break;
-            simdgroup_store(acc[i][j], &Cs[sg_id][0], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                const uint lr = idx >> 3;
-                const uint lc = idx & 7u;
-                const uint gm = tile_m + lr;
-                const uint gn = tile_n + lc;
-                if (gm < p.m && gn < p.n) {
-                    C[c_base + ulong(gm) * p.n + gn] = t1_from_f32<T>(Cs[sg_id][idx]);
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            t1_gguf_store_tile<T>(acc[i][j], C, c_base, tile_m, tile_n, p.m, p.n, &Cs[sg_id][0], lane);
         }
     }
 }

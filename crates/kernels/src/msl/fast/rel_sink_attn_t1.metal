@@ -159,16 +159,18 @@ template <typename QT, typename KVT, uint D>
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         if (need_rescale) {
-            _Pragma("unroll") for (uint db = 0; db < DB; ++db) {
-                simdgroup_store(o_acc[db], &Ss[sg_r0][0], BC);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                    const uint lr = idx >> 3;
-                    const uint lc = idx & 7u;
-                    Ss[sg_r0 + lr][lc] *= alpha[lr];
+            _Pragma("unroll") for (uint db = 0; db < DB; db += 4u) {
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_store(o_acc[db + j], &Ss[sg_r0][j * 8u], BC);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(o_acc[db], &Ss[sg_r0][0], BC);
+                _Pragma("unroll") for (uint lr = 0; lr < 8u; ++lr) {
+                    Ss[sg_r0 + lr][lane] *= alpha[lr];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_load(o_acc[db + j], &Ss[sg_r0][j * 8u], BC);
+                }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }

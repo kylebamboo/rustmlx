@@ -207,10 +207,9 @@ pub(crate) fn encode_gpu(
     let (hkv, tk) = (ks[1], ks[2]);
     let is_q8 = k.dtype() == crate::Dtype::U32;
 
-    if ctx.caps.simdgroup_f16_f32
-        && tq <= super::ATTN_DECODE_MAX_TQ
+    if tq <= super::ATTN_DECODE_MAX_TQ
         && matches!(d, 64 | 128 | 256 | 512)
-        && (is_q8 || tk >= 256)
+        && (is_q8 || (ctx.caps.simdgroup_f16_f32 && tk >= 256))
     {
         return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch);
     }

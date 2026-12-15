@@ -350,7 +350,8 @@ pub fn run_engine_loop(
             (admit_jobs, embed_jobs, rerank_jobs)
         };
 
-        for job in admit_jobs {
+        let mut admit_iter = admit_jobs.into_iter();
+        while let Some(job) = admit_iter.next() {
             if job.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
@@ -362,6 +363,10 @@ pub fn run_engine_loop(
             };
             let Some(slot_idx) = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse) else {
                 if let Ok(mut g) = sched.inner.lock() {
+                    let rest: Vec<GenerationJob> = admit_iter.collect();
+                    for rem in rest.into_iter().rev() {
+                        g.pending.push_front(rem);
+                    }
                     g.pending.push_front(job);
                 }
                 break;

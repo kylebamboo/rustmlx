@@ -307,12 +307,7 @@ impl Array {
             return Array::try_swiglu(&self.try_gather_gguf_matmul(idx, gate)?, &self.try_gather_gguf_matmul(idx, up)?);
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
-        let prim = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
-            Prim::FastGatherGgufAct { fmt: gate.format(), is_geglu: false }
-        } else {
-            Prim::GatherGgufSwiGlu(gate.format())
-        };
-        Array::op(prim, self.dtype(), shape, self.device(), ins)
+        Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
     }
 
     /// `geglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (Gemma 4 MoE,

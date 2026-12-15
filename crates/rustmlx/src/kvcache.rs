@@ -663,9 +663,10 @@ impl KvCache {
                     eff.attend(q, &ks, &vs, scale, mask)?
                 }
             }
-            // T1 FlashDecoding directly over packed KvQuant::Q8 rows (zero dequant copy)
+            // T1 FlashDecoding directly over packed KvQuant::Q8 rows (GPU only, zero dequant copy)
             (None, Some(KvQuant::Q8))
                 if fast_attn
+                    && q.device() == crate::Device::Gpu
                     && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
                     && matches!(d, 64 | 128 | 256 | 512) =>
             {

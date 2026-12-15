@@ -218,12 +218,18 @@ impl Poller {
             data: 0,
             udata: token as *mut c_void,
         };
-        // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
-        let r = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
-        if r < 0 {
-            return Err(Error::Io(format!("kevent register_read: {}", std::io::Error::last_os_error())));
+        loop {
+            // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
+            let r = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+            if r >= 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::Io(format!("kevent register_read: {err}")));
         }
-        Ok(())
     }
 
     /// Remove `fd` from the poller (ignores `ENOENT` if the fd was already closed/removed).
@@ -239,12 +245,18 @@ impl Poller {
             data: 0,
             udata: core::ptr::null_mut(),
         };
-        // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
-        let _ = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+        loop {
+            // SAFETY: `ev` is a valid single-element changelist; eventlist is null with 0 len.
+            let r = unsafe { kevent(self.kq, &ev, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+            if r >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return;
+            }
+        }
     }
 
-    /// Wait up to `timeout_ms` (`None` = block indefinitely) for ready events, appending them into `out`.
+    /// Wait up to `timeout_ms` (`None` = block indefinitely) for ready events, replacing `out`.
     pub fn poll(&self, out: &mut Vec<PollEvent>, timeout_ms: Option<u32>) -> Result<usize> {
+        out.clear();
         let mut raw = [Kevent {
             ident: 0,
             filter: 0,
@@ -268,7 +280,6 @@ impl Poller {
             return Err(Error::Io(format!("kevent poll: {err}")));
         }
         let count = n as usize;
-        out.clear();
         for ev in &raw[..count] {
             out.push(PollEvent {
                 token: ev.udata as usize,
