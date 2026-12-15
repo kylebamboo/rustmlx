@@ -200,9 +200,25 @@ pub(crate) fn encode_gpu(
     } else {
         format!("{}_kv{}", dt.name(), kv_dt.name())
     };
+    let g_total = h / hkv;
     let p_scores = ctx.pipeline(&format!("qsa_scores_{suffix}"))?;
+    let p_scores_k32 = if g_total <= 8 && d <= 256 && max_keys >= 64 {
+        Some(ctx.pipeline(&format!("qsa_scores_k32_{suffix}"))?)
+    } else {
+        None
+    };
     let p_softmax = ctx.pipeline(&format!("qsa_softmax_{}", dt.name()))?;
     let p_pv = ctx.pipeline(&format!("qsa_pv_{suffix}"))?;
+    let p_pv_g8 = if g_total == 8 && d > 0 && d.is_multiple_of(4) {
+        Some(ctx.pipeline(&format!("qsa_pv_g8_{suffix}"))?)
+    } else {
+        None
+    };
+    let p_pv_wide = if g_total > 1 && d <= THREADGROUP {
+        Some(ctx.pipeline(&format!("qsa_pv_wide_{suffix}"))?)
+    } else {
+        None
+    };
 
     let mut params = QsaAttnParams {
         b: u32_of(b, "QSA batch")?,
@@ -221,7 +237,6 @@ pub(crate) fn encode_gpu(
         scale: dt.load(dt.store(f32::from_bits(scale_bits))),
     };
 
-    let g_total = h / hkv;
     let es_q = dt.size();
     let es_kv = kv_dt.size();
     let key_tiles = max_keys.div_ceil(THREADGROUP);
@@ -235,7 +250,7 @@ pub(crate) fn encode_gpu(
         params.q_c = qc as u32;
         let q_groups = b * hkv * qc;
 
-        let use_scores_k32 = q_groups <= 8 && g_total <= 8 && d <= 256 && max_keys >= 64;
+        let use_scores_k32 = q_groups <= 8 && p_scores_k32.is_some();
         let (scores_gc, scores_tiles, scores_tpg) = if use_scores_k32 {
             (g_total, max_keys.div_ceil(QSA_PV_SIMD), QSA_PV_SIMD)
         } else {
@@ -250,8 +265,8 @@ pub(crate) fn encode_gpu(
         params.g0 = 0;
         params.gc = scores_gc as u32;
         let pbytes = params.to_bytes();
-        if use_scores_k32 {
-            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_scores_k32_{suffix}"))?);
+        if let Some(pso) = p_scores_k32.as_ref().filter(|_| use_scores_k32) {
+            enc.set_pipeline(pso);
         } else {
             enc.set_pipeline(&p_scores);
         }
@@ -277,22 +292,23 @@ pub(crate) fn encode_gpu(
         enc.dispatch_threadgroups(MTLSize::x(b * h * qc), MTLSize::x(THREADGROUP));
         dispatches += 1;
 
-        let use_pv_g8 = g_total == 8 && d > 0 && d.is_multiple_of(4) && qc <= 8;
+        let use_pv_g8 = qc <= 8 && p_pv_g8.is_some();
         let pv_gc = if use_pv_g8 {
             8
         } else {
             choose_qsa_gc(d_tiles.saturating_mul(q_groups), g_total, QSA_PV_MIN_TGS)
         };
+        let pv_z = g_total.div_ceil(pv_gc);
         params.kv_bs = vbs32;
         params.kv_hs = vhs32;
         params.g0 = 0;
         params.gc = pv_gc as u32;
         let pbytes_pv = params.to_bytes();
-        let use_wide = !use_pv_g8 && pv_gc > 1 && d <= THREADGROUP;
-        if use_pv_g8 {
-            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_pv_g8_{suffix}"))?);
-        } else if use_wide {
-            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_pv_wide_{suffix}"))?);
+        let use_wide = !use_pv_g8 && pv_gc > 1 && p_pv_wide.is_some() && q_groups * pv_z >= QSA_PV_MIN_TGS;
+        if let Some(pso) = p_pv_g8.as_ref().filter(|_| use_pv_g8) {
+            enc.set_pipeline(pso);
+        } else if let Some(pso) = p_pv_wide.as_ref().filter(|_| use_wide) {
+            enc.set_pipeline(pso);
         } else {
             enc.set_pipeline(&p_pv);
         }
@@ -305,16 +321,16 @@ pub(crate) fn encode_gpu(
         if use_pv_g8 {
             enc.dispatch_threadgroups(
                 MTLSize::new(d / 4, q_groups, 1),
-                MTLSize::new(QSA_PV_SIMD, 1, 1),
+                MTLSize::new(THREADGROUP, 1, 1),
             );
         } else if use_wide {
             enc.dispatch_threadgroups(
-                MTLSize::new(1, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(1, q_groups, pv_z),
                 MTLSize::new(THREADGROUP, 1, 1),
             );
         } else {
             enc.dispatch_threadgroups(
-                MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(d_tiles, q_groups, pv_z),
                 MTLSize::new(QSA_PV_SIMD, 1, 1),
             );
         }

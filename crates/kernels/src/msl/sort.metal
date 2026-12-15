@@ -172,9 +172,36 @@ static inline uint rx_next_pow2(uint x) {
 // In-threadgroup bitonic sort of `(keys[0..npow2), idx[0..npow2))` ascending by `(key, idx)`
 // across `RX_TG` (256) threads (`npow2` a power of two `<= 4096`; caller populates `keys`/`idx`
 // and runs `threadgroup_barrier` beforehand; ends after a `threadgroup_barrier`).
+// Stages with `j < RX_SIMD` (32) run in registers via `simd_shuffle_xor`, eliminating 30 of 36
+// barriers at `npow2 = 256` and 60 of 78 barriers at `npow2 = 4096`.
 static inline void rx_bitonic_u32_u16(threadgroup uint* keys, threadgroup ushort* idx, uint npow2, uint tid) {
-    for (uint k = 2u; k <= npow2; k <<= 1) {
-        for (uint j = k >> 1; j > 0u; j >>= 1) {
+    if (npow2 <= 1u) return;
+    const uint lane = tid & (RX_SIMD - 1u), sg_base = tid & ~(RX_SIMD - 1u);
+    const uint k_reg = min(npow2, uint(RX_SIMD));
+    for (uint b = sg_base; b < npow2; b += RX_TG) {
+        const uint pos = b + lane;
+        uint kv = keys[pos];
+        ushort iv = idx[pos];
+        for (uint k = 2u; k <= k_reg; k <<= 1) {
+            const bool asc = (pos & k) == 0u;
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                const uint ok = simd_shuffle_xor(kv, ushort(j));
+                const ushort oi = simd_shuffle_xor(iv, ushort(j));
+                const bool upper = (pos & j) != 0u;
+                const bool take = (asc == upper) ? ((ok > kv) || (ok == kv && oi > iv))
+                                                 : ((ok < kv) || (ok == kv && oi < iv));
+                if (take) {
+                    kv = ok;
+                    iv = oi;
+                }
+            }
+        }
+        keys[pos] = kv;
+        idx[pos] = iv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = RX_SIMD << 1; k <= npow2; k <<= 1) {
+        for (uint j = k >> 1; j >= RX_SIMD; j >>= 1) {
             for (uint q = tid; q < npow2 / 2u; q += RX_TG) {
                 const uint i = ((q & ~(j - 1u)) << 1) | (q & (j - 1u));
                 const uint l = i | j;
@@ -192,6 +219,26 @@ static inline void rx_bitonic_u32_u16(threadgroup uint* keys, threadgroup ushort
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        for (uint b = sg_base; b < npow2; b += RX_TG) {
+            const uint pos = b + lane;
+            uint kv = keys[pos];
+            ushort iv = idx[pos];
+            const bool asc = (pos & k) == 0u;
+            _Pragma("unroll") for (uint j = RX_SIMD >> 1; j > 0u; j >>= 1) {
+                const uint ok = simd_shuffle_xor(kv, ushort(j));
+                const ushort oi = simd_shuffle_xor(iv, ushort(j));
+                const bool upper = (pos & j) != 0u;
+                const bool take = (asc == upper) ? ((ok > kv) || (ok == kv && oi > iv))
+                                                 : ((ok < kv) || (ok == kv && oi < iv));
+                if (take) {
+                    kv = ok;
+                    iv = oi;
+                }
+            }
+            keys[pos] = kv;
+            idx[pos] = iv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

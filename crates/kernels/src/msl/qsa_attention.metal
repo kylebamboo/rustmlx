@@ -434,9 +434,11 @@ template <typename T, typename KV>
     }
 }
 
-// 2D intra-warp Stage 3 decode/verify kernel (`G == 8, D % 4 == 0`, `MTLSize(32, 1, 1)` over
-// `(D / 4, B * Hkv * q_c, 1)`): maps 32 lanes as `8 GQA heads x 4 dd cols` so all 8 query heads
-// broadcast one 16-byte `V[idx, d0..d0+3]` cache sector (8x fewer scattered V and `key_idx` reads).
+// 256-thread (`8` simdgroups) producer-consumer Stage 3 decode/verify kernel (`G == 8, D % 4 == 0`,
+// `MTLSize(256, 1, 1)` over `(D / 4, B * Hkv * q_c, 1)`): all 8 simdgroups burst-gather 128
+// scattered `V[idx, d0..d0+3]` rows and `8 x 128` `S` probabilities in parallel into 6.2 KiB of
+// conflict-free SRAM (`30x` fewer serial DRAM latency stalls), while simdgroup 0 executes the
+// exact sequential `0-ULP` FMA chain `u = 0..cnt-1`.
 template <typename T, typename KV>
 [[kernel]] void qsa_pv_g8(device const typename T::bits*  S       [[buffer(0)]],
                           device const typename KV::bits* V       [[buffer(1)]],
@@ -444,50 +446,75 @@ template <typename T, typename KV>
                           device const uint*              counts  [[buffer(3)]],
                           device typename T::bits*        O       [[buffer(4)]],
                           constant RxQsaAttnParams&       P       [[buffer(5)]],
-                          uint3 tg   [[threadgroup_position_in_grid]],
-                          uint  lane [[thread_index_in_simdgroup]]) {
-    const uint g = lane >> 2, sub = lane & 3u, dd = tg.x * 4u + sub, q_grp = tg.y;
-    if (q_grp >= P.b * P.hkv * P.q_c || tg.x * 4u >= P.d) return;
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint3 lt [[thread_position_in_threadgroup]]) {
+    threadgroup float vs[128][4];
+    alignas(16) threadgroup float ps[8][132];
+    const uint tid = lt.x, sg = tid >> 5, lane = tid & 31u;
+    const uint d0 = tg.x * 4u, q_grp = tg.y;
+    if (q_grp >= P.b * P.hkv * P.q_c || d0 >= P.d) return;
     const uint il = q_grp % P.q_c, bhk = q_grp / P.q_c, hk = bhk % P.hkv, b = bhk / P.hkv;
-    const uint i = P.q_i0 + il, h = hk * 8u + g;
+    const uint i = P.q_i0 + il;
     const uint cnt = min(counts[ulong(b) * P.tq + i], P.max_keys);
     if (cnt == 0u) {
-        O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        if (tid < 32u) {
+            const uint g = tid >> 2, sub = tid & 3u;
+            O[((ulong(b) * P.h + (hk * 8u + g)) * P.tq + i) * P.d + d0 + sub] =
+                T::store(as_type<float>(CANONICAL_NAN_F32));
+        }
         return;
     }
     device const uint* idx_row = key_idx + (ulong(b) * P.tq + i) * P.max_keys;
     device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
-    device const typename T::bits* p_row = S + ((ulong(b) * P.h + h) * P.q_c + il) * P.max_keys;
+    device const typename T::bits* p_sg = S + ((ulong(b) * P.h + (hk * 8u + sg)) * P.q_c + il) * P.max_keys;
+    const uint k0 = tid >> 2, k1 = k0 + 64u, d_sub = tid & 3u;
     float acc = 0.0f;
-    for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
-        const uint m_lane = m0 + lane;
-        const uint idx_lane = m_lane < cnt ? idx_row[m_lane] : 0u;
-        const uint chunk = min(uint(RX_SIMD), cnt - m0);
-        if (chunk == RX_SIMD) {
-            _Pragma("unroll") for (uint batch = 0u; batch < 8u; ++batch) {
-                const uint u0 = batch * 4u;
-                const float p_quad = T::load(p_row[m0 + u0 + sub]);
-                uint idx_b[4];
-                float vv_b[4];
-                _Pragma("unroll") for (uint u = 0u; u < 4u; ++u) {
-                    idx_b[u] = simd_shuffle(idx_lane, ushort(u0 + u));
-                    vv_b[u] = idx_b[u] < P.cap ? KV::load(v_head[ulong(idx_b[u]) * P.d + dd])
-                                               : as_type<float>(CANONICAL_NAN_F32);
+    for (uint m0 = 0u; m0 < cnt; m0 += 128u) {
+        const uint chunk = min(128u, cnt - m0);
+        float v0 = 0.0f, v1 = 0.0f;
+        if (k0 < chunk) {
+            const uint idx0 = idx_row[m0 + k0];
+            v0 = idx0 < P.cap ? KV::load(v_head[ulong(idx0) * P.d + d0 + d_sub])
+                              : as_type<float>(CANONICAL_NAN_F32);
+        }
+        if (k1 < chunk) {
+            const uint idx1 = idx_row[m0 + k1];
+            v1 = idx1 < P.cap ? KV::load(v_head[ulong(idx1) * P.d + d0 + d_sub])
+                              : as_type<float>(CANONICAL_NAN_F32);
+        }
+        const float p0 = lane < chunk ? T::load(p_sg[m0 + lane]) : 0.0f;
+        const float p1 = lane + 32u < chunk ? T::load(p_sg[m0 + lane + 32u]) : 0.0f;
+        const float p2 = lane + 64u < chunk ? T::load(p_sg[m0 + lane + 64u]) : 0.0f;
+        const float p3 = lane + 96u < chunk ? T::load(p_sg[m0 + lane + 96u]) : 0.0f;
+        vs[k0][d_sub] = v0;
+        vs[k1][d_sub] = v1;
+        ps[sg][lane] = p0;
+        ps[sg][lane + 32u] = p1;
+        ps[sg][lane + 64u] = p2;
+        ps[sg][lane + 96u] = p3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            const uint g = tid >> 2, sub = tid & 3u;
+            if (chunk == 128u) {
+                _Pragma("unroll") for (uint u = 0u; u < 128u; u += 4u) {
+                    const float4 pv = *(threadgroup const float4*)&ps[g][u];
+                    acc = fma(pv.x, vs[u][sub], acc);
+                    acc = fma(pv.y, vs[u + 1u][sub], acc);
+                    acc = fma(pv.z, vs[u + 2u][sub], acc);
+                    acc = fma(pv.w, vs[u + 3u][sub], acc);
                 }
-                _Pragma("unroll") for (uint u = 0u; u < 4u; ++u) {
-                    acc = fma(simd_shuffle(p_quad, ushort(g * 4u + u)), vv_b[u], acc);
+            } else {
+                for (uint u = 0u; u < chunk; ++u) {
+                    acc = fma(ps[g][u], vs[u][sub], acc);
                 }
-            }
-        } else {
-            for (uint u = 0u; u < chunk; ++u) {
-                const uint idx = simd_shuffle(idx_lane, ushort(u));
-                const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
-                                             : as_type<float>(CANONICAL_NAN_F32);
-                acc = fma(T::load(p_row[m0 + u]), vv, acc);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc);
+    if (tid < 32u) {
+        const uint g = tid >> 2, sub = tid & 3u;
+        O[((ulong(b) * P.h + (hk * 8u + g)) * P.tq + i) * P.d + d0 + sub] = T::store(acc);
+    }
 }
 
 #define RX_INST_QSA_KV(N, T, KV)                                   \

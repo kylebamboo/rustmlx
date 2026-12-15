@@ -125,7 +125,7 @@ impl Domain {
             ),
             Domain::GgufBase => (
                 &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal", "quant.metal"],
-                &["gguf.metal"],
+                &["gguf.metal", "gguf_qmv.metal"],
             ),
             Domain::MoeAndGgufMoe => (
                 &[
@@ -136,6 +136,7 @@ impl Domain {
                     "matvec.metal",
                     "quant.metal",
                     "gguf.metal",
+                    "gguf_qmv.metal",
                     "elementwise.metal",
                     "sort.metal",
                 ],
@@ -150,6 +151,7 @@ impl Domain {
                     "matvec.metal",
                     "quant.metal",
                     "gguf.metal",
+                    "gguf_qmv.metal",
                     "elementwise.metal",
                     "sort.metal",
                     "moe.metal",

@@ -2,7 +2,7 @@
 //! dependency level within windows (`ordered`), with each node's position, built once and
 //! shared by liveness, the plan-cache key and fusion planning.
 
-use crate::array::{Array, Node, State};
+use crate::array::{Array, Node, Prim, State};
 use std::collections::HashMap;
 
 /// Nodes per window of the level sort: bounds how far a node moves from its depth-first
@@ -93,18 +93,49 @@ pub(super) fn topo_order(roots: &[&Array]) -> Vec<Array> {
     depth_first(roots).0
 }
 
-/// A topological order that lets independent nodes run concurrently, and each node's position
-/// in it: within each window of LEVEL_WINDOW consecutive nodes of the depth-first order,
-/// nodes are stably sorted by their level. Levels strictly increase along edges and windows
-/// keep their order, so the result is still topological; nodes of one level in a window are
-/// independent, so the batch encoder (`OpenBatch::order`) runs them without a barrier between
-/// them (e.g. the q, k and v projections of a layer). Only the schedule changes: every node
-/// computes the same function of the same input bits.
+fn is_sinkable(a: &Array) -> bool {
+    match &*a.0.state() {
+        State::Pending { prim, .. } => matches!(
+            prim,
+            Prim::Binary(_) | Prim::Unary(_) | Prim::Cast | Prim::Compare(_) | Prim::Where
+        ),
+        State::Ready(_) => false,
+    }
+}
+
+/// A topological order that lets independent nodes run concurrently while keeping fusible
+/// elementwise/view side-branches adjacent to their first consumer: within each window of
+/// `LEVEL_WINDOW` consecutive nodes of the depth-first order, heavy/head/opaque nodes keep their
+/// scaled level `LEVEL_WINDOW * level[i]` so independent projections batch without barriers, while
+/// fusible elementwise/view nodes sink toward `min_consumer_eff - 1` (`eff[u] < eff[v]` on every
+/// edge since `LEVEL_WINDOW * (level[v] - level[u]) >= LEVEL_WINDOW > window_depth`).
 pub(super) fn ordered(roots: &[&Array]) -> (Vec<Array>, Positions) {
     let (order, level, mut pos) = depth_first(roots);
     let mut idx: Vec<usize> = (0..order.len()).collect();
-    for w in idx.chunks_mut(LEVEL_WINDOW) {
-        w.sort_by_key(|&i| level[i]); // stable
+    for (ci, w) in idx.chunks_mut(LEVEL_WINDOW).enumerate() {
+        let (w0, len) = (ci * LEVEL_WINDOW, w.len());
+        let mut eff = [0usize; LEVEL_WINDOW];
+        let mut min_c = [usize::MAX; LEVEL_WINDOW];
+        for local in 0..len {
+            eff[local] = level[w0 + local] * LEVEL_WINDOW;
+        }
+        for local in (0..len).rev() {
+            if level[w0 + local] > 0 && min_c[local] != usize::MAX && is_sinkable(&order[w0 + local]) {
+                eff[local] = eff[local].max(min_c[local] - 1);
+            }
+            let my_eff = eff[local];
+            if let State::Pending { inputs, .. } = &*order[w0 + local].0.state() {
+                for inp in inputs {
+                    if let Some(&p) = pos.get(&inp.ptr_id())
+                        && p >= w0
+                        && p < w0 + len
+                    {
+                        min_c[p - w0] = min_c[p - w0].min(my_eff);
+                    }
+                }
+            }
+        }
+        w.sort_by_key(|&i| eff[i - w0]); // stable
     }
     let mut slots: Vec<Option<Array>> = order.into_iter().map(Some).collect();
     let order: Vec<Array> = idx.into_iter().filter_map(|i| slots[i].take()).collect();

@@ -19,7 +19,8 @@ template <typename T, typename F>
                                     uint3 tg [[threadgroup_position_in_grid]],
                                     uint3 lt [[thread_position_in_threadgroup]],
                                     uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvSmem<typename T::bits> sm;
+    typedef RxGgufQmvDisp<T, F, false, RX_QMV_SG_MAX> Disp;
+    threadgroup typename Disp::Smem sm;
     const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 32u;
     const uint e = idx[P.idx_off + r];
     if (e >= P.e) { // uniform over the threadgroup
@@ -28,7 +29,9 @@ template <typename T, typename F>
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
     const RxQmvGguf<T, F> src{QS, MT, P.k, e * P.n}; // the host checks E * N < 2^32
-    rx_qmv_row<T>(A, a_base, P.x_cs, src, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
+    float tot[1];
+    Disp::template rows<1>(A, a_base, P.x_cs, &src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    if (lt.x < 32u && n0 + lt.x < P.n) C[ulong(r) * P.n + n0 + lt.x] = T::store(tot[0]);
 }
 
 // Decode gate + up + SwiGLU of the MoE layer in one dispatch: grid (ceil(N / 32), T * kk);
@@ -49,7 +52,8 @@ template <typename T, typename F>
                                            uint3 tg [[threadgroup_position_in_grid]],
                                            uint3 lt [[thread_position_in_threadgroup]],
                                            uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvSmem<typename T::bits> sm;
+    typedef RxGgufQmvDisp<T, F, false, RX_QMV_SG_MAX> Disp;
+    threadgroup typename Disp::Smem sm;
     const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 32u;
     const uint e = idx[P.idx_off + r];
     const bool out = lt.x < 32u && n0 + lt.x < P.n;
@@ -60,12 +64,12 @@ template <typename T, typename F>
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
     const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
     float tot[2];
-    rx_qmv_rows<T, RxQmvGguf<T, F>, 2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if (out) C[ulong(r) * P.n + n0 + lt.x] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
 }
 
-// Narrow 8-column/TG gathered GGUF matvec & gate+up+SwiGLU schedules (`4 * nsg` K-segments/round):
-// saturates all 80 GPU cores when `ceil(N / 32) * T * kk` is small (e.g. Qwen4 `I_moe = 512, k_exp = 8`).
+// Narrow 8-column/TG gathered GGUF matvec & gate+up+SwiGLU schedules (`4 * nsg` K-segments/round,
+// `nsg <= 2` on host -> 4.5 KiB Smem): saturates all 80 GPU cores when `ceil(N / 32) * T * kk` is small.
 template <typename T, typename F>
 [[kernel]] void gather_gguf_qmatvec_n8(device const typename T::bits* A   [[buffer(0)]],
                                        device const uint*             QS  [[buffer(1)]],
@@ -76,18 +80,21 @@ template <typename T, typename F>
                                        uint3 tg [[threadgroup_position_in_grid]],
                                        uint3 lt [[thread_position_in_threadgroup]],
                                        uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvN8Smem sm;
-    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 8u;
+    typedef RxGgufQmvDisp<T, F, true, 2u> Disp;
+    threadgroup typename Disp::Smem sm;
+    const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 8u, col_l = lt.x & 7u;
     const uint e = idx[P.idx_off + r];
     if (e >= P.e) {
-        if ((lt.x >> 3) == 0u && n0 + (lt.x & 7u) < P.n) {
-            C[ulong(r) * P.n + n0 + (lt.x & 7u)] = T::store(as_type<float>(CANONICAL_NAN_F32));
+        if ((lt.x >> 3) == 0u && n0 + col_l < P.n) {
+            C[ulong(r) * P.n + n0 + col_l] = T::store(as_type<float>(CANONICAL_NAN_F32));
         }
         return;
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
     const RxQmvGguf<T, F> src{QS, MT, P.k, e * P.n};
-    rx_qmv_row_n8<T>(A, a_base, P.x_cs, src, P.n, P.k, C, ulong(r) * P.n, n0, lt.x, tpg.x / 32u, sm);
+    float tot[1];
+    Disp::template rows<1>(A, a_base, P.x_cs, &src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    if ((lt.x >> 3) == 0u && n0 + col_l < P.n) C[ulong(r) * P.n + n0 + col_l] = T::store(tot[0]);
 }
 
 template <typename T, typename F>
@@ -102,7 +109,8 @@ template <typename T, typename F>
                                               uint3 tg [[threadgroup_position_in_grid]],
                                               uint3 lt [[thread_position_in_threadgroup]],
                                               uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvN8Smem sm;
+    typedef RxGgufQmvDisp<T, F, true, 2u> Disp;
+    threadgroup typename Disp::Smem sm;
     const uint r = tg.y, t = r / P.kk, j = r % P.kk, n0 = tg.x * 8u, col_l = lt.x & 7u;
     const uint e = idx[P.idx_off + r];
     const bool out = (lt.x >> 3) == 0u && n0 + col_l < P.n;
@@ -113,7 +121,7 @@ template <typename T, typename F>
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
     const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
     float tot[2];
-    rx_qmv_rows_n8<T, RxQmvGguf<T, F>, 2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
+    Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if (out) C[ulong(r) * P.n + n0 + col_l] = T::store(rx_swiglu_f32(T::load(T::store(tot[0])), T::load(T::store(tot[1])), as_type<float>(P.aux)));
 }
 

@@ -334,7 +334,7 @@ pub(crate) fn plan(order: &[Array], pos: &crate::eval::Positions, users: &[Vec<u
     let mut final_of = vec![None; order.len()];
     for (i, r) in region_of.iter().enumerate() {
         if let Some(r) = *r
-            && regions[r].len() > 1
+            && regions[r].iter().filter(|&&m| !aliases[m]).count() > 1
         {
             let id = *renum.entry(r).or_insert_with(|| {
                 out.push(Region { members: regions[r].clone() });

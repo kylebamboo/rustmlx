@@ -592,7 +592,7 @@ impl Gguf {
                     } else {
                         None
                     };
-                    FeedForward::Moe(Box::new(SparseMoe {
+                    let moe = SparseMoe {
                         router,
                         gate,
                         up,
@@ -601,7 +601,9 @@ impl Gguf {
                         norm_topk_prob: mc.norm_topk_prob,
                         sigmoid_pre_input: mc.sigmoid_pre_input,
                         shared,
-                    }))
+                    };
+                    moe.cache_router_shared_gate()?;
+                    FeedForward::Moe(Box::new(moe))
                 }
                 _ => {
                     let g = lin_2d(&format!("blk.{im}.ffn_gate.weight"), c.intermediate_size, d)?;

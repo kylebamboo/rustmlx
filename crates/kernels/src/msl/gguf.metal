@@ -503,67 +503,6 @@ struct RxQmvGguf {
     float deq(uint w, uint j, uint e, Meta m) const thread { return F::deq(w, e, F::word(m, j)); }
 };
 
-// Matrix-vector form for few rows (decode): the `qmatvec` schedule (quant.metal,
-// `rx_qmv_row`: one lane per (output column, 256-element K segment), partials folded in
-// segment order). The same definition as gguf_qmatmul.
-// Grid: (ceil(N / 32), rows); 32 * nsg threads.
-template <typename T, typename F>
-[[kernel]] void gguf_qmatvec(device const typename T::bits* A  [[buffer(0)]],
-                             device const uint*             QS [[buffer(1)]],
-                             device const uint*             MT [[buffer(2)]],
-                             device typename T::bits*       Y  [[buffer(3)]],
-                             constant RxMatmulParams&       P  [[buffer(4)]],
-                             uint3 tg  [[threadgroup_position_in_grid]],
-                             uint3 lt  [[thread_position_in_threadgroup]],
-                             uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvSmem<typename T::bits> sm;
-    const uint r = tg.y, bz = r / P.m, i = r % P.m;
-    const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
-    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
-    rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
-}
-
-template <typename T, typename F>
-[[kernel]] void gguf_qmatvec_n8(device const typename T::bits* A  [[buffer(0)]],
-                                device const uint*             QS [[buffer(1)]],
-                                device const uint*             MT [[buffer(2)]],
-                                device typename T::bits*       Y  [[buffer(3)]],
-                                constant RxMatmulParams&       P  [[buffer(4)]],
-                                uint3 tg  [[threadgroup_position_in_grid]],
-                                uint3 lt  [[thread_position_in_threadgroup]],
-                                uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvN8Smem sm;
-    const uint r = tg.y, bz = r / P.m, i = r % P.m;
-    const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
-    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
-    rx_qmv_row_n8<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 8u, lt.x, tpg.x / 32u, sm);
-}
-
-template <typename T, typename F, uint MR, uint XSTAGE>
-[[kernel]] void gguf_qmatvec_mr(device const typename T::bits* A  [[buffer(0)]],
-                                device const uint*             QS [[buffer(1)]],
-                                device const uint*             MT [[buffer(2)]],
-                                device typename T::bits*       Y  [[buffer(3)]],
-                                constant RxMatmulParams&       P  [[buffer(4)]],
-                                uint3 tg  [[threadgroup_position_in_grid]],
-                                uint3 lt  [[thread_position_in_threadgroup]],
-                                uint3 tpg [[threads_per_threadgroup]]) {
-    threadgroup RxQmvMrSmem<MR, XSTAGE> sm;
-    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
-    rx_qmv_mr<T, RxQmvGguf<T, F>, MR, XSTAGE>(A, P, src, Y, tg.y * MR, P.m * P.batch, tg.x * 32u, lt.x, tpg.x / 32u, sm);
-}
-
-#define RX_INST_GGUF(FN, F, TN, T)                                                              \
-    RX_INSTANTIATE("gguf_dequantize_" #FN "_" #TN, gguf_dequantize, T, F)                       \
-    RX_INSTANTIATE("gguf_qmatmul_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmSeg64, false)           \
-    RX_INSTANTIATE("gguf_qmatmul_small_" #FN "_" #TN, gguf_qmatmul, T, F, RxMmSmall, true)      \
-    RX_INSTANTIATE("gguf_qmatmul_t_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmBig, false)         \
-    RX_INSTANTIATE("gguf_qmatmul_t_small_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmSmall, true)  \
-    RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)                             \
-    RX_INSTANTIATE("gguf_qmatvec_n8_" #FN "_" #TN, gguf_qmatvec_n8, T, F)                       \
-    RX_INSTANTIATE("gguf_qmatvec_mr2_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 2, 256)              \
-    RX_INSTANTIATE("gguf_qmatvec_mr4_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 4, 128)
-
 #define RX_INST_GGUF_SEG16(FN, F) \
     RX_INSTANTIATE("gguf_dequantize_seg16_" #FN "_f32", gguf_dequantize_seg16_f32, F)
 
@@ -579,40 +518,3 @@ RX_INST_GGUF_SEG16(q5_0, RxGgufQ5L<false>)
 RX_INST_GGUF_SEG16(q5_1, RxGgufQ5L<true>)
 RX_INST_GGUF_SEG16(iq4_nl, RxGgufIQ4NL)
 RX_INST_GGUF_SEG16(iq4_xs, RxGgufIQ4XS)
-
-RX_INST_GGUF(q8_0, RxGgufQ8_0, f32, RxF32)
-RX_INST_GGUF(q8_0, RxGgufQ8_0, f16, RxF16)
-RX_INST_GGUF(q8_0, RxGgufQ8_0, bf16, RxBF16)
-RX_INST_GGUF(q4_k, RxGgufQ4K, f32, RxF32)
-RX_INST_GGUF(q4_k, RxGgufQ4K, f16, RxF16)
-RX_INST_GGUF(q4_k, RxGgufQ4K, bf16, RxBF16)
-RX_INST_GGUF(q6_k, RxGgufQ6K, f32, RxF32)
-RX_INST_GGUF(q6_k, RxGgufQ6K, f16, RxF16)
-RX_INST_GGUF(q6_k, RxGgufQ6K, bf16, RxBF16)
-RX_INST_GGUF(q5_k, RxGgufQ5K, f32, RxF32)
-RX_INST_GGUF(q5_k, RxGgufQ5K, f16, RxF16)
-RX_INST_GGUF(q5_k, RxGgufQ5K, bf16, RxBF16)
-RX_INST_GGUF(q3_k, RxGgufQ3K, f32, RxF32)
-RX_INST_GGUF(q3_k, RxGgufQ3K, f16, RxF16)
-RX_INST_GGUF(q3_k, RxGgufQ3K, bf16, RxBF16)
-RX_INST_GGUF(q2_k, RxGgufQ2K, f32, RxF32)
-RX_INST_GGUF(q2_k, RxGgufQ2K, f16, RxF16)
-RX_INST_GGUF(q2_k, RxGgufQ2K, bf16, RxBF16)
-RX_INST_GGUF(q4_0, RxGgufQ4_0, f32, RxF32)
-RX_INST_GGUF(q4_0, RxGgufQ4_0, f16, RxF16)
-RX_INST_GGUF(q4_0, RxGgufQ4_0, bf16, RxBF16)
-RX_INST_GGUF(q4_1, RxGgufQ4_1, f32, RxF32)
-RX_INST_GGUF(q4_1, RxGgufQ4_1, f16, RxF16)
-RX_INST_GGUF(q4_1, RxGgufQ4_1, bf16, RxBF16)
-RX_INST_GGUF(q5_0, RxGgufQ5L<false>, f32, RxF32)
-RX_INST_GGUF(q5_0, RxGgufQ5L<false>, f16, RxF16)
-RX_INST_GGUF(q5_0, RxGgufQ5L<false>, bf16, RxBF16)
-RX_INST_GGUF(q5_1, RxGgufQ5L<true>, f32, RxF32)
-RX_INST_GGUF(q5_1, RxGgufQ5L<true>, f16, RxF16)
-RX_INST_GGUF(q5_1, RxGgufQ5L<true>, bf16, RxBF16)
-RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, f32, RxF32)
-RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, f16, RxF16)
-RX_INST_GGUF(iq4_nl, RxGgufIQ4NL, bf16, RxBF16)
-RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f32, RxF32)
-RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, f16, RxF16)
-RX_INST_GGUF(iq4_xs, RxGgufIQ4XS, bf16, RxBF16)

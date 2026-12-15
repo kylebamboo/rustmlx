@@ -278,6 +278,8 @@ pub struct GatedDeltaNet {
     /// Gated RMSNorm weight [Dv] (plain, not zero-centred) and a ones vector of the same dtype.
     pub norm_w: Array,
     pub ones: Array,
+    /// Precomputed `[1, 1, 2 * Hk, 1]` `F32` `[rsqrt(Dk); Hk | 1.0; Hk]` for `B=1, T=1` batched `qk` L2 norm.
+    pub(crate) qk_scale: Array,
     pub out: Linear,
     pub cfg: LinearAttnConfig,
     pub eps: f32,
@@ -397,10 +399,13 @@ impl GatedDeltaNet {
             }
         };
         let ones = Array::scalar(1.0, norm_w.device())?.try_astype(dt)?.try_broadcast_to(&[dv])?.try_contiguous()?;
+        let mut qk_sv = vec![reference::ops::rsqrt(cfg.k_head_dim as f32); cfg.num_k_heads];
+        qk_sv.resize(2 * cfg.num_k_heads, 1.0);
+        let qk_scale = Array::from_slice(&qk_sv, &[1, 1, 2 * cfg.num_k_heads, 1], norm_w.device())?;
         let conv_file_shape = cw.shape().to_vec();
         let conv_w = cw.try_reshape(&[c, k])?.try_contiguous()?;
         let conv_taps = conv_taps(&conv_w)?;
-        let mut held = vec![&dt_bias_raw, &dt_bias, &neg_a, &ones, &conv_w];
+        let mut held = vec![&dt_bias_raw, &dt_bias, &neg_a, &ones, &qk_scale, &conv_w];
         if let Some(al) = &a_log {
             held.push(al);
         }
@@ -417,6 +422,7 @@ impl GatedDeltaNet {
             neg_a,
             norm_w,
             ones,
+            qk_scale,
             out: lin("out_proj")?,
             cfg: cfg.clone(),
             eps,
@@ -508,10 +514,17 @@ impl GatedDeltaNet {
         let u = silu_f32(&c.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let split = |lo: usize, n: usize, heads: usize, hd: usize| -> Result<Array> { u.try_slice(-1, lo, lo + n)?.try_reshape(&[b, t, heads, hd]) };
         let (nk, nv) = (hk * dk, hv * dv);
-        let q = l2_normalize_f32(&split(0, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?;
-        let scale = Array::scalar(reference::ops::rsqrt(dk as f32), h.device())?;
-        let q = q.try_binary(&scale, BinaryOp::Mul)?;
-        let k = l2_normalize_f32(&split(nk, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?;
+        let (q, k) = if b == 1 && t == 1 {
+            let qk = l2_normalize_f32(&split(0, 2 * nk, 2 * hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?
+                .try_binary(&self.qk_scale.on(h.device()), BinaryOp::Mul)?;
+            (qk.try_slice(2, 0, hk)?, qk.try_slice(2, hk, 2 * hk)?)
+        } else {
+            let q = l2_normalize_f32(&split(0, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?;
+            let scale = Array::scalar(reference::ops::rsqrt(dk as f32), h.device())?;
+            let q = q.try_binary(&scale, BinaryOp::Mul)?;
+            let k = l2_normalize_f32(&split(nk, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?;
+            (q, k)
+        };
         let v = split(2 * nk, nv, hv, dv)?.try_astype(Dtype::F32)?;
         let beta = sigmoid_f32(&bl.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_astype(Dtype::F32)?;
         let x = al.try_astype(Dtype::F32)?.try_binary(&self.dt_bias, BinaryOp::Add)?;

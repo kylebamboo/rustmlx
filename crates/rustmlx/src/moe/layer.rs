@@ -2,9 +2,56 @@
 
 use super::{MAX_EXPERTS, check_packed, combine, route, sigmoid};
 use crate::GgufWeight;
+use crate::alloc::Storage;
 use crate::array::Array;
 use crate::nn::{Linear, Mlp, Quantization, Weights};
 use crate::{BinaryOp, Dtype, Error, Result};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
+struct FusedRouterGate {
+    r_st: Weak<Storage>,
+    g_st: Weak<Storage>,
+    fused: Linear,
+}
+
+static ROUTER_GATE_CACHE: OnceLock<RwLock<HashMap<(usize, usize), FusedRouterGate>>> = OnceLock::new();
+
+fn linear_handle(l: &Linear) -> Option<(usize, Arc<Storage>, bool)> {
+    match l {
+        Linear::Dense { w, bias } => {
+            let solo = w.ref_count() == 1 && bias.as_ref().is_none_or(|b| b.ref_count() == 1);
+            Some((w.ptr_id() as usize, w.storage()?, solo))
+        }
+        Linear::Quantized { wq, scales, biases, bias, .. } => {
+            let solo = wq.ref_count() == 1
+                && scales.ref_count() == 1
+                && biases.ref_count() == 1
+                && bias.as_ref().is_none_or(|b| b.ref_count() == 1);
+            Some((wq.ptr_id() as usize, wq.storage()?, solo))
+        }
+        Linear::Gguf { w, bias } => {
+            let (qs, meta) = w.planes();
+            let solo = bias.as_ref().is_none_or(|b| b.ref_count() == 1) && meta.storage().is_some();
+            Some((qs.ptr_id() as usize, qs.storage()?, solo))
+        }
+    }
+}
+
+fn lookup_router_shared_gate(router: &Linear, gate: &Linear) -> Option<Linear> {
+    let ((rk, rst, r_solo), (gk, gst, g_solo)) = (linear_handle(router)?, linear_handle(gate)?);
+    if !r_solo || !g_solo {
+        return None;
+    }
+    let guard = ROUTER_GATE_CACHE.get()?.read().ok()?;
+    let entry = guard.get(&(rk, gk))?;
+    if !entry.r_st.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &rst))
+        || !entry.g_st.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &gst))
+    {
+        return None;
+    }
+    entry.fused.try_slice_rows(0, entry.fused.out_features()).ok()
+}
 
 /// One projection of every expert, packed: dense [E, N, K], MLX-quantised, or GGUF
 /// block-quantised (an `ffn_*_exps` tensor).
@@ -351,7 +398,31 @@ impl SparseMoe {
         if !ok {
             return Err(Error::Format(format!("{p}: router [{e}, {}] and experts gate {:?} up {:?} down {:?} do not match num_experts {} / moe_intermediate_size {}", m.router.in_features(), m.gate.dims(), m.up.dims(), m.down.dims(), cfg.num_experts, cfg.moe_intermediate_size)));
         }
+        m.cache_router_shared_gate()?;
         Ok(m)
+    }
+
+    /// Pre-fuse `[router; shared.gate]` (`[E + 1, D]`) for `T = 1` decode (`0-ULP` identical).
+    pub(crate) fn cache_router_shared_gate(&self) -> Result<()> {
+        let Some(sh) = &self.shared else { return Ok(()) };
+        let Some(g) = &sh.gate else { return Ok(()) };
+        let (Some((rk, rst, _)), Some((gk, gst, _))) = (linear_handle(&self.router), linear_handle(g)) else {
+            return Ok(());
+        };
+        let Some(fused) = Linear::fuse(&[&self.router, g])? else { return Ok(()) };
+        let lock = ROUTER_GATE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(mut map) = lock.write() {
+            map.retain(|_, v| v.r_st.strong_count() > 0 && v.g_st.strong_count() > 0);
+            map.insert(
+                (rk, gk),
+                FusedRouterGate {
+                    r_st: Arc::downgrade(&rst),
+                    g_st: Arc::downgrade(&gst),
+                    fused,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// The layer on `x` [.., D] (same shape out).
@@ -373,7 +444,17 @@ impl SparseMoe {
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let logits = self.router.forward_with(&h, mm)?;
+        let (logits, sh_gate_raw) = if t == 1
+            && let Some(s) = &self.shared
+            && let Some(g) = &s.gate
+            && let Some(fused) = lookup_router_shared_gate(&self.router, g)
+        {
+            let e = self.router.out_features();
+            let both = fused.forward_with(&h, mm)?;
+            (both.try_slice(1, 0, e)?, Some(both.try_slice(1, e, e + 1)?))
+        } else {
+            (self.router.forward_with(&h, mm)?, None)
+        };
         let (idx, w, hb) = if self.sigmoid_pre_input {
             let l32 = logits.try_astype(Dtype::F32)?;
             let idx = l32.try_top_k(self.top_k)?;
@@ -406,7 +487,11 @@ impl SparseMoe {
         if let Some(s) = &self.shared {
             let mut sh = s.mlp.forward_with(&h, mm)?;
             if let Some(g) = &s.gate {
-                sh = sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+                let g_out = match sh_gate_raw {
+                    Some(raw) => raw.try_broadcast_to(&[t, d])?,
+                    None => g.forward_with(&h, mm)?,
+                };
+                sh = sigmoid(&g_out, dt)?.try_binary(&sh, BinaryOp::Mul)?;
             }
             out = out.try_binary(&sh, BinaryOp::Add)?;
         }
