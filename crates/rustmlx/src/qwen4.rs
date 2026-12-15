@@ -36,10 +36,21 @@ pub struct Qwen4Config {
 /// Grouped per-stream RMSNorm over `[B, T, H_c, D]` with `w_norm` `[H_c, D]` in `f32`
 /// (docs/FP_CONTRACT_QWEN4.md §1).
 pub fn grouped_rms_norm(x: &Array, w_norm: &Array, eps: f32) -> Result<Array> {
+    grouped_rms_norm_with(x, w_norm, eps, None)
+}
+
+pub(crate) fn grouped_rms_norm_with(x: &Array, w_norm: &Array, eps: f32, unit_d: Option<&Array>) -> Result<Array> {
     let dt = x.dtype();
     let d = x.shape().get(3).copied().ok_or_else(|| Error::InvalidArgument(format!("grouped_rms_norm expects [B, T, Hc, D], got {:?}", x.shape())))?;
-    let ones = Array::scalar(1.0, x.device())?.try_astype(dt)?.try_broadcast_to(&[d])?;
-    let u = x.try_rms_norm(&ones, eps)?;
+    let owned_ones;
+    let ones = match unit_d {
+        Some(u) if u.dtype() == dt && u.device() == x.device() && u.shape() == [d] => u,
+        _ => {
+            owned_ones = Array::scalar(1.0, x.device())?.try_astype(dt)?.try_broadcast_to(&[d])?;
+            &owned_ones
+        }
+    };
+    let u = x.try_rms_norm(ones, eps)?;
     u.try_astype(Dtype::F32)?.try_binary(&w_norm.try_astype(Dtype::F32)?, BinaryOp::Mul)?.try_astype(dt)
 }
 
@@ -62,17 +73,24 @@ impl HcMixer {
     }
 
     pub fn forward_with(&self, res_hc: &Array, mm: crate::MatmulImpl) -> Result<(Array, Option<Array>)> {
+        self.forward_with_unit(res_hc, mm, None)
+    }
+
+    pub(crate) fn forward_with_unit(&self, res_hc: &Array, mm: crate::MatmulImpl, unit_d: Option<&Array>) -> Result<(Array, Option<Array>)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!("HcMixer expects [B, T, Hc, D], got {:?}", res_hc.shape())));
         };
         let (dt, dev) = (res_hc.dtype(), res_hc.device());
         let (hc_dim, lr) = (hc * d, self.low_rank);
-        let xn = grouped_rms_norm(res_hc, &self.norm_w, self.eps)?.try_reshape(&[b, t, hc_dim])?;
+        let xn = grouped_rms_norm_with(res_hc, &self.norm_w, self.eps, unit_d)?.try_reshape(&[b, t, hc_dim])?;
         let inv_hc = Array::scalar(1.0 / (hc as f32), dev)?.try_astype(dt)?;
         let (lo, inj) = match &self.down_inject {
             Some(di) => {
-                let p = di.forward_with(&xn, mm)?.try_binary(&inv_hc, BinaryOp::Mul)?;
-                (p.try_slice(-1, 0, lr)?, Some(p.try_slice(-1, lr, lr + hc)?))
+                let p = di.forward_with(&xn, mm)?;
+                (
+                    p.try_slice(-1, 0, lr)?.try_binary(&inv_hc, BinaryOp::Mul)?,
+                    Some(p.try_slice(-1, lr, lr + hc)?.try_binary(&inv_hc, BinaryOp::Mul)?),
+                )
             }
             None => {
                 let dw = self.down.as_ref().ok_or_else(|| Error::Internal("HcMixer missing down projection".into()))?;
@@ -125,6 +143,7 @@ pub struct Qwen4Extra {
     pub head_hc: HcMixer,
     pub ple_table: Option<PleTable>,
     pub mtp: Option<Box<Qwen4MtpHead>>,
+    pub(crate) unit_d: Array,
 }
 
 pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
@@ -232,7 +251,7 @@ pub(crate) fn forward_hidden(
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let prev_c = cache.as_deref().and_then(|ca| ca.qwen4_ple_conv.get(i).and_then(Option::as_ref));
-            let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.matmul_impl, cap_steps)?;
+            let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.matmul_impl, cap_steps, Some(&q4.unit_d))?;
             res_hc = r1;
             new_ple_conv.push(Some(next_c));
             for (dst, sc) in spec_ple.iter_mut().zip(step_cs) {
@@ -245,7 +264,7 @@ pub(crate) fn forward_hidden(
             }
         }
 
-        let (h_attn, inj_attn) = ql.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_attn, inj_attn) = ql.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
         let inj_attn = inj_attn.ok_or_else(|| Error::Internal("layer hc_attn missing inject".into()))?;
 
         let y_attn = match &layer.mixer {
@@ -346,13 +365,13 @@ pub(crate) fn forward_hidden(
         };
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
 
-        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
         let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
         res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
     }
 
-    let (head_out, _) = q4.head_hc.forward_with(&res_hc, model.matmul_impl)?;
+    let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
     if let Some(ca) = cache {
         if ca.qwen4_capture_res_hc {
             ca.qwen4_last_res_hc = Some(res_hc);

@@ -223,6 +223,8 @@ struct Case {
     dt: Dtype,
     k: usize,
     n: usize,
+    /// `true` when single-row GGUF `gguf_qmatvec_n8` (`rx_qmv_row_n8`: `4 * nsg` segments/round) is selected.
+    is_n8: bool,
     /// x values as loaded from `dt`, [rows, k]
     x: Vec<f32>,
     /// f32 dequantised weights, [experts * n, k]
@@ -274,9 +276,12 @@ fn cases(consumer: Consumer, sched: Sched) -> Vec<Case> {
             for &m in row_counts {
                 v.push(case(consumer, &mut r, m, n, k, dt));
             }
-            // Wide-N GGUF decode case (`n = 4616`, `m = 13`: `145 * 4 = 580 >= 576`) so
-            // `gguf_qmatvec_mr4` (including its partial tail row & column TG) is exercised by all 6 mutants.
+            // Wide-N GGUF decode cases so `gguf_qmatvec` (`m = 1, n = 2048`), `gguf_qmatvec_mr4`
+            // (`m = 13, n = 4616`), and 2-round `gguf_qmatvec_n8` (`m = 1, n = 40, k = 8704 > 32 * 256`)
+            // are all exercised across all 6 mutants.
             if sched == Decode && consumer == Q8_0 && k == 2560 && dt == Dtype::BF16 {
+                v.push(case(consumer, &mut r, 1, 2048, k, dt));
+                v.push(case(consumer, &mut r, 1, n, 8704, dt));
                 v.push(case(consumer, &mut r, 13, 4616, k, dt));
             }
         }
@@ -288,6 +293,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
     let load = |x: &[f32]| -> Vec<f32> { x.iter().map(|&v| dt.load(dt.store(v))).collect() };
     let tag = format!("{consumer:?} m={m} n={n} k={k} {dt:?}");
     let (group, bits) = (if k.is_multiple_of(64) { 64 } else { 32 }, 4);
+    let is_n8 = matches!(consumer, Q8_0 | Q4K | Q6K) && m == 1 && n <= 1024;
     match consumer {
         Affine => {
             let (x, w) = (activations(r, m, k), weights(r, n, k));
@@ -297,7 +303,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let p = if d == Device::Gpu { &g } else { &c };
                 x_array(&xc, &[m, k], dt, d).quantized_matmul(&p[0], &p[1], &p[2], group, bits)
             });
-            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+            Case { tag, dt, k, n, is_n8, x: load(&x), w: w32, expert: vec![0; m], build }
         }
         Q8_0 | Q4K | Q6K => {
             let (fmt, ty) = match consumer {
@@ -311,7 +317,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
             let w32 = c.dequantize(Dtype::F32).to_vec().unwrap(); // f32: the unrounded values
             let xc = x.clone();
             let build = Box::new(move |d: Device| x_array(&xc, &[m, k], dt, d).gguf_matmul(if d == Device::Gpu { &g } else { &c }));
-            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+            Case { tag, dt, k, n, is_n8, x: load(&x), w: w32, expert: vec![0; m], build }
         }
         GgufMoe => {
             // as Moe, over Q8_0 experts [E, N, K] (expert e = stored rows e*N ..)
@@ -329,7 +335,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
                 x_array(&xc, &[t, slots, k], dt, d).try_gather_gguf_matmul(&ix, if d == Device::Gpu { &g } else { &c }).unwrap()
             });
-            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, is_n8, x: load(&x), w: w32, expert, build }
         }
         Moe => {
             // decode: 2 tokens x 2 slots (4 rows, matrix-vector); prefill: 20 x 2 (bucketed 32-row
@@ -348,7 +354,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let ix = Array::from_indices(&idx, &[t, slots], d).unwrap();
                 x_array(&xc, &[t, slots, k], dt, d).try_gather_qmatmul(&ix, &p[0], &p[1], &p[2], group, bits).unwrap()
             });
-            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, is_n8, x: load(&x), w: w32, expert, build }
         }
         DenseSeg => {
             let (x, w) = (activations(r, m, k), weights(r, n, k));
@@ -358,7 +364,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let wt = x_array(&wc, &[n, k], dt, d).t();
                 x_array(&xc, &[m, k], dt, d).seg_matmul(&wt)
             });
-            Case { tag, dt, k, n, x: load(&x), w: w32, expert: vec![0; m], build }
+            Case { tag, dt, k, n, is_n8, x: load(&x), w: w32, expert: vec![0; m], build }
         }
         DenseSegMoe => {
             let (e, slots, t) = (3usize, 2usize, if m <= 4 { 2 } else { m / 2 });
@@ -373,7 +379,7 @@ fn case(consumer: Consumer, r: &mut Rng, m: usize, n: usize, k: usize, dt: Dtype
                 let we = x_array(&wc, &[e, n, k], dt, d);
                 x_array(&xc, &[t, slots, k], dt, d).try_gather_seg_matmul(&ix, &we).unwrap()
             });
-            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, x: load(&x), w: w32, expert, build }
+            Case { tag: format!("{tag} E={e} T={t}"), dt, k, n, is_n8, x: load(&x), w: w32, expert, build }
         }
     }
 }
@@ -426,6 +432,7 @@ fn fold(p: &[f32], m: Option<Mutant>, round: usize, dt: Dtype) -> f32 {
 fn model(c: &Case, m: Option<Mutant>, sched: Sched) -> Vec<u32> {
     let nseg = c.k.div_ceil(SEG);
     let round = match sched {
+        Decode if c.is_n8 => 4 * nseg.div_ceil(4).clamp(1, QMV_SG_MAX),
         Decode => nseg.clamp(1, QMV_SG_MAX), // a matrix-vector round; a lane's accumulator
         Prefill => 1,                        // a tiled thread's accumulator
     };
@@ -643,6 +650,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("qmatmul", &[Affine], &[Prefill]),
         ("gguf_matmul", &[Q8_0, Q4K, Q6K], &[Decode, Prefill]),
         ("gguf_qmatvec", &[Q8_0, Q4K, Q6K], &[Decode]),
+        ("gguf_qmatvec_n8", &[Q8_0, Q4K, Q6K], &[Decode]),
         ("gguf_qmatvec_mr2", &[Q8_0, Q4K, Q6K], &[Decode]),
         ("gguf_qmatvec_mr4", &[Q8_0, Q4K, Q6K], &[Decode]),
         ("gguf_qmatmul", &[Q8_0, Q4K, Q6K], &[Prefill]),
@@ -654,6 +662,7 @@ fn matrix_covers_the_family_and_every_cell() {
         ("gather_gguf_qmatmul", &[GgufMoe], &[Prefill]),
         ("gather_gguf_qmatvec_swiglu", &[GgufMoe], &[Decode]),
         ("rx_qmv_row", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Decode]),
+        ("rx_qmv_row_n8", &[Q8_0, Q4K, Q6K], &[Decode]),
         ("rx_qmv_mr", &[Affine, Q8_0, Q4K, Q6K], &[Decode]),
         ("rx_mm_tiles", &[Affine, Q8_0, Q4K, Q6K, Moe, GgufMoe], &[Prefill]),
     ];

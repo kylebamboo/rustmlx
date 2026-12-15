@@ -462,3 +462,60 @@ fn concurrent_evals_sharing_a_head() {
         });
     }
 }
+
+/// Exercises every `ExtAddr` fast path (`Const`, `Contig` with leading size-1 axes, `Periodic`,
+/// `Block`, `BlockPeriodic`, and fallback `Strided` separated/transposed axes) in both prologue
+/// and epilogue of a 4-D `RmsNorm` region, asserting 0-ULP parity across fused GPU, unfused GPU,
+/// and CPU.
+#[test]
+fn external_addressing_modes_match_unfused_and_cpu_zero_ulp() {
+    let _s = serial();
+    let vals = |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32 + 1.0) * k).sin() * 1.3).collect() };
+    for (b, t) in [(1usize, 1usize), (2, 3)] {
+        let shape = [b, t, 4, 8];
+        let tot = b * t * 4 * 8;
+        let (xv, wv, pv, bv, bpv, sv, tv) = (
+            vals(tot, 0.11),
+            vals(8, 0.17),
+            vals(32, 0.23),
+            vals(b * t * 4, 0.29),
+            vals(4, 0.31),
+            vals(b * 8, 0.37),
+            vals(32, 0.41),
+        );
+        let build = |dev: Device| -> Array {
+            let x = Array::from_slice(&xv, &shape, dev).unwrap();
+            let w_unit = Array::from_slice(&wv, &[8], dev).unwrap();
+            let c_scalar = Array::scalar(0.75, dev).unwrap(); // Const
+            let p_ext = Array::from_slice(&pv, &[4, 8], dev).unwrap(); // Contig at (1,1), Periodic at (2,3)
+            let blk = Array::from_slice(&bv, &[b, t, 4, 1], dev).unwrap(); // Block(8)
+            let bper = Array::from_slice(&bpv, &[1, 4, 1], dev).unwrap(); // Block(8) at (1,1), BlockPeriodic(8,4) at (2,3)
+            let sep = Array::from_slice(&sv, &[b, 1, 1, 8], dev).unwrap(); // Strided (at b=2)
+            let tr = Array::from_slice(&tv, &[8, 4], dev).unwrap().t(); // Strided (transposed)
+            if dev == Device::Gpu {
+                rustmlx::eval(&[&x, &w_unit, &c_scalar, &p_ext, &blk, &bper, &sep, &tr]).unwrap();
+            }
+            let pre = x
+                .try_binary(&blk, BinaryOp::Mul)
+                .unwrap()
+                .try_binary(&bper, BinaryOp::Add)
+                .unwrap()
+                .try_binary(&c_scalar, BinaryOp::Mul)
+                .unwrap();
+            pre.try_rms_norm(&w_unit, 1e-5)
+                .unwrap()
+                .try_binary(&p_ext, BinaryOp::Mul)
+                .unwrap()
+                .try_binary(&sep, BinaryOp::Add)
+                .unwrap()
+                .try_binary(&tr, BinaryOp::Add)
+                .unwrap()
+        };
+        let cpu = build(Device::Cpu).to_bits().unwrap();
+        let unfused = build(Device::Gpu);
+        eval_with(&[&unfused], EvalOptions { fuse: false }).unwrap();
+        let fused = build(Device::Gpu).to_bits().unwrap();
+        assert_eq!(fused, cpu, "fused GPU != CPU at b={b} t={t}");
+        assert_eq!(unfused.to_bits().unwrap(), cpu, "unfused GPU != CPU at b={b} t={t}");
+    }
+}

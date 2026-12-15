@@ -5,9 +5,9 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
 **A documented definition change (v2).** It applies to every matmul over quantised weights:
-`quantized_matmul` (MLX affine; `qmatvec`, `qmatvec_mr2`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`,
+`quantized_matmul` (MLX affine; `qmatvec`, `qmatvec_mr2`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`, `gguf_qmatvec_n8`,
 `gguf_qmatvec_mr2`, `gguf_qmatvec_mr4`, `gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
-`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (`rx_qmv_row` single-row matrix-vector, `rx_qmv_mr` multi-row matrix-vector, and `rx_mm_tiles` prefill tiles alike). Outputs differ from earlier versions: for
+`gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (`rx_qmv_row` and narrow-`N` `rx_qmv_row_n8` single-row matrix-vector, `rx_qmv_mr` multi-row matrix-vector, and `rx_mm_tiles` prefill tiles alike). Outputs differ from earlier versions: for
 bf16/f16 activations through rule 1 (MLX affine models such as the 4B, GGUF files with an F16/BF16
 embedding), and for every model through rule 2 whenever K > 256. Nothing else changes: dense
 `matmul`, the dense `gather_matmul`, attention, the LoRA adapter matmuls and the stand-alone
@@ -53,8 +53,10 @@ chain with f32 weights.
 - **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
   atomics, and dense matmul stays one chain per output.
 - **Kernels** (each a schedule of the definition above):
-  - matrix-vector (`rx_qmv_row` for 1 row: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_rows`
-    runs it for two weight matrices over one staged x; `rx_qmv_mr<MR, XSTAGE>` for `MR = 2` (`XSTAGE = 256`:
+  - matrix-vector (`rx_qmv_row` for 1 row: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_row_n8` for 1 row
+    with `N <= 1024`: `gguf_qmatvec_n8`, packing 8 columns × 4 segments per simdgroup so narrow-`N`, deep-`K`
+    projections launch 4× more threadgroups and fold up to 32 segments per round; `rx_qmv_rows`
+    runs `rx_qmv_row` for two weight matrices over one staged x; `rx_qmv_mr<MR, XSTAGE>` for `MR = 2` (`XSTAGE = 256`:
     `qmatvec_mr2`, `gguf_qmatvec_mr2`) and `MR = 4` (`XSTAGE = 128`: `gguf_qmatvec_mr4`), staging `XSTAGE`-float
     windows of `MR` x rows per simdgroup in a shared 16 KiB threadgroup buffer so each packed weight word is loaded
     and dequantised once across up to `MR` rows while accumulating each row's `S = 256` segment chain and

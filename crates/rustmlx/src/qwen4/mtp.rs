@@ -2,7 +2,7 @@
 //! stateless 1-layer KV / QSA pool cache (`docs/FP_CONTRACT_QWEN4.md` §5).
 
 use super::{
-    HcMixer, QsaIndexer, append_kv_4d, grouped_rms_norm, hc_combine,
+    HcMixer, QsaIndexer, append_kv_4d, grouped_rms_norm_with, hc_combine,
     sparse_gqa_attention_cached, sparse_gqa_attention_gathered,
 };
 use crate::kvcache::KvCacheConfig;
@@ -169,7 +169,8 @@ impl Qwen4MtpHead {
         };
 
         // 1. `eh_proj(concat([broadcast(enorm(emb)), grouped_rms_norm(res_hc_prev, hnorm)], -1))`
-        let h_norm = grouped_rms_norm(res_hc_prev, &self.hnorm_w, self.eps)?;
+        let unit_d = model.qwen4.as_deref().map(|q4| &q4.unit_d);
+        let h_norm = grouped_rms_norm_with(res_hc_prev, &self.hnorm_w, self.eps, unit_d)?;
         let emb = model
             .embed
             .forward(next_tokens, dev)?
@@ -183,7 +184,7 @@ impl Qwen4MtpHead {
         let mut res_hc = self.eh_proj.forward_with(&eh_in, model.matmul_impl)?;
 
         // 2. Qwen4 QSA attention sub-block
-        let (h_attn, inj_attn) = self.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_attn, inj_attn) = self.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
         let inj_attn =
             inj_attn.ok_or_else(|| Error::Internal("MTP hc_attn missing inject".into()))?;
         let (sel, idx_buf, pool_buf) = match &self.indexer {
@@ -284,7 +285,7 @@ impl Qwen4MtpHead {
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
 
         // 3. Qwen4 MoE / FFN sub-block
-        let (h_ffn, inj_ffn) = self.hc_ffn.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
         let inj_ffn =
             inj_ffn.ok_or_else(|| Error::Internal("MTP hc_ffn missing inject".into()))?;
         let y_ffn = self.ffn.forward_with(&h_ffn, model.matmul_impl)?;
@@ -295,7 +296,7 @@ impl Qwen4MtpHead {
         }
 
         // 4. `hc_head` + shared `model.head` (`output.weight`)
-        let (h_mtp, _) = self.hc_head.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_mtp, _) = self.hc_head.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
         let logits = model.logits_from_hidden(&h_mtp.try_reshape(&[b * t, d])?)?;
         Ok((res_hc, Some(logits)))
     }
@@ -333,7 +334,8 @@ impl Qwen4MtpHead {
         let (cos, sin) =
             crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
 
-        let h_norm = grouped_rms_norm(res_hc_prev, &self.hnorm_w, self.eps)?;
+        let unit_d = model.qwen4.as_deref().map(|q4| &q4.unit_d);
+        let h_norm = grouped_rms_norm_with(res_hc_prev, &self.hnorm_w, self.eps, unit_d)?;
         let emb = model.embed.forward(next_tokens, dev)?.try_reshape(&[b, t, d])?;
         let e_norm = self
             .enorm
@@ -342,7 +344,7 @@ impl Qwen4MtpHead {
             .try_broadcast_to(&[b, t, hc, d])?;
         let eh_in = Array::try_concatenate(&[&e_norm, &h_norm], 3)?;
         let res_hc = self.eh_proj.forward_with(&eh_in, model.matmul_impl)?;
-        let (h_attn, _) = self.hc_attn.forward_with(&res_hc, model.matmul_impl)?;
+        let (h_attn, _) = self.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
 
         let (idx_buf, pool_buf) = match &self.indexer {
             Some(idx) => idx.record_keys_only(

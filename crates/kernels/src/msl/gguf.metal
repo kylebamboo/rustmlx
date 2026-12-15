@@ -356,8 +356,21 @@ struct RxGgufTile {
         const uint col = col0 + tid;
         const bool ok = tid < C::BN && col < n_lim;
         const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER;
-        _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
-        if (ok) { m = F::seg(MT, c0 + col, k0, K); } else { m = F::none(); }
+        if (ok) {
+            if (WPT == 4u) {
+                const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
+                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = v[jj];
+            } else if (WPT == 2u) {
+                const packed_uint2 v = *(device const packed_uint2*)(QS + wi);
+                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = v[jj];
+            } else {
+                _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = QS[wi + jj];
+            }
+            m = F::seg(MT, c0 + col, k0, K);
+        } else {
+            _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = 0u;
+            m = F::none();
+        }
     }
     void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
         if (tid < C::BN) {
@@ -466,8 +479,21 @@ struct RxQmvGguf {
     uint c0; // first stored row, as RxGgufTile::c0
     void load(thread uint (&w)[JPL], thread Meta& m, uint col, uint k, bool ok) const thread {
         const ulong wi = ulong(c0 + col) * (K / PER) + k / PER;
-        for (uint jj = 0; jj < JPL; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
-        if (ok) { m = F::seg(MT, c0 + col, k, K); } else { m = F::none(); }
+        if (ok) {
+            if (JPL == 4u) {
+                const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
+                _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj) w[jj] = v[jj];
+            } else if (JPL == 2u) {
+                const packed_uint2 v = *(device const packed_uint2*)(QS + wi);
+                _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj) w[jj] = v[jj];
+            } else {
+                for (uint jj = 0; jj < JPL; ++jj) w[jj] = QS[wi + jj];
+            }
+            m = F::seg(MT, c0 + col, k, K);
+        } else {
+            for (uint jj = 0; jj < JPL; ++jj) w[jj] = 0u;
+            m = F::none();
+        }
     }
     float deq(uint w, uint j, uint e, Meta m) const thread { return F::deq(w, e, F::word(m, j)); }
 };
@@ -492,6 +518,22 @@ template <typename T, typename F>
     rx_qmv_row<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 32u, lt.x, tpg.x / 32u, sm);
 }
 
+template <typename T, typename F>
+[[kernel]] void gguf_qmatvec_n8(device const typename T::bits* A  [[buffer(0)]],
+                                device const uint*             QS [[buffer(1)]],
+                                device const uint*             MT [[buffer(2)]],
+                                device typename T::bits*       Y  [[buffer(3)]],
+                                constant RxMatmulParams&       P  [[buffer(4)]],
+                                uint3 tg  [[threadgroup_position_in_grid]],
+                                uint3 lt  [[thread_position_in_threadgroup]],
+                                uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup RxQmvN8Smem sm;
+    const uint r = tg.y, bz = r / P.m, i = r % P.m;
+    const long a_base = P.a_off + long(bz) * P.a_bs + long(i) * P.a_rs;
+    const RxQmvGguf<T, F> src{QS, MT, P.k, 0u};
+    rx_qmv_row_n8<T>(A, a_base, P.a_cs, src, P.n, P.k, Y, ulong(r) * P.n, tg.x * 8u, lt.x, tpg.x / 32u, sm);
+}
+
 template <typename T, typename F, uint MR, uint XSTAGE>
 [[kernel]] void gguf_qmatvec_mr(device const typename T::bits* A  [[buffer(0)]],
                                 device const uint*             QS [[buffer(1)]],
@@ -513,6 +555,7 @@ template <typename T, typename F, uint MR, uint XSTAGE>
     RX_INSTANTIATE("gguf_qmatmul_t_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmBig, false)         \
     RX_INSTANTIATE("gguf_qmatmul_t_small_" #FN "_" #TN, gguf_qmatmul_t, T, F, RxMmSmall, true)  \
     RX_INSTANTIATE("gguf_qmatvec_" #FN "_" #TN, gguf_qmatvec, T, F)                             \
+    RX_INSTANTIATE("gguf_qmatvec_n8_" #FN "_" #TN, gguf_qmatvec_n8, T, F)                       \
     RX_INSTANTIATE("gguf_qmatvec_mr2_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 2, 256)              \
     RX_INSTANTIATE("gguf_qmatvec_mr4_" #FN "_" #TN, gguf_qmatvec_mr, T, F, 4, 128)
 

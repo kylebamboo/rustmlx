@@ -34,6 +34,7 @@ use crate::{Array, BinaryOp, CompareOp, Dtype, Result, UnaryOp};
 use kernels::MAX_DIMS;
 use std::collections::HashMap;
 
+use msl::{ExtAddr, ext_addr};
 mod msl;
 mod rope;
 
@@ -477,7 +478,7 @@ enum Src {
 
 /// The generated kernel for a region: (name, source, external inputs in buffer order).
 /// Bumped whenever the generator's output changes, so old cache entries can never match.
-const GENERATOR_VERSION: u8 = 10;
+const GENERATOR_VERSION: u8 = 12;
 
 /// A generated region kernel: its name, full structural key (its identity: the name is a
 /// hash of it), source if not cached yet, the externals in buffer order with the shape class
@@ -553,11 +554,11 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     let mut key: Vec<u8> = Vec::with_capacity(16 * (body.len() + externals.len()));
     key.extend([0xd0, GENERATOR_VERSION]);
     key.extend([0xe1, classes.len() as u8]);
-    // externals laid out row-major over their whole class shape are indexed directly
-    // (offset + i): the same element the strided walk finds, without its divisions
-    let contig: Vec<bool> = externals.iter().zip(&ext_class).map(|(e, &c)| e.shape() == classes[c].as_slice() && row_major(e)).collect();
-    for ((e, &c), &rm) in externals.iter().zip(&ext_class).zip(&contig) {
-        key.extend([0xe0, dcode(e.dtype()), c as u8, rm as u8]);
+    // externals laid out constantly (`offset`), contiguously (`offset + i`), or periodically
+    // (`offset + i % period`) over their class shape avoid the mixed-radix division walk
+    let addr: Vec<ExtAddr> = externals.iter().zip(&ext_class).map(|(e, &c)| ext_addr(e, &classes[c])).collect();
+    for ((e, &c), &ad) in externals.iter().zip(&ext_class).zip(&addr) {
+        key.extend([0xe0, dcode(e.dtype()), c as u8, ad.code()]);
     }
     for (prim, dt, srcs) in &body {
         key.extend(prim_code(*prim));
@@ -594,7 +595,7 @@ pub(crate) fn codegen(members: &[Array], write: &[bool], cached: impl Fn(&str, &
     if cached(&name, &key)? {
         return Ok(Generated { name, key, source: None, externals, ext_refs, ext_class, classes, head });
     }
-    let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, contig: &contig, head, pro: &pro, pro_x, ropes: &ropes };
+    let region = msl::Region { name: &name, members, body: &body, write, externals: &externals, ext_class: &ext_class, classes: &classes, addr: &addr, head, pro: &pro, pro_x, ropes: &ropes };
     let s = msl::source(&region)?;
     Ok(Generated { name, key, source: Some(s), externals, ext_refs, ext_class, classes, head })
 }
@@ -659,8 +660,18 @@ pub(crate) fn layout(n: usize, classes: &[Vec<usize>], externals: &[Array], ext_
     for (e, &c) in externals.iter().zip(ext_class) {
         let st = broadcast_strides(e.shape(), e.strides(), &classes[c])?;
         let mut s8 = [0i64; MAX_DIMS];
-        for (d, &x) in st.iter().enumerate() {
-            s8[d] = x as i64;
+        match ext_addr(e, &classes[c]) {
+            ExtAddr::Periodic(period) => s8[0] = period as i64,
+            ExtAddr::Block(div) => s8[0] = div as i64,
+            ExtAddr::BlockPeriodic(div, period) => {
+                s8[0] = div as i64;
+                s8[1] = period as i64;
+            }
+            ExtAddr::Strided | ExtAddr::Contig | ExtAddr::Const => {
+                for (d, &x) in st.iter().enumerate() {
+                    s8[d] = x as i64;
+                }
+            }
         }
         v.push(e.offset() as i64);
         v.extend(s8);

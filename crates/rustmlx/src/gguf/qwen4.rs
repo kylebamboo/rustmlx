@@ -606,6 +606,12 @@ impl Gguf {
             None
         };
 
-        Ok(Qwen4Extra { config: q4.clone(), layers, head_hc, ple_table, mtp })
+        let unit_dt = if f32_residual { Dtype::F32 } else { act };
+        let unit_d = Array::from_slice(&vec![1.0f32; d], &[d], self.device)?
+            .try_astype(unit_dt)?
+            .try_copy()?;
+        crate::eval(&[&unit_d])?;
+
+        Ok(Qwen4Extra { config: q4.clone(), layers, head_hc, ple_table, mtp, unit_d })
     }
 }

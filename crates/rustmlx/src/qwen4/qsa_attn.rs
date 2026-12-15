@@ -270,17 +270,29 @@ pub(crate) fn encode_gpu(
         params.g0 = 0;
         params.gc = pv_gc as u32;
         let pbytes_pv = params.to_bytes();
-        enc.set_pipeline(&p_pv);
+        let use_wide = pv_gc > 1 && d <= THREADGROUP;
+        if use_wide {
+            enc.set_pipeline(&*ctx.pipeline(&format!("qsa_pv_wide_{suffix}"))?);
+        } else {
+            enc.set_pipeline(&p_pv);
+        }
         enc.set_buffer(0, sc.buffer(), 0);
         enc.set_buffer(1, ins[2].buffer(), v.offset() * es_kv);
         enc.set_buffer(2, ins[3].buffer(), key_idx.offset() * 4);
         enc.set_buffer(3, ins[4].buffer(), counts.offset() * 4);
         enc.set_buffer(4, out.buffer(), 0);
         enc.set_bytes(5, &pbytes_pv);
-        enc.dispatch_threadgroups(
-            MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
-            MTLSize::new(QSA_PV_SIMD, 1, 1),
-        );
+        if use_wide {
+            enc.dispatch_threadgroups(
+                MTLSize::new(1, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(THREADGROUP, 1, 1),
+            );
+        } else {
+            enc.dispatch_threadgroups(
+                MTLSize::new(d_tiles, q_groups, g_total.div_ceil(pv_gc)),
+                MTLSize::new(QSA_PV_SIMD, 1, 1),
+            );
+        }
         dispatches += 1;
 
         i0 += qc;
@@ -391,5 +403,37 @@ mod tests {
         // - Non-power-of-two GQA (`G = 10`, `G = 1`): bounded to `1..=8`.
         assert_eq!(choose_qsa_gc(9 * 64, 10, QSA_SCORES_MIN_TGS), 8);
         assert_eq!(choose_qsa_gc(8 * 2, 1, QSA_PV_MIN_TGS), 1);
+    }
+
+    /// Multi-query prefill (`Tq = 40 -> pv_gc = 8`) dispatches `qsa_pv_wide` and matches CPU 0-ULP
+    /// across F32, BF16, and mixed F32/KV-BF16, including `D < 256` (`D = 64`) and `D = 256`.
+    #[test]
+    fn qsa_pv_wide_prefill_matches_cpu_zero_ulp() {
+        use super::try_qsa_attention;
+        use crate::{Array, Device, Dtype};
+
+        for (d, q_dt, kv_dt) in [
+            (256usize, Dtype::F32, Dtype::F32),
+            (256, Dtype::BF16, Dtype::BF16),
+            (64, Dtype::F32, Dtype::BF16),
+        ] {
+            let (b, h, hkv, tq, cap, max_keys) = (1usize, 16usize, 2usize, 40usize, 96usize, 68usize);
+            let qv: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.037).sin() * 0.7).collect();
+            let kv: Vec<f32> = (0..b * hkv * cap * d).map(|i| ((i as f32) * 0.053).cos() * 0.6).collect();
+            let vv: Vec<f32> = (0..b * hkv * cap * d).map(|i| ((i as f32) * 0.041).sin() * 0.8).collect();
+            let idx: Vec<u32> = (0..tq * max_keys).map(|i| ((i * 7 + 3) % cap) as u32).collect();
+            let cnt: Vec<u32> = (0..tq).map(|i| (33 + (i % 35)) as u32).collect();
+            let scale = 1.0 / (d as f32).sqrt();
+
+            let run = |dev: Device| {
+                let q = Array::from_slice(&qv, &[b, h, tq, d], dev).unwrap().astype(q_dt);
+                let k = Array::from_slice(&kv, &[b, hkv, cap, d], dev).unwrap().astype(kv_dt);
+                let v = Array::from_slice(&vv, &[b, hkv, cap, d], dev).unwrap().astype(kv_dt);
+                let ki = Array::from_indices(&idx, &[b, tq, max_keys], dev).unwrap();
+                let cs = Array::from_indices(&cnt, &[b, tq], dev).unwrap();
+                try_qsa_attention(&q, &k, &v, scale, &ki, &cs).unwrap().to_bits().unwrap()
+            };
+            assert_eq!(run(Device::Gpu), run(Device::Cpu), "qsa_pv_wide 0-ULP mismatch d={d} q={q_dt:?} kv={kv_dt:?}");
+        }
     }
 }

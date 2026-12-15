@@ -427,9 +427,96 @@ template <typename T, typename KV>
     }
 }
 
-#define RX_INST_QSA_KV(N, T, KV)                         \
-    RX_INSTANTIATE("qsa_scores_" N, qsa_scores, T, KV)   \
-    RX_INSTANTIATE("qsa_pv_" N, qsa_pv, T, KV)
+// Wide 256-thread (`8` simdgroups covering `D <= 256` in one TG) Stage 3 for multi-query prefill
+// (`gc_cur > 1`): stages `idx_s[32]` and `p_s[8][32]` once per 32-key step across all 8 `dd` tiles,
+// eliminating 7/8 of `key_idx` / `S` global memory reads and all `simd_shuffle` broadcasts (`0-ULP`).
+template <typename T, typename KV>
+[[kernel]] void qsa_pv_wide(device const typename T::bits*  S       [[buffer(0)]],
+                            device const typename KV::bits* V       [[buffer(1)]],
+                            device const uint*              key_idx [[buffer(2)]],
+                            device const uint*              counts  [[buffer(3)]],
+                            device typename T::bits*        O       [[buffer(4)]],
+                            constant RxQsaAttnParams&       P       [[buffer(5)]],
+                            uint3 tg   [[threadgroup_position_in_grid]],
+                            uint  lane [[thread_index_in_simdgroup]],
+                            uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint idx_s[RX_SIMD];
+    threadgroup float p_s[8][RX_SIMD];
+    const uint dd = sg * RX_SIMD + lane;
+    const uint q_grp = tg.y;
+    const uint G = P.h / P.hkv;
+    const uint g_base = P.g0 + tg.z * P.gc;
+    if (q_grp >= P.b * P.hkv * P.q_c || g_base >= G) return;
+    const uint gc_cur = min(P.gc, G - g_base);
+    const uint il = q_grp % P.q_c;
+    const uint bhk = q_grp / P.q_c;
+    const uint hk = bhk % P.hkv;
+    const uint b = bhk / P.hkv;
+    const uint i = P.q_i0 + il;
+    const uint cnt = min(counts[ulong(b) * P.tq + i], P.max_keys);
+    if (cnt == 0u) {
+        if (dd < P.d) {
+            for (uint g = 0u; g < gc_cur; ++g) {
+                const uint h = hk * G + g_base + g;
+                O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(as_type<float>(CANONICAL_NAN_F32));
+            }
+        }
+        return;
+    }
+    device const uint* idx_row = key_idx + (ulong(b) * P.tq + i) * P.max_keys;
+    device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
+    const ulong p_stride = ulong(P.q_c) * P.max_keys;
+    device const typename T::bits* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_keys;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint m0 = 0u; m0 < cnt; m0 += RX_SIMD) {
+        const uint m_lane = m0 + lane;
+        if (sg == 0u) idx_s[lane] = m_lane < cnt ? idx_row[m_lane] : 0u;
+        if (sg < gc_cur) p_s[sg][lane] = m_lane < cnt ? T::load(p0[ulong(sg) * p_stride + m_lane]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint chunk = min(uint(RX_SIMD), cnt - m0);
+        if (dd < P.d) {
+            if (chunk == RX_SIMD) {
+                _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                    float vv_b[8];
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const uint idx = idx_s[batch * 8u + u];
+                        vv_b[u] = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
+                                              : as_type<float>(CANONICAL_NAN_F32);
+                    }
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const uint mu = batch * 8u + u;
+                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                            if (g < gc_cur) acc[g] = fma(p_s[g][mu], vv_b[u], acc[g]);
+                        }
+                    }
+                }
+            } else {
+                for (uint u = 0u; u < chunk; ++u) {
+                    const uint idx = idx_s[u];
+                    const float vv = idx < P.cap ? KV::load(v_head[ulong(idx) * P.d + dd])
+                                                 : as_type<float>(CANONICAL_NAN_F32);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(p_s[g][u], vv, acc[g]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (dd < P.d) {
+        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+            if (g < gc_cur) {
+                const uint h = hk * G + g_base + g;
+                O[((ulong(b) * P.h + h) * P.tq + i) * P.d + dd] = T::store(acc[g]);
+            }
+        }
+    }
+}
+
+#define RX_INST_QSA_KV(N, T, KV)                             \
+    RX_INSTANTIATE("qsa_scores_" N, qsa_scores, T, KV)       \
+    RX_INSTANTIATE("qsa_pv_" N, qsa_pv, T, KV)               \
+    RX_INSTANTIATE("qsa_pv_wide_" N, qsa_pv_wide, T, KV)
 
 RX_INST_QSA_KV("f32", RxF32, RxF32)
 RX_INST_QSA_KV("f16", RxF16, RxF16)

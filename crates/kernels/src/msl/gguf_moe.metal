@@ -111,7 +111,7 @@ template <typename T, typename F, typename C>
     RX_INSTANTIATE("gather_gguf_qmatvec_" #FN "_" #TN, gather_gguf_qmatvec, T, F)                                   \
     RX_INSTANTIATE("gather_gguf_qmatvec_swiglu_" #FN "_" #TN, gather_gguf_qmatvec_swiglu, T, F)                     \
     RX_INSTANTIATE("gather_gguf_qmatmul_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSeg64, false)                 \
-    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall, false)           \
+    RX_INSTANTIATE("gather_gguf_qmatmul_small_" #FN "_" #TN, gather_gguf_qmatmul, T, F, RxMmSmall, true)            \
     RX_INSTANTIATE("gather_gguf_qmatmul_t_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmBig)                      \
     RX_INSTANTIATE("gather_gguf_qmatmul_t_small_" #FN "_" #TN, gather_gguf_qmatmul_t, T, F, RxMmSmall)
 #define RX_INST_GATHER_GGUF(FN, F)            \

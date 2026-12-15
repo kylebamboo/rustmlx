@@ -11,8 +11,66 @@
 
 use super::{HeadKind, MAX_DIMS, Member, Src, binary_struct, compare_struct, rope::RopeGen, unary_struct};
 use crate::array::Prim;
+use crate::layout::broadcast_strides;
 use crate::{Array, Dtype, Result};
 use std::fmt::Write as _;
+
+/// Addressing mode of an external input over its consumer's shape class.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ExtAddr {
+    Strided,
+    Contig,
+    Const,
+    Periodic(usize),
+    Block(usize),
+    BlockPeriodic(usize, usize),
+}
+
+impl ExtAddr {
+    pub(super) fn code(self) -> u8 {
+        match self {
+            ExtAddr::Strided => 0,
+            ExtAddr::Contig => 1,
+            ExtAddr::Const => 2,
+            ExtAddr::Periodic(_) => 3,
+            ExtAddr::Block(_) => 4,
+            ExtAddr::BlockPeriodic(_, _) => 5,
+        }
+    }
+}
+
+pub(super) fn ext_addr(e: &Array, class_shape: &[usize]) -> ExtAddr {
+    let Ok(st) = broadcast_strides(e.shape(), e.strides(), class_shape) else { return ExtAddr::Strided };
+    let (mut div, mut expect, mut phase) = (1usize, 1isize, 0u8);
+    for (&cd, &s) in class_shape.iter().zip(&st).rev() {
+        if cd == 1 {
+            continue;
+        }
+        if phase == 0 && s == 0 {
+            let Some(d) = div.checked_mul(cd) else { return ExtAddr::Strided };
+            div = d;
+        } else if phase <= 1 && s == expect {
+            phase = 1;
+            let Some(next) = (cd as isize).checked_mul(expect) else { return ExtAddr::Strided };
+            expect = next;
+        } else if phase >= 1 && s == 0 {
+            phase = 2;
+        } else {
+            return ExtAddr::Strided;
+        }
+    }
+    if expect == 1 {
+        return ExtAddr::Const;
+    }
+    let fits_u32 = class_shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).is_some_and(|tot| u32::try_from(tot).is_ok());
+    match (div > 1, phase == 2) {
+        (false, false) => ExtAddr::Contig,
+        (false, true) if fits_u32 => ExtAddr::Periodic(expect as usize),
+        (true, false) if fits_u32 => ExtAddr::Block(div),
+        (true, true) if fits_u32 => ExtAddr::BlockPeriodic(div, expect as usize),
+        _ => ExtAddr::Strided,
+    }
+}
 
 fn bits(dt: Dtype) -> &'static str {
     if dt.size() == 2 { "ushort" } else { "uint" }
@@ -46,8 +104,8 @@ pub(super) struct Region<'a> {
     pub externals: &'a [Array],
     pub ext_class: &'a [usize],
     pub classes: &'a [Vec<usize>],
-    /// externals row-major over their class shape (indexed as offset + i)
-    pub contig: &'a [bool],
+    /// addressing mode of each external over its class shape
+    pub addr: &'a [ExtAddr],
     pub head: Option<(usize, HeadKind)>,
     /// prologue members, and the member that is the head's row input
     pub pro: &'a [bool],
@@ -77,11 +135,27 @@ fn emit_part(s: &mut String, r: &Region, part: &Part) -> Result<()> {
     let stride = 1 + MAX_DIMS;
     let ext_base = 1 + r.classes.len() * stride;
     for k in (0..used.len()).filter(|&k| used[k]) {
-        let direct = if r.contig[k] { " + long(i)" } else { "" };
-        let _ = writeln!(s, "    long p{k} = L[{}]{direct};", ext_base + k * stride);
+        let base = ext_base + k * stride;
+        match r.addr[k] {
+            ExtAddr::Contig => {
+                let _ = writeln!(s, "    long p{k} = L[{base}] + long(i);");
+            }
+            ExtAddr::Periodic(_) => {
+                let _ = writeln!(s, "    long p{k} = L[{base}] + long(i % uint(L[{}]));", base + 1);
+            }
+            ExtAddr::Block(_) => {
+                let _ = writeln!(s, "    long p{k} = L[{base}] + long(i / uint(L[{}]));", base + 1);
+            }
+            ExtAddr::BlockPeriodic(_, _) => {
+                let _ = writeln!(s, "    long p{k} = L[{base}] + long((i / uint(L[{}])) % uint(L[{}]));", base + 1, base + 2);
+            }
+            ExtAddr::Const | ExtAddr::Strided => {
+                let _ = writeln!(s, "    long p{k} = L[{base}];");
+            }
+        }
     }
     for c in 0..r.classes.len() {
-        let ks: Vec<usize> = (0..used.len()).filter(|&k| used[k] && !r.contig[k] && r.ext_class[k] == c).collect();
+        let ks: Vec<usize> = (0..used.len()).filter(|&k| used[k] && r.addr[k] == ExtAddr::Strided && r.ext_class[k] == c).collect();
         if ks.is_empty() {
             continue;
         }

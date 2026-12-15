@@ -224,6 +224,9 @@ impl LlamaModel {
         for a in crate::lora::base_arrays(self) {
             add(a);
         }
+        if let Some(q4) = &self.qwen4 {
+            add(q4.unit_d.clone());
+        }
         if let Some(ik) = &self.inkling2 {
             add(ik.unit_d.clone());
             add(ik.unit_hd.clone());

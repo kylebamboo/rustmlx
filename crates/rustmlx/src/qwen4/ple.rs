@@ -4,7 +4,7 @@
 //!   parallel gather and direct raw `Q8_0` block dequantisation (zero intermediate `repack`).
 //! - [`PleLayer`]: signed-sqrt gated multi-stream injection + dilated causal depthwise convolution.
 
-use super::grouped_rms_norm;
+use super::grouped_rms_norm_with;
 use crate::gguf::GgmlType;
 use crate::linear::{conv_of_rows, sigmoid_f32, silu_f32};
 use crate::nn::Linear;
@@ -377,7 +377,7 @@ impl PleLayer {
         prev_conv: Option<&Array>,
         mm: crate::MatmulImpl,
     ) -> Result<(Array, Array)> {
-        self.forward_with_spec(res_hc, ple_emb, prev_conv, mm, false)
+        self.forward_with_spec(res_hc, ple_emb, prev_conv, mm, false, None)
             .map(|(r, h, _)| (r, h))
     }
 
@@ -388,6 +388,7 @@ impl PleLayer {
         prev_conv: Option<&Array>,
         mm: crate::MatmulImpl,
         capture_steps: bool,
+        unit_d: Option<&Array>,
     ) -> Result<(Array, Array, Vec<Array>)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!(
@@ -397,13 +398,14 @@ impl PleLayer {
         };
         let (dt, dev) = (res_hc.dtype(), res_hc.device());
         let hc_dim = hc * d;
-        let key = grouped_rms_norm(
+        let key = grouped_rms_norm_with(
             &self.key.forward_with(ple_emb, mm)?.try_reshape(&[b, t, hc, d])?,
             &self.norm_key,
             self.eps,
+            unit_d,
         )?;
         let val = self.value.forward_with(ple_emb, mm)?;
-        let query = grouped_rms_norm(res_hc, &self.norm_query, self.eps)?;
+        let query = grouped_rms_norm_with(res_hc, &self.norm_query, self.eps, unit_d)?;
         let scale = Array::scalar(reference::ops::rsqrt(d as f32), dev)?.try_astype(dt)?;
         let s = key
             .try_binary(&query, BinaryOp::Mul)?
@@ -418,7 +420,7 @@ impl PleLayer {
         let sgn = Array::try_where(&s.try_compare(&zero, CompareOp::Gt)?, &one, &neg_or_zero)?;
         let gate = sigmoid_f32(&sgn.try_binary(&mag, BinaryOp::Mul)?.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let gated = val.try_reshape(&[b, t, 1, d])?.try_binary(&gate, BinaryOp::Mul)?;
-        let normed = grouped_rms_norm(&gated, &self.norm_conv, self.eps)?.try_reshape(&[b, t, hc_dim])?;
+        let normed = grouped_rms_norm_with(&gated, &self.norm_conv, self.eps, unit_d)?.try_reshape(&[b, t, hc_dim])?;
 
         let hist = self.conv_kernel.saturating_sub(1) * self.ngram_size;
         let padded = if hist == 0 {

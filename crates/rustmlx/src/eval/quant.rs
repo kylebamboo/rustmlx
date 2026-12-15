@@ -45,8 +45,15 @@ pub(crate) const QMV_MR4_MIN_TGS: usize = 576;
 /// (`RxMmSmall`, more threadgroups; same bits).
 pub(super) const QMM_SMALL_MAX_M: usize = 192;
 
+/// Maximum output columns (`N`) for single-row GGUF `gguf_qmatvec_n8` (`COLS = 8`, `4 * nsg`
+/// K-segments per round): expands narrow projections such as Qwen4 `HcMixer::down_inject`
+/// (`[260, 8192]`: `9` -> `33` TGs and `4` -> `1` K-rounds), `indexer.k_proj` (`[128, 2048]`:
+/// `4` -> `16` TGs), and `attn_k/v` (`[512, 2048]`: `16` -> `64` TGs) across M3 Ultra's 80 cores.
+pub(crate) const QMV_N8_MAX_N: usize = 1024;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QmmSchedule {
+    Mr1N8,
     Mr1,
     Mr2,
     Mr4,
@@ -72,7 +79,9 @@ pub(crate) const fn affine_qmm_schedule(rows: usize, m: usize, n: usize) -> QmmS
 /// (0-ULP identical bits).
 pub(crate) const fn gguf_qmm_schedule(rows: usize, m: usize, n: usize) -> QmmSchedule {
     let col_groups = n.div_ceil(32);
-    if rows <= 1 || (rows == 2 && col_groups < QMV_MR2_MIN_COL_GROUPS_AT_M2) {
+    if rows == 1 && n <= QMV_N8_MAX_N {
+        QmmSchedule::Mr1N8
+    } else if rows <= 1 || (rows == 2 && col_groups < QMV_MR2_MIN_COL_GROUPS_AT_M2) {
         QmmSchedule::Mr1
     } else if rows <= QMV_MAX_ROWS {
         if rows >= 3 && col_groups * rows.div_ceil(4) >= QMV_MR4_MIN_TGS {
@@ -109,7 +118,7 @@ pub(super) fn affine_profile_label(x: &Array, wq: &Array) -> &'static str {
     collapse_contiguous_batch(&mut p);
     let rows = p.m as usize * p.batch as usize;
     match affine_qmm_schedule(rows, p.m as usize, p.n as usize) {
-        QmmSchedule::Mr1 | QmmSchedule::Mr2 | QmmSchedule::Mr4 => "qmatvec",
+        QmmSchedule::Mr1N8 | QmmSchedule::Mr1 | QmmSchedule::Mr2 | QmmSchedule::Mr4 => "qmatvec",
         QmmSchedule::TiledSmall => "qmatmul(small)",
         QmmSchedule::TiledBig => "qmatmul",
     }
@@ -181,12 +190,22 @@ pub(crate) fn qmv_threads(k: usize) -> usize {
     32 * k.div_ceil(reference::linalg::QSEG).clamp(1, QMV_SG_MAX)
 }
 
+/// Threads per `gguf_qmatvec_n8` (`COLS = 8`) threadgroup for contraction length `k`: each
+/// 32-lane simdgroup processes 4 segments (`1024` K elements) per round, up to `QMV_SG_MAX`.
+pub(crate) fn qmv_n8_threads(k: usize) -> usize {
+    32 * k.div_ceil(reference::linalg::QSEG).div_ceil(4).clamp(1, QMV_SG_MAX)
+}
+
 /// The grid of a forward (`SEG = 256`) quantised matmul family node: matrix-vector (`32` output
-/// columns x one simdgroup per K segment, a threadgroup per `1`, `2`, or `4` rows), `32 x 64`
+/// columns x one simdgroup per K segment, a threadgroup per `1`, `2`, or `4` rows; or `8` columns
+/// x `4` segments per simdgroup on narrow single-row GGUF), `32 x 64`
 /// (`RxMmSmall`, `16 x 8` threads), or `64 x 64` (`RxMmSeg64`, `16 x 16` threads).
 fn dispatch_qmm(enc: &NodeEncoder, p: &MatmulParams, rows: usize, sched: QmmSchedule) {
     let (n, m, b) = (p.n as usize, p.m as usize, p.batch as usize);
     match sched {
+        QmmSchedule::Mr1N8 => {
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(qmv_n8_threads(p.k as usize)));
+        }
         QmmSchedule::Mr1 => {
             enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), rows, 1), MTLSize::x(qmv_threads(p.k as usize)));
         }
@@ -291,7 +310,9 @@ pub(super) fn encode_gpu(
             let kernel = match sched {
                 QmmSchedule::Mr1 => format!("qmatvec{bits}_{group}"),
                 QmmSchedule::Mr2 => format!("qmatvec_mr2_{bits}_{group}"),
-                QmmSchedule::Mr4 => return Err(Error::Internal("affine qmatvec_mr4 is not instantiated".into())),
+                QmmSchedule::Mr1N8 | QmmSchedule::Mr4 => {
+                    return Err(Error::Internal("affine qmatvec_n8/mr4 is not instantiated".into()));
+                }
                 QmmSchedule::TiledSmall => format!("qmatmul_small{bits}_{group}"),
                 QmmSchedule::TiledBig => format!("qmatmul{bits}_{group}"),
             };
@@ -361,6 +382,7 @@ pub(super) fn encode_gpu(
             let rows = p.m as usize * p.batch as usize;
             let sched = gguf_qmm_schedule(rows, p.m as usize, p.n as usize);
             let kind = match sched {
+                QmmSchedule::Mr1N8 => "qmatvec_n8",
                 QmmSchedule::Mr1 => "qmatvec",
                 QmmSchedule::Mr2 => "qmatvec_mr2",
                 QmmSchedule::Mr4 => "qmatvec_mr4",
@@ -545,9 +567,17 @@ mod tests {
         use crate::gguf::GgmlType;
         use crate::{Device, GgufFormat, GgufWeight, quantize};
         assert_eq!(QMV_MAX_ROWS, 16);
+        assert_eq!(QMV_N8_MAX_N, 1024);
         assert_eq!(QMV_MR2_MIN_COL_GROUPS_AT_M2, 160);
         assert_eq!(QMV_MR4_MIN_TGS, 576);
         assert_eq!(QMM_SMALL_MAX_M, 192);
+
+        // Ultra-narrow/narrow N <= 1024 (e.g. Qwen4 HcMixer down_inject N=260, attn_k N=512): M=1 -> Mr1N8; M=2 -> Mr1; M=3..16 -> Mr2
+        assert_eq!(gguf_qmm_schedule(1, 1, 260), QmmSchedule::Mr1N8);
+        assert_eq!(gguf_qmm_schedule(1, 1, 1024), QmmSchedule::Mr1N8);
+        assert_eq!(gguf_qmm_schedule(2, 2, 260), QmmSchedule::Mr1);
+        assert_eq!(gguf_qmm_schedule(3, 3, 260), QmmSchedule::Mr2);
+        assert_eq!(gguf_qmm_schedule(1, 1, 1025), QmmSchedule::Mr1);
 
         // Narrow N = 2048 (64 col groups < 160): M=1,2 -> Mr1; M=3..16 -> Mr2; M=17..192 -> TiledSmall; M=193 -> TiledBig
         assert_eq!(gguf_qmm_schedule(1, 1, 2048), QmmSchedule::Mr1);
@@ -595,6 +625,25 @@ mod tests {
         for m in [1usize, 2, 13, 16, 17] {
             let yg = Array::from_slice(&x_all[..m * k], &[m, k], Device::Gpu).unwrap().try_gguf_matmul(&wg).unwrap().to_bits().unwrap();
             assert_eq!(&yg[..], &full_c[..m * n], "GGUF Q8_0 schedule parity failed at m={m}");
+        }
+
+        // Narrow-N single-row `Mr1N8` (`gguf_qmatvec_n8`): N = 260 (partial 4-col tail TG), K = 8192 (32 segs = 1 full round)
+        // and N = 70, K = 288 (tail K-segment) across F32 and BF16.
+        for (nn, kk) in [(260usize, 8192usize), (70, 288)] {
+            let wn: Vec<f32> = (0..nn * kk).map(|i| ((i as f32) * 0.079).sin() * 0.85).collect();
+            let rawn = crate::gguf_quantize::encode(GgmlType::Q8_0, &wn, kk, 1, None).unwrap();
+            let wng = GgufWeight::from_blocks(&rawn, GgufFormat::Q8_0, &[nn, kk], Device::Gpu).unwrap();
+            let wnc = GgufWeight::from_blocks(&rawn, GgufFormat::Q8_0, &[nn, kk], Device::Cpu).unwrap();
+            let xn: Vec<f32> = (0..kk).map(|i| ((i as f32) * 0.051).cos() * 1.15).collect();
+            for dt in [Dtype::F32, Dtype::BF16] {
+                let xg = Array::from_slice(&xn, &[1, kk], Device::Gpu).unwrap().astype(dt);
+                let xc = Array::from_slice(&xn, &[1, kk], Device::Cpu).unwrap().astype(dt);
+                assert_eq!(
+                    xg.try_gguf_matmul(&wng).unwrap().to_bits().unwrap(),
+                    xc.try_gguf_matmul(&wnc).unwrap().to_bits().unwrap(),
+                    "Mr1N8 0-ULP parity failed at N={nn} K={kk} dt={dt:?}"
+                );
+            }
         }
 
         // Affine BF16 parity across Mr1 (m=1), Mr2 (m=2, 3, 15, 16, plus strided [2, 3, K]), and TiledSmall (m=17)
