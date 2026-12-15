@@ -39,14 +39,19 @@ fn find_or_build_cdylib(manifest_dir: &Path) -> PathBuf {
     } else {
         "librustmlx_capi.so"
     };
-    let status = Command::new(env!("CARGO"))
+    let is_release = !cfg!(debug_assertions);
+    let mut build_cmd = Command::new(env!("CARGO"));
+    build_cmd
         .args(["build", "--manifest-path"])
         .arg(repo_root.join("Cargo.toml"))
-        .args(["-p", "rustmlx-capi", "--lib"])
-        .status()
-        .unwrap();
+        .args(["-p", "rustmlx-capi", "--lib"]);
+    if is_release {
+        build_cmd.arg("--release");
+    }
+    let status = build_cmd.status().unwrap();
     assert!(status.success(), "cargo build -p rustmlx-capi --lib failed");
-    for profile in ["debug", "release"] {
+    let profiles = if is_release { ["release", "debug"] } else { ["debug", "release"] };
+    for profile in profiles {
         let p = repo_root.join("target").join(profile).join(dylib_name);
         if p.is_file() {
             return p;

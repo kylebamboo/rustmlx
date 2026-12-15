@@ -14,9 +14,9 @@ lint:
 	cargo clippy --workspace --all-targets --all-features -- $(CLIPPY_DENY)
 	cargo test -q -p policy
 
-## test: all tests incl. bit-exact GPU-vs-reference (needs Apple silicon)
+## test: all tests incl. bit-exact GPU-vs-reference across parallel workers (needs Apple silicon)
 test:
-	cargo test --workspace --release --lib --tests -q
+	cargo run --release -q -p policy --bin run_tests -- --workspace --release --lib --tests
 	cargo test --workspace --release --doc -q
 
 ## mutants: print the quantised matmul merge-step kill matrix (docs/MUTATION.md; also part of `test`)
@@ -25,8 +25,8 @@ mutants:
 
 ## test-debug: debug assertions + integer overflow checks + profile-independence check on core crates & contracts
 test-debug:
-	cargo test -q --lib --tests -p metal -p kernels -p reference
-	cargo test -q -p rustmlx --test invariants_regressions --test array --test matmul --test rope --test quant
+	cargo run --release -q -p policy --bin run_tests -- --lib --tests -p metal -p kernels -p reference
+	cargo run --release -q -p policy --bin run_tests -- -p rustmlx --test invariants_regressions --test array --test matmul --test rope --test quant
 
 ## test-debug-full: entire workspace in default test profile (both profiles already run opt-level = 3)
 test-debug-full:
