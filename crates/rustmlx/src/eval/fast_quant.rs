@@ -73,12 +73,9 @@ pub(crate) fn try_encode_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
 ) -> Result<bool> {
-    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || p.m < T1_GGUF_MIN_M || p.k == 0 {
+    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || p.m == 0 || p.k == 0 {
         return Ok(false);
     }
-    let (bm, variant) = if p.m < 32 { (32usize, "mm32") } else { (64usize, "mm64") };
-    let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
-    let pso = ctx.pipeline(&kname)?;
     let gp = T1GgufParams {
         m: p.m,
         n: p.n,
@@ -89,6 +86,26 @@ pub(crate) fn try_encode_gpu(
         a_cs: p.a_cs,
         a_off: p.a_off,
     };
+    if p.m < T1_GGUF_MIN_M {
+        if !p.k.is_multiple_of(32) {
+            return Ok(false);
+        }
+        let kname = format!("t1_gguf_qmv_{}_{}", fmt.name(), node.dtype().name());
+        let pso = ctx.pipeline(&kname)?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        for j in 1..3 {
+            enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+        }
+        enc.set_buffer(3, out.buffer(), 0);
+        enc.set_bytes(4, &gp.to_bytes());
+        let grid = MTLSize::new((p.n as usize).div_ceil(8), 1, p.batch as usize);
+        enc.dispatch_threadgroups(grid, MTLSize::x(128));
+        return Ok(true);
+    }
+    let (bm, variant) = if p.m < 32 { (32usize, "mm32") } else { (64usize, "mm64") };
+    let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
+    let pso = ctx.pipeline(&kname)?;
     enc.set_pipeline(&pso);
     enc.set_buffer(0, ins[0].buffer(), 0);
     for j in 1..3 {

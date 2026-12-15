@@ -316,6 +316,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGgufMatmul(_)
         | Prim::FastGatherMatmul
         | Prim::FastGatherGgufMatmul(_)
+        | Prim::FastGatherGgufAct { .. }
         | Prim::FastFlashAttention { .. }
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. } => {

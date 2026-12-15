@@ -386,3 +386,56 @@ fn t1_rel_sink_attention_simdgroup_matrix_matches_exact() {
     );
     assert!(err.is_err(), "FastRelSinkAttention must reject autodiff");
 }
+
+#[test]
+fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
+    let (e, n, k, slots) = (4usize, 71usize, 256usize, 2usize);
+    let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.123).sin() * 0.6).collect();
+    let e_gate_f32: Vec<f32> = (0..e * n * k).map(|i| ((i as f32) * 0.097).sin() * 0.5).collect();
+    let e_up_f32: Vec<f32> = (0..e * n * k).map(|i| ((i as f32) * 0.131).cos() * 0.5).collect();
+
+    for (fmt, ty) in [
+        (GgufFormat::Q4_0, GgmlType::Q4_0),
+        (GgufFormat::Q8_0, GgmlType::Q8_0),
+        (GgufFormat::Q4K, GgmlType::Q4_K),
+        (GgufFormat::Q6K, GgmlType::Q6_K),
+    ] {
+        let raw_w = rustmlx::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
+        let w = GgufWeight::from_blocks(&raw_w, fmt, &[n, k], Device::Gpu).unwrap();
+
+        for (m, dt, abs_tol, rel_tol) in [
+            (1usize, Dtype::F32, 1e-4, 1e-4),
+            (4usize, Dtype::F32, 1e-4, 1e-4),
+            (7usize, Dtype::F16, 4e-3, 4e-3),
+            (1usize, Dtype::BF16, 2e-2, 2e-2),
+        ] {
+            let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.047).cos() * 0.5).collect();
+            let x = Array::from_slice(&x_vals, &[1, m, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let fast = x.try_fast_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            check_close(&fast, &exact, abs_tol, rel_tol, &format!("T1 QMV {fmt:?} {dt:?} M={m}"));
+        }
+
+        let raw_g = rustmlx::gguf_quantize::encode(ty, &e_gate_f32, k, 1, None).unwrap();
+        let raw_u = rustmlx::gguf_quantize::encode(ty, &e_up_f32, k, 1, None).unwrap();
+        let wg = GgufWeight::from_blocks(&raw_g, fmt, &[e, n, k], Device::Gpu).unwrap();
+        let wu = GgufWeight::from_blocks(&raw_u, fmt, &[e, n, k], Device::Gpu).unwrap();
+
+        let x_vals: Vec<f32> = (0..slots * k).map(|i| ((i as f32) * 0.053).sin() * 0.5).collect();
+        let idx_vals = vec![2u32, e as u32 + 1]; // slot 1 out-of-bounds -> NaN
+        let x = Array::from_slice(&x_vals, &[1, slots, k], Device::Gpu).unwrap();
+        let idx = Array::from_indices(&idx_vals, &[1, slots], Device::Gpu).unwrap();
+
+        let fast_mv = x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap().to_vec().unwrap();
+        let exact_mv = x.try_gather_gguf_matmul(&idx, &wg).unwrap().to_vec().unwrap();
+        check_close(&fast_mv, &exact_mv, 1e-4, 1e-4, &format!("T1 MoE QMV {fmt:?}"));
+
+        let fast_swi = x.try_fast_gather_gguf_swiglu(&idx, &wg, &wu).unwrap().to_vec().unwrap();
+        let exact_swi = x.try_gather_gguf_swiglu(&idx, &wg, &wu).unwrap().to_vec().unwrap();
+        check_close(&fast_swi, &exact_swi, 1e-3, 1e-3, &format!("T1 MoE QMV SwiGLU {fmt:?}"));
+
+        let fast_geg = x.try_gather_gguf_geglu(&idx, &wg, &wu, rustmlx::MatmulImpl::Fast).unwrap().to_vec().unwrap();
+        let exact_geg = x.try_gather_gguf_geglu(&idx, &wg, &wu, rustmlx::MatmulImpl::Exact).unwrap().to_vec().unwrap();
+        check_close(&fast_geg, &exact_geg, 1e-3, 1e-3, &format!("T1 MoE QMV GeGLU {fmt:?}"));
+    }
+}

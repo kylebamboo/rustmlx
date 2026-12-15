@@ -188,8 +188,8 @@ impl Domain {
                 &["probe.metal"],
             ),
             Domain::FastDense => (&[], &["dense_matmul_t1.metal"]),
-            Domain::FastGguf => (&["gguf_policies_t1.metal"], &["gguf_mm_t1.metal"]),
-            Domain::FastMoe => (&["gguf_policies_t1.metal"], &["moe_mm_t1.metal"]),
+            Domain::FastGguf => (&["gguf_policies_t1.metal"], &["gguf_mm_t1.metal", "gguf_qmv_t1.metal"]),
+            Domain::FastMoe => (&["gguf_policies_t1.metal"], &["moe_mm_t1.metal", "moe_qmv_t1.metal"]),
             Domain::FastAttn => (
                 &[],
                 &["flash_attn_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal"],

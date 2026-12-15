@@ -143,6 +143,8 @@ pub(crate) enum Prim {
     /// `geglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))` (Gemma 4 MoE, 0-ULP), decode rows only;
     /// inputs [x, idx, gate qs, gate meta, up qs, up meta].
     GatherGgufGeglu(reference::gguf::GgufFormat),
+    /// Tier T1 coalesced K-parallel fused MoE `gate + up + SwiGLU|GeGLU` (`ExecMode::Fast`, decode).
+    FastGatherGgufAct { fmt: reference::gguf::GgufFormat, is_geglu: bool },
     /// Multi-token MoE slot combine: `out[t, d] = sum_{j=0..k-1} w[t, j] * y[t, j, d]`;
     /// inputs `[w [T, k], y [T, k, D]] -> [T, D]` (0-ULP identical to `matmul(w [T, 1, k], y)`).
     MoeCombine,

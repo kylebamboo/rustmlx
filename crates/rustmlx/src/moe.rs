@@ -287,7 +287,12 @@ impl Array {
             );
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
-        Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
+        let prim = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
+            Prim::FastGatherGgufAct { fmt: gate.format(), is_geglu: false }
+        } else {
+            Prim::GatherGgufSwiGlu(gate.format())
+        };
+        Array::op(prim, self.dtype(), shape, self.device(), ins)
     }
 
     /// `swiglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (the MoE
@@ -302,7 +307,12 @@ impl Array {
             return Array::try_swiglu(&self.try_gather_gguf_matmul(idx, gate)?, &self.try_gather_gguf_matmul(idx, up)?);
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
-        Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
+        let prim = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
+            Prim::FastGatherGgufAct { fmt: gate.format(), is_geglu: false }
+        } else {
+            Prim::GatherGgufSwiGlu(gate.format())
+        };
+        Array::op(prim, self.dtype(), shape, self.device(), ins)
     }
 
     /// `geglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (Gemma 4 MoE,
@@ -317,7 +327,10 @@ impl Array {
     ) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
-        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+        let use_fast = mm == crate::MatmulImpl::Fast
+            && crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
+        let max_qmv = if use_fast { FAST_GATHER_BUCKET_MIN_ROWS - 1 } else { GATHER_QMV_MAX_ROWS };
+        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > max_qmv {
             let g = if mm == crate::MatmulImpl::Fast {
                 self.try_fast_gather_gguf_matmul(idx, gate)?
             } else {
@@ -331,7 +344,12 @@ impl Array {
             return crate::gemma4::geglu(&g, &u);
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
-        Array::op(Prim::GatherGgufGeglu(gate.format()), self.dtype(), shape, self.device(), ins)
+        let prim = if use_fast {
+            Prim::FastGatherGgufAct { fmt: gate.format(), is_geglu: true }
+        } else {
+            Prim::GatherGgufGeglu(gate.format())
+        };
+        Array::op(prim, self.dtype(), shape, self.device(), ins)
     }
 
     /// The inputs [x, idx, qs, meta] and output shape [T, slots, N] of a GGUF gathered matmul.

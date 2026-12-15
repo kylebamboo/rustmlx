@@ -57,7 +57,7 @@ fn append_rows_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: 
     );
     let need = offset + t;
     match buf {
-        Some(b) if b.shape()[1] >= target && !b.is_shared_storage() => Array::try_write_slice(b, new_rows, 1, offset),
+        Some(b) if b.shape()[1] >= target && (b.shape()[1] == target || !b.is_shared_storage()) => Array::try_write_slice(b, new_rows, 1, offset),
         _ => {
             let zero = Array::scalar(0.0, dev)?.try_astype(dt)?;
             let old = buf.map_or(0, |b| offset.min(b.shape()[1]));

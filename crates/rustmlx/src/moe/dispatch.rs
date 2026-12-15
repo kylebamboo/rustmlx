@@ -111,6 +111,17 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(32), x.shape()[0] * x.shape()[1], 1), MTLSize::x(crate::eval::qmv_threads(k)));
             Ok(1)
         }
+        Prim::FastGatherGgufAct { fmt, is_geglu } => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, k) = (node.shape()[2], x.shape()[2]);
+            let rows = x.shape()[0] * x.shape()[1];
+            let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
+            if super::fast_dispatch::try_encode_qmv_act(ctx, enc, fmt, is_geglu, dt, inputs, ins, out, &mut p, n, k, rows)? {
+                return Ok(1);
+            }
+            let fallback = if is_geglu { Prim::GatherGgufGeglu(fmt) } else { Prim::GatherGgufSwiGlu(fmt) };
+            encode_gpu((ctx, enc), fallback, node, inputs, ins, out, bucket)
+        }
         Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (n, k) = (node.shape()[2], x.shape()[2]);
@@ -249,6 +260,12 @@ pub(crate) fn encode_gpu(
                     MTLSize::new(n.div_ceil(crate::eval::matmul::SEG_MV_COLS), rows, 1),
                     MTLSize::x(crate::eval::matmul::seg_mv_threads(k)),
                 );
+                return Ok(1);
+            }
+            if let Prim::FastGatherGgufMatmul(fmt) = prim
+                && rows < FAST_GATHER_BUCKET_MIN_ROWS
+                && super::fast_dispatch::try_encode_qmv(ctx, enc, fmt, dt, inputs, ins, out, &p, n, k, rows)?
+            {
                 return Ok(1);
             }
             if let Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) = prim
@@ -490,14 +507,16 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let (g, u) = (part(2)?, part(5)?);
             Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
         }
-        Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
+        Prim::GatherGgufSwiGlu(fmt)
+        | Prim::GatherGgufGeglu(fmt)
+        | Prim::FastGatherGgufAct { fmt, .. } => {
             // the unfused definition: both gathered matmuls (stored), then swiglu or geglu
             let part = |j: usize| {
                 let (i, s) = ([inputs[0].clone(), inputs[1].clone(), inputs[j].clone(), inputs[j + 1].clone()], [ins[0].clone(), ins[1].clone(), ins[j].clone(), ins[j + 1].clone()]);
                 run_cpu(Prim::GatherGgufMatmul(fmt), node, &i, &s)
             };
             let (g, u) = (part(2)?, part(4)?);
-            if matches!(prim, Prim::GatherGgufGeglu(_)) {
+            if matches!(prim, Prim::GatherGgufGeglu(_) | Prim::FastGatherGgufAct { is_geglu: true, .. }) {
                 Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(geglu_f32_cpu(odt.load(a), odt.load(b)))).collect())
             } else {
                 Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())

@@ -158,7 +158,7 @@ pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize,
     );
     let need = offset + t;
     match buf {
-        Some(b) if b.shape()[2] >= target && !b.is_shared_storage() => Array::try_write_slice(b, new_rows, 2, offset),
+        Some(b) if b.shape()[2] >= target && (b.shape()[2] == target || !b.is_shared_storage()) => Array::try_write_slice(b, new_rows, 2, offset),
         _ => {
             let zero = Array::scalar(0.0, dev)?.try_astype(dt)?;
             let old = buf.map_or(0, |b| offset.min(b.shape()[2]));

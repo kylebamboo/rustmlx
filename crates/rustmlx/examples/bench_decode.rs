@@ -39,7 +39,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual]"
         );
         return Ok(());
     }
@@ -68,6 +68,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         Some(v) => rustmlx::kvcache::parse_kv_dtype(v)?,
         None => None,
     };
+    let kv_quant = match args.iter().find_map(|a| a.strip_prefix("--kv-quant=")) {
+        Some(v) => rustmlx::kvcache::parse_kv_quant(v)?,
+        None => None,
+    };
     if let Some(bad) = args.iter().find(|a| {
         a.starts_with("--")
             && *a != "--profile"
@@ -81,6 +85,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             && *a != "--matmul"
             && !a.starts_with("--matmul=")
             && !a.starts_with("--kv-dtype=")
+            && !a.starts_with("--kv-quant=")
     }) {
         eprintln!("unknown flag {bad}");
         std::process::exit(2);
@@ -111,7 +116,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     m.attn_impl = attn;
     m.matmul_impl = matmul;
     m.exec_mode = if exact_t2 { rustmlx::ExecMode::Exact } else { rustmlx::ExecMode::Fast };
-    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, ..Default::default() })?;
+    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, quant: kv_quant, ..Default::default() })?;
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();
     m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?;
