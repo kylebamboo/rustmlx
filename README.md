@@ -111,7 +111,7 @@ rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-deca
 
 | Goal / Scenario | Recommended Tool & Flags | Why this combination works best |
 |---|---|---|
-| **Fast, deterministic chat / QA** | `rustmlx generate <model> "<prompt>" 256` | Defaults (`--temp 0`, `--attn exact`, `bf16` KV) give greedy, reproducible decoding with `bf16` KV RAM savings. |
+| **Fast, deterministic chat / QA** | `rustmlx generate <model> "<prompt>" 256` *(add `--exact` or `--t2` for `0-ULP` GPU == CPU)* | Production CLIs default to **`ExecMode::Fast`** (`simdgroup_matrix` 8×8: `1.36×–1.56×` faster prefill, `7.24e-7` KLD, `100%` top-1 match); pass `--exact` / `--t2` for bit-exact research/regression parity. |
 | **Natural, anti-looping creative writing or reasoning** | `rustmlx generate --temp 0.7 --min-p 0.05 --top-p 0.9 --dry-multiplier 0.8 --seed 42 <model> "<prompt>" 512` | `min-p` trims tail noise dynamically, `DRY` stops multi-token N-gram loops, and Philox RNG matches bit-for-bit on GPU & CPU. |
 | **Concurrent OpenAI / Anthropic / Ollama HTTP serving (IDE / agents / RAG)** | **Qwen4 (`qwen4exp`)**: `rustmlx serve --port 8090 --slots 2 --ctx-size 32768 --mtp=3 <qwen4.gguf>`<br>**Gemma 4 / Inkling 2 / Qwen3.5 / Llama**: add `--attn flash` | Shares one `mmap`ed model across `--slots N` with CoW Radix prefix KV reuse (`0.38–0.69 s` warm 14k TTFT), zero-CB unified-memory JSON Schema / GBNF masking, SHA-256 `GrammarCache`, forced-token fast-forward, 3-family `tools`, and Qwen4 `blk.40` MTP. |
 | **16 GB / 24 GB Mac low-memory preset (`--low-mem`)** | `rustmlx generate --low-mem <model> "<prompt>" 256` *(also on `serve`, `lora-train`, `dpo-train`)* | Caps the Metal buffer pool to `256 MiB`, sets `prefill_chunk = 512`, and enables `--attn flash --kv-quant q8` on supported models. |
@@ -126,6 +126,18 @@ rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-deca
 | **Maximum plasticity on 0.5B–8B dense models** | `rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --batch 1 --accum 8 --freeze-embed --data train.jsonl --out ft-dir <bf16-dir>` | Updates all decoder matrices via `f32` masters (`~32 B/param`); `--freeze-embed` saves `10–25+ GiB` on 152k–248k vocabs. |
 | **Shipping a fine-tuned model as a sharp 2–6 bit GGUF** | `rustmlx imatrix -f calib.txt -o imatrix.gguf merged`<br>`rustmlx quantize --type q4_k_m --imatrix imatrix.gguf --input merged --output model-q4km.gguf` | Native `imatrix` tracks `Σx²` (incl. 3-D MoE); pick `q2_k`/`q2_k_s` or `q3_k_m` for tight RAM, `iq4_xs`/`q4_k_m` default, `q5_k_m`/`q6_k` for coding/math. |
 | **Steering a smaller model with a stronger donor (zero steps)** | `rustmlx steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` | Fits an orthogonal Procrustes map (`ScaleMode::NormRatio`, centered, `det = +1`) on `~1,000+` prompts (`+0.1 ms` latency). |
+
+### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
+
+Production inference CLIs (`serve`, `generate`, `bench-*`, `eval-ppl`, `long-context`) default to **`ExecMode::Fast`** (Apple Silicon `simdgroup_matrix` 8×8 dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/`). Pass **`--exact`** or **`--t2`** (identical code path) for `0-ULP` `GPU == CPU` bit-identity (`2–3×` slower on GEMM-heavy prefill). Library APIs, training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), autodiff, and all 95+ T2 tests remain **`ExecMode::Exact`** by default.
+
+Idle-GPU A/B prefill measurements on Apple M3 Ultra (`bench-prefill`, warm best wall & GPU time; `--t2` hash bit-identical to `--exact`):
+
+| Model | Length | Fast (T1 default) GPU / Wall | Exact (`--exact`/`--t2`) GPU / Wall | GPU Speedup | Quality (`eval-ppl`, 1,020 tok) |
+|---|---|---|---|---|---|
+| **Qwen3-8B** (`Q4_K_M`) | 512 / 2048 | `841 ms` (`602 tok/s`) / `2995 ms` (`666 tok/s`) | `1194 ms` (`419 tok/s`) / `4564 ms` (`440 tok/s`) | **1.42× / 1.52×** | `|ΔPPL| = 0.00034`, `KLD = 7.24e-7`, `100.0%` top-1 |
+| **Gemma 4 26B-A4B** (`Q4_0`) | 512 / 2048 | `597 ms` (`834 tok/s`) / `2011 ms` (`887 tok/s`) | `915 ms` (`548 tok/s`) / `3139 ms` (`616 tok/s`) | **1.53× / 1.56×** | — |
+| **Qwen4-35B-A3B** (`UD-Q6_K_XL`) | 512 / 2048 | `781 ms` (`628 tok/s`) / `2168 ms` (`764 tok/s`) | `1060 ms` (`354 tok/s`) / `2967 ms` (`598 tok/s`) | **1.36× / 1.37×** | — |
 
 ### Serving modes, long-context benchmarks & when humans should use each
 

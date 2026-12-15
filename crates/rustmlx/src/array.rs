@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod elementwise;
 mod index;
-pub use layers::MatmulImpl;
+pub use layers::{ExecMode, MatmulImpl};
 mod layers;
 mod quant;
 mod reduce;
@@ -81,11 +81,15 @@ pub(crate) enum Prim {
     GgufDequantize(reference::gguf::GgufFormat),
     /// x [.., M, K] @ W.T (quantised matmul family); inputs [x view, qs, meta].
     GgufMatmul(reference::gguf::GgufFormat),
+    /// Tier T1 fast GGUF matmul (`ExecMode::Fast`, `simdgroup_matrix`); inputs [x view, qs, meta].
+    FastGgufMatmul(reference::gguf::GgufFormat),
     /// g [.., M, N] @ gguf_dequantize(W [N, K]) (`SEG = 0` VJP); inputs [g view, qs, meta].
     GgufMatmulT(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
+    /// Tier T1 fast dense matmul (`ExecMode::Fast`, `simdgroup_matrix`).
+    FastMatmul,
     /// Opt-in segmented split-K dense matmul (`QSEG = 256` segments folded left-to-right,
     /// `docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
     SegMatmul,
@@ -110,6 +114,8 @@ pub(crate) enum Prim {
     /// Mixture of experts: x [T, s, K] (strided view) @ W[idx]^T; inputs [x, idx U32 [T, s],
     /// w [E, N, K] (strided view)] -> [T, s, N].
     GatherMatmul,
+    /// Tier T1 fast gathered dense matmul (`ExecMode::Fast`, `simdgroup_matrix`).
+    FastGatherMatmul,
     /// Bucketed MoE weight gradient: `dW[e, n, k] = sum_{idx[m] == e} R_T(g[m, n] * x[m, k])`
     /// in ascending routed-row `m` order; inputs [x [T, s, K], idx U32 [T, s], g [T, s, N]] -> [E, N, K].
     GatherMatmulDw { e: u32 },
@@ -125,6 +131,10 @@ pub(crate) enum Prim {
     GatherQSwiGlu { group: u32, bits: u32 },
     /// As `GatherMatmul` over GGUF experts; inputs [x, idx, qs [E, N, K/per_word], meta [E, N, ..]].
     GatherGgufMatmul(reference::gguf::GgufFormat),
+    /// Tier T1 fast gathered GGUF matmul (`ExecMode::Fast`, `simdgroup_matrix`).
+    FastGatherGgufMatmul(reference::gguf::GgufFormat),
+    /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16`).
+    FastFlashAttention { scale_bits: u32, mask: reference::attention::Mask },
     /// g [T, s, N] @ gguf_dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, qs, meta].
     GatherGgufMatmulT(reference::gguf::GgufFormat),
     /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);

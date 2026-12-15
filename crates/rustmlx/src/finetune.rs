@@ -222,8 +222,8 @@ impl FullTrainer {
         if model.attn_impl != AttnImpl::Exact {
             return Err(Error::Unsupported("full fine-tuning requires AttnImpl::Exact".into()));
         }
-        if model.matmul_impl != crate::MatmulImpl::Exact {
-            return Err(Error::Unsupported("full fine-tuning requires MatmulImpl::Exact".into()));
+        if model.exec_mode != crate::ExecMode::Exact || model.matmul_impl != crate::MatmulImpl::Exact {
+            return Err(Error::Unsupported("full fine-tuning requires ExecMode::Exact and MatmulImpl::Exact (T2)".into()));
         }
         let mut leaves = Vec::with_capacity(self.params.len());
         for p in &self.params {

@@ -111,6 +111,17 @@ pub struct BertModel {
     pub dense_out: Option<Linear>,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
+    pub exec_mode: crate::ExecMode,
+}
+
+impl BertModel {
+    pub fn effective_matmul(&self) -> MatmulImpl {
+        if self.exec_mode == crate::ExecMode::Fast {
+            MatmulImpl::Fast
+        } else {
+            self.matmul_impl
+        }
+    }
 }
 
 /// Owned 2-region `F32` `erf(z)` graph (`|err| <= 1.8e-7`, `<= 3` ULP everywhere):
@@ -291,10 +302,10 @@ impl BertModel {
         };
         if let Some(proj) = &self.dense_out {
             if out.ndim() == 1 {
-                let y = proj.forward_with(&out.try_reshape(&[1, d])?, self.matmul_impl)?;
+                let y = proj.forward_with(&out.try_reshape(&[1, d])?, self.effective_matmul())?;
                 out = y.try_reshape(&[proj.out_features()])?;
             } else {
-                out = proj.forward_with(&out, self.matmul_impl)?;
+                out = proj.forward_with(&out, self.effective_matmul())?;
             }
         }
         out = slice_matryoshka(&out, dim, self.embedding_dim())?;
@@ -350,10 +361,10 @@ impl BertModel {
         };
         if let Some(proj) = &self.dense_out {
             if out.ndim() == 1 {
-                let y = proj.forward_with(&out.try_reshape(&[1, d])?, self.matmul_impl)?;
+                let y = proj.forward_with(&out.try_reshape(&[1, d])?, self.effective_matmul())?;
                 out = y.try_reshape(&[proj.out_features()])?;
             } else {
-                out = proj.forward_with(&out, self.matmul_impl)?;
+                out = proj.forward_with(&out, self.effective_matmul())?;
             }
         }
         if normalize { l2_normalize_f32(&out) } else { out.try_astype(Dtype::F32) }
@@ -422,7 +433,7 @@ impl BertModel {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
 
         for layer in &self.layers {
-            let qkv = layer.qkv.forward_with(&x, self.matmul_impl)?;
+            let qkv = layer.qkv.forward_with(&x, self.effective_matmul())?;
             let [yq, yk, yv] = qkv.as_slice() else {
                 return Err(Error::Internal("BertLayer qkv must yield 3 projections".into()));
             };
@@ -440,24 +451,24 @@ impl BertModel {
             let merged = attn_out
                 .try_transpose(&[0, 2, 1, 3])?
                 .try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-            let proj_o = layer.o.forward_with(&merged, self.matmul_impl)?;
+            let proj_o = layer.o.forward_with(&merged, self.effective_matmul())?;
             let u = layer.attn_norm.forward(&add(&x, &proj_o)?)?;
 
             let ffn_out = match &layer.ffn {
                 BertFfn::Gelu { up, down, kind } => {
-                    let h_up = up.forward_with(&u, self.matmul_impl)?;
+                    let h_up = up.forward_with(&u, self.effective_matmul())?;
                     let h32 = h_up.try_astype(Dtype::F32)?;
                     let act32 = match kind {
                         GeluKind::Erf => gelu_erf_f32(&h32)?,
                         GeluKind::Tanh => crate::gemma4::gelu_tanh_f32(&h32)?,
                     };
                     let act = if h_up.dtype() == Dtype::F32 { act32 } else { act32.try_astype(h_up.dtype())? };
-                    down.forward_with(&act, self.matmul_impl)?
+                    down.forward_with(&act, self.effective_matmul())?
                 }
                 BertFfn::SwiGlu { gate, up, down } => {
-                    let g = gate.forward_with(&u, self.matmul_impl)?;
-                    let up_v = up.forward_with(&u, self.matmul_impl)?;
-                    down.forward_with(&Array::try_swiglu(&g, &up_v)?, self.matmul_impl)?
+                    let g = gate.forward_with(&u, self.effective_matmul())?;
+                    let up_v = up.forward_with(&u, self.effective_matmul())?;
+                    down.forward_with(&Array::try_swiglu(&g, &up_v)?, self.effective_matmul())?
                 }
             };
             x = layer.ffn_norm.forward(&add(&u, &ffn_out)?)?;

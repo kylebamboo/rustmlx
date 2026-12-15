@@ -1,0 +1,106 @@
+//! Tier T1 fused GGUF `simdgroup_matrix` GEMM dispatch (`ExecMode::Fast`).
+
+use super::NodeEncoder;
+use crate::alloc::Storage;
+use crate::array::Array;
+use crate::Result;
+use kernels::MatmulParams;
+use kernels::metal::MTLSize;
+use reference::gguf::GgufFormat;
+use std::sync::Arc;
+
+/// Minimum collapsed row count (`M`) for fused T1 `simdgroup_matrix` GGUF GEMM.
+/// Below `8` rows (single-token decode and small MTP drafts), the streaming `gguf_qmatvec`
+/// kernels are memory-bandwidth bound and faster.
+pub(crate) const T1_GGUF_MIN_M: u32 = 8;
+
+/// Formats backed by fused `t1_gguf_mm{32,64}_<fmt>_<dt>` shaders in `gguf_mm_t1.metal`.
+pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
+    matches!(
+        fmt,
+        GgufFormat::Q8_0
+            | GgufFormat::Q4K
+            | GgufFormat::Q6K
+            | GgufFormat::Q4_0
+            | GgufFormat::Q4_1
+            | GgufFormat::Q5_0
+            | GgufFormat::Q5_1
+            | GgufFormat::Q2K
+            | GgufFormat::Q3K
+            | GgufFormat::Q5K
+            | GgufFormat::IQ4NL
+            | GgufFormat::IQ4XS
+    )
+}
+
+struct T1GgufParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+    a_bs: i64,
+    a_rs: i64,
+    a_cs: i64,
+    a_off: i64,
+}
+
+impl T1GgufParams {
+    fn to_bytes(&self) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        out[0..4].copy_from_slice(&self.m.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.n.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.k.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.batch.to_ne_bytes());
+        out[16..24].copy_from_slice(&self.a_bs.to_ne_bytes());
+        out[24..32].copy_from_slice(&self.a_rs.to_ne_bytes());
+        out[32..40].copy_from_slice(&self.a_cs.to_ne_bytes());
+        out[40..48].copy_from_slice(&self.a_off.to_ne_bytes());
+        out
+    }
+}
+
+/// Try to encode `Prim::FastGgufMatmul(fmt)` with the fused T1 `simdgroup_matrix` kernel.
+/// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the bandwidth-bound `qmatvec`
+/// (for `M < 8`) or T2 path (for exotic `IQ2`/`IQ3` formats or pre-Apple7 hardware).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_encode_gpu(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    fmt: GgufFormat,
+    p: &MatmulParams,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<bool> {
+    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || p.m < T1_GGUF_MIN_M || p.k == 0 {
+        return Ok(false);
+    }
+    let (bm, variant) = if p.m < 32 { (32usize, "mm32") } else { (64usize, "mm64") };
+    let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
+    let pso = ctx.pipeline(&kname)?;
+    let gp = T1GgufParams {
+        m: p.m,
+        n: p.n,
+        k: p.k,
+        batch: p.batch,
+        a_bs: p.a_bs,
+        a_rs: p.a_rs,
+        a_cs: p.a_cs,
+        a_off: p.a_off,
+    };
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), 0);
+    for j in 1..3 {
+        enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+    }
+    enc.set_buffer(3, out.buffer(), 0);
+    enc.set_bytes(4, &gp.to_bytes());
+    let grid = MTLSize::new(
+        (p.n as usize).div_ceil(64),
+        (p.m as usize).div_ceil(bm),
+        p.batch as usize,
+    );
+    enc.dispatch_threadgroups(grid, MTLSize::x(128));
+    Ok(true)
+}

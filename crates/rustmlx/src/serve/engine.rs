@@ -100,6 +100,7 @@ pub struct SharedScheduler {
     pub reasoning_split: bool,
     pub api_key: Option<String>,
     pub is_qwen4: bool,
+    pub exec_mode: crate::ExecMode,
     pub chat_render: Arc<ChatRenderConfig>,
 }
 
@@ -113,6 +114,7 @@ impl SharedScheduler {
         reasoning_split: bool,
         api_key: Option<String>,
         is_qwen4: bool,
+        exec_mode: crate::ExecMode,
         chat_render: Arc<ChatRenderConfig>,
     ) -> Arc<Self> {
         let slots = (0..num_slots)
@@ -142,6 +144,7 @@ impl SharedScheduler {
             reasoning_split,
             api_key,
             is_qwen4,
+            exec_mode,
             chat_render,
         })
     }

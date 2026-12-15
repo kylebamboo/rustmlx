@@ -39,7 +39,7 @@ fn run_layer(
     let &[b, t, d] = cur.shape() else {
         return Err(Error::Internal("run_layer expects [B, T, D]".into()));
     };
-    let (dt, dev, mm) = (cur.dtype(), cur.device(), model.matmul_impl);
+    let (dt, dev, mm) = (cur.dtype(), cur.device(), model.effective_matmul());
     let is_swa = cfg.is_swa[ip];
     let c_kv = c.num_kv_heads * c.head_dim;
     let k_hist = cfg.shortconv_l_cache - 1;
@@ -287,7 +287,7 @@ pub fn forward_hidden(
                     let il = if pass == 0 { ip } else { n_phys + (pass - 1) * core_len + (ip - lp.core_start) };
                     if let Some((bank, bank_out)) = &prev_bank {
                         let ll = &ink.loop_layers[ip - lp.core_start];
-                        let msgs = depth_mix(bank, bank_out, &ll.msg_query, &ink.unit_d, model.matmul_impl)?;
+                        let msgs = depth_mix(bank, bank_out, &ll.msg_query, &ink.unit_d, model.effective_matmul())?;
                         cur = run_layer(
                             model,
                             ink,
@@ -314,7 +314,7 @@ pub fn forward_hidden(
         }
     }
 
-    let out = depth_mix(&blocks, &cur, &ink.output_res_query, &ink.unit_d, model.matmul_impl)?
+    let out = depth_mix(&blocks, &cur, &ink.output_res_query, &ink.unit_d, model.effective_matmul())?
         .try_reshape(&[b * t, c.hidden_size])?;
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {

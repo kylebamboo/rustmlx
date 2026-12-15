@@ -4,14 +4,31 @@ use super::{Array, AttnMask, Dtype, Prim, invalid, or_panic};
 use crate::layout::{broadcast_shapes, collapse_batch, kv_head_stride};
 use kernels::metal::{Error, Result};
 
-/// Dense matrix-multiply implementation (`LlamaModel::matmul_impl`, `--matmul exact|split-k`):
-/// [`MatmulImpl::Exact`] (default, single `0..K` chain) or opt-in [`MatmulImpl::SplitK`]
-/// (pinned `QSEG = 256` segments folded left-to-right; `docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
+/// Top-level execution precision tier (`--exact` / `--t2` vs default fast production inference).
+///
+/// - [`ExecMode::Fast`] (Tier T1): uses Apple Silicon hardware matrix units (`simdgroup_matrix`
+///   8x8, and future Metal-4 tensor ops) with fast rounding/reduction. Default for production
+///   inference CLIs (`serve`, `generate`, `long-context`, `bench-*`, `eval-ppl`).
+/// - [`ExecMode::Exact`] (Tier T2): pure-FMA, fixed-order, `fp contract(off)` kernels
+///   guaranteeing `0-ULP` `GPU == CPU` bit-identity with `reference::ops`. Default for low-level
+///   library APIs, training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), and tests.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecMode {
+    Fast,
+    #[default]
+    Exact,
+}
+
+/// Dense/GGUF matrix-multiply implementation (`LlamaModel::matmul_impl`, `--matmul exact|split-k`):
+/// [`MatmulImpl::Exact`] (default, single `0..K` chain), opt-in [`MatmulImpl::SplitK`]
+/// (pinned `QSEG = 256` segments folded left-to-right; `docs/FP_CONTRACT_DENSE_SPLIT_K.md`),
+/// or [`MatmulImpl::Fast`] (Tier T1 hardware `simdgroup_matrix` selected by [`ExecMode::Fast`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MatmulImpl {
     #[default]
     Exact,
     SplitK,
+    Fast,
 }
 
 impl MatmulImpl {
@@ -19,6 +36,7 @@ impl MatmulImpl {
         match self {
             MatmulImpl::Exact => a.try_matmul(b),
             MatmulImpl::SplitK => a.try_seg_matmul(b),
+            MatmulImpl::Fast => a.try_fast_matmul(b),
         }
     }
 
@@ -26,6 +44,14 @@ impl MatmulImpl {
         match self {
             MatmulImpl::Exact => a.try_matmul_f32(b),
             MatmulImpl::SplitK => a.try_seg_matmul_f32(b),
+            MatmulImpl::Fast => a.try_fast_matmul_f32(b),
+        }
+    }
+
+    pub fn gguf_matmul(self, x: &Array, w: &crate::GgufWeight) -> Result<Array> {
+        match self {
+            MatmulImpl::Fast => x.try_fast_gguf_matmul(w),
+            MatmulImpl::Exact | MatmulImpl::SplitK => x.try_gguf_matmul(w),
         }
     }
 
@@ -33,6 +59,7 @@ impl MatmulImpl {
         match self {
             MatmulImpl::Exact => x.try_gather_matmul(idx, w),
             MatmulImpl::SplitK => x.try_gather_seg_matmul(idx, w),
+            MatmulImpl::Fast => x.try_fast_gather_matmul(idx, w),
         }
     }
 
@@ -40,6 +67,27 @@ impl MatmulImpl {
         match self {
             MatmulImpl::Exact => x.try_gather_matmul_f32(idx, w),
             MatmulImpl::SplitK => x.try_gather_seg_matmul_f32(idx, w),
+            MatmulImpl::Fast => x.try_fast_gather_matmul_f32(idx, w),
+        }
+    }
+
+    pub fn gather_gguf_matmul(self, x: &Array, idx: &Array, w: &crate::GgufWeight) -> Result<Array> {
+        match self {
+            MatmulImpl::Fast => x.try_fast_gather_gguf_matmul(idx, w),
+            MatmulImpl::Exact | MatmulImpl::SplitK => x.try_gather_gguf_matmul(idx, w),
+        }
+    }
+
+    pub fn gather_gguf_swiglu(
+        self,
+        x: &Array,
+        idx: &Array,
+        gate: &crate::GgufWeight,
+        up: &crate::GgufWeight,
+    ) -> Result<Array> {
+        match self {
+            MatmulImpl::Fast => x.try_fast_gather_gguf_swiglu(idx, gate, up),
+            MatmulImpl::Exact | MatmulImpl::SplitK => x.try_gather_gguf_swiglu(idx, gate, up),
         }
     }
 }
@@ -175,6 +223,16 @@ impl Array {
     /// (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
     pub fn try_seg_matmul_f32(&self, other: &Array) -> Result<Array> {
         self.matmul_out(other, Dtype::F32, Prim::SegMatmul)
+    }
+
+    /// Tier T1 fast matrix product (`ExecMode::Fast`, hardware `simdgroup_matrix` on GPU).
+    pub fn try_fast_matmul(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, self.dtype(), Prim::FastMatmul)
+    }
+
+    /// Tier T1 fast mixed-output matrix product `(T_w, T_w) -> F32` (`ExecMode::Fast`).
+    pub fn try_fast_matmul_f32(&self, other: &Array) -> Result<Array> {
+        self.matmul_out(other, Dtype::F32, Prim::FastMatmul)
     }
 
     fn matmul_out(&self, other: &Array, out_dt: Dtype, prim: Prim) -> Result<Array> {

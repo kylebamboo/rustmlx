@@ -26,6 +26,9 @@ pub struct LlamaModel {
     /// Dense matmul implementation: `Exact` (default) or opt-in `SplitK`
     /// (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`).
     pub matmul_impl: crate::MatmulImpl,
+    /// Execution precision tier: `Exact` (T2, default for library/training/tests) or `Fast`
+    /// (T1 hardware `simdgroup_matrix`, default for production inference CLIs).
+    pub exec_mode: crate::ExecMode,
     pub steer: Option<steer::ResidualSteer>,
     /// Loaded decoder tensor prefix (e.g. `"model."` or `"model.language_model."`).
     pub(crate) decoder_prefix: String,
@@ -46,6 +49,16 @@ pub struct LlamaModel {
 }
 
 impl LlamaModel {
+    /// Effective matmul schedule: `MatmulImpl::Fast` when `self.exec_mode == ExecMode::Fast`,
+    /// otherwise `self.matmul_impl`.
+    pub fn effective_matmul(&self) -> crate::MatmulImpl {
+        if self.exec_mode == crate::ExecMode::Fast {
+            crate::MatmulImpl::Fast
+        } else {
+            self.matmul_impl
+        }
+    }
+
     /// Load `config.json` and the safetensors weights of `dir`.
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<LlamaModel> {
         let dir = dir.as_ref();
@@ -167,6 +180,7 @@ impl LlamaModel {
             adapter: None,
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
+            exec_mode: crate::ExecMode::Exact,
             steer: None,
             decoder_prefix: p,
             lm_head_prefix,
@@ -397,7 +411,7 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        let raw = self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.matmul_impl)?;
+        let raw = self.head_linear().forward_with(&self.norm_hidden_for_logits(x)?, self.effective_matmul())?;
         self.head_post().apply(&raw)
     }
 
@@ -467,7 +481,7 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, st, step_sts) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.matmul_impl, cap_steps)?;
+                    let (y, st, step_sts) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.effective_matmul(), cap_steps)?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     for (dst, sl) in spec_lin.iter_mut().zip(step_sts) {
@@ -479,7 +493,7 @@ impl LlamaModel {
                     continue;
                 }
             };
-            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.matmul_impl)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
             // gated attention: per head [query | gate]
             let (yq, gate) = if a.output_gate {
@@ -505,7 +519,7 @@ impl LlamaModel {
                 // attention whatever `attn_impl` says; flash is for cached generation
                 None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
-                    let (o, kv) = cache.attend(i, &q, &k, &v, scale, self.attn_impl)?;
+                    let (o, kv) = cache.attend_mode(i, &q, &k, &v, scale, self.attn_impl, self.exec_mode == crate::ExecMode::Fast)?;
                     new_kv.push(Some(kv));
                     new_lin.push(None);
                     for dst in &mut spec_lin {
@@ -519,7 +533,7 @@ impl LlamaModel {
                 Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
                 None => o,
             };
-            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.matmul_impl)?;
+            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
             x = add(&x, &yo)?;
             let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;

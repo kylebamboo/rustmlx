@@ -246,10 +246,16 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             }
             y
         }
-        Prim::Dequantize { .. } | Prim::QMatmul { .. } | Prim::QMatmulT { .. } | Prim::GgufDequantize(_) | Prim::GgufMatmul(_) | Prim::GgufMatmulT(_) => {
+        Prim::Dequantize { .. }
+        | Prim::QMatmul { .. }
+        | Prim::QMatmulT { .. }
+        | Prim::GgufDequantize(_)
+        | Prim::GgufMatmul(_)
+        | Prim::FastGgufMatmul(_)
+        | Prim::GgufMatmulT(_) => {
             quant::run_cpu(prim, node, inputs, ins)?
         }
-        Prim::Matmul | Prim::SegMatmul => {
+        Prim::Matmul | Prim::FastMatmul | Prim::SegMatmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let p = matmul_params(a, b)?;
             let (xa, xb) = (bits_of(&ins[0], a)?, bits_of(&ins[1], b)?);
@@ -311,16 +317,20 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::FastGatherMatmul
         | Prim::GatherMatmulDw { .. }
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
+        | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
-        Prim::FlashAttention { scale_bits, mask } => crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?,
+        Prim::FlashAttention { scale_bits, mask } | Prim::FastFlashAttention { scale_bits, mask } => {
+            crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?
+        }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::QsaSelect(params) => crate::qwen4::run_qsa_select_cpu(&params, inputs, ins)?,
         Prim::QsaAttention { scale_bits } => crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?,

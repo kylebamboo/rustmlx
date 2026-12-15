@@ -42,7 +42,8 @@ rustmlx generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 | `--kv-window` | `None` (full) | `usize >= 1` | `KvCacheConfig.window` | Sliding-window ring KV (`O(window)` RAM); pair `2048–8192` with `--kv-sinks 4` (refused on per-layer SWA / QSA). |
 | `--kv-sinks` | `0` | `usize >= 0` *(needs `--kv-window`)* | `KvCacheConfig.sinks` | Anchors first `S` prompt tokens before the ring (`--kv-sinks 4` prevents perplexity collapse after wrap-around). |
 | `--prefill-chunk` | `None` (`512` windowed) | `usize >= 1` | `KvCacheConfig.prefill_chunk` | Splits long prompts into `N`-token chunks (atomic rollback on error); use `1024–2048` on `8k–128k` (`512` under tight RAM). |
-| `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Pure-Rust CPU reference (`GPU == CPU` bit-for-bit) for small-model verification and debugging. |
+| `--exact`, `--t2` | Off (`Fast`) | Flag *(identical)* | `model.exec_mode = ExecMode::Exact` | Forces `0-ULP` GPU == CPU bit-exact T2 kernels (~1.4–2.5× slower on prefill; also on `serve`, `bench-*`, `eval-ppl`, `long-context`). |
+| `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Pure-Rust CPU reference (`GPU == CPU` bit-for-bit, implies `--exact`) for small-model verification and debugging. |
 | `RX_STATS=1` *(env)* | Unset | Any value | `model.kv_estimate` + `fusion_cache_stats()` | Prints KV & scratch memory estimates (`bytes/tok`, `peak_bytes`) and Metal fusion cache hit rates. |
 
 #### Inference CLI examples

@@ -38,6 +38,7 @@ struct Mode {
     kv: KvCacheConfig,
     attn: AttnImpl,
     matmul: rustmlx::MatmulImpl,
+    exec_mode: rustmlx::ExecMode,
     yarn: Option<(f64, u64)>,
     f32_residual: bool,
 }
@@ -71,6 +72,7 @@ flags:
   --yarn F                Apply YaRN RoPE scaling factor F > 0
   --yarn-orig N           Original context length for --yarn (default: 32768)
   --f32-residual          F32 residual stream on F16/BF16 GGUF files
+  --exact, --t2           Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
   -h, --help              Print this help and exit";
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
@@ -78,7 +80,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, matmul: rustmlx::MatmulImpl::Exact, yarn: None, f32_residual: false };
+    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, matmul: rustmlx::MatmulImpl::Exact, exec_mode: rustmlx::ExecMode::Fast, yarn: None, f32_residual: false };
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];
     let mut it = args.iter();
@@ -105,6 +107,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--no-cpu" => no_cpu = true,
             "--prompt-only" => prompt_only = true,
             "--f32-residual" => mode.f32_residual = true,
+            "--exact" | "--t2" => mode.exec_mode = rustmlx::ExecMode::Exact,
             _ if a.starts_with("--") => usage(),
             _ => pos.push(a.clone()),
         }
@@ -118,7 +121,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         "bench" => bench(&p(1), n(2), pos.get(3).map_or(32, |_| n(3)), &mode),
         "needle" => needle(&p(1), &p(2), n(3), depth, save.as_deref(), prompt_only, &mode),
         "profile" => profile(&p(1), n(2), n(3), pos.get(4).map_or(8, |_| n(4)), &mode),
-        "exact" => exact(&p(1), &p(2), n(3), pos.get(4).map_or(3, |_| n(4)), !no_cpu, &mode),
+        "exact" => {
+            mode.exec_mode = rustmlx::ExecMode::Exact;
+            exact(&p(1), &p(2), n(3), pos.get(4).map_or(3, |_| n(4)), !no_cpu, &mode)
+        }
         _ => usage(),
     }
 }
@@ -138,6 +144,7 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
     };
     m.attn_impl = mode.attn;
     m.matmul_impl = mode.matmul;
+    m.exec_mode = if device == Device::Cpu { rustmlx::ExecMode::Exact } else { mode.exec_mode };
     if let Some((f, orig)) = mode.yarn {
         let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f:?}, "original_max_position_embeddings": {orig}}}}}"#);
         let j = rustmlx::json::parse(&cfg).map_err(|e| Error::InvalidArgument(format!("{e:?}")))?;
@@ -244,7 +251,7 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
-    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, matmul: mode.matmul, yarn: mode.yarn, f32_residual: mode.f32_residual };
+    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, matmul: mode.matmul, exec_mode: mode.exec_mode, yarn: mode.yarn, f32_residual: mode.f32_residual };
     check(&m, ctx, 0, &chunked)?;
     warm_up(&m, mode)?;
     let mut cache = m.new_cache_with(mode.kv)?;

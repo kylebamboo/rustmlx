@@ -440,8 +440,8 @@ pub(crate) fn trainable(model: &LlamaModel) -> Result<Trainable> {
     if model.is_f32_residual() {
         return Err(Error::Unsupported("LoRA training is not supported on --f32-residual models (inference-only)".into()));
     }
-    if model.matmul_impl != crate::MatmulImpl::Exact {
-        return Err(Error::Unsupported("LoRA training requires MatmulImpl::Exact".into()));
+    if model.exec_mode != crate::ExecMode::Exact || model.matmul_impl != crate::MatmulImpl::Exact {
+        return Err(Error::Unsupported("LoRA training requires ExecMode::Exact and MatmulImpl::Exact (T2)".into()));
     }
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
     ad.check_model(model)?;

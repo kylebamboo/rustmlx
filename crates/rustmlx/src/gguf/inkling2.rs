@@ -444,6 +444,7 @@ impl Gguf {
             adapter: None,
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
+            exec_mode: crate::ExecMode::Exact,
             steer: None,
             decoder_prefix: String::from("model.language_model."),
             lm_head_prefix: String::from("language_model.lm_head"),

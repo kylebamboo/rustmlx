@@ -257,7 +257,7 @@ mod device;
 
 pub use buffer::{HOSTMEM_LIVE, HostMem, ReadOnlyMap};
 pub use compile::{LanguageVersion, MathMode};
-pub use device::{MTLSize, PipelineArchive, ResourceOptions};
+pub use device::{GpuFamily, MTLSize, PipelineArchive, ResourceOptions};
 
 #[cfg(test)]
 mod tests {

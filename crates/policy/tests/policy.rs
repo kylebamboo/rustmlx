@@ -344,6 +344,8 @@ fn reference_math_goes_through_ops() {
 fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     let mut msl = vec![];
     files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
+    // T1 fast shaders (`msl/fast/`) are isolated from T2 and checked by `t1_isolation.rs`.
+    msl.retain(|f| !f.components().any(|c| c.as_os_str() == "fast"));
     // Also scan runtime-generated fused MSL emitter sources.
     for gen_rs in ["crates/rustmlx/src/fuse/msl.rs", "crates/rustmlx/src/fuse/rope.rs"] {
         let p = root().join(gen_rs);
@@ -477,6 +479,8 @@ fn fold_mutant_sources() -> (Sources, Sources) {
     let rust = rust_files().iter().map(|f| (rel(f), fs::read_to_string(f).unwrap())).collect();
     let mut msl = vec![];
     files(&root().join("crates/kernels/src/msl"), "metal", &mut msl);
+    // T1 fast shaders (`msl/fast/`) are isolated from T2 and checked by `t1_isolation.rs`.
+    msl.retain(|f| !f.components().any(|c| c.as_os_str() == "fast"));
     (rust, msl.iter().map(|f| (rel(f), fs::read_to_string(f).unwrap())).collect())
 }
 

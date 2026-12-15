@@ -88,7 +88,8 @@ adapter, attention & long-context KV options:
   --mtp[=K]                        Qwen4 NextN/MTP lossless speculative decoding (K=1..3 draft tokens; 0 disables)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
-  --cpu                            Run on pure-Rust CPU reference stream (identical bits to GPU)
+  --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
   -h, --help                       Print this help and exit
 
 examples:
@@ -127,7 +128,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" {
             flags.push(a);
         } else if a == "--low-mem" {
             low_mem = true;
@@ -278,6 +279,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let resolved_attn = attn.unwrap_or(rustmlx::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
     model.matmul_impl = matmul;
+    let exact_t2 = device == Device::Cpu || flags.iter().any(|a| a == "--exact" || a == "--t2");
+    model.exec_mode = if exact_t2 {
+        rustmlx::ExecMode::Exact
+    } else {
+        rustmlx::ExecMode::Fast
+    };
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
         t0.elapsed(),

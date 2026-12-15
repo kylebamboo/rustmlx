@@ -19,6 +19,7 @@ use crate::{BinaryOp, Dtype, Error, Result};
 use kernels::{MatmulParams, THREADGROUP};
 
 mod dispatch;
+mod fast_dispatch;
 mod layer;
 mod vjp;
 
@@ -60,18 +61,29 @@ pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize,
     let is_gather = matches!(
         prim,
         Prim::GatherMatmul
+            | Prim::FastGatherMatmul
             | Prim::GatherMatmulDw { .. }
             | Prim::GatherSegMatmul
             | Prim::GatherQMatmul { .. }
             | Prim::GatherQMatmulT { .. }
             | Prim::GatherGgufMatmul(_)
+            | Prim::FastGatherGgufMatmul(_)
             | Prim::GatherGgufMatmulT(_)
     );
     if !is_gather {
         return Ok(None);
     }
     let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
-    if matches!(prim, Prim::GatherMatmul | Prim::GatherSegMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_)) && rows <= GATHER_QMV_MAX_ROWS {
+    if matches!(
+        prim,
+        Prim::GatherMatmul
+            | Prim::FastGatherMatmul
+            | Prim::GatherSegMatmul
+            | Prim::GatherQMatmul { .. }
+            | Prim::GatherGgufMatmul(_)
+            | Prim::FastGatherGgufMatmul(_)
+    ) && rows <= GATHER_QMV_MAX_ROWS
+    {
         return Ok(None);
     }
     let e = match prim {
@@ -153,6 +165,16 @@ impl Array {
         self.gather_matmul_out(idx, w, Dtype::F32, Prim::GatherSegMatmul)
     }
 
+    /// Tier T1 fast gathered dense matmul (`ExecMode::Fast`, hardware `simdgroup_matrix`).
+    pub fn try_fast_gather_matmul(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, self.dtype(), Prim::FastGatherMatmul)
+    }
+
+    /// Tier T1 fast mixed-output gathered dense matmul `(T_w, U32, T_w) -> F32` (`ExecMode::Fast`).
+    pub fn try_fast_gather_matmul_f32(&self, idx: &Array, w: &Array) -> Result<Array> {
+        self.gather_matmul_out(idx, w, Dtype::F32, Prim::FastGatherMatmul)
+    }
+
     fn gather_matmul_out(&self, idx: &Array, w: &Array, out_dt: Dtype, prim: Prim) -> Result<Array> {
         if w.ndim() != 3 || w.dtype() != self.dtype() || w.device() != self.device() {
             return Err(invalid(format!("gather_matmul: experts {:?} {:?} must be [E, N, K] of x's dtype {:?}", w.shape(), w.dtype(), self.dtype())));
@@ -226,6 +248,27 @@ impl Array {
     pub fn try_gather_gguf_matmul(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
         let (ins, shape) = self.gguf_gather_inputs(idx, w)?;
         Array::op(Prim::GatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
+    }
+
+    /// Tier T1 fast gathered GGUF matmul (`ExecMode::Fast`, hardware `simdgroup_matrix`).
+    pub fn try_fast_gather_gguf_matmul(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
+        let (ins, shape) = self.gguf_gather_inputs(idx, w)?;
+        Array::op(Prim::FastGatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
+    }
+
+    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`T * slots <= 16`)
+    /// stay on the fused `gather_gguf_qmatvec_swiglu` kernel; prefill/MTP rows use `FastGatherGgufMatmul`.
+    pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
+        let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
+        let (ui, _) = self.gguf_gather_inputs(idx, up)?;
+        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+            return Array::try_swiglu(
+                &self.try_fast_gather_gguf_matmul(idx, gate)?,
+                &self.try_fast_gather_gguf_matmul(idx, up)?,
+            );
+        }
+        let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
+        Array::op(Prim::GatherGgufSwiGlu(gate.format()), self.dtype(), shape, self.device(), ins)
     }
 
     /// `swiglu(x.gather_gguf_matmul(idx, gate), x.gather_gguf_matmul(idx, up))` (the MoE

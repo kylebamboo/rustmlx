@@ -420,6 +420,7 @@ impl BertModel {
             dense_out,
             device,
             matmul_impl: MatmulImpl::Exact,
+            exec_mode: crate::ExecMode::Exact,
         })
     }
 

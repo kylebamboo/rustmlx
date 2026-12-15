@@ -145,8 +145,12 @@ pub(crate) const GGUF_PREFILL_DEQUANT_CAP: usize = 128 << 20;
 
 /// Scratch bytes `[N, K]` (`f32`) when `prim` qualifies for transient prefill dequant + `seg_matmul_f32`.
 pub(crate) fn gguf_prefill_dequant_bytes(prim: Prim, node: &Array, inputs: &[Array]) -> Option<usize> {
-    let Prim::GgufMatmul(fmt) = prim else {
-        return None;
+    let fmt = match prim {
+        Prim::GgufMatmul(fmt) => fmt,
+        // Fused T1 simdgroup_matrix GGUF GEMM dequantizes directly into threadgroup SRAM with zero
+        // global-memory scratch buffer; only exotic IQ2/IQ3 formats still use transient dequant.
+        Prim::FastGgufMatmul(fmt) if !super::fast_quant::supports_t1_fused_gguf(fmt) => fmt,
+        _ => return None,
     };
     if node.dtype() != Dtype::F32 || inputs.first()?.dtype() != Dtype::F32 {
         return None;
@@ -354,9 +358,14 @@ pub(super) fn encode_gpu(
             enc.set_value(4, k);
             enc.dispatch_threads(MTLSize::x(n), MTLSize::x(THREADGROUP));
         }
-        Prim::GgufMatmul(fmt) => {
+        Prim::GgufMatmul(fmt) | Prim::FastGgufMatmul(fmt) => {
             let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
             collapse_contiguous_batch(&mut p);
+            if matches!(prim, Prim::FastGgufMatmul(_))
+                && super::fast_quant::try_encode_gpu(ctx, enc, fmt, &p, node, inputs, ins, out)?
+            {
+                return Ok(1);
+            }
             if let Some(deq) = dequant_scratch {
                 let n_segs = (p.n as usize) * (p.k as usize / 16);
                 enc.set_pipeline(&*ctx.pipeline(&format!("gguf_dequantize_seg16_{}_f32", fmt.name()))?);
@@ -479,195 +488,17 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 _ => matmul_w_t_cpu(&inputs[0], &ins[0], &w, nrows, k, odt),
             }
         }
-        Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) | Prim::GgufMatmulT(fmt) => {
+        Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) | Prim::FastGgufMatmul(fmt) | Prim::GgufMatmulT(fmt) => {
             let qi = usize::from(!matches!(prim, Prim::GgufDequantize(_)));
             let planes = reference::gguf::Planes { qs: raw(qi)?, meta: raw(qi + 1)? };
             let (nrows, k) = (inputs[qi].shape()[0], inputs[qi].shape()[1] * fmt.per_word());
             let w = reference::linalg::par_generate(nrows * k, 8, |e| reference::gguf::dequant_f32(fmt, &planes, k, e / k, e % k));
             match prim {
                 Prim::GgufDequantize(_) => Ok(w.into_iter().map(|v| odt.store(v)).collect()),
-                Prim::GgufMatmul(_) => matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt),
+                Prim::GgufMatmul(_) | Prim::FastGgufMatmul(_) => matmul_wt_cpu(&inputs[0], &inputs[1], &ins[0], &w, nrows, k, odt),
                 _ => matmul_w_t_cpu(&inputs[0], &ins[0], &w, nrows, k, odt),
             }
         }
         p => Err(Error::Internal(format!("{p:?} is not a quant prim"))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Locks the static `RxMmSmall` vs `RxMmBig` crossover rule for transposed quantised matmul
-    /// (`docs/FP_CONTRACT_QMATMUL_T.md`).
-    #[test]
-    fn qmm_t_small_tile_rule_is_locked() {
-        assert_eq!(QMM_T_SMALL_MAX_M, 192);
-        for (m, want) in [(0, true), (1, true), (32, true), (192, true), (193, false), (256, false), (512, false)] {
-            assert_eq!(is_qmm_t_small(m), want, "m={m}");
-        }
-    }
-
-    /// Locks the static `GGUF_PREFILL_DEQUANT_MIN_M` / `GGUF_PREFILL_DEQUANT_CAP` crossover rule
-    /// and verifies 0-ULP `GPU == CPU` bit-identity across `M = 4096` (`gguf_qmatmul`) and
-    /// `M = 4112` (`gguf_dequantize_seg16_<fmt>_f32` + `seg_matmul_f32`).
-    #[test]
-    fn gguf_prefill_transient_dequant_rule_and_zero_ulp_parity() {
-        use crate::gguf::GgmlType;
-        use crate::{Device, GgufFormat, GgufWeight};
-        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q8_0), 4096);
-        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q4K), 1024);
-        assert_eq!(gguf_prefill_dequant_min_m(GgufFormat::Q6K), 512);
-        assert_eq!(GGUF_PREFILL_DEQUANT_CAP, 128 << 20);
-        let (n, k) = (16usize, 256usize);
-        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 1.25).collect();
-        for (fmt, ty) in [
-            (GgufFormat::Q8_0, GgmlType::Q8_0),
-            (GgufFormat::Q4K, GgmlType::Q4_K),
-            (GgufFormat::Q6K, GgmlType::Q6_K),
-            (GgufFormat::Q2K, GgmlType::Q2_K),
-            (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
-        ] {
-            let min_m = gguf_prefill_dequant_min_m(fmt);
-            let raw = crate::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
-            let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-            let wc = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
-            for m in [min_m, min_m + 16] {
-                let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.071).cos() * 0.9).collect();
-                for shape in [vec![m, k], vec![2, m / 2, k]] {
-                    let xg = Array::from_slice(&x_vals, &shape, Device::Gpu).unwrap();
-                    let xc = Array::from_slice(&x_vals, &shape, Device::Cpu).unwrap();
-                    let yg = xg.try_gguf_matmul(&wg).unwrap();
-                    if let Some((p, ins)) = yg.pending() {
-                        assert_eq!(gguf_prefill_dequant_bytes(p, &yg, &ins).is_some(), m > min_m);
-                    }
-                    let yc = xc.try_gguf_matmul(&wc).unwrap();
-                    assert_eq!(yg.to_bits().unwrap(), yc.to_bits().unwrap(), "0-ULP mismatch fmt={fmt:?} shape={shape:?}");
-                }
-            }
-            // Non-collapsible strided batch (`[2048, 3, k]` sliced from `[2048, 4, k]` -> `total_rows = 6144 > 4096`
-            // while `p.m = 3 <= SEG_MV_MAX_M`) must bind `seg_matvec4_f32`, not `seg_matmul_f32`.
-            let xb_vals: Vec<f32> = (0..2048 * 4 * k).map(|i| ((i as f32) * 0.053).sin() * 0.8).collect();
-            let xg_b = Array::from_slice(&xb_vals, &[2048, 4, k], Device::Gpu).unwrap().try_slice(1, 0, 3).unwrap();
-            let xc_b = Array::from_slice(&xb_vals, &[2048, 4, k], Device::Cpu).unwrap().try_slice(1, 0, 3).unwrap();
-            let yg_b = xg_b.try_gguf_matmul(&wg).unwrap();
-            if let Some((p, ins)) = yg_b.pending() {
-                assert!(gguf_prefill_dequant_bytes(p, &yg_b, &ins).is_some());
-            }
-            let yc_b = xc_b.try_gguf_matmul(&wc).unwrap();
-            assert_eq!(yg_b.to_bits().unwrap(), yc_b.to_bits().unwrap(), "0-ULP strided-batch dequant_scratch mismatch fmt={fmt:?}");
-        }
-    }
-
-    /// Locks the M3 Ultra measured `QMV_MAX_ROWS` / `Mr1` / `Mr2` / `Mr4` / `TiledSmall` / `TiledBig`
-    /// forward quantised matmul dispatch rules and verifies 0-ULP `GPU == CPU` parity across every
-    /// schedule boundary (`Mr1`, `Mr2`, `Mr4`, `TiledSmall`, strided views, and batched inputs).
-    #[test]
-    fn qmv_multi_row_schedule_rules_and_zero_ulp_parity() {
-        use crate::gguf::GgmlType;
-        use crate::{Device, GgufFormat, GgufWeight, quantize};
-        assert_eq!(QMV_MAX_ROWS, 16);
-        assert_eq!(QMV_N8_MAX_N, 1024);
-        assert_eq!(QMV_MR2_MIN_COL_GROUPS_AT_M2, 160);
-        assert_eq!(QMV_MR4_MIN_TGS, 576);
-        assert_eq!(QMM_SMALL_MAX_M, 192);
-
-        // Ultra-narrow/narrow N <= 1024 (e.g. Qwen4 HcMixer down_inject N=260, attn_k N=512): M=1 -> Mr1N8; M=2 -> Mr1; M=3..16 -> Mr2
-        assert_eq!(gguf_qmm_schedule(1, 1, 260), QmmSchedule::Mr1N8);
-        assert_eq!(gguf_qmm_schedule(1, 1, 1024), QmmSchedule::Mr1N8);
-        assert_eq!(gguf_qmm_schedule(2, 2, 260), QmmSchedule::Mr1);
-        assert_eq!(gguf_qmm_schedule(3, 3, 260), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(1, 1, 1025), QmmSchedule::Mr1);
-
-        // Narrow N = 2048 (64 col groups < 160): M=1,2 -> Mr1; M=3..16 -> Mr2; M=17..192 -> TiledSmall; M=193 -> TiledBig
-        assert_eq!(gguf_qmm_schedule(1, 1, 2048), QmmSchedule::Mr1);
-        assert_eq!(gguf_qmm_schedule(2, 2, 2048), QmmSchedule::Mr1);
-        assert_eq!(gguf_qmm_schedule(3, 3, 2048), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(16, 16, 2048), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(17, 17, 2048), QmmSchedule::TiledSmall);
-        assert_eq!(gguf_qmm_schedule(192, 192, 2048), QmmSchedule::TiledSmall);
-        assert_eq!(gguf_qmm_schedule(193, 193, 2048), QmmSchedule::TiledBig);
-
-        // Mid N = 6144 (192 col groups >= 160): M=1 -> Mr1; M=2..8 -> Mr2; M=9..16 (192 * 3 = 576) -> Mr4
-        assert_eq!(gguf_qmm_schedule(1, 1, 6144), QmmSchedule::Mr1);
-        assert_eq!(gguf_qmm_schedule(2, 2, 6144), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(4, 4, 6144), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(8, 8, 6144), QmmSchedule::Mr2);
-        assert_eq!(gguf_qmm_schedule(9, 9, 6144), QmmSchedule::Mr4);
-        assert_eq!(gguf_qmm_schedule(16, 16, 6144), QmmSchedule::Mr4);
-
-        // Wide N = 18432 (576 col groups) & 248320 (lm_head): M=1 -> Mr1; M=2 -> Mr2; M=3..16 -> Mr4
-        for n in [18432usize, 248320] {
-            assert_eq!(gguf_qmm_schedule(1, 1, n), QmmSchedule::Mr1);
-            assert_eq!(gguf_qmm_schedule(2, 2, n), QmmSchedule::Mr2);
-            assert_eq!(gguf_qmm_schedule(3, 3, n), QmmSchedule::Mr4);
-            assert_eq!(gguf_qmm_schedule(4, 4, n), QmmSchedule::Mr4);
-            assert_eq!(gguf_qmm_schedule(16, 16, n), QmmSchedule::Mr4);
-            assert_eq!(gguf_qmm_schedule(17, 17, n), QmmSchedule::TiledSmall);
-        }
-
-        // Affine: M=1 (or M=2, narrow N) -> Mr1; M=2..16 -> Mr2; M=17..192 -> TiledSmall; M>192 -> TiledBig
-        assert_eq!(affine_qmm_schedule(2, 2, 2048), QmmSchedule::Mr1);
-        assert_eq!(affine_qmm_schedule(2, 2, 6144), QmmSchedule::Mr2);
-        assert_eq!(affine_qmm_schedule(4, 4, 151936), QmmSchedule::Mr2);
-        assert_eq!(affine_qmm_schedule(16, 16, 6144), QmmSchedule::Mr2);
-        assert_eq!(affine_qmm_schedule(17, 17, 6144), QmmSchedule::TiledSmall);
-
-        // 0-ULP GPU == CPU parity across Mr4 (n = 4616, m = 13 -> 145 * 4 = 580 >= 576, partial tail TG),
-        // Mr2 (n = 4616, m = 2; n = 70, m = 5), Mr1 (m = 1), and TiledSmall (m = 17).
-        let (n, k) = (4616usize, 288usize); // 9 blocks of 32 (non-multiple of 256 -> tail segment!)
-        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.093).sin() * 0.75).collect();
-        let raw = crate::gguf_quantize::encode(GgmlType::Q8_0, &w_f32, k, 1, None).unwrap();
-        let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
-        let wc = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Cpu).unwrap();
-        let x_all: Vec<f32> = (0..17 * k).map(|i| ((i as f32) * 0.057).cos() * 1.1).collect();
-        let full_c = Array::from_slice(&x_all, &[17, k], Device::Cpu).unwrap().try_gguf_matmul(&wc).unwrap().to_bits().unwrap();
-        for m in [1usize, 2, 13, 16, 17] {
-            let yg = Array::from_slice(&x_all[..m * k], &[m, k], Device::Gpu).unwrap().try_gguf_matmul(&wg).unwrap().to_bits().unwrap();
-            assert_eq!(&yg[..], &full_c[..m * n], "GGUF Q8_0 schedule parity failed at m={m}");
-        }
-
-        // Narrow-N single-row `Mr1N8` (`gguf_qmatvec_n8`): N = 260 (partial 4-col tail TG), K = 8192 (32 segs = 1 full round)
-        // and N = 70, K = 288 (tail K-segment) across F32 and BF16.
-        for (nn, kk) in [(260usize, 8192usize), (70, 288)] {
-            let wn: Vec<f32> = (0..nn * kk).map(|i| ((i as f32) * 0.079).sin() * 0.85).collect();
-            let rawn = crate::gguf_quantize::encode(GgmlType::Q8_0, &wn, kk, 1, None).unwrap();
-            let wng = GgufWeight::from_blocks(&rawn, GgufFormat::Q8_0, &[nn, kk], Device::Gpu).unwrap();
-            let wnc = GgufWeight::from_blocks(&rawn, GgufFormat::Q8_0, &[nn, kk], Device::Cpu).unwrap();
-            let xn: Vec<f32> = (0..kk).map(|i| ((i as f32) * 0.051).cos() * 1.15).collect();
-            for dt in [Dtype::F32, Dtype::BF16] {
-                let xg = Array::from_slice(&xn, &[1, kk], Device::Gpu).unwrap().astype(dt);
-                let xc = Array::from_slice(&xn, &[1, kk], Device::Cpu).unwrap().astype(dt);
-                assert_eq!(
-                    xg.try_gguf_matmul(&wng).unwrap().to_bits().unwrap(),
-                    xc.try_gguf_matmul(&wnc).unwrap().to_bits().unwrap(),
-                    "Mr1N8 0-ULP parity failed at N={nn} K={kk} dt={dt:?}"
-                );
-            }
-        }
-
-        // Affine BF16 parity across Mr1 (m=1), Mr2 (m=2, 3, 15, 16, plus strided [2, 3, K]), and TiledSmall (m=17)
-        let (na, ka) = (5120usize, 320usize); // 160 col groups, non-256 multiple K
-        let wa = Array::from_slice(&(0..na * ka).map(|i| ((i as f32) * 0.041).sin()).collect::<Vec<_>>(), &[na, ka], Device::Gpu)
-            .unwrap()
-            .astype(Dtype::BF16);
-        let (wq, sc, bi) = quantize(&wa, 64, 4).unwrap();
-        let (wqc, scc, bic) = (wq.on(Device::Cpu), sc.on(Device::Cpu), bi.on(Device::Cpu));
-        let xa_vals: Vec<f32> = (0..17 * ka).map(|i| ((i as f32) * 0.063).cos()).collect();
-        let xa_full_c = Array::from_slice(&xa_vals, &[17, ka], Device::Cpu)
-            .unwrap()
-            .astype(Dtype::BF16)
-            .quantized_matmul(&wqc, &scc, &bic, 64, 4)
-            .to_bits()
-            .unwrap();
-        for m in [1usize, 2, 3, 15, 16, 17] {
-            let yg = Array::from_slice(&xa_vals[..m * ka], &[m, ka], Device::Gpu)
-                .unwrap()
-                .astype(Dtype::BF16)
-                .quantized_matmul(&wq, &sc, &bi, 64, 4)
-                .to_bits()
-                .unwrap();
-            assert_eq!(&yg[..], &xa_full_c[..m * na], "Affine BF16 schedule parity failed at m={m}");
-        }
     }
 }

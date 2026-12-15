@@ -4,7 +4,25 @@
 use core::ffi::c_void;
 use crate::{BinaryArchive, Buffer, CommandQueue, CompileOptions, ComputePipeline, Device, Error, Function, HostMem, Library, MTLCreateSystemDefaultDevice, Pod, Result, autorelease_pool, block, objc, owned};
 use crate::buffer::MemKind;
-use crate::objc::{Id, NSUInteger, NIL, id, msg, nserror_description};
+use crate::objc::{Id, NSInteger, NSUInteger, NIL, id, msg, nserror_description};
+
+/// `MTLGPUFamily` constants queried via `[MTLDevice supportsFamily:]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(isize)]
+pub enum GpuFamily {
+    /// Apple7 (M1): 8x8 `half`/`float` `simdgroup_matrix`.
+    Apple7 = 1007,
+    /// Apple8 (M2): 8x8 `half`/`float` `simdgroup_matrix`.
+    Apple8 = 1008,
+    /// Apple9 (M3/M4): native 8x8 `bfloat` `simdgroup_matrix` + dynamic caching.
+    Apple9 = 1009,
+    /// Apple10 (M5+): next-generation matrix / tensor units.
+    Apple10 = 1010,
+    /// Metal 3 feature set.
+    Metal3 = 5001,
+    /// Metal 4 feature set (future tensor ops).
+    Metal4 = 5002,
+}
 
 impl Device {
     pub fn system_default() -> Result<Device> {
@@ -34,6 +52,12 @@ impl Device {
     pub fn recommended_max_working_set_size(&self) -> u64 {
         // SAFETY: live MTLDevice; property returns uint64_t.
         unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
+    }
+
+    /// Whether this GPU supports `family` (`[MTLDevice supportsFamily:]`).
+    pub fn supports_family(&self, family: GpuFamily) -> bool {
+        // SAFETY: live MTLDevice; `supportsFamily:` takes MTLGPUFamily (NSInteger) and returns BOOL.
+        unsafe { msg!(bool; self.as_ptr(), "supportsFamily:", family as NSInteger => NSInteger) }
     }
 
     pub fn new_command_queue(&self) -> Result<CommandQueue> {

@@ -266,6 +266,15 @@ impl Array {
     /// kernel, more rows the tiled kernel; same bits either way.
     /// Differentiable w.r.t. `self` only (the weight is frozen).
     pub fn try_gguf_matmul(&self, w: &GgufWeight) -> Result<Array> {
+        self.gguf_matmul_prim(w, Prim::GgufMatmul(w.format))
+    }
+
+    /// Tier T1 fast GGUF matrix product (`ExecMode::Fast`, hardware `simdgroup_matrix` on GPU).
+    pub fn try_fast_gguf_matmul(&self, w: &GgufWeight) -> Result<Array> {
+        self.gguf_matmul_prim(w, Prim::FastGgufMatmul(w.format))
+    }
+
+    fn gguf_matmul_prim(&self, w: &GgufWeight, prim: Prim) -> Result<Array> {
         self.require_float("gguf_matmul")?;
         let nd = self.ndim();
         let (n, k) = (w.rows(), w.cols());
@@ -284,7 +293,7 @@ impl Array {
         let mut shape = self.shape().to_vec();
         shape[nd - 1] = n;
         let ins = vec![x, w.qs.try_contiguous()?, w.meta.try_contiguous()?];
-        Array::op(Prim::GgufMatmul(w.format), self.dtype(), shape, self.device(), ins)
+        Array::op(prim, self.dtype(), shape, self.device(), ins)
     }
 
     /// # Panics

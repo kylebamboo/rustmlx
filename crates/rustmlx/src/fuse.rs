@@ -640,6 +640,11 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::Rope { traditional } => [10, traditional as u8],
         Prim::SwiGlu => [11, 0],
         Prim::SegMatmul => [12, 0],
+        Prim::FastMatmul => [13, 0],
+        Prim::FastGgufMatmul(fmt) => [14, fmt as u8],
+        Prim::FastGatherMatmul => [15, 0],
+        Prim::FastGatherGgufMatmul(fmt) => [16, fmt as u8],
+        Prim::FastFlashAttention { .. } => [17, 0],
         _ => [0xfe, 0],
     }
 }

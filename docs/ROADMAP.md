@@ -377,9 +377,16 @@ a committed baseline.
 - If a chip diverges, `reference::ops` stays the single source of truth and that chip's
   kernels emulate it, as the before-rounding flush already is. The contract is never forked
   per chip.
-- Kernels already use only the common subset: plain MSL, safe math, `contract(off)`,
-  register-resident schedules, no `simdgroup_matrix`, Metal 4 or TensorOps. Pipelines verify
-  SIMD width 32 and at least 256 threads at creation, and refuse otherwise.
+- **Dual-Mode Execution (`ExecMode::Fast` T1 default on inference CLIs vs `--exact` / `--t2` T2 bit-exact, shipped):**
+  Hardware `simdgroup_matrix` 8×8 dense (`dense_matmul_t1.metal`), 12-format fused GGUF (`gguf_mm_t1.metal`),
+  batched MoE (`moe_mm_t1.metal`), and Flash Attention prefill (`flash_attn_t1.metal`) live in isolated
+  `crates/kernels/src/msl/fast/` domains (`|v3.2-fast-t1-s8|` archives, enforced by `t1_t2_msl_isolation`).
+  Idle-GPU M3 Ultra A/B: `1.36×–1.56×` GPU prefill speedup across Qwen3-8B, Gemma 4 26B-A4B, and Qwen4-35B-A3B
+  with `|ΔPPL| = 0.00034`, `KLD = 7.24e-7`, and `100.0%` top-1 agreement; `--exact`/`--t2`, library APIs,
+  training, and all T2 tests stay `0-ULP` bit-exact.
+- **Kernels (T2 exact path):** plain MSL, safe math, `contract(off)`, register-resident schedules,
+  no `simdgroup_matrix`, Metal 4 or TensorOps. Pipelines verify SIMD width 32 and at least 256 threads
+  (128 for isolated T1 fast domains) at creation, and refuse otherwise.
 - Family detection (`supportsFamily`) only if a measurably faster variant appears for a
   family. It may change scheduling constants, never arithmetic order. Metal 4 / TensorOps,
   if ever, is a separately contracted path.

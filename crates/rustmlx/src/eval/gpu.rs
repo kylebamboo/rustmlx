@@ -350,7 +350,13 @@ pub(super) fn encode_gpu(
         Prim::Attention { scale_bits, mask } => {
             dispatches = attention::encode_fused((ctx, enc), &attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?, node, inputs, ins, out)?;
         }
-        Prim::Dequantize { .. } | Prim::QMatmul { .. } | Prim::QMatmulT { .. } | Prim::GgufDequantize(_) | Prim::GgufMatmul(_) | Prim::GgufMatmulT(_) => {
+        Prim::Dequantize { .. }
+        | Prim::QMatmul { .. }
+        | Prim::QMatmulT { .. }
+        | Prim::GgufDequantize(_)
+        | Prim::GgufMatmul(_)
+        | Prim::FastGgufMatmul(_)
+        | Prim::GgufMatmulT(_) => {
             dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out, dequant_scratch)?;
         }
         Prim::Matmul => {
@@ -363,6 +369,9 @@ pub(super) fn encode_gpu(
             enc.set_buffer(2, out.buffer(), 0);
             enc.set_bytes(3, &p.to_bytes());
             matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
+        }
+        Prim::FastMatmul => {
+            super::fast_matmul::encode_gpu(ctx, enc, node, inputs, ins, out)?;
         }
         Prim::SegMatmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;
@@ -431,12 +440,14 @@ pub(super) fn encode_gpu(
         | Prim::RouteTopK { .. }
         | Prim::RouteWeights { .. }
         | Prim::GatherMatmul
+        | Prim::FastGatherMatmul
         | Prim::GatherMatmulDw { .. }
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
+        | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_) => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, moe_bucket)?;
@@ -447,6 +458,9 @@ pub(super) fn encode_gpu(
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
+        }
+        Prim::FastFlashAttention { scale_bits, mask } => {
+            dispatches = super::fast_attn::encode_gpu(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch)?;
         }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;

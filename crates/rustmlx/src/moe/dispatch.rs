@@ -183,10 +183,12 @@ pub(crate) fn encode_gpu(
             Ok(built + 1)
         }
         Prim::GatherMatmul
+        | Prim::FastGatherMatmul
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
+        | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
@@ -199,7 +201,7 @@ pub(crate) fn encode_gpu(
                     enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                 }
             };
-            if prim == Prim::GatherMatmul && rows <= GATHER_QMV_MAX_ROWS {
+            if matches!(prim, Prim::GatherMatmul | Prim::FastGatherMatmul) && rows <= GATHER_QMV_MAX_ROWS {
                 let w = &inputs[2];
                 let ws = w.strides();
                 (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
@@ -244,7 +246,7 @@ pub(crate) fn encode_gpu(
                 );
                 return Ok(1);
             }
-            if let Prim::GatherGgufMatmul(fmt) = prim
+            if let Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) = prim
                 && rows <= GATHER_QMV_MAX_ROWS
             {
                 let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;
@@ -308,6 +310,11 @@ pub(crate) fn encode_gpu(
                 MoeBucket::Reuse(sc) => (sc, 0usize),
                 MoeBucket::None => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
             };
+            if super::fast_dispatch::try_encode_bucketed(
+                ctx, enc, prim, node, inputs, ins, out, sc, &mut p, n, max_items, small,
+            )? {
+                return Ok(built + 1);
+            }
             match prim {
                 Prim::GatherQMatmul { group, bits } => {
                     let kind = if small { "gather_qmatmul_small" } else { "gather_qmatmul" };
@@ -323,7 +330,7 @@ pub(crate) fn encode_gpu(
                         enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                     }
                 }
-                Prim::GatherGgufMatmul(fmt) => {
+                Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) => {
                     let kind = if small { "gather_gguf_qmatmul_small" } else { "gather_gguf_qmatmul" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
@@ -356,7 +363,13 @@ pub(crate) fn encode_gpu(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            let seg = matches!(prim, Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_) | Prim::GatherSegMatmul);
+            let seg = matches!(
+                prim,
+                Prim::GatherQMatmul { .. }
+                    | Prim::GatherGgufMatmul(_)
+                    | Prim::FastGatherGgufMatmul(_)
+                    | Prim::GatherSegMatmul
+            );
             let (tx, ty) = if small {
                 (MatmulParams::SMALL_THREADS_X, MatmulParams::SMALL_THREADS_Y)
             } else if seg {
@@ -506,10 +519,12 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(acc.into_iter().map(|v| odt.store(v)).collect())
         }
         Prim::GatherMatmul
+        | Prim::FastGatherMatmul
         | Prim::GatherSegMatmul
         | Prim::GatherQMatmul { .. }
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
+        | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?);
@@ -532,7 +547,9 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             used.dedup();
             let round = |v: f32| if transposed { odt.load(odt.store(v)) } else { v };
             let slabs: Vec<Vec<f32>> = match prim {
-                Prim::GatherGgufMatmul(fmt) | Prim::GatherGgufMatmulT(fmt) => {
+                Prim::GatherGgufMatmul(fmt)
+                | Prim::FastGatherGgufMatmul(fmt)
+                | Prim::GatherGgufMatmulT(fmt) => {
                     // expert e's weights are stored rows e*w_rows .. (e+1)*w_rows of the planes
                     let rows = |j: usize, e: usize| {
                         let (a, w) = (&inputs[j], inputs[j].shape()[2]);
@@ -573,7 +590,13 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 }
             };
             let nan = odt.canonical_nan().unwrap_or(0);
-            let segmented = matches!(prim, Prim::GatherSegMatmul | Prim::GatherQMatmul { .. } | Prim::GatherGgufMatmul(_));
+            let segmented = matches!(
+                prim,
+                Prim::GatherSegMatmul
+                    | Prim::GatherQMatmul { .. }
+                    | Prim::GatherGgufMatmul(_)
+                    | Prim::FastGatherGgufMatmul(_)
+            );
             let rows: Vec<Vec<u32>> = par_map(t * s, |r| {
                 let e = ex[r] as usize;
                 match used.binary_search(&e) {

@@ -5,7 +5,7 @@
 //! and disk `MTLBinaryArchive` shards of `GgufBase`, `MoeAndGgufMoe`, `GgufIq`, `FlashAttn`, etc.
 //! byte-for-byte unchanged, avoiding workspace-wide PSO recompilation.
 
-use super::{PRELUDE, SOURCES};
+use super::{FAST_PRELUDE, FAST_SOURCES, PRELUDE, SOURCES};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -21,11 +21,22 @@ pub(crate) enum Domain {
     MoeAndGgufMoe = 8,
     GgufIq = 9,
     Probe = 10,
+    FastDense = 11,
+    FastGguf = 12,
+    FastMoe = 13,
+    FastAttn = 14,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 11;
+pub(crate) const NUM_DOMAINS: usize = 15;
 
 impl Domain {
+    pub(crate) const fn is_fast(self) -> bool {
+        matches!(
+            self,
+            Domain::FastDense | Domain::FastGguf | Domain::FastMoe | Domain::FastAttn
+        )
+    }
+
     pub(crate) const fn tag(self) -> &'static str {
         match self {
             Domain::Core => "core",
@@ -39,10 +50,23 @@ impl Domain {
             Domain::MoeAndGgufMoe => "moe_gguf",
             Domain::GgufIq => "gguf_iq",
             Domain::Probe => "probe",
+            Domain::FastDense => "t1_dense",
+            Domain::FastGguf => "t1_gguf",
+            Domain::FastMoe => "t1_moe",
+            Domain::FastAttn => "t1_attn",
         }
     }
 
     pub(crate) fn for_kernel(name: &str) -> Self {
+        if name.starts_with("t1_dense_") {
+            return Domain::FastDense;
+        } else if name.starts_with("t1_gguf_") {
+            return Domain::FastGguf;
+        } else if name.starts_with("t1_moe_") {
+            return Domain::FastMoe;
+        } else if name.starts_with("t1_attn_") {
+            return Domain::FastAttn;
+        }
         let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s"]
             .iter()
             .any(|s| name.contains(s));
@@ -163,14 +187,35 @@ impl Domain {
                 &["dtype.metal", "math.metal", "reduce.metal"],
                 &["probe.metal"],
             ),
+            Domain::FastDense => (&[], &["dense_matmul_t1.metal"]),
+            Domain::FastGguf => (&["gguf_policies_t1.metal"], &["gguf_mm_t1.metal"]),
+            Domain::FastMoe => (&["gguf_policies_t1.metal"], &["moe_mm_t1.metal"]),
+            Domain::FastAttn => (&[], &["flash_attn_t1.metal"]),
         }
     }
 
     /// Build the self-contained MSL translation unit for this domain: prerequisite templates
     /// under `RX_GENERATED` (no duplicate template instantiations), followed by active files
-    /// with `RX_INSTANTIATE` re-enabled.
-    pub(crate) fn source(self) -> String {
+    /// with `RX_INSTANTIATE` re-enabled. T1 fast domains use `FAST_PRELUDE` and `FAST_SOURCES`
+    /// exclusively so T1 and T2 shader sets never mix.
+    pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
         let (prereqs, active) = self.files();
+        if self.is_fast() {
+            let mut s = String::new();
+            if simdgroup_bf16 {
+                s.push_str("#define RX_T1_BF16_SIMDGROUP 1\n");
+            }
+            s.push_str(FAST_PRELUDE);
+            for (name, src) in FAST_SOURCES.iter().filter(|(n, _)| prereqs.contains(n)) {
+                s.push_str(&format!("\n// ===== {name} (fast prereq) =====\n"));
+                s.push_str(src);
+            }
+            for (name, src) in FAST_SOURCES.iter().filter(|(n, _)| active.contains(n)) {
+                s.push_str(&format!("\n// ===== {name} =====\n"));
+                s.push_str(src);
+            }
+            return s;
+        }
         let mut s = String::from(PRELUDE);
         if !prereqs.is_empty() {
             s.push_str("\n#define RX_GENERATED 1\n");

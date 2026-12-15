@@ -309,6 +309,13 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::SegMatmul | Prim::GatherSegMatmul => {
             return Err(Error::Unsupported("autodiff is not defined for split-K matmul (train with MatmulImpl::Exact)".into()));
         }
+        Prim::FastMatmul
+        | Prim::FastGgufMatmul(_)
+        | Prim::FastGatherMatmul
+        | Prim::FastGatherGgufMatmul(_)
+        | Prim::FastFlashAttention { .. } => {
+            return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
+        }
         Prim::Cumsum => return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented"))),
         Prim::GatherLast => {
             // each slot's gradient placed at its index, then summed over the slots with the

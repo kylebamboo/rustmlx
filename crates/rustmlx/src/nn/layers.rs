@@ -53,7 +53,7 @@ impl Linear {
                 (y, bias)
             }
             Linear::Quantized { wq, scales, biases, group, bits, bias } => (x.try_quantized_matmul(wq, scales, biases, *group, *bits)?, bias),
-            Linear::Gguf { w, bias } => (x.try_gguf_matmul(w)?, bias),
+            Linear::Gguf { w, bias } => (mm.gguf_matmul(x, w)?, bias),
         };
         match bias {
             Some(b) if b.dtype() != y.dtype() => y.try_binary(&b.try_astype(y.dtype())?, crate::BinaryOp::Add),

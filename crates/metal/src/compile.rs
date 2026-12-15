@@ -32,6 +32,16 @@ impl CompileOptions {
         Ok(o)
     }
 
+    /// Tier T1 fast compilation options (`ExecMode::Fast`): fast math, FP contraction allowed,
+    /// hardware matrix units (`simdgroup_matrix`) permitted, pinned language version.
+    pub fn fast_t1() -> Result<Self> {
+        let o = Self::new()?;
+        o.set_math_mode(MathMode::Fast);
+        o.set_precise_fp_functions(false);
+        o.set_language_version(LanguageVersion::V3_2);
+        Ok(o)
+    }
+
     /// Metal's default options (fast math on, contraction allowed). Probes only.
     pub fn new() -> Result<Self> {
         let cls = objc::class(c"MTLCompileOptions").ok_or(Error::ObjectCreation("MTLCompileOptions class"))?;

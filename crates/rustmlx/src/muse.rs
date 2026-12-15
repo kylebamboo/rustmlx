@@ -155,7 +155,7 @@ pub(crate) fn forward_hidden_tapped(
             return Err(Error::Internal("Muse-Glimmer layer has non-attention mixer".into()));
         };
         let h = layer.input_norm.forward(&x)?;
-        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, model.matmul_impl)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, model.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
         let [yq, yk, yv] = qkv.as_slice() else {
             return Err(Error::Internal("qkv yields three outputs".into()));
         };
@@ -184,7 +184,7 @@ pub(crate) fn forward_hidden_tapped(
         let o = match cache.as_deref() {
             None => AttnImpl::Exact.attend(&q, &k, &v, scale, AttnMask::Causal { offset: off32, window })?,
             Some(ca) => {
-                let (o, kv) = ca.attend_window(i, &q, &k, &v, scale, window, model.attn_impl)?;
+                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, scale, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
                 new_kv.push(Some(kv));
                 o
             }
@@ -193,7 +193,7 @@ pub(crate) fn forward_hidden_tapped(
 
         // Pre-o_proj sigmoid attention gate from pre-attention normed `h` (§2.2 step 5)
         let [g_raw] = crate::lora::adapt_all(
-            vec![ml.attn_gate.forward_with(&h, model.matmul_impl)?],
+            vec![ml.attn_gate.forward_with(&h, model.effective_matmul())?],
             &h,
             &[lora(M::AttnGate)],
         )?
@@ -202,7 +202,7 @@ pub(crate) fn forward_hidden_tapped(
         let gate = sigmoid_f32(&g_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let o_gated = o.try_binary(&gate, BinaryOp::Mul)?;
 
-        let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), model.matmul_impl)?;
+        let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), model.effective_matmul())?;
         x = add(&x, &ml.post_attn_norm.forward(&yo)?)?;
 
         // Pre-FFN norm (`layer.post_attn_norm` holds `blk.{i}.ffn_norm.weight`, eps = 1e-5),

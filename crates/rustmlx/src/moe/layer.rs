@@ -216,7 +216,7 @@ impl Experts {
                 }
             }
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
-            Experts::Gguf { w } => x.try_gather_gguf_matmul(idx, w),
+            Experts::Gguf { w } => mm.gather_gguf_matmul(x, idx, w),
         }
     }
 }
@@ -467,7 +467,7 @@ impl SparseMoe {
             (idx, w, hb)
         };
         let a = match (&self.gate, &self.up) {
-            (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => hb.try_gather_gguf_swiglu(&idx, g, u)?,
+            (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
             (
                 Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
                 Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },

@@ -26,7 +26,7 @@ pub(crate) fn linear_adapted(
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
     use Module as M;
-    let mm = model.matmul_impl;
+    let mm = model.effective_matmul();
     let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
     match &layer.mlp {
         FeedForward::Dense(mlp) => {

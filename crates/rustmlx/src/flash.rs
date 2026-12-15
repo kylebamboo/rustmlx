@@ -112,6 +112,16 @@ impl Array {
         Array::op(Prim::FlashAttention { scale_bits: scale.to_bits(), mask }, q.dtype(), qs.to_vec(), q.device(), vec![q.try_contiguous()?, k, v])
     }
 
+    /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16`,
+    /// `D in {64, 128, 256}`; falls back to T2 flash for decode `Tq < 16` or unsupported `D`).
+    pub fn try_fast_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        let base = Array::try_flash_attention(q, k, v, scale, mask)?;
+        let Some((Prim::FlashAttention { scale_bits, mask }, ins)) = base.pending() else {
+            return Ok(base);
+        };
+        Array::op(Prim::FastFlashAttention { scale_bits, mask }, base.dtype(), base.shape().to_vec(), base.device(), ins)
+    }
+
     /// # Panics
     /// As [`Array::try_flash_attention`].
     pub fn flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {

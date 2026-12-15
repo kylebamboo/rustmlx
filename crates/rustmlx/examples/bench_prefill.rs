@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N] [--matmul exact|split-k] [--f32-residual]");
+        println!("usage: rustmlx bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--pool-gib=N] [--exact|--t2] [--matmul exact|split-k] [--f32-residual]");
         return Ok(());
     }
     let Some(dir) = args.first() else {
@@ -34,6 +34,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     };
     let profile = args.iter().any(|a| a == "--profile");
     let f32_residual = args.iter().any(|a| a == "--f32-residual");
+    let exact_t2 = args.iter().any(|a| a == "--exact" || a == "--t2");
     let matmul = match args.iter().position(|a| a == "--matmul") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
         None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
@@ -67,6 +68,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         LlamaModel::load(dir, Device::Gpu)?
     };
     m.matmul_impl = matmul;
+    m.exec_mode = if exact_t2 { rustmlx::ExecMode::Exact } else { rustmlx::ExecMode::Fast };
     // warm-up: compile pipelines
     let mut cache = m.new_cache();
     m.forward(&[1, 2, 3, 4, 5, 6, 7, 8], &mut cache, true)?.to_bits()?;

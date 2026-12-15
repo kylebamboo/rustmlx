@@ -157,6 +157,7 @@ pub fn serve_with_listener(
         cfg.reasoning_split,
         cfg.api_key.clone(),
         is_qwen4,
+        model.exec_mode,
         chat_render,
     );
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
@@ -263,11 +264,16 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
             let _ = write_json(stream, 200, &body);
         }
         ("GET", "/props") => {
+            let mode = match sched.exec_mode {
+                crate::ExecMode::Fast => "fast",
+                crate::ExecMode::Exact => "exact",
+            };
             let body = format!(
-                "{{\"default_generation_settings\":{{\"n_ctx\":{}}},\"total_slots\":{},\"model_alias\":{}}}",
+                "{{\"default_generation_settings\":{{\"n_ctx\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{}}}",
                 sched.ctx_size,
                 sched.num_slots,
-                json_quote(&sched.alias)
+                json_quote(&sched.alias),
+                json_quote(mode)
             );
             let _ = write_json(stream, 200, &body);
         }

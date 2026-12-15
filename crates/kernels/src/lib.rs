@@ -8,14 +8,27 @@ use std::sync::{Arc, Mutex};
 
 pub use metal;
 
+mod archive;
 mod domains;
 mod generated;
 mod params;
 pub mod probe;
+use archive::{open_pipeline_archive, schedule_background_archive_flush};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
 pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
+pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
+
+/// Isolated Tier T1 fast shader sources (`msl/fast/*.metal`). Never included in `SOURCES`,
+/// `full_source()`, or `generated_source()`.
+pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
+    ("dense_matmul_t1.metal", include_str!("msl/fast/dense_matmul_t1.metal")),
+    ("gguf_policies_t1.metal", include_str!("msl/fast/gguf_policies_t1.metal")),
+    ("gguf_mm_t1.metal", include_str!("msl/fast/gguf_mm_t1.metal")),
+    ("moe_mm_t1.metal", include_str!("msl/fast/moe_mm_t1.metal")),
+    ("flash_attn_t1.metal", include_str!("msl/fast/flash_attn_t1.metal")),
+];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
 pub const SOURCES: &[(&str, &str)] = &[
@@ -145,115 +158,30 @@ impl Drop for Context {
     }
 }
 
-fn fnv1a_128(parts: &[&[u8]]) -> u128 {
-    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
-    for p in parts {
-        for &b in *p {
-            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-            h2 = (h2.wrapping_add(u64::from(b)) ^ (h1 >> 17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-    (u128::from(h1) << 64) | u128::from(h2)
-}
-
-fn archive_registry() -> &'static Mutex<HashMap<u128, Arc<PipelineArchive>>> {
-    static ARCHIVES: std::sync::OnceLock<Mutex<HashMap<u128, Arc<PipelineArchive>>>> = std::sync::OnceLock::new();
-    ARCHIVES.get_or_init(|| {
-        extern "C" fn flush_at_exit() {
-            if let Ok(map) = archive_registry().try_lock() {
-                for arch in map.values() {
-                    arch.flush_nonblocking();
-                }
-            }
-        }
-        metal::sys::register_atexit(flush_at_exit);
-        Mutex::new(HashMap::new())
-    })
-}
-
-fn schedule_background_archive_flush() {
-    type Signal = Arc<(Mutex<u64>, std::sync::Condvar)>;
-    static FLUSHER: std::sync::OnceLock<Option<Signal>> = std::sync::OnceLock::new();
-    let sig = FLUSHER.get_or_init(|| {
-        let pair: Signal = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
-        let worker_pair = Arc::clone(&pair);
-        let spawned = std::thread::Builder::new()
-            .name("rustmlx-pso-flush".into())
-            .spawn(move || {
-                let (lock, cvar) = &*worker_pair;
-                let mut seen = 0u64;
-                loop {
-                    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while *seq == seen {
-                        seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
-                    }
-                    // Debounce bursts of cold PSO compiles into a single `.metallib` write per shard.
-                    loop {
-                        let snap = *seq;
-                        let (next, _) = cvar
-                            .wait_timeout(seq, std::time::Duration::from_millis(200))
-                            .unwrap_or_else(|e| e.into_inner());
-                        seq = next;
-                        if *seq == snap {
-                            seen = snap;
-                            break;
-                        }
-                    }
-                    drop(seq);
-                    let dirty_archives: Vec<Arc<PipelineArchive>> = archive_registry()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .filter(|a| a.dirty_count() > 0)
-                        .cloned()
-                        .collect();
-                    for arch in dirty_archives {
-                        arch.flush();
-                    }
-                }
-            });
-        spawned.ok().map(|_| pair)
-    });
-    if let Some(pair) = sig {
-        let (lock, cvar) = &**pair;
-        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *seq = seq.wrapping_add(1);
-        cvar.notify_one();
-    }
-}
-
-fn os_build_version() -> &'static str {
-    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    BUILD.get_or_init(|| metal::sys::sysctl_string(c"kern.osversion").unwrap_or_default())
-}
-
-fn open_pipeline_archive(device: &Device, tag: &str, source: &str) -> Option<Arc<PipelineArchive>> {
-    let dev_name = device.name();
-    let os_build = os_build_version();
-    let digest = fnv1a_128(&[
-        dev_name.as_bytes(),
-        b"|",
-        os_build.as_bytes(),
-        b"|v3.2-safe-precise-s8|",
-        tag.as_bytes(),
-        b"|",
-        source.as_bytes(),
-    ]);
-    let mut map = archive_registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(&digest) {
-        return Some(existing.clone());
-    }
-    let dir = std::env::temp_dir().join("rustmlx-pipeline-cache");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("pso-{tag}-{digest:032x}.metallib"));
-    let arch = Arc::new(PipelineArchive::open(device, path)?);
-    map.insert(digest, arch.clone());
-    Some(arch)
-}
-
 type DomainEntry = Result<(Library, Option<Arc<PipelineArchive>>)>;
 type DomainCache = Box<[std::sync::OnceLock<DomainEntry>; domains::NUM_DOMAINS]>;
+
+/// Cached Metal hardware matrix-unit capabilities queried once per [`Context`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuCaps {
+    /// Apple7+ (M1+): hardware 8x8 `half`/`float` `simdgroup_matrix`.
+    pub simdgroup_f16_f32: bool,
+    /// Apple9+ (M3/M4+): native hardware 8x8 `bfloat` `simdgroup_matrix`.
+    pub simdgroup_bf16: bool,
+    /// Apple10 / Metal 4 future tensor-ops hook.
+    pub metal4_tensor: bool,
+}
+
+impl GpuCaps {
+    pub fn probe(device: &Device) -> Self {
+        Self {
+            simdgroup_f16_f32: device.supports_family(GpuFamily::Apple7),
+            simdgroup_bf16: device.supports_family(GpuFamily::Apple9),
+            metal4_tensor: device.supports_family(GpuFamily::Apple10)
+                && device.supports_family(GpuFamily::Metal4),
+        }
+    }
+}
 
 /// Device + queue + compiled library + pipeline cache.
 pub struct Context {
@@ -262,6 +190,8 @@ pub struct Context {
     pub library: Library,
     /// The device's largest buffer in bytes (`maxBufferLength`), read once.
     pub max_buffer_length: usize,
+    /// Hardware matrix-unit capabilities queried once at context creation.
+    pub caps: GpuCaps,
     pipelines: Mutex<HashMap<String, Arc<ComputePipeline>>>,
     unarchived_compile: Mutex<()>,
     /// Process-shared persistent `MTLBinaryArchive` cache for `Domain::Core` (when `fold_mutant == 0`).
@@ -305,7 +235,7 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
 
 impl Context {
     pub fn new() -> Result<Self> {
-        Self::with_library_source(&domains::Domain::Core.source(), 0)
+        Self::with_library_source(&domains::Domain::Core.source(false), 0)
     }
 
     /// **Test-only** (mutation testing, docs/MUTATION.md): a separate context, with its own
@@ -332,12 +262,13 @@ impl Context {
 
     fn with_library_source(source: &str, fold_mutant: u32) -> Result<Self> {
         let device = Device::system_default()?;
+        let caps = GpuCaps::probe(&device);
         let queue = device.new_command_queue()?;
         let library = device.new_library_with_source(source, &CompileOptions::bit_exact()?)?;
         let max_buffer_length = device.max_buffer_length();
         let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTMLX_NO_PIPELINE_CACHE").is_none();
         let binary_archive = if use_pipeline_cache {
-            open_pipeline_archive(&device, domains::Domain::Core.tag(), source)
+            open_pipeline_archive(&device, domains::Domain::Core.tag(), source, false)
         } else {
             None
         };
@@ -351,6 +282,7 @@ impl Context {
             queue,
             library,
             max_buffer_length,
+            caps,
             pipelines: Mutex::new(HashMap::new()),
             unarchived_compile: Mutex::new(()),
             binary_archive,
@@ -378,10 +310,16 @@ impl Context {
             return Ok((&self.library, self.binary_archive.as_deref()));
         }
         let res = slots[dom as usize].get_or_init(|| {
-            let src = dom.source();
-            let lib = self.device.new_library_with_source(&src, &CompileOptions::bit_exact()?)?;
+            let is_fast = dom.is_fast();
+            let src = dom.source(self.caps.simdgroup_bf16);
+            let opts = if is_fast {
+                CompileOptions::fast_t1()?
+            } else {
+                CompileOptions::bit_exact()?
+            };
+            let lib = self.device.new_library_with_source(&src, &opts)?;
             let arch = if self.use_pipeline_cache {
-                open_pipeline_archive(&self.device, dom.tag(), &src)
+                open_pipeline_archive(&self.device, dom.tag(), &src, is_fast)
             } else {
                 None
             };
@@ -425,9 +363,10 @@ impl Context {
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
-        if p.max_total_threads_per_threadgroup() < THREADGROUP {
+        let min_threads = if domains::Domain::for_kernel(name).is_fast() { 128 } else { THREADGROUP };
+        if p.max_total_threads_per_threadgroup() < min_threads {
             return Err(Error::Unsupported(format!(
-                "{name}: max {} threads/threadgroup < {THREADGROUP} required",
+                "{name}: max {} threads/threadgroup < {min_threads} required",
                 p.max_total_threads_per_threadgroup()
             )));
         }
@@ -693,6 +632,10 @@ mod tests {
             (Domain::MoeAndGgufMoe, "gather_gguf_qmatvec_q4_k_f32"),
             (Domain::GgufIq, "gguf_qmatvec_iq2_xxs_f32"),
             (Domain::Probe, "probe_add"),
+            (Domain::FastDense, "t1_dense_mm64_f32"),
+            (Domain::FastGguf, "t1_gguf_mm64_q8_0_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_mm64_q8_0_f32"),
+            (Domain::FastAttn, "t1_attn_flash_prefill_d64_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();

@@ -82,14 +82,14 @@ dtype): an option for later is the f32 weights there too.
 - Quantiser: no per-expert imatrix entries, no Q5_K -> Q5_1 fallback. The imatrix collector
   (future) and encoder speed (deferred) are in ROADMAP.md, "Quantiser".
 
-## Precision policy
+## Precision & Dual-Mode Execution Policy
 
-Training and inference arithmetic stays f32 (widen exactly, compute in f32, round once); quantised or
-bf16 weights are widened exactly. Mixed-precision compute (bf16/f16 matmuls or reductions) would
-change roundings and break GPU == CPU. It may come later only as an explicit opt-in (e.g.
-`--precision bf16`) with its own weaker contract ("within N ULP" or "not bit-exact"), only after the
-exact path is solid, and never as the default. The memory savings come from quantised base weights
-plus small f32 adapters.
+Training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), autodiff, library APIs, and the T2
+test suite stay strictly on **`ExecMode::Exact` (T2)**: f32 arithmetic, `fp contract(off)`,
+`math_mode(safe)`, `0-ULP` GPU == CPU. Production inference CLIs (`serve`, `generate`, `bench-*`,
+`eval-ppl`, `long-context`) default to **`ExecMode::Fast` (T1)** — hardware `simdgroup_matrix` 8×8
+dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/` and
+guarded by `crates/policy/tests/t1_isolation.rs` — while `--exact` / `--t2` route identically to T2.
 
 ## Ground rules (all five areas)
 - **T2 by construction.** Every new op has a `reference` twin. Every fused or derived kernel is

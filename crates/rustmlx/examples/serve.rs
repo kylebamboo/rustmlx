@@ -46,7 +46,8 @@ adapter, attention & KV cache options:
   --mtp[=K]                        Qwen4 NextN/MTP speculative draft depth (default: 3; --no-mtp disables)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
-  --cpu                            Run on pure-Rust CPU reference stream (GPU == CPU bit-exact)
+  --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
   -h, --help                       Print this help and exit
 
 endpoints:
@@ -97,6 +98,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut matmul = MatmulImpl::Exact;
     let mut low_mem = false;
     let mut f32_residual = false;
+    let mut exact_t2 = false;
     let mut cpu = false;
     let mut only_pos = false;
 
@@ -115,6 +117,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             model_opt = Some(a);
         } else if a == "--cpu" {
             cpu = true;
+        } else if a == "--exact" || a == "--t2" {
+            exact_t2 = true;
         } else if a == "--f32-residual" {
             f32_residual = true;
         } else if a == "--low-mem" {
@@ -253,6 +257,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;
+    model.exec_mode = if cpu || exact_t2 {
+        rustmlx::ExecMode::Exact
+    } else {
+        rustmlx::ExecMode::Fast
+    };
 
     // Validate KV cache configuration and multi-slot working-set memory upfront.
     let _ = model.new_cache_with(cfg.kv_config)?;

@@ -251,7 +251,7 @@ pub(crate) fn forward_hidden(
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let prev_c = cache.as_deref().and_then(|ca| ca.qwen4_ple_conv.get(i).and_then(Option::as_ref));
-            let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.matmul_impl, cap_steps, Some(&q4.unit_d))?;
+            let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.effective_matmul(), cap_steps, Some(&q4.unit_d))?;
             res_hc = r1;
             new_ple_conv.push(Some(next_c));
             for (dst, sc) in spec_ple.iter_mut().zip(step_cs) {
@@ -264,14 +264,14 @@ pub(crate) fn forward_hidden(
             }
         }
 
-        let (h_attn, inj_attn) = ql.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
+        let (h_attn, inj_attn) = ql.hc_attn.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
         let inj_attn = inj_attn.ok_or_else(|| Error::Internal("layer hc_attn missing inject".into()))?;
 
         let y_attn = match &layer.mixer {
             Mixer::Linear(la) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i)).cloned();
                 let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                let (y, st, step_sts) = la.forward_adapted_spec(&h_attn, prev.as_ref(), &ads, model.matmul_impl, cap_steps)?;
+                let (y, st, step_sts) = la.forward_adapted_spec(&h_attn, prev.as_ref(), &ads, model.effective_matmul(), cap_steps)?;
                 new_kv.push(None);
                 new_lin.push(Some(st));
                 new_idx_k.push(None);
@@ -299,13 +299,13 @@ pub(crate) fn forward_hidden(
                             c.rope_theta,
                             &c.rope_scaling,
                             end,
-                            model.matmul_impl,
+                            model.effective_matmul(),
                         )?;
                         (Some(s), ik, ip)
                     }
                     None => (None, None, None),
                 };
-                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_attn, model.matmul_impl)?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_attn, model.effective_matmul())?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
                 let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                 let (yq, gate) = if a.output_gate {
                     let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
@@ -360,18 +360,18 @@ pub(crate) fn forward_hidden(
                     Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                     None => o,
                 };
-                crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.matmul_impl)?
+                crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?
             }
         };
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
 
-        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
+        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
         let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
         res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
     }
 
-    let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, model.matmul_impl, Some(&q4.unit_d))?;
+    let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
     if let Some(ca) = cache {
         if ca.qwen4_capture_res_hc {
             ca.qwen4_last_res_hc = Some(res_hc);

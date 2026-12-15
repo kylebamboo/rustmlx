@@ -181,10 +181,10 @@ impl Qwen4MtpHead {
             .try_reshape(&[b, t, 1, d])?
             .try_broadcast_to(&[b, t, hc, d])?;
         let eh_in = Array::try_concatenate(&[&e_norm, &h_norm], 3)?;
-        let mut res_hc = self.eh_proj.forward_with(&eh_in, model.matmul_impl)?;
+        let mut res_hc = self.eh_proj.forward_with(&eh_in, model.effective_matmul())?;
 
         // 2. Qwen4 QSA attention sub-block
-        let (h_attn, inj_attn) = self.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
+        let (h_attn, inj_attn) = self.hc_attn.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
         let inj_attn =
             inj_attn.ok_or_else(|| Error::Internal("MTP hc_attn missing inject".into()))?;
         let (sel, idx_buf, pool_buf) = match &self.indexer {
@@ -204,14 +204,14 @@ impl Qwen4MtpHead {
                     c.rope_theta,
                     &c.rope_scaling,
                     end,
-                    model.matmul_impl,
+                    model.effective_matmul(),
                 )?;
                 (Some(s), ik, ip)
             }
             None => (None, None, None),
         };
 
-        let qkv = self.attn.qkv.forward_with(&h_attn, model.matmul_impl)?;
+        let qkv = self.attn.qkv.forward_with(&h_attn, model.effective_matmul())?;
         let [yq, yk, yv] = qkv.as_slice() else {
             return Err(Error::Internal("MTP qkv yields three outputs".into()));
         };
@@ -281,14 +281,14 @@ impl Qwen4MtpHead {
             )?,
             None => o,
         };
-        let y_attn = self.attn.o.forward_with(&o, model.matmul_impl)?;
+        let y_attn = self.attn.o.forward_with(&o, model.effective_matmul())?;
         res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
 
         // 3. Qwen4 MoE / FFN sub-block
-        let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
+        let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
         let inj_ffn =
             inj_ffn.ok_or_else(|| Error::Internal("MTP hc_ffn missing inject".into()))?;
-        let y_ffn = self.ffn.forward_with(&h_ffn, model.matmul_impl)?;
+        let y_ffn = self.ffn.forward_with(&h_ffn, model.effective_matmul())?;
         res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
 
         if !compute_logits {
@@ -296,7 +296,7 @@ impl Qwen4MtpHead {
         }
 
         // 4. `hc_head` + shared `model.head` (`output.weight`)
-        let (h_mtp, _) = self.hc_head.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
+        let (h_mtp, _) = self.hc_head.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
         let logits = model.logits_from_hidden(&h_mtp.try_reshape(&[b * t, d])?)?;
         Ok((res_hc, Some(logits)))
     }
@@ -343,8 +343,8 @@ impl Qwen4MtpHead {
             .try_reshape(&[b, t, 1, d])?
             .try_broadcast_to(&[b, t, hc, d])?;
         let eh_in = Array::try_concatenate(&[&e_norm, &h_norm], 3)?;
-        let res_hc = self.eh_proj.forward_with(&eh_in, model.matmul_impl)?;
-        let (h_attn, _) = self.hc_attn.forward_with_unit(&res_hc, model.matmul_impl, unit_d)?;
+        let res_hc = self.eh_proj.forward_with(&eh_in, model.effective_matmul())?;
+        let (h_attn, _) = self.hc_attn.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
 
         let (idx_buf, pool_buf) = match &self.indexer {
             Some(idx) => idx.record_keys_only(
@@ -357,11 +357,11 @@ impl Qwen4MtpHead {
                 c.rope_theta,
                 &c.rope_scaling,
                 end,
-                model.matmul_impl,
+                model.effective_matmul(),
             )?,
             None => (None, None),
         };
-        let kv = self.attn.qkv.forward_from(1, &h_attn, model.matmul_impl)?;
+        let kv = self.attn.qkv.forward_from(1, &h_attn, model.effective_matmul())?;
         let [yk, yv] = kv.as_slice() else {
             return Err(Error::Internal("MTP qkv tail yields K and V outputs".into()));
         };

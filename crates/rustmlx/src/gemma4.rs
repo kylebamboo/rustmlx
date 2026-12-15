@@ -258,7 +258,7 @@ pub(crate) fn forward_hidden_tapped(
     let mut captured: Vec<Option<Array>> = vec![None; n];
     steer::check(&model.steer, n, b)?;
     let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
-    let mm = model.matmul_impl;
+    let mm = model.effective_matmul();
 
     for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate().take(stop_at + 1) {
         let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
@@ -303,7 +303,7 @@ pub(crate) fn forward_hidden_tapped(
         let o = match cache.as_deref() {
             None => AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?,
             Some(ca) => {
-                let (o, kv) = ca.attend_window(i, &q, &k, &v, 1.0, window, model.attn_impl)?;
+                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
                 new_kv.push(Some(kv));
                 o
             }

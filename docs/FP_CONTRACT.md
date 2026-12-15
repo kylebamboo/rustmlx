@@ -11,7 +11,27 @@ guarantees are void until this document has been re-checked.
 |---|---|---|
 | T0 | Same input, chip and OS → same bits on every run | required for every kernel |
 | T1 | Same bits across Apple GPU generations and macOS updates | verified on M3 Ultra & M4 Pro (`docs/fp-baselines/`); re-run `fpcheck --full` on each new chip/OS |
-| **T2** | GPU output == `reference` crate output, bit for bit | **the contract for every kernel** |
+| **T2** | GPU output == `reference` crate output, bit for bit | **the contract for every T2 kernel, library API, and training entry point** |
+
+## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
+
+Production inference CLIs (`serve`, `generate`, `bench-prefill`, `bench-decode`, `bench-long`,
+`long-context`, `eval-ppl`) default to **`ExecMode::Fast`** (hardware `simdgroup_matrix` 8×8
+units on Apple7+ GPUs, `math_mode(fast)`, `fp contract(on)`), while **`--exact`** and **`--t2`**
+route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
+
+- **Default boundary:** Library APIs (`Array`, `LlamaModel::load`, `Gguf::load_model`,
+  `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
+  `full-train`, `imatrix`), autodiff (`grad::value_and_grad`), and the entire T2 test suite
+  stay strictly on **`ExecMode::Exact` (T2)** by default. Autodiff and training refuse `ExecMode::Fast`.
+- **Mechanical shader & archive isolation:** All T1 shaders live under
+  `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
+  `gguf_policies_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`),
+  compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
+  `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
+  `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
+- **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
+  `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.
 
 ## Compilation (enforced by `CompileOptions::bit_exact()` + `msl/prelude.metal`)
 

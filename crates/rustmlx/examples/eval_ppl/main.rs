@@ -56,7 +56,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--f32-residual]";
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -78,6 +78,7 @@ pub struct Args {
     pub prefill_chunk: Option<usize>,
     pub attn: Option<String>,
     pub matmul: Option<String>,
+    pub exact_t2: bool,
     pub f32_residual: bool,
 }
 
@@ -132,6 +133,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "-c" | "--ctx-size" => a.n_ctx = Some(num(val()?)?),
             "--chunks" => a.chunks = Some(num(val()?)?),
             "--cpu" => a.cpu = true,
+            "--exact" | "--t2" => a.exact_t2 = true,
             "--kl-divergence-base" => a.kl_base = Some(val()?),
             "--kl-divergence" => a.kl = true,
             "--save-logits" => a.save_logits = Some(val()?),
@@ -308,6 +310,11 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         if let Some(s) = &a.matmul {
             model.matmul_impl = s.parse()?;
         }
+        model.exec_mode = if a.cpu || a.exact_t2 {
+            rustmlx::ExecMode::Exact
+        } else {
+            rustmlx::ExecMode::Fast
+        };
         // the KV cache mode against this model (refused before any output file is created)
         let kv = match a.kv_mode()? {
             Some((attn, cfg)) => {

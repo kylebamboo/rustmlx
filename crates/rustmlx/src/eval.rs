@@ -34,6 +34,9 @@ mod argmax;
 mod argsort;
 mod attention;
 mod cpu;
+pub(crate) mod fast_attn;
+pub(crate) mod fast_matmul;
+pub(crate) mod fast_quant;
 mod gpu;
 pub(crate) mod matmul;
 mod order;
@@ -41,6 +44,8 @@ mod params;
 mod plan;
 pub(crate) mod profile;
 pub(crate) mod quant;
+#[cfg(test)]
+mod quant_tests;
 mod region;
 #[cfg(test)]
 mod region_tests;

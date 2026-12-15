@@ -24,7 +24,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
+            "usage: rustmlx bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant q8|q4] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
@@ -38,6 +38,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut matmul_impl = rustmlx::MatmulImpl::Exact;
     let mut yarn: Option<f64> = None;
     let mut f32_residual = false;
+    let mut exact_t2 = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -51,6 +52,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--quant" => kv.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
             "--kv-dtype" => kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
             "--f32-residual" => f32_residual = true,
+            "--exact" | "--t2" => exact_t2 = true,
             _ => pos.push(a.clone()),
         }
     }
@@ -70,6 +72,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     };
     m.attn_impl = attn_impl;
     m.matmul_impl = matmul_impl;
+    m.exec_mode = if exact_t2 { rustmlx::ExecMode::Exact } else { rustmlx::ExecMode::Fast };
     if let Some(f) = yarn {
         let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f}, "original_max_position_embeddings": 32768}}}}"#);
         let json = rustmlx::json::parse(&cfg).map_err(|e| rustmlx::Error::InvalidArgument(format!("--yarn: {e:?}")))?;

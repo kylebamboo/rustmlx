@@ -39,7 +39,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
+            "usage: rustmlx bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--f32-residual]"
         );
         return Ok(());
     }
@@ -47,6 +47,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let timeline = args.iter().any(|a| a == "--timeline");
     let profile = trace || args.iter().any(|a| a == "--profile");
     let f32_residual = args.iter().any(|a| a == "--f32-residual");
+    let exact_t2 = args.iter().any(|a| a == "--exact" || a == "--t2");
     // --attn VALUE or --attn=VALUE; --matmul VALUE or --matmul=VALUE
     let attn = match args.iter().position(|a| a == "--attn") {
         Some(i) => args.get(i + 1).map_or(Err(rustmlx::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
@@ -73,6 +74,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             && *a != "--trace"
             && *a != "--timeline"
             && *a != "--f32-residual"
+            && *a != "--exact"
+            && *a != "--t2"
             && *a != "--attn"
             && !a.starts_with("--attn=")
             && *a != "--matmul"
@@ -107,6 +110,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     };
     m.attn_impl = attn;
     m.matmul_impl = matmul;
+    m.exec_mode = if exact_t2 { rustmlx::ExecMode::Exact } else { rustmlx::ExecMode::Fast };
     let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, ..Default::default() })?;
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();

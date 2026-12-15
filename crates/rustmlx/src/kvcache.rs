@@ -544,14 +544,25 @@ impl KvCache {
     /// `len .. len + T` and attend `q` [1, H, T, D] over the cache. Returns the attention output
     /// [1, H, T, D] and the layer's new stores (to commit).
     pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
-        self.attend_window(i, q, k, v, scale, 0, attn)
+        self.attend_window_mode(i, q, k, v, scale, 0, attn, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, (Array, Array))> {
+        self.attend_window_mode(i, q, k, v, scale, 0, attn, fast_attn)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_window(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
+        self.attend_window_mode(i, q, k, v, scale, layer_window, attn, false)
     }
 
     /// As [`KvCache::attend`], with an optional intrinsic per-layer sliding-window width `layer_window`
     /// (`0`: full causal history; `> 0`: `AttnMask::Causal { offset, window: layer_window }` when the
-    /// cache itself is in full unquantised mode).
+    /// cache itself is in full unquantised mode) and `fast_attn` for T1 `simdgroup_matrix` prefill.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_window(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend_window_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, (Array, Array))> {
         let cfg = &self.config;
         if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some()) {
             return Err(Error::Unsupported("per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into()));
@@ -629,13 +640,21 @@ impl KvCache {
         let o = match (cfg.window, cfg.quant) {
             (None, None) => {
                 let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
+                let use_t1 = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256);
                 let w0 = match (layer_window as usize, eff) {
                     (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
                     (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
                     _ => 0,
                 };
                 let sub_off = u32_of(offset - w0, "context")?;
-                eff.attend(q, &kb.try_slice(2, w0, need)?, &vb.try_slice(2, w0, need)?, scale, AttnMask::Causal { offset: sub_off, window: layer_window })?
+                let ks = kb.try_slice(2, w0, need)?;
+                let vs = vb.try_slice(2, w0, need)?;
+                let mask = AttnMask::Causal { offset: sub_off, window: layer_window };
+                if use_t1 {
+                    Array::try_fast_flash_attention(q, &ks, &vs, scale, mask)?
+                } else {
+                    eff.attend(q, &ks, &vs, scale, mask)?
+                }
             }
             // flash over the 8-bit cache: one node reading the packed rows, any T
             (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
