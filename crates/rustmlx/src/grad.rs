@@ -314,7 +314,10 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::GdnConvShiftBatch { .. }
         | Prim::GdnPreBatch1 { .. }
         | Prim::GdnGdrBatch1 => {
-            return Err(Error::Unsupported("autodiff through fused T=1 GDN decode is not supported".into()));
+            return Err(Error::Unsupported("autodiff through fused GDN decode is not supported".into()));
+        }
+        Prim::HcReduce { .. } | Prim::HcCombine { .. } => {
+            return Err(Error::Unsupported("autodiff through fused HC kernels is not supported".into()));
         }
         Prim::FastMatmul
         | Prim::FastGgufMatmul(_)

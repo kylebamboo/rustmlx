@@ -7,7 +7,7 @@
 //! arbitrary context offset (`0-ULP` identical to `B` independent `forward()` calls under `Exact`).
 
 use super::{
-    PleLayer, QsaIndexer, QsaSelection, Qwen4Extra, append_kv_4d, grouped_rms_norm_with, hc_combine,
+    PleLayer, QsaIndexer, QsaSelection, Qwen4Extra, append_kv_4d, grouped_rms_norm_with, hc_combine_fused,
     qsa::MAX_EXACT_F32_POOLS, sparse_gqa_attention_cached_with,
 };
 use crate::linear::{conv_of_rows, sigmoid_f32, silu_f32};
@@ -445,12 +445,12 @@ pub(crate) fn forward_batch_tokens(
                 a.o.forward_with(&o, mm)?
             }
         };
-        res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_attn, &inj_attn)?;
 
         let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, mm, Some(&q4.unit_d))?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
         let y_ffn = layer.mlp.forward_with(&h_ffn, mm)?;
-        res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
     }
 
     // Build head_hc, logits, and captured res_hc slices BEFORE committing any cache (atomic error).

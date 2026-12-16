@@ -651,6 +651,8 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::GdnConvShiftBatch { .. } => [27, 0],
         Prim::GdnPreBatch1 { .. } => [28, 0],
         Prim::GdnGdrBatch1 => [29, 0],
+        Prim::HcReduce { .. } => [30, 0],
+        Prim::HcCombine { .. } => [31, 0],
         Prim::FastQsaAttention { .. } => [21, 0],
         Prim::FastRelSinkAttention { .. } => [22, 0],
         Prim::FastGatherGgufAct { fmt, .. } => [23, fmt as u8],

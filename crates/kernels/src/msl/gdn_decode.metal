@@ -513,3 +513,63 @@ RX_INSTANTIATE("gdr_t1_batch_f32_e5", rx_gdr_t1_batch_f32, 5)
 RX_INSTANTIATE("gdr_t1_batch_f32_e6", rx_gdr_t1_batch_f32, 6)
 RX_INSTANTIATE("gdr_t1_batch_f32_e7", rx_gdr_t1_batch_f32, 7)
 RX_INSTANTIATE("gdr_t1_batch_f32_e8", rx_gdr_t1_batch_f32, 8)
+
+// ---- Fused Qwen4 Hyper-Connection stream reduce & combine (0-ULP T2) ----
+
+struct RxHcParams {
+    uint bt, hc, d, _pad;
+    float inv_hc;
+    float _pad2;
+};
+
+// `out[bt, d] = inv_hc * sum_{s=0..hc-1} (xn[bt, s, d] * R_dt(sigmoid(gate[bt, s, d])))`
+// Grid: (ceil(d / RX_TG), bt, 1), RX_TG threads/TG.
+template <typename T>
+[[kernel]] void rx_hc_reduce(device const typename T::bits* xn   [[buffer(0)]],
+                             device const typename T::bits* gate [[buffer(1)]],
+                             device typename T::bits*       out  [[buffer(2)]],
+                             constant RxHcParams&           P    [[buffer(3)]],
+                             uint2 tg  [[threadgroup_position_in_grid]],
+                             uint  tid [[thread_index_in_threadgroup]]) {
+    const uint d = tg.x * RX_TG + tid;
+    const uint bt = tg.y;
+    if (d >= P.d || bt >= P.bt) return;
+    const ulong base = ulong(bt) * P.hc * P.d + d;
+    float acc = 0.0f;
+    for (uint s = 0u; s < P.hc; ++s) {
+        const ulong idx = base + ulong(s) * P.d;
+        const float sig = T::load(T::store(rx_gdn_sigmoid(T::load(gate[idx]))));
+        const float prod = T::load(T::store(T::load(xn[idx]) * sig));
+        acc = (s == 0u) ? prod : T::load(T::store(acc + prod));
+    }
+    out[ulong(bt) * P.d + d] = T::store(acc * P.inv_hc);
+}
+
+RX_INSTANTIATE("hc_reduce_f32", rx_hc_reduce, RxF32)
+RX_INSTANTIATE("hc_reduce_f16", rx_hc_reduce, RxF16)
+RX_INSTANTIATE("hc_reduce_bf16", rx_hc_reduce, RxBF16)
+
+// `out[bt, s, d] = res_hc[bt, s, d] + block_out[bt, d] * (2 * R_dt(sigmoid(inject[bt, s])))`
+// Grid: (ceil(d / RX_TG), bt, hc), RX_TG threads/TG.
+template <typename T>
+[[kernel]] void rx_hc_combine(device const typename T::bits* res_hc    [[buffer(0)]],
+                              device const typename T::bits* block_out [[buffer(1)]],
+                              device const typename T::bits* inject    [[buffer(2)]],
+                              device typename T::bits*       out       [[buffer(3)]],
+                              constant RxHcParams&           P         [[buffer(4)]],
+                              uint3 tg  [[threadgroup_position_in_grid]],
+                              uint  tid [[thread_index_in_threadgroup]]) {
+    const uint d = tg.x * RX_TG + tid;
+    const uint bt = tg.y;
+    const uint s = tg.z;
+    if (d >= P.d || bt >= P.bt || s >= P.hc) return;
+    const float sig = T::load(T::store(rx_gdn_sigmoid(T::load(inject[ulong(bt) * P.hc + s]))));
+    const float w = T::load(T::store(sig * 2.0f));
+    const float scaled = T::load(T::store(T::load(block_out[ulong(bt) * P.d + d]) * w));
+    const ulong idx = (ulong(bt) * P.hc + s) * P.d + d;
+    out[idx] = T::store(T::load(res_hc[idx]) + scaled);
+}
+
+RX_INSTANTIATE("hc_combine_f32", rx_hc_combine, RxF32)
+RX_INSTANTIATE("hc_combine_f16", rx_hc_combine, RxF16)
+RX_INSTANTIATE("hc_combine_bf16", rx_hc_combine, RxBF16)

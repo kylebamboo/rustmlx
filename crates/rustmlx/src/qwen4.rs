@@ -9,6 +9,7 @@ use crate::nn::{KvCache, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 mod batch_decode;
+pub(crate) mod hc;
 mod mtp;
 mod mtp_batch;
 mod mtp_draft;
@@ -78,10 +79,14 @@ impl HcMixer {
     }
 
     pub fn forward_with(&self, res_hc: &Array, mm: crate::MatmulImpl) -> Result<(Array, Option<Array>)> {
-        self.forward_with_unit(res_hc, mm, None)
+        self.forward_with_opts(res_hc, mm, None, false)
     }
 
     pub(crate) fn forward_with_unit(&self, res_hc: &Array, mm: crate::MatmulImpl, unit_d: Option<&Array>) -> Result<(Array, Option<Array>)> {
+        self.forward_with_opts(res_hc, mm, unit_d, true)
+    }
+
+    pub(crate) fn forward_with_opts(&self, res_hc: &Array, mm: crate::MatmulImpl, unit_d: Option<&Array>, fuse_hc: bool) -> Result<(Array, Option<Array>)> {
         let &[b, t, hc, d] = res_hc.shape() else {
             return Err(Error::InvalidArgument(format!("HcMixer expects [B, T, Hc, D], got {:?}", res_hc.shape())));
         };
@@ -109,6 +114,9 @@ impl HcMixer {
         };
         let lo_act = silu_f32(&lo.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let gate = self.up.forward_with(&lo_act, mm)?;
+        if fuse_hc && hc >= 1 && dt.is_float() {
+            return Ok((hc::try_hc_reduce(&xn, &gate, b, t, hc, d)?, inj));
+        }
         let sig = sigmoid_f32(&gate.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let gated = xn.try_binary(&sig, BinaryOp::Mul)?.try_reshape(&[b, t, hc, d])?;
         let stream = |s: usize| gated.try_slice(2, s, s + 1)?.try_reshape(&[b, t, d]);
@@ -123,10 +131,21 @@ impl HcMixer {
 /// Post-layer Hyper-Connection combine: `res_hc + block_out * (2 * sigmoid(inject))`
 /// (docs/FP_CONTRACT_QWEN4.md §1).
 pub fn hc_combine(res_hc: &Array, block_out: &Array, inject: &Array) -> Result<Array> {
+    hc_combine_with(res_hc, block_out, inject, false)
+}
+
+pub(crate) fn hc_combine_fused(res_hc: &Array, block_out: &Array, inject: &Array) -> Result<Array> {
+    hc_combine_with(res_hc, block_out, inject, true)
+}
+
+pub(crate) fn hc_combine_with(res_hc: &Array, block_out: &Array, inject: &Array, fuse_hc: bool) -> Result<Array> {
     let &[b, t, hc, d] = res_hc.shape() else {
         return Err(Error::InvalidArgument(format!("hc_combine expects [B, T, Hc, D], got {:?}", res_hc.shape())));
     };
     let (dt, dev) = (res_hc.dtype(), res_hc.device());
+    if fuse_hc && hc >= 1 && dt.is_float() {
+        return hc::try_hc_combine(res_hc, block_out, inject, b, t, hc, d);
+    }
     let two = Array::scalar(2.0, dev)?.try_astype(dt)?;
     let w = sigmoid_f32(&inject.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_binary(&two, BinaryOp::Mul)?.try_reshape(&[b, t, hc, 1])?;
     let scaled = block_out.try_reshape(&[b, t, 1, d])?.try_binary(&w, BinaryOp::Mul)?;
@@ -269,7 +288,8 @@ pub(crate) fn forward_hidden(
             }
         }
 
-        let (h_attn, inj_attn) = ql.hc_attn.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
+        let fuse_hc = cache.is_some();
+        let (h_attn, inj_attn) = ql.hc_attn.forward_with_opts(&res_hc, model.effective_matmul(), Some(&q4.unit_d), fuse_hc)?;
         let inj_attn = inj_attn.ok_or_else(|| Error::Internal("layer hc_attn missing inject".into()))?;
 
         let y_attn = match &layer.mixer {
@@ -377,15 +397,15 @@ pub(crate) fn forward_hidden(
                 crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?
             }
         };
-        res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
+        res_hc = hc_combine_with(&res_hc, &y_attn, &inj_attn, fuse_hc)?;
 
-        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
+        let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_opts(&res_hc, model.effective_matmul(), Some(&q4.unit_d), fuse_hc)?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
         let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
-        res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
+        res_hc = hc_combine_with(&res_hc, &y_ffn, &inj_ffn, fuse_hc)?;
     }
 
-    let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, model.effective_matmul(), Some(&q4.unit_d))?;
+    let (head_out, _) = q4.head_hc.forward_with_opts(&res_hc, model.effective_matmul(), Some(&q4.unit_d), cache.is_some())?;
     if let Some(ca) = cache {
         if ca.qwen4_capture_res_hc {
             ca.qwen4_last_res_hc = Some(res_hc);

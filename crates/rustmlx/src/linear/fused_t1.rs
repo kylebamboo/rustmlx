@@ -161,7 +161,7 @@ pub(crate) fn encode_post_gpu(
     Ok(1)
 }
 
-pub(super) fn read_bits(st: &Storage, a: &Array) -> Result<Win<u32>> {
+pub(crate) fn read_bits(st: &Storage, a: &Array) -> Result<Win<u32>> {
     let (lo, hi) = span(a.shape(), a.strides(), a.offset());
     Ok(Win::new(st.read_bits_range(a.dtype(), lo, hi)?, lo))
 }
@@ -171,7 +171,7 @@ pub(super) fn silu_cpu(x: f32) -> f32 {
     div(x, add(1.0, reference::math::exp_f32(-x)))
 }
 
-pub(super) fn sigmoid_cpu(x: f32) -> f32 {
+pub(crate) fn sigmoid_cpu(x: f32) -> f32 {
     use reference::ops::{add, div};
     div(1.0, add(1.0, reference::math::exp_f32(-x)))
 }

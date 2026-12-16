@@ -344,6 +344,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             crate::linear::batch_t1::run_pre_batch_cpu(hk, hv, dk, dv, kk, inputs, ins)?
         }
         Prim::GdnGdrBatch1 => crate::linear::batch_t1::run_gdr_batch_cpu(inputs, ins)?,
+        Prim::HcReduce { hc } => crate::qwen4::hc::run_hc_reduce_cpu(hc, node, inputs, ins)?,
+        Prim::HcCombine { hc } => crate::qwen4::hc::run_hc_combine_cpu(hc, node, inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } | Prim::FastFlashAttention { scale_bits, mask } => {
             crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?
         }

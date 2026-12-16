@@ -163,8 +163,12 @@ pub(crate) enum Prim {
     GdnConvShiftBatch { kk: u32 },
     /// Pointer-array batched GDN pre-GDR across `B` slots (`T=1` per slot, 0-ULP T2).
     GdnPreBatch1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32 },
-    /// Pointer-array batched GDN GDR recurrence across `B` slots (`T=1` per slot, 0-ULP T2).
+    /// Pointer-array batched GDN GDR recurrence across `B` slots (`T>=1` per slot, 0-ULP T2).
     GdnGdrBatch1,
+    /// Fused Qwen4 Hyper-Connection stream reduce (`0-ULP` T2): `inv_hc * sum_s(xn * sigmoid(gate))`.
+    HcReduce { hc: u32 },
+    /// Fused Qwen4 Hyper-Connection residual combine (`0-ULP` T2): `res_hc + block_out * (2 * sigmoid(inject))`.
+    HcCombine { hc: u32 },
     /// Its VJP over one chunk (`crate::linear::grad`); inputs [q, k, v, alpha, beta, state, dy, dS] -> f32
     /// [Kc | Qc | dv | dbeta | dalpha | dS0] (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
     GatedDeltaRuleVjp,

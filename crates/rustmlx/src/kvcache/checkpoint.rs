@@ -446,6 +446,13 @@ impl KvCache {
     /// (`base_len + 1 <= keep <= self.len`), restoring the exact recurrent state at `keep`.
     #[doc(hidden)]
     pub fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
+        self.truncate_speculative_no_eval(keep)?;
+        crate::eval(&self.arrays())
+    }
+
+    /// As [`KvCache::truncate_speculative`] without calling `crate::eval` on recurrent caches,
+    /// so multi-slot batch verification can drain all rejected slots' lazy rollbacks in one `eval`.
+    pub(crate) fn truncate_speculative_no_eval(&mut self, keep: usize) -> Result<()> {
         self.capture_spec_steps = false;
         if !self.has_recurrent_state() {
             self.spec_steps = None;
@@ -454,7 +461,6 @@ impl KvCache {
         self.verify_prefix_stores(keep)?;
         if keep == self.len {
             self.spec_steps = None;
-            crate::eval(&self.arrays())?;
             return Ok(());
         }
         if self.inkling2_conv.iter().any(Option::is_some) {
@@ -483,7 +489,6 @@ impl KvCache {
             self.qwen4_prev_tokens = steps.qwen4_prev_tokens[idx].clone();
         }
         self.len = keep;
-        crate::eval(&self.arrays())?;
         Ok(())
     }
 

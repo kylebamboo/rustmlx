@@ -88,7 +88,7 @@ impl Domain {
             Domain::MlaAttn
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
-        } else if name.starts_with("gdr_") || name.starts_with("gdn_") {
+        } else if name.starts_with("gdr_") || name.starts_with("gdn_") || name.starts_with("hc_") {
             Domain::LinearAttn
         } else if name.starts_with("attention_") || name.starts_with("attn_") || name.starts_with("kv_") {
             Domain::AttnKv

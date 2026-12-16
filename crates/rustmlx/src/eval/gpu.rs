@@ -481,6 +481,12 @@ pub(super) fn encode_gpu(
         Prim::GdnGdrBatch1 => {
             dispatches = crate::linear::batch_t1::encode_gdr_batch_gpu((ctx, enc), inputs, ins, out)?;
         }
+        Prim::HcReduce { hc } => {
+            dispatches = crate::qwen4::hc::encode_hc_reduce_gpu((ctx, enc), hc, node, inputs, ins, out)?;
+        }
+        Prim::HcCombine { hc } => {
+            dispatches = crate::qwen4::hc::encode_hc_combine_gpu((ctx, enc), hc, node, inputs, ins, out)?;
+        }
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;

@@ -2,7 +2,7 @@
 //! stateless 1-layer KV / QSA pool cache (`docs/FP_CONTRACT_QWEN4.md` §5).
 
 use super::{
-    HcMixer, QsaIndexer, append_kv_4d, grouped_rms_norm_with, hc_combine,
+    HcMixer, QsaIndexer, append_kv_4d, grouped_rms_norm_with, hc_combine_fused,
     sparse_gqa_attention_cached_with, sparse_gqa_attention_gathered,
 };
 use crate::kvcache::KvCacheConfig;
@@ -291,14 +291,14 @@ impl Qwen4MtpHead {
             None => o,
         };
         let y_attn = self.attn.o.forward_with(&o, model.effective_matmul())?;
-        res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_attn, &inj_attn)?;
 
         // 3. Qwen4 MoE / FFN sub-block
         let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
         let inj_ffn =
             inj_ffn.ok_or_else(|| Error::Internal("MTP hc_ffn missing inject".into()))?;
         let y_ffn = self.ffn.forward_with(&h_ffn, model.effective_matmul())?;
-        res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
         if !compute_logits {
             return Ok((res_hc, None));

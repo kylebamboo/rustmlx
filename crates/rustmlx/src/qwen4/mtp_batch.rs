@@ -6,7 +6,7 @@
 //! per-slot `forward_step` / `populate_state_only` under `ExecMode::Exact`).
 
 use super::{
-    QsaSelection, Qwen4MtpHead, Qwen4MtpState, append_kv_4d, grouped_rms_norm_with, hc_combine,
+    QsaSelection, Qwen4MtpHead, Qwen4MtpState, append_kv_4d, grouped_rms_norm_with, hc_combine_fused,
     qsa::MAX_EXACT_F32_POOLS, sparse_gqa_attention_cached_with,
 };
 use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
@@ -342,12 +342,12 @@ impl Qwen4MtpHead {
             None => o,
         };
         let y_attn = self.attn.o.forward_with(&o, mm)?;
-        res_hc = hc_combine(&res_hc, &y_attn, &inj_attn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_attn, &inj_attn)?;
 
         let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, mm, unit_d)?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("MTP hc_ffn missing inject".into()))?;
         let y_ffn = self.ffn.forward_with(&h_ffn, mm)?;
-        res_hc = hc_combine(&res_hc, &y_ffn, &inj_ffn)?;
+        res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
         let logits = if compute_logits {
             let (head_out, _) = self.hc_head.forward_with_unit(&res_hc, mm, unit_d)?;

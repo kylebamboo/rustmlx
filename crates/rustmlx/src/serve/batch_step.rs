@@ -37,6 +37,40 @@ pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usiz
     }
 }
 
+/// Chunk-aware adaptive MTP depth for `B >= 2`:
+/// - Open-ended prose (`grammar_session.is_none()`): `K = 0` (`98.6 tok/s`, beats `80.4` at `K=3`).
+/// - Strict-grammar workloads where all slots in the chunk have an active grammar session and
+///   rolling acceptance stays `>= 0.70` (after 4 warmup draft steps): enables `K = configured_k.min(3)`
+///   to capture the `~3.5 tok/slot/step` strict-JSON multiplier on top of ragged MT batched GDN.
+#[inline]
+fn slot_qualifies_for_batch_mtp(has_grammar: bool, draft_steps: usize, accept_rate: Option<f32>) -> bool {
+    has_grammar && (draft_steps < 4 || accept_rate.is_some_and(|r| r >= 0.70))
+}
+
+fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
+    if configured_k == 0 {
+        return 0;
+    }
+    let base = effective_batch_mtp_k(chunk.len(), configured_k);
+    if base > 0 {
+        return base;
+    }
+    let high_accept_grammar = chunk.iter().all(|item| {
+        slots[item.idx].active.as_ref().is_some_and(|act| {
+            slot_qualifies_for_batch_mtp(
+                act.grammar_session.is_some(),
+                act.mtp_stats.draft_steps,
+                act.mtp_stats.accept_rate(),
+            )
+        })
+    });
+    if high_accept_grammar {
+        configured_k.min(3)
+    } else {
+        0
+    }
+}
+
 struct ReadySlot {
     idx: usize,
     sampled: u32,
@@ -377,6 +411,7 @@ fn run_decode_chunk(
     let mut sync_slot_indices: Vec<usize> = Vec::new();
     let mut sync_hcs: Vec<Array> = Vec::new();
     let mut sync_tokens: Vec<Vec<u32>> = Vec::new();
+    let mut truncated_indices: Vec<usize> = Vec::new();
     let mut completed_indices: Vec<usize> = Vec::new();
     let mut row_cursor = 0usize;
     *clock += 1;
@@ -454,8 +489,11 @@ fn run_decode_chunk(
             };
             if done || v_tok != d_tok {
                 let keep = p.base_len + 1 + i;
-                slot.cache.truncate_speculative(keep)?;
+                slot.cache.truncate_speculative_no_eval(keep)?;
                 slot.cached_tokens.truncate(keep);
+                if !done {
+                    truncated_indices.push(p.idx);
+                }
                 if i > 0 {
                     sync_slot_indices.push(p.idx);
                     sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
@@ -506,8 +544,11 @@ fn run_decode_chunk(
             mtp.populate_state_only_batch(model, &hc_refs, &tok_refs, &mut mtp_states)?;
         }
     }
-    if !completed_indices.is_empty() {
+    if !completed_indices.is_empty() || !truncated_indices.is_empty() {
         let mut roots: Vec<&Array> = Vec::new();
+        for &idx in &truncated_indices {
+            roots.extend(slots[idx].cache.arrays());
+        }
         for &idx in &completed_indices {
             roots.extend(slots[idx].cache.arrays());
             if let Some(ms) = slots[idx].mtp_state.as_ref() {
@@ -621,13 +662,13 @@ pub(super) fn step_ready_decode_batch(
         .qwen4
         .as_deref()
         .and_then(|q| q.mtp.as_deref())
-        .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
+        .filter(|_| allow_spec_lookup && mtp_draft_k > 0 && model.adapter.is_none());
     for chunk in ready_decode.chunks(MAX_DECODE_BATCH) {
         if chunk.len() < 2 {
             route_to_fallback(slots, chunk, &mut fallback_slots);
             continue;
         }
-        let chunk_mtp_k = effective_batch_mtp_k(chunk.len(), mtp_draft_k);
+        let chunk_mtp_k = effective_chunk_mtp_k(slots, chunk, mtp_draft_k);
         let chunk_q4_mtp = q4_mtp.filter(|_| chunk_mtp_k > 0);
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, chunk_q4_mtp, allow_prefix_reuse, allow_spec_lookup,
@@ -647,7 +688,7 @@ pub(super) fn step_ready_decode_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::effective_batch_mtp_k;
+    use super::{effective_batch_mtp_k, slot_qualifies_for_batch_mtp};
 
     #[test]
     fn effective_batch_mtp_k_caps_single_and_disables_batched() {
@@ -659,5 +700,17 @@ mod tests {
         assert_eq!(effective_batch_mtp_k(2, 3), 0);
         assert_eq!(effective_batch_mtp_k(4, 3), 0);
         assert_eq!(effective_batch_mtp_k(4, 0), 0);
+    }
+
+    #[test]
+    fn adaptive_batch_mtp_requires_grammar_and_high_acceptance_after_warmup() {
+        assert!(!slot_qualifies_for_batch_mtp(false, 0, None));
+        assert!(!slot_qualifies_for_batch_mtp(false, 10, Some(0.95)));
+        assert!(slot_qualifies_for_batch_mtp(true, 0, None));
+        assert!(slot_qualifies_for_batch_mtp(true, 3, Some(0.50)));
+        assert!(slot_qualifies_for_batch_mtp(true, 4, Some(0.70)));
+        assert!(slot_qualifies_for_batch_mtp(true, 10, Some(0.88)));
+        assert!(!slot_qualifies_for_batch_mtp(true, 4, Some(0.69)));
+        assert!(!slot_qualifies_for_batch_mtp(true, 4, None));
     }
 }
