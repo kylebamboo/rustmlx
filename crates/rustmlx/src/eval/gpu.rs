@@ -374,7 +374,7 @@ pub(super) fn encode_gpu(
             matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
         }
         Prim::FastMatmul => {
-            super::fast_matmul::encode_gpu(ctx, enc, node, inputs, ins, out)?;
+            dispatches = super::fast_matmul::encode_gpu(ctx, enc, node, inputs, ins, out, scratch)?;
         }
         Prim::SegMatmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;

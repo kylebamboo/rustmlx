@@ -43,8 +43,9 @@ impl T1DenseParams {
 }
 
 /// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mm{64,32,16}_*` (`simdgroup_matrix` 8x8) when
-/// hardware supports `Apple7+` and `M >= 8`, falling back to T2 `matvec` for tiny `M < 8` decode
-/// rows (which are memory-bandwidth bound).
+/// hardware supports `Apple7+` and `M >= 8`, with automatic Split-K for narrow-N / large-K `M <= 16`
+/// projections, falling back to T2 `matvec` for tiny `M < 8` decode rows.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
@@ -52,7 +53,8 @@ pub(crate) fn encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
-) -> Result<()> {
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
     let p = matmul_params(&inputs[0], &inputs[1])?;
     let tag = matmul::dtype_tag(inputs[0].dtype(), node.dtype());
     if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_gemm(p.m) || p.k == 0 {
@@ -62,16 +64,10 @@ pub(crate) fn encode_gpu(
         enc.set_buffer(1, ins[1].buffer(), 0);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &p.to_bytes());
-        return matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup());
+        matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
+        return Ok(1);
     }
 
-    let (bm, bn, tg_threads, kname) = if p.m <= 16 {
-        (16usize, 8usize, 64usize, format!("t1_dense_mm16_{tag}"))
-    } else if !super::params::use_t1_gemm_mm64(p.m) {
-        (32usize, 64usize, 128usize, format!("t1_dense_mm32_{tag}"))
-    } else {
-        (64usize, 64usize, 256usize, format!("t1_dense_mm64_{tag}"))
-    };
     let dp = T1DenseParams {
         m: p.m,
         n: p.n,
@@ -86,6 +82,65 @@ pub(crate) fn encode_gpu(
         b_cs: p.b_cs,
         b_off: p.b_off,
     };
+
+    if p.m <= 16 && p.k >= 512 {
+        let base_tgs = (p.n as usize).div_ceil(8) * (p.batch as usize);
+        let n_k32 = (p.k as usize).div_ceil(32);
+        let out_elems = (p.batch as usize) * (p.m as usize) * (p.n as usize);
+        if base_tgs < 128 && out_elems > 0 && out_elems <= u32::MAX as usize {
+            let want = 256usize.div_ceil(base_tgs.max(1));
+            let mut split_shift = 0u32;
+            while (1usize << (split_shift + 1)) <= want
+                && (1usize << (split_shift + 1)) <= 16
+                && (1usize << (split_shift + 1)) <= n_k32 / 2
+                && (1usize << (split_shift + 1))
+                    .saturating_mul(out_elems)
+                    .saturating_mul(4)
+                    <= 4 * 1024 * 1024
+            {
+                split_shift += 1;
+            }
+            if split_shift >= 1 {
+                let splits = 1usize << split_shift;
+                let partials = Arc::new(Storage::alloc(splits * out_elems * 4)?);
+                let in_tag = inputs[0].dtype().name();
+                let out_tag = node.dtype().name();
+                let kname = format!("t1_dense_mm16_sk_{in_tag}");
+                let pso = ctx.pipeline(&kname)?;
+                enc.set_pipeline(&pso);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                enc.set_buffer(1, ins[1].buffer(), 0);
+                enc.set_buffer(2, partials.buffer(), 0);
+                enc.set_bytes(3, &dp.to_bytes());
+                enc.set_value(4, split_shift);
+                let grid = MTLSize::new(
+                    (p.n as usize).div_ceil(8),
+                    1,
+                    (p.batch as usize) * splits,
+                );
+                enc.dispatch_threadgroups(grid, MTLSize::x(64));
+
+                let rname = format!("t1_dense_sk_reduce_{out_tag}");
+                let rpso = ctx.pipeline(&rname)?;
+                enc.set_pipeline(&rpso);
+                enc.set_buffer(0, partials.buffer(), 0);
+                enc.set_buffer(1, out.buffer(), 0);
+                enc.set_value(2, out_elems as u32);
+                enc.set_value(3, splits as u32);
+                enc.dispatch_threads(MTLSize::x(out_elems), MTLSize::x(256));
+                scratch.push(partials);
+                return Ok(2);
+            }
+        }
+    }
+
+    let (bm, bn, tg_threads, kname) = if p.m <= 16 {
+        (16usize, 8usize, 64usize, format!("t1_dense_mm16_{tag}"))
+    } else if !super::params::use_t1_gemm_mm64(p.m) {
+        (32usize, 64usize, 128usize, format!("t1_dense_mm32_{tag}"))
+    } else {
+        (64usize, 64usize, 256usize, format!("t1_dense_mm64_{tag}"))
+    };
     let pso = ctx.pipeline(&kname)?;
     enc.set_pipeline(&pso);
     enc.set_buffer(0, ins[0].buffer(), 0);
@@ -98,5 +153,5 @@ pub(crate) fn encode_gpu(
         p.batch as usize,
     );
     enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
-    Ok(())
+    Ok(1)
 }

@@ -715,3 +715,32 @@ fn t1_gguf_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
         }
     }
 }
+
+#[test]
+fn t1_dense_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
+    // Narrow N=257 (Qwen4 MoE router gate) with K=2048 and non-multiple-of-32 K=525;
+    // covers partial M=9, full M=16, transposed W.t(), batch=2, and F32/BF16/F16 dtypes.
+    let n = 257usize;
+    for k in [2048usize, 525usize] {
+        let w_vals: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.017).sin() * 0.3).collect();
+        for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+            let wt = Array::from_slice(&w_vals, &[n, k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap()
+                .try_transpose(&[1, 0])
+                .unwrap();
+            for (b, m) in [(1usize, 16usize), (1, 9), (2, 10)] {
+                let x_vals: Vec<f32> = (0..b * m * k).map(|i| ((i as f32) * 0.029).cos() * 0.25).collect();
+                let x = Array::from_slice(&x_vals, &[b, m, k], Device::Gpu)
+                    .unwrap()
+                    .try_astype(dt)
+                    .unwrap();
+                let fast = x.try_fast_matmul(&wt).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let exact = x.try_matmul(&wt).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let tol = if dt == Dtype::F32 { 2e-3 } else { 5e-2 };
+                check_close(&fast, &exact, tol, tol, &format!("T1 Dense SplitK K={k} B={b} M={m} {dt:?}"));
+            }
+        }
+    }
+}

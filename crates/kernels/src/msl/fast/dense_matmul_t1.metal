@@ -221,3 +221,182 @@ RX_INSTANTIATE("t1_dense_mm16_f16_f32",  t1_dense_mm_impl, half,   half,        
 RX_INSTANTIATE("t1_dense_mm16_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 16, 8,  32, 2)
 RX_INSTANTIATE("t1_dense_mm16_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  16, 8,  32, 2)
 RX_INSTANTIATE("t1_dense_mm16_f32",      t1_dense_mm_impl, float,  float,       float,  16, 8,  32, 2)
+
+// Split-K 16x8x32 dense GEMM for narrow-N / large-K projections (e.g. Qwen4 MoE router gates
+// `[16, 2048] @ [257, 2048]^T`). Splits `K` on 32-element tile boundaries into `1 << split_shift`
+// float partials `[splits, batch, M, N]` reduced by `t1_dense_sk_reduce_<out>`.
+template <typename In, typename Stage>
+kernel void t1_dense_mm16_sk_impl(
+    device const In* A [[buffer(0)]],
+    device const In* B [[buffer(1)]],
+    device float* P [[buffer(2)]],
+    constant T1DenseParams& p [[buffer(3)]],
+    constant uint& split_shift [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 8u;
+    constexpr uint BK = 32u;
+    constexpr uint NSG = 2u;
+    constexpr uint NT = NSG * 32u;
+    constexpr uint A_STRIDE = BK + 8u;
+    constexpr uint B_STRIDE = BN + 8u;
+
+    const uint splits = 1u << split_shift;
+    const uint bz = tgid.z >> split_shift;
+    const uint s = tgid.z & (splits - 1u);
+    const uint m0 = tgid.y * BM;
+    const uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n || bz >= p.batch) return;
+
+    const uint n_k32 = (p.k + 31u) >> 5;
+    const uint k32_per = (n_k32 + splits - 1u) >> split_shift;
+    const uint k32_start = s * k32_per;
+    const uint k_start = min(k32_start, n_k32) << 5u;
+    const uint k_end = min(min(k32_start + k32_per, n_k32) << 5u, p.k);
+
+    alignas(16) threadgroup Stage As[BM * A_STRIDE];
+    alignas(16) threadgroup Stage Bs[BK * B_STRIDE];
+    threadgroup float Cs[NSG][64];
+
+    simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const long a_base = p.a_off + long(bz) * p.a_bs;
+    const long b_base = p.b_off + long(bz) * p.b_bs;
+    const bool full_m = (m0 + BM <= p.m);
+    const bool full_n = (n0 + BN <= p.n);
+    const bool a_row_contig = (p.a_cs == 1);
+    const bool b_row_contig = (p.b_cs == 1);
+    const bool b_col_contig = (p.b_rs == 1);
+    const bool a_vec4 = a_row_contig && ((a_base & 3l) == 0l) && ((p.a_rs & 3l) == 0l);
+    const bool b_row_vec4 = b_row_contig && ((b_base & 3l) == 0l) && ((p.b_rs & 3l) == 0l);
+    const bool b_col_vec4 = b_col_contig && ((b_base & 3l) == 0l) && ((p.b_cs & 3l) == 0l);
+
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        const bool full_k = (k0 + BK <= p.k);
+
+        if (full_m && full_k && a_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * 8u; vidx += NT) {
+                const uint r = vidx >> 3;
+                const uint c4 = (vidx & 7u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
+                *(threadgroup vec<Stage, 4>*)(As + r * A_STRIDE + c4) = vec<Stage, 4>(v);
+            }
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> 5;
+                const uint c = idx & 31u;
+                const uint gr = m0 + r;
+                const uint gc = k0 + c;
+                Stage v = Stage(0.0f);
+                if (gr < p.m && gc < p.k) {
+                    v = Stage(A[a_base + long(gr) * p.a_rs + long(gc) * p.a_cs]);
+                }
+                As[r * A_STRIDE + c] = v;
+            }
+        }
+
+        if (full_k && full_n && b_row_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BK * 2u; vidx += NT) {
+                const uint r = vidx >> 1;
+                const uint c4 = (vidx & 1u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(k0 + r) * p.b_rs + long(n0 + c4));
+                *(threadgroup vec<Stage, 4>*)(Bs + r * B_STRIDE + c4) = vec<Stage, 4>(v);
+            }
+        } else if (full_k && full_n && b_col_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BN * 8u; vidx += NT) {
+                const uint c = vidx >> 3;
+                const uint r4 = (vidx & 7u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(n0 + c) * p.b_cs + long(k0 + r4));
+                const vec<Stage, 4> sv = vec<Stage, 4>(v);
+                Bs[(r4 + 0u) * B_STRIDE + c] = sv[0];
+                Bs[(r4 + 1u) * B_STRIDE + c] = sv[1];
+                Bs[(r4 + 2u) * B_STRIDE + c] = sv[2];
+                Bs[(r4 + 3u) * B_STRIDE + c] = sv[3];
+            }
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
+                const uint r = idx >> 3;
+                const uint c = idx & 7u;
+                const uint gr = k0 + r;
+                const uint gc = n0 + c;
+                Stage v = Stage(0.0f);
+                if (gr < p.k && gc < p.n) {
+                    v = Stage(B[b_base + long(gr) * p.b_rs + long(gc) * p.b_cs]);
+                }
+                Bs[r * B_STRIDE + c] = v;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint a_sg_r = sg * 8u;
+        _Pragma("unroll") for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<Stage, 8, 8> ma;
+            simdgroup_matrix<Stage, 8, 8> mb;
+            simdgroup_load(ma, As + a_sg_r * A_STRIDE + kk, A_STRIDE);
+            simdgroup_load(mb, Bs + kk * B_STRIDE, B_STRIDE);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* p_batch = P + (ulong(s) * ulong(p.batch) + ulong(bz)) * ulong(p.m) * ulong(p.n);
+    const uint r0 = m0 + sg * 8u;
+    if (r0 >= p.m) return;
+    if (r0 + 8u <= p.m && n0 + 8u <= p.n) {
+        simdgroup_store(acc, p_batch + ulong(r0) * ulong(p.n) + ulong(n0), p.n);
+        return;
+    }
+    simdgroup_store(acc, Cs[sg], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e0 = lane;
+    const uint e1 = lane + 32u;
+    const uint r_a = r0 + (e0 >> 3);
+    const uint c_a = n0 + (e0 & 7u);
+    if (r_a < p.m && c_a < p.n) {
+        p_batch[ulong(r_a) * ulong(p.n) + ulong(c_a)] = Cs[sg][e0];
+    }
+    const uint r_b = r0 + (e1 >> 3);
+    const uint c_b = n0 + (e1 & 7u);
+    if (r_b < p.m && c_b < p.n) {
+        p_batch[ulong(r_b) * ulong(p.n) + ulong(c_b)] = Cs[sg][e1];
+    }
+}
+
+template <typename Out>
+kernel void t1_dense_sk_reduce(
+    device const float* P [[buffer(0)]],
+    device Out* C [[buffer(1)]],
+    constant uint& total [[buffer(2)]],
+    constant uint& splits [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    float acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s) {
+        acc += P[ulong(s) * ulong(total) + ulong(gid)];
+    }
+    C[gid] = t1_from_f32<Out>(acc);
+}
+
+template [[host_name("t1_dense_mm16_sk_f16")]]
+kernel void t1_dense_mm16_sk_impl<half, half>(
+    device const half*, device const half*, device float*, constant T1DenseParams&, constant uint&, uint3, uint, uint, uint);
+template [[host_name("t1_dense_mm16_sk_bf16")]]
+kernel void t1_dense_mm16_sk_impl<bfloat, T1Bf16Stage>(
+    device const bfloat*, device const bfloat*, device float*, constant T1DenseParams&, constant uint&, uint3, uint, uint, uint);
+template [[host_name("t1_dense_mm16_sk_f32")]]
+kernel void t1_dense_mm16_sk_impl<float, float>(
+    device const float*, device const float*, device float*, constant T1DenseParams&, constant uint&, uint3, uint, uint, uint);
+
+template [[host_name("t1_dense_sk_reduce_f16")]]
+kernel void t1_dense_sk_reduce<half>(device const float*, device half*, constant uint&, constant uint&, uint);
+template [[host_name("t1_dense_sk_reduce_bf16")]]
+kernel void t1_dense_sk_reduce<bfloat>(device const float*, device bfloat*, constant uint&, constant uint&, uint);
+template [[host_name("t1_dense_sk_reduce_f32")]]
+kernel void t1_dense_sk_reduce<float>(device const float*, device float*, constant uint&, constant uint&, uint);
