@@ -339,6 +339,11 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::GdnPostNormT1 { hv, dv, out_tiled_hk, sigmoid_gate, eps_bits } => {
             crate::linear::fused_t1::run_post_cpu(hv, dv, out_tiled_hk, sigmoid_gate, eps_bits, node, inputs, ins)?
         }
+        Prim::GdnConvShiftBatch { kk } => crate::linear::batch_t1::run_conv_shift_cpu(kk, inputs, ins)?,
+        Prim::GdnPreBatch1 { hk, hv, dk, dv, kk } => {
+            crate::linear::batch_t1::run_pre_batch_cpu(hk, hv, dk, dv, kk, inputs, ins)?
+        }
+        Prim::GdnGdrBatch1 => crate::linear::batch_t1::run_gdr_batch_cpu(inputs, ins)?,
         Prim::FlashAttention { scale_bits, mask } | Prim::FastFlashAttention { scale_bits, mask } => {
             crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?
         }

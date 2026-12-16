@@ -94,6 +94,56 @@ pub(crate) fn gdn_batch_tokens_step(
         return Err(Error::Internal("linear attention projections yield four outputs".into()));
     };
 
+    // Fast path: uniform 1-token batched decode (`2 <= B <= MAX_GDN_BATCH`, `m_tot == B`) uses
+    // zero-copy pointer-array batched GDN (`4` dispatches/layer instead of `6*B + 1`, `0-ULP` T2).
+    let uniform_1tok = (2..=super::batch_t1::MAX_GDN_BATCH).contains(&b)
+        && m_tot == b
+        && slot_ranges.iter().enumerate().all(|(i, &(lo, hi))| lo == i && hi == i + 1);
+    if uniform_1tok
+        && la.conv_w.dtype() == dt
+        && qkv.dtype() == dt
+        && bl.dtype() == dt
+        && al.dtype() == dt
+        && z.dtype() == dt
+        && la.dt_bias.dtype() == Dtype::F32
+        && la.neg_a.dtype() == Dtype::F32
+        && (la.norm_w.dtype() == dt || la.norm_w.dtype() == Dtype::F32)
+        && dk <= 256
+        && kk >= 1
+        && (mm == crate::MatmulImpl::Fast || prev_states.iter().all(Option::is_some))
+    {
+        let mut owned_zeros: Vec<Option<LinearState>> = Vec::with_capacity(b);
+        for prev in prev_states {
+            owned_zeros.push(if prev.is_none() { Some(la.zero_state(1, dt, dev)?) } else { None });
+        }
+        let mut st_convs: Vec<&Array> = Vec::with_capacity(b);
+        let mut st_ss: Vec<&Array> = Vec::with_capacity(b);
+        let mut conv_ok = true;
+        for (prev, zst) in prev_states.iter().zip(&owned_zeros) {
+            let st: &LinearState = match (prev, zst) {
+                (Some(s), _) => s,
+                (None, Some(s)) => s,
+                (None, None) => return Err(Error::Internal("gdn batch state missing".into())),
+            };
+            if st.conv.dtype() != dt || st.s.dtype() != Dtype::F32 {
+                conv_ok = false;
+                break;
+            }
+            st_convs.push(&st.conv);
+            st_ss.push(&st.s);
+        }
+        if conv_ok {
+            let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let (post, next_states) = super::batch_t1::forward_batch_1tok(
+                &st_convs, &st_ss, qkv, &la.conv_w, bl, al, &la.dt_bias, &la.neg_a,
+                &la.norm_w, z, hk, hv, dk, dv, kk, out_tiled_hk, la.sigmoid_gate, la.eps,
+            )?;
+            let out = la.out.forward_with(&post, mm)?;
+            let empty_steps = (0..b).map(|_| Vec::new()).collect();
+            return Ok((out, next_states, empty_steps));
+        }
+    }
+
     let mut posts = Vec::with_capacity(b);
     let mut next_states = Vec::with_capacity(b);
     let mut all_steps = Vec::with_capacity(b);

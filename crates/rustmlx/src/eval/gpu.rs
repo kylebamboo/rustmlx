@@ -470,6 +470,17 @@ pub(super) fn encode_gpu(
                 (ctx, enc), hv, dv, out_tiled_hk, sigmoid_gate, eps_bits, node, inputs, ins, out,
             )?;
         }
+        Prim::GdnConvShiftBatch { kk } => {
+            dispatches = crate::linear::batch_t1::encode_conv_shift_gpu((ctx, enc), kk, inputs, ins, out)?;
+        }
+        Prim::GdnPreBatch1 { hk, hv, dk, dv, kk } => {
+            dispatches = crate::linear::batch_t1::encode_pre_batch_gpu(
+                (ctx, enc), hk, hv, dk, dv, kk, inputs, ins, out,
+            )?;
+        }
+        Prim::GdnGdrBatch1 => {
+            dispatches = crate::linear::batch_t1::encode_gdr_batch_gpu((ctx, enc), inputs, ins, out)?;
+        }
         Prim::FlashAttention { scale_bits, mask } => {
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;

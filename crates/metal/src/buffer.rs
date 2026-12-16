@@ -19,6 +19,14 @@ impl Buffer {
         unsafe { msg!(NSUInteger; self.as_ptr(), "length") }
     }
 
+    /// 64-bit GPU virtual address of this buffer (`-[MTLBuffer gpuAddress]`, Apple Silicon Metal 3).
+    /// Shaders dereferencing this address must also register the buffer via
+    /// [`crate::ComputeEncoder::use_resource`] so Metal guarantees residency and hazard tracking.
+    pub fn gpu_address(&self) -> u64 {
+        // SAFETY: live MTLBuffer; property returns uint64_t.
+        unsafe { msg!(u64; self.as_ptr(), "gpuAddress") }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -184,6 +184,11 @@ impl NodeEncoder<'_> {
         self.enc.set_buffer(index, buf, offset);
     }
 
+    pub(crate) fn use_resource(&self, buf: &kernels::metal::Buffer, write: bool) {
+        self.bound.borrow_mut().push(buffer_addr(buf));
+        self.enc.use_resource(buf, write);
+    }
+
     pub(crate) fn set_bytes(&self, index: usize, bytes: &[u8]) {
         self.enc.set_bytes(index, bytes);
     }

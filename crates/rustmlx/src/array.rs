@@ -159,6 +159,12 @@ pub(crate) enum Prim {
     /// Single-token (B=1, T=1) fused GatedDeltaNet post-GDR (0-ULP T2): R_dt + RmsNorm(ones, eps)
     /// + norm_w * (sigmoid|silu)(z) + out_tiled head reorder.
     GdnPostNormT1 { hv: u32, dv: u32, out_tiled_hk: u32, sigmoid_gate: bool, eps_bits: u32 },
+    /// Pointer-array batched GDN conv-window shift across `B` slots (`T=1` per slot, 0-ULP T2).
+    GdnConvShiftBatch { kk: u32 },
+    /// Pointer-array batched GDN pre-GDR across `B` slots (`T=1` per slot, 0-ULP T2).
+    GdnPreBatch1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32 },
+    /// Pointer-array batched GDN GDR recurrence across `B` slots (`T=1` per slot, 0-ULP T2).
+    GdnGdrBatch1,
     /// Its VJP over one chunk (`crate::linear::grad`); inputs [q, k, v, alpha, beta, state, dy, dS] -> f32
     /// [Kc | Qc | dv | dbeta | dalpha | dS0] (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md).
     GatedDeltaRuleVjp,

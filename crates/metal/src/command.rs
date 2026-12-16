@@ -118,6 +118,16 @@ impl ComputeEncoder {
         };
     }
 
+    /// Declare an indirectly-addressed buffer (accessed via [`Buffer::gpu_address`]) resident for
+    /// this compute encoder (`useResource:usage:`, `MTLResourceUsageRead = 1`, `Read|Write = 3`).
+    pub fn use_resource(&self, buf: &Buffer, write: bool) {
+        let usage: NSUInteger = if write { 3 } else { 1 };
+        // SAFETY: live encoder and buffer (the encoder retains it); (id, NSUInteger).
+        unsafe {
+            msg!((); self.as_ptr(), "useResource:usage:", buf.as_ptr() => id, usage => NSUInteger)
+        };
+    }
+
     /// Inline constant bytes (<= 4 KiB), copied by Metal at call time.
     pub fn set_bytes(&self, index: usize, bytes: &[u8]) {
         assert!(bytes.len() <= 4096, "set_bytes length {} exceeds Metal 4096-byte inline limit", bytes.len());

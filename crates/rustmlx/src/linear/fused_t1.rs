@@ -10,22 +10,23 @@ use kernels::metal::MTLSize;
 use kernels::THREADGROUP;
 use std::sync::Arc;
 
-struct GdnPreParams {
-    hk: u32,
-    hv: u32,
-    dk: u32,
-    dv: u32,
-    kk: u32,
-    c_total: u32,
-    bl_rs: u32,
-    t: u32,
-    eps: f32,
-    q_scale: f32,
-    al_rs: u32,
+pub(super) struct GdnPreParams {
+    pub(super) hk: u32,
+    pub(super) hv: u32,
+    pub(super) dk: u32,
+    pub(super) dv: u32,
+    pub(super) kk: u32,
+    pub(super) c_total: u32,
+    pub(super) bl_rs: u32,
+    pub(super) t: u32,
+    pub(super) eps: f32,
+    pub(super) q_scale: f32,
+    pub(super) al_rs: u32,
+    pub(super) qkv_rs: u32,
 }
 
 impl GdnPreParams {
-    fn to_bytes(&self) -> [u8; 48] {
+    pub(super) fn to_bytes(&self) -> [u8; 48] {
         let mut out = [0u8; 48];
         out[0..4].copy_from_slice(&self.hk.to_ne_bytes());
         out[4..8].copy_from_slice(&self.hv.to_ne_bytes());
@@ -38,6 +39,7 @@ impl GdnPreParams {
         out[32..36].copy_from_slice(&self.eps.to_ne_bytes());
         out[36..40].copy_from_slice(&self.q_scale.to_ne_bytes());
         out[40..44].copy_from_slice(&self.al_rs.to_ne_bytes());
+        out[44..48].copy_from_slice(&self.qkv_rs.to_ne_bytes());
         out
     }
 }
@@ -68,7 +70,7 @@ impl GdnPostParams {
     }
 }
 
-fn keep_unit_last_stride(a: &Array) -> Result<Array> {
+pub(super) fn keep_unit_last_stride(a: &Array) -> Result<Array> {
     if a.ndim() == 3 && a.strides()[2] == 1 && a.strides()[1] >= 0 && u32::try_from(a.strides()[1]).is_ok() {
         Ok(a.clone())
     } else {
@@ -76,7 +78,7 @@ fn keep_unit_last_stride(a: &Array) -> Result<Array> {
     }
 }
 
-fn row_stride_3d(a: &Array, default: u32) -> u32 {
+pub(super) fn row_stride_3d(a: &Array, default: u32) -> u32 {
     if a.ndim() == 3 && a.shape()[1] > 1 { a.strides()[1] as u32 } else { default }
 }
 
@@ -114,6 +116,7 @@ pub(crate) fn encode_pre_gpu(
         eps: 1e-6,
         q_scale: reference::ops::rsqrt(dk as f32),
         al_rs: row_stride_3d(&inputs[3], hv),
+        qkv_rs: c_total,
     };
     enc.set_bytes(7, &params.to_bytes());
     let grid = MTLSize::new((2 * hk + hv) as usize, t as usize, 1);
@@ -158,22 +161,22 @@ pub(crate) fn encode_post_gpu(
     Ok(1)
 }
 
-fn read_bits(st: &Storage, a: &Array) -> Result<Win<u32>> {
+pub(super) fn read_bits(st: &Storage, a: &Array) -> Result<Win<u32>> {
     let (lo, hi) = span(a.shape(), a.strides(), a.offset());
     Ok(Win::new(st.read_bits_range(a.dtype(), lo, hi)?, lo))
 }
 
-fn silu_cpu(x: f32) -> f32 {
+pub(super) fn silu_cpu(x: f32) -> f32 {
     use reference::ops::{add, div};
     div(x, add(1.0, reference::math::exp_f32(-x)))
 }
 
-fn sigmoid_cpu(x: f32) -> f32 {
+pub(super) fn sigmoid_cpu(x: f32) -> f32 {
     use reference::ops::{add, div};
     div(1.0, add(1.0, reference::math::exp_f32(-x)))
 }
 
-fn softplus_cpu(x: f32) -> f32 {
+pub(super) fn softplus_cpu(x: f32) -> f32 {
     if reference::fp::flush(x) > 20.0 {
         x
     } else {

@@ -719,6 +719,7 @@ pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
     }
 }
 
+pub(crate) mod batch_t1;
 pub(crate) mod fused_t1;
 mod spec;
 pub(crate) use spec::state_estimate;
