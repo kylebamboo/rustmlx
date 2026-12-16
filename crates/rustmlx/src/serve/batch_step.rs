@@ -22,6 +22,20 @@ use std::sync::mpsc;
 
 const MAX_DECODE_BATCH: usize = 4;
 
+/// Batch-adaptive Qwen4 MTP draft depth `K(B)`:
+/// - `B == 1`: full `K = configured_k.min(3)` (`M_tot = 4, rows = 32`, `+30%` on M3 Ultra).
+/// - `B >= 2`: `K = 0` (`M_tot = B <= 4, rows <= 32`) — avoids the `E = 256` MoE coupon-collector
+///   fan-out (`30.5 -> 102` experts/layer) and 4× GDN spec-capture explosion (`+68%` at `B = 4`
+///   on M3 Ultra: `49.6 -> 83.1 tok/s`, `1.82x` scaling). Skipping `blk.N` sync while `B >= 2`
+///   also avoids both `blk.N` compute overhead and unbounded lazy graph buildup in `mtp_state`.
+pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usize) -> usize {
+    if batch_slots <= 1 {
+        if configured_k < 3 { configured_k } else { 3 }
+    } else {
+        0
+    }
+}
+
 struct ReadySlot {
     idx: usize,
     sampled: u32,
@@ -226,9 +240,9 @@ fn run_decode_chunk(
             && rem_budget > 0
             && slot.mtp_state.as_ref().is_some_and(|ms| ms.len() + 1 == slot.cached_tokens.len())
             && slot.mtp_last_hc.is_some()
-            && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k.min(3));
+            && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k);
         if can_mtp && let Some(prev_hc) = slot.mtp_last_hc.clone() {
-            let kd = mtp_draft_k.min(3).min(rem_budget);
+            let kd = mtp_draft_k.min(rem_budget);
             mtp_plan_pos.push(plans.len());
             mtp_slot_indices.push(item.idx);
             mtp_k_per_slot.push(kd);
@@ -559,9 +573,11 @@ pub(super) fn step_ready_decode_batch(
             route_to_fallback(slots, chunk, &mut fallback_slots);
             continue;
         }
+        let chunk_mtp_k = effective_batch_mtp_k(chunk.len(), mtp_draft_k);
+        let chunk_q4_mtp = q4_mtp.filter(|_| chunk_mtp_k > 0);
         if let Err(e) = run_decode_chunk(
-            model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
-            mtp_draft_k, radix, sched, clock, slots, chunk,
+            model, tok, stop_ids, vocab_trie, chunk_q4_mtp, allow_prefix_reuse, allow_spec_lookup,
+            chunk_mtp_k, radix, sched, clock, slots, chunk,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];
@@ -573,4 +589,21 @@ pub(super) fn step_ready_decode_batch(
     }
     fallback_slots.sort_unstable();
     fallback_slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_batch_mtp_k;
+
+    #[test]
+    fn effective_batch_mtp_k_caps_single_and_disables_batched() {
+        assert_eq!(effective_batch_mtp_k(0, 3), 3);
+        assert_eq!(effective_batch_mtp_k(1, 0), 0);
+        assert_eq!(effective_batch_mtp_k(1, 1), 1);
+        assert_eq!(effective_batch_mtp_k(1, 3), 3);
+        assert_eq!(effective_batch_mtp_k(1, 5), 3);
+        assert_eq!(effective_batch_mtp_k(2, 3), 0);
+        assert_eq!(effective_batch_mtp_k(4, 3), 0);
+        assert_eq!(effective_batch_mtp_k(4, 0), 0);
+    }
 }
