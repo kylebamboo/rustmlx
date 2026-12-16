@@ -122,7 +122,14 @@ template <typename T, typename F, uint BM>
                 _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
                     if (r < len) {
                         float s = acc_s[r];
-                        if (contig) {
+                        if (contig && ((a_base[r] & 3l) == 0l)) {
+                            device const vec<T, 4>* vp = reinterpret_cast<device const vec<T, 4>*>(A + a_base[r] + k0);
+                            _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                                const float4 fv = float4(vp[q]);
+                                const float4 w4 = float4(wv[q * 4u + 0u], wv[q * 4u + 1u], wv[q * 4u + 2u], wv[q * 4u + 3u]);
+                                s += dot(fv, w4);
+                            }
+                        } else if (contig) {
                             device const T* ap = A + a_base[r] + k0;
                             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) s = fma(t1_to_f32(ap[i]), wv[i], s);
                         } else {

@@ -67,11 +67,12 @@ struct T1FlashDecodeParams {
     kv_hs: u64,
     k_off: u64,
     v_off: u64,
+    q_off: u64,
 }
 
 impl T1FlashDecodeParams {
-    fn to_bytes(&self) -> [u8; 80] {
-        let mut out = [0u8; 80];
+    fn to_bytes(&self) -> [u8; 88] {
+        let mut out = [0u8; 88];
         out[0..4].copy_from_slice(&self.b.to_ne_bytes());
         out[4..8].copy_from_slice(&self.h.to_ne_bytes());
         out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
@@ -89,6 +90,7 @@ impl T1FlashDecodeParams {
         out[56..64].copy_from_slice(&self.kv_hs.to_ne_bytes());
         out[64..72].copy_from_slice(&self.k_off.to_ne_bytes());
         out[72..80].copy_from_slice(&self.v_off.to_ne_bytes());
+        out[80..88].copy_from_slice(&self.q_off.to_ne_bytes());
         out
     }
 }
@@ -160,6 +162,7 @@ fn encode_flash_decode(
         kv_hs: kv_hs as u64,
         k_off: k.offset() as u64,
         v_off: v.offset() as u64,
+        q_off: q.offset() as u64,
     };
     let fp_bytes = fp.to_bytes();
 
@@ -167,7 +170,7 @@ fn encode_flash_decode(
     let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce_{}", node.dtype().name()))?;
 
     enc.set_pipeline(&dec_pso);
-    enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
+    enc.set_buffer(0, ins[0].buffer(), 0);
     enc.set_buffer(1, ins[1].buffer(), 0);
     enc.set_buffer(2, ins[2].buffer(), 0);
     enc.set_buffer(3, partials.buffer(), 0);

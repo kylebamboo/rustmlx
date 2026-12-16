@@ -84,26 +84,41 @@ template <typename QT, typename KVT>
         const uint dk4 = P.dk >> 2;
         threadgroup const float4* qs4 = reinterpret_cast<threadgroup const float4*>(Qs);
         float4 o4[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+        const bool full_dv = (dv4 == 128u);
+        const bool rope16 = ((dk4 - dv4) == 16u);
+        const uint i0 = lane;
+        const uint i1 = lane + 32u;
+        const uint i2 = lane + 64u;
+        const uint i3 = lane + 96u;
+        const uint ir = dv4 + lane;
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const vec<KVT, 4>* kv4 =
                 reinterpret_cast<device const vec<KVT, 4>*>(KV_lat + kv_base + ulong(kp) * P.dk);
-            float4 cv[4];
-            float d = 0.0f;
-            _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
-                const uint idx = lane + i * 32u;
-                if (idx < dv4) {
-                    const vec<KVT, 4> raw = kv4[idx];
-                    cv[i] = float4(t1_to_f32(raw[0]), t1_to_f32(raw[1]), t1_to_f32(raw[2]), t1_to_f32(raw[3]));
-                    d += dot(qs4[idx], cv[i]);
-                } else {
-                    cv[i] = float4(0.0f);
+            // Issue all 4 K_lat vector loads (+ RoPE tail) back-to-back before dot accumulation.
+            const vec<KVT, 4> r0 = (full_dv || i0 < dv4) ? kv4[i0] : vec<KVT, 4>(0);
+            const vec<KVT, 4> r1 = (full_dv || i1 < dv4) ? kv4[i1] : vec<KVT, 4>(0);
+            const vec<KVT, 4> r2 = (full_dv || i2 < dv4) ? kv4[i2] : vec<KVT, 4>(0);
+            const vec<KVT, 4> r3 = (full_dv || i3 < dv4) ? kv4[i3] : vec<KVT, 4>(0);
+            const vec<KVT, 4> rr = (rope16 && lane < 16u) ? kv4[ir] : vec<KVT, 4>(0);
+
+            const float4 cv0 = float4(r0);
+            const float4 cv1 = float4(r1);
+            const float4 cv2 = float4(r2);
+            const float4 cv3 = float4(r3);
+
+            float d0 = (full_dv || i0 < dv4) ? dot(qs4[i0], cv0) : 0.0f;
+            float d1 = (full_dv || i1 < dv4) ? dot(qs4[i1], cv1) : 0.0f;
+            if (full_dv || i2 < dv4) d0 += dot(qs4[i2], cv2);
+            if (full_dv || i3 < dv4) d1 += dot(qs4[i3], cv3);
+            float d = d0 + d1;
+            if (rope16) {
+                if (lane < 16u) {
+                    d += dot(qs4[ir], float4(rr));
                 }
-            }
-            // RoPE tail (dk - dv): only enters dot product, not P @ C_kv.
-            for (uint idx = dv4 + lane; idx < dk4; idx += 32u) {
-                const vec<KVT, 4> raw = kv4[idx];
-                const float4 rv = float4(t1_to_f32(raw[0]), t1_to_f32(raw[1]), t1_to_f32(raw[2]), t1_to_f32(raw[3]));
-                d += dot(qs4[idx], rv);
+            } else {
+                for (uint idx = dv4 + lane; idx < dk4; idx += 32u) {
+                    d += dot(qs4[idx], float4(kv4[idx]));
+                }
             }
             const float score = simd_sum(d) * P.scale;
             const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
@@ -111,9 +126,11 @@ template <typename QT, typename KVT>
             const float p = fast::exp2((score - new_m) * LOG2E);
             l_sg = l_sg * a + p;
             m_sg = new_m;
-            _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
-                o4[i] = fma(float4(p), cv[i], o4[i] * a);
-            }
+            const float4 pv = float4(p);
+            o4[0] = fma(pv, cv0, o4[0] * a);
+            o4[1] = fma(pv, cv1, o4[1] * a);
+            o4[2] = fma(pv, cv2, o4[2] * a);
+            o4[3] = fma(pv, cv3, o4[3] * a);
         }
         if (lane == 0u) {
             M_s[sg_id] = m_sg;

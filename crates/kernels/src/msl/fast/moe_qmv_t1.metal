@@ -46,10 +46,20 @@ template <typename T, typename F>
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
 
+    const bool aligned4 = contig && ((x_row & 3l) == 0l);
     for (uint seg = lane; seg < n_segs; seg += 32u) {
         const uint k0 = seg * 16u;
         float xv[16];
-        if (contig) {
+        if (aligned4) {
+            device const vec<T, 4>* vp = reinterpret_cast<device const vec<T, 4>*>(X + x_row + k0);
+            _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                const float4 fv = float4(vp[q]);
+                xv[q * 4u + 0u] = fv.x;
+                xv[q * 4u + 1u] = fv.y;
+                xv[q * 4u + 2u] = fv.z;
+                xv[q * 4u + 3u] = fv.w;
+            }
+        } else if (contig) {
             device const T* xp = X + x_row + k0;
             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(xp[i]);
         } else {
@@ -131,10 +141,20 @@ template <typename T, typename F>
         acc_u[r] = 0.0f;
     }
 
+    const bool aligned4 = contig && ((x_row & 3l) == 0l);
     for (uint seg = lane; seg < n_segs; seg += 32u) {
         const uint k0 = seg * 16u;
         float xv[16];
-        if (contig) {
+        if (aligned4) {
+            device const vec<T, 4>* vp = reinterpret_cast<device const vec<T, 4>*>(X + x_row + k0);
+            _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
+                const float4 fv = float4(vp[q]);
+                xv[q * 4u + 0u] = fv.x;
+                xv[q * 4u + 1u] = fv.y;
+                xv[q * 4u + 2u] = fv.z;
+                xv[q * 4u + 3u] = fv.w;
+            }
+        } else if (contig) {
             device const T* xp = X + x_row + k0;
             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(xp[i]);
         } else {

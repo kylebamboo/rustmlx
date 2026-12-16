@@ -8,12 +8,11 @@
 template <typename T>
 static inline float4 t1_load4(device const T* A, long a_row, uint ko, long a_cs, bool aligned4, bool contig) {
     if (aligned4) {
-        const vec<T, 4> v = *reinterpret_cast<device const vec<T, 4>*>(A + a_row + ko);
-        return float4(t1_to_f32(v[0]), t1_to_f32(v[1]), t1_to_f32(v[2]), t1_to_f32(v[3]));
+        return float4(*reinterpret_cast<device const vec<T, 4>*>(A + a_row + ko));
     }
     if (contig) {
         device const T* ap = A + a_row + ko;
-        return float4(t1_to_f32(ap[0]), t1_to_f32(ap[1]), t1_to_f32(ap[2]), t1_to_f32(ap[3]));
+        return float4(t1_to_f32(ap[0]), t1_to_f32(ap[1]), t1_to_f32(ap[2]), t1_to_f32(ap[3])); // lint: allow-scalar-cast (unaligned fallback)
     }
     return float4(
         t1_to_f32(A[a_row + long(ko + 0u) * a_cs]),
