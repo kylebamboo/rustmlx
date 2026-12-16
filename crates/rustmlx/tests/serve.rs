@@ -245,6 +245,7 @@ fn think_splitter_and_stop_matcher_handle_byte_by_byte_boundaries() {
         ThoughtProtocol::MuseAtem {
             msg_id: tok.token_to_id("<|message|>").unwrap(),
             eot_id: tok.token_to_id("<|eot|>").unwrap(),
+            eom_id: tok.token_to_id("<|eom|>"),
         },
         true,
         vec![],

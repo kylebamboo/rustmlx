@@ -115,7 +115,11 @@ pub(crate) fn try_encode_gpu(
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
         return Ok(true);
     }
-    let (bm, variant) = if p.m < 32 { (32usize, "mm32") } else { (64usize, "mm64") };
+    let (bm, tg_threads, variant) = if p.m < 32 {
+        (32usize, 128usize, "mm32")
+    } else {
+        (64usize, 256usize, "mm64")
+    };
     let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
     let pso = ctx.pipeline(&kname)?;
     enc.set_pipeline(&pso);
@@ -130,7 +134,7 @@ pub(crate) fn try_encode_gpu(
         (p.m as usize).div_ceil(bm),
         p.batch as usize,
     );
-    enc.dispatch_threadgroups(grid, MTLSize::x(128));
+    enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
     Ok(true)
 }
 

@@ -8,7 +8,7 @@ struct T1DenseParams {
     long b_bs, b_rs, b_cs, b_off;
 };
 
-template <typename In, typename Stage, typename Out, uint BM, uint BN, uint BK>
+template <typename In, typename Stage, typename Out, uint BM, uint BN, uint BK, uint NSG>
 kernel void t1_dense_mm_impl(
     device const In* A [[buffer(0)]],
     device const In* B [[buffer(1)]],
@@ -24,22 +24,23 @@ kernel void t1_dense_mm_impl(
     const uint bz = tgid.z;
     if (m0 >= p.m || n0 >= p.n || bz >= p.batch) return;
 
-    constexpr uint A_STRIDE = BK + 8;
-    constexpr uint B_STRIDE = BN + 8;
-    threadgroup Stage As[BM * A_STRIDE];
-    threadgroup Stage Bs[BK * B_STRIDE];
-    threadgroup float Cs[4][64];
+    constexpr uint NT = NSG * 32u;
+    constexpr uint A_STRIDE = BK + 8u;
+    constexpr uint B_STRIDE = BN + 8u;
+    alignas(16) threadgroup Stage As[BM * A_STRIDE];
+    alignas(16) threadgroup Stage Bs[BK * B_STRIDE];
+    threadgroup float Cs[NSG][64];
 
-    const uint sg_r = sg >> 1;      // 0..1
-    const uint sg_c = sg & 1;       // 0..1
-    constexpr uint SG_M = BM / 2;   // 32 (BM=64) or 16 (BM=32)
-    constexpr uint SG_N = BN / 2;   // 32 (BN=64)
-    constexpr uint TM = SG_M / 8;   // 4 or 2
-    constexpr uint TN = SG_N / 8;   // 4
+    const uint sg_r = sg >> 1;            // 0..(NSG/2 - 1)
+    const uint sg_c = sg & 1u;            // 0..1
+    constexpr uint SG_M = BM / (NSG / 2); // 16 for both (BM=64,NSG=8) and (BM=32,NSG=4)
+    constexpr uint SG_N = BN / 2;         // 32 (BN=64)
+    constexpr uint TM = SG_M / 8;         // 2
+    constexpr uint TN = SG_N / 8;         // 4 -> 8 accumulators/SG (zero spills)
 
     simdgroup_matrix<float, 8, 8> acc[TM][TN];
-    for (uint mi = 0; mi < TM; ++mi) {
-        for (uint ni = 0; ni < TN; ++ni) {
+    _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
+        _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
             acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
@@ -51,23 +52,33 @@ kernel void t1_dense_mm_impl(
     const bool a_row_contig = (p.a_cs == 1);
     const bool b_row_contig = (p.b_cs == 1);
     const bool b_col_contig = (p.b_rs == 1);
+    const bool a_vec4 = a_row_contig && ((a_base & 3l) == 0l) && ((p.a_rs & 3l) == 0l);
+    const bool b_row_vec4 = b_row_contig && ((b_base & 3l) == 0l) && ((p.b_rs & 3l) == 0l);
+    const bool b_col_vec4 = b_col_contig && ((b_base & 3l) == 0l) && ((p.b_cs & 3l) == 0l);
 
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
         const bool full_k = (k0 + BK <= p.k);
 
-        // Cooperative load A tile [BM, BK] (128 threads)
-        if (full_m && full_k && a_row_contig) {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
+        // Cooperative load A tile [BM, BK] (BK=32)
+        if (full_m && full_k && a_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * 8u; vidx += NT) {
+                const uint r = vidx >> 3;
+                const uint c4 = (vidx & 7u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
+                *(threadgroup vec<Stage, 4>*)(As + r * A_STRIDE + c4) = vec<Stage, 4>(v);
+            }
+        } else if (full_m && full_k && a_row_contig) {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> 5;
+                const uint c = idx & 31u;
                 As[r * A_STRIDE + c] = Stage(A[a_base + long(m0 + r) * p.a_rs + long(k0 + c)]);
             }
         } else {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = m0 + r;
-                uint gc = k0 + c;
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> 5;
+                const uint c = idx & 31u;
+                const uint gr = m0 + r;
+                const uint gc = k0 + c;
                 Stage v = Stage(0.0f);
                 if (gr < p.m && gc < p.k) {
                     v = Stage(A[a_base + long(gr) * p.a_rs + long(gc) * p.a_cs]);
@@ -76,26 +87,44 @@ kernel void t1_dense_mm_impl(
             }
         }
 
-        // Cooperative load B tile [BK, BN] (128 threads)
-        if (full_k && full_n && b_row_contig) {
-            for (uint idx = tid; idx < BK * BN; idx += 128) {
-                uint r = idx / BN;
-                uint c = idx % BN;
+        // Cooperative load B tile [BK, BN] (BK=32, BN=64)
+        if (full_k && full_n && b_row_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BK * 16u; vidx += NT) {
+                const uint r = vidx >> 4;
+                const uint c4 = (vidx & 15u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(k0 + r) * p.b_rs + long(n0 + c4));
+                *(threadgroup vec<Stage, 4>*)(Bs + r * B_STRIDE + c4) = vec<Stage, 4>(v);
+            }
+        } else if (full_k && full_n && b_col_vec4) {
+            // Common transposed-weight layout `W.t()`: B[k, n] = W[n, k] (`b_rs == 1`, `b_cs == K`)
+            _Pragma("unroll") for (uint vidx = tid; vidx < BN * 8u; vidx += NT) {
+                const uint c = vidx >> 3;
+                const uint r4 = (vidx & 7u) << 2;
+                const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(n0 + c) * p.b_cs + long(k0 + r4));
+                const vec<Stage, 4> sv = vec<Stage, 4>(v);
+                Bs[(r4 + 0u) * B_STRIDE + c] = sv[0];
+                Bs[(r4 + 1u) * B_STRIDE + c] = sv[1];
+                Bs[(r4 + 2u) * B_STRIDE + c] = sv[2];
+                Bs[(r4 + 3u) * B_STRIDE + c] = sv[3];
+            }
+        } else if (full_k && full_n && b_row_contig) {
+            _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
+                const uint r = idx >> 6;
+                const uint c = idx & 63u;
                 Bs[r * B_STRIDE + c] = Stage(B[b_base + long(k0 + r) * p.b_rs + long(n0 + c)]);
             }
         } else if (full_k && full_n && b_col_contig) {
-            // Common transposed-weight layout `W.t()`: B[k, n] = W[n, k] (`b_rs == 1`, `b_cs == K`)
-            for (uint idx = tid; idx < BK * BN; idx += 128) {
-                uint c = idx / BK;
-                uint r = idx % BK;
+            _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
+                const uint c = idx >> 5;
+                const uint r = idx & 31u;
                 Bs[r * B_STRIDE + c] = Stage(B[b_base + long(n0 + c) * p.b_cs + long(k0 + r)]);
             }
         } else {
-            for (uint idx = tid; idx < BK * BN; idx += 128) {
-                uint r = idx / BN;
-                uint c = idx % BN;
-                uint gr = k0 + r;
-                uint gc = n0 + c;
+            _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
+                const uint r = idx >> 6;
+                const uint c = idx & 63u;
+                const uint gr = k0 + r;
+                const uint gc = n0 + c;
                 Stage v = Stage(0.0f);
                 if (gr < p.k && gc < p.n) {
                     v = Stage(B[b_base + long(gr) * p.b_rs + long(gc) * p.b_cs]);
@@ -167,16 +196,16 @@ using T1Bf16Stage = bfloat;
 using T1Bf16Stage = float;
 #endif
 
-// Standard 64x64x32 tiles (`M >= 32`)
-RX_INSTANTIATE("t1_dense_mm64_f16",      t1_dense_mm_impl, half,   half,        half,   64, 64, 32)
-RX_INSTANTIATE("t1_dense_mm64_f16_f32",  t1_dense_mm_impl, half,   half,        float,  64, 64, 32)
-RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 64, 64, 32)
-RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 64, 32)
-RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 64, 32)
+// Standard 64x64x32 tiles (`M >= 32`, 8 SGs / 256 threads -> 8 accumulators/SG)
+RX_INSTANTIATE("t1_dense_mm64_f16",      t1_dense_mm_impl, half,   half,        half,   64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_f16_f32",  t1_dense_mm_impl, half,   half,        float,  64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 64, 32, 8)
 
-// Small-M 32x64x32 tiles (`8 <= M < 32`)
-RX_INSTANTIATE("t1_dense_mm32_f16",      t1_dense_mm_impl, half,   half,        half,   32, 64, 32)
-RX_INSTANTIATE("t1_dense_mm32_f16_f32",  t1_dense_mm_impl, half,   half,        float,  32, 64, 32)
-RX_INSTANTIATE("t1_dense_mm32_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 32, 64, 32)
-RX_INSTANTIATE("t1_dense_mm32_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  32, 64, 32)
-RX_INSTANTIATE("t1_dense_mm32_f32",      t1_dense_mm_impl, float,  float,       float,  32, 64, 32)
+// Small-M 32x64x32 tiles (`8 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG)
+RX_INSTANTIATE("t1_dense_mm32_f16",      t1_dense_mm_impl, half,   half,        half,   32, 64, 32, 4)
+RX_INSTANTIATE("t1_dense_mm32_f16_f32",  t1_dense_mm_impl, half,   half,        float,  32, 64, 32, 4)
+RX_INSTANTIATE("t1_dense_mm32_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 32, 64, 32, 4)
+RX_INSTANTIATE("t1_dense_mm32_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  32, 64, 32, 4)
+RX_INSTANTIATE("t1_dense_mm32_f32",      t1_dense_mm_impl, float,  float,       float,  32, 64, 32, 4)

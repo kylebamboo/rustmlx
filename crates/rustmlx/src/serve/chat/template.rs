@@ -328,7 +328,7 @@ pub fn encode_chat_messages(
             } else {
                 push_tag(tok, &mut ids, "<|start|>assistant")?;
                 if let (Some(msg_id), Some(eot_id)) = (tok.token_to_id("<|message|>"), tok.token_to_id("<|eot|>")) {
-                    protocol = ThoughtProtocol::MuseAtem { msg_id, eot_id };
+                    protocol = ThoughtProtocol::MuseAtem { msg_id, eot_id, eom_id: tok.token_to_id("<|eom|>") };
                 }
             }
         }

@@ -222,7 +222,7 @@ impl ChatRenderConfig {
         let (canon_parsed, had_arg_strings) = canonicalize_messages(raw_json_msgs, true);
         let base_ctx = self.build_base_context(tok, tools_val, req_root, disable_thinking)?;
 
-        let (rendered, used_parse_args) =
+        let (mut rendered, used_parse_args) =
             match render_with_msgs(tmpl, &base_ctx, &canon_parsed, true) {
                 Ok(s) => (s, true),
                 Err(first_err) if had_arg_strings => {
@@ -234,6 +234,20 @@ impl ChatRenderConfig {
                 }
                 Err(e) => return Err(e),
             };
+        let req_explicit_rs = req_root
+            .and_then(|r| r.get("chat_template_kwargs"))
+            .and_then(|k| k.get("reasoning_strength"))
+            .and_then(Json::as_str)
+            .is_some_and(|s| !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off"));
+        if disable_thinking
+            && !req_explicit_rs
+            && tok.token_to_id("<|start|>").is_some()
+            && tok.token_to_id("<|message|>").is_some()
+            && tok.token_to_id("<|eot|>").is_some()
+            && rendered.ends_with("<|start|>assistant")
+        {
+            rendered.push_str(" to=user<|message|>");
+        }
 
         let tokens = tok.encode_rendered_chat(&rendered)?;
         if tokens.is_empty() {
@@ -371,6 +385,20 @@ impl ChatRenderConfig {
             }
         }
 
+        let req_has_rs = req_root
+            .and_then(|r| r.get("chat_template_kwargs"))
+            .and_then(|k| k.get("reasoning_strength"))
+            .is_some();
+        let is_muse_atem = tok.token_to_id("<|start|>").is_some()
+            && tok.token_to_id("<|message|>").is_some()
+            && tok.token_to_id("<|eot|>").is_some();
+        if is_muse_atem && !req_has_rs {
+            if disable_thinking {
+                ctx.insert("reasoning_strength".into(), Value::Str("none".into()));
+            } else if let Some(eff) = req_root.and_then(|r| r.get("reasoning_effort")).and_then(Json::as_str) {
+                ctx.insert("reasoning_strength".into(), Value::Str(eff.to_string()));
+            }
+        }
         if disable_thinking
             && !ctx.contains_key("enable_thinking")
             && !ctx.contains_key("reasoning_effort")
@@ -456,7 +484,7 @@ fn detect_rendered_protocol(
         if rendered.ends_with("to=user<|message|>") {
             return ThoughtProtocol::XmlThink { prefilled_open: false };
         }
-        return ThoughtProtocol::MuseAtem { msg_id, eot_id };
+        return ThoughtProtocol::MuseAtem { msg_id, eot_id, eom_id: tok.token_to_id("<|eom|>") };
     }
     if tok.token_to_id("<|turn>").is_some()
         && let (Some(open_id), Some(close_id)) =

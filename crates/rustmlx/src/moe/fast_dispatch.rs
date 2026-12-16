@@ -11,7 +11,7 @@ use kernels::GatherParams;
 use std::sync::Arc;
 
 /// Try to encode a bucketed T1 MoE matmul (`Prim::FastGatherMatmul` or `Prim::FastGatherGgufMatmul`)
-/// using hardware `simdgroup_matrix` (`128` threads, `BM in {32, 64}`, `BN = 64`, `BK = 32`).
+/// using hardware `simdgroup_matrix` (`256` threads `64x64x64` or `128` threads `32x64x32`).
 /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the T2 bucketed kernel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_bucketed(
@@ -31,7 +31,7 @@ pub(super) fn try_encode_bucketed(
     if !ctx.caps.simdgroup_f16_f32 || p.k == 0 {
         return Ok(false);
     }
-    let variant = if small { "mm32" } else { "mm64" };
+    let (variant, tg_threads) = if small { ("mm32", 128usize) } else { ("mm64", 256usize) };
     match prim {
         Prim::FastGatherGgufMatmul(fmt) if supports_t1_fused_gguf(fmt) => {
             let kname = format!("t1_moe_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
@@ -43,7 +43,7 @@ pub(super) fn try_encode_bucketed(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(128));
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(tg_threads));
             Ok(true)
         }
         Prim::FastGatherMatmul => {
@@ -58,7 +58,7 @@ pub(super) fn try_encode_bucketed(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(128));
+            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(tg_threads));
             Ok(true)
         }
         _ => Ok(false),

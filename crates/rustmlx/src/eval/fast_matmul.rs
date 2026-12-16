@@ -65,10 +65,10 @@ pub(crate) fn encode_gpu(
         return matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup());
     }
 
-    let (bm, kname) = if p.m < 32 {
-        (32usize, format!("t1_dense_mm32_{tag}"))
+    let (bm, tg_threads, kname) = if p.m < 32 {
+        (32usize, 128usize, format!("t1_dense_mm32_{tag}"))
     } else {
-        (64usize, format!("t1_dense_mm64_{tag}"))
+        (64usize, 256usize, format!("t1_dense_mm64_{tag}"))
     };
     let dp = T1DenseParams {
         m: p.m,
@@ -95,6 +95,6 @@ pub(crate) fn encode_gpu(
         (p.m as usize).div_ceil(bm),
         p.batch as usize,
     );
-    enc.dispatch_threadgroups(grid, MTLSize::x(128));
+    enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
     Ok(())
 }

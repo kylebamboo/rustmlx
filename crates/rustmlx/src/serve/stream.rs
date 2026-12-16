@@ -506,8 +506,8 @@ impl TokenStreamDecoder {
                 self.header_toks.push(sampled);
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
             }
-            (ThoughtProtocol::MuseAtem { eot_id, .. }, ChannelState::MuseSelf) => {
-                if sampled == eot_id {
+            (ThoughtProtocol::MuseAtem { eot_id, eom_id, .. }, ChannelState::MuseSelf) => {
+                if sampled == eot_id || eom_id == Some(sampled) {
                     self.state = ChannelState::MuseAwaitUserMsg;
                     return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
                 }
@@ -519,10 +519,10 @@ impl TokenStreamDecoder {
                 let (rd, cd) = self.route(r, String::new());
                 return Ok(TokenStepOut { reasoning_delta: rd, content_delta: cd, stopped: false, stopped_by_token: false });
             }
-            (ThoughtProtocol::MuseAtem { msg_id, eot_id }, ChannelState::MuseAwaitUserMsg) => {
+            (ThoughtProtocol::MuseAtem { msg_id, eot_id, eom_id }, ChannelState::MuseAwaitUserMsg) => {
                 if sampled == msg_id {
                     self.state = ChannelState::MuseUser;
-                } else if sampled != eot_id && stop_ids.contains(&sampled) {
+                } else if sampled != eot_id && eom_id != Some(sampled) && stop_ids.contains(&sampled) {
                     return self.finish_on_eos();
                 }
                 return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });

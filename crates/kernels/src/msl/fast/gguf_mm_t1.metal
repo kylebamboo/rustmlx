@@ -1,8 +1,9 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - 128 threads (4 simdgroups, 2x2 layout), BN = 64, BK = 32, BM in {32, 64}
-//   - Each thread dequantizes one 16-element GGUF sub-segment directly into `Bs[64][40]` (`half`)
+//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64
+//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32
+//   - Each thread dequantizes one 16-element GGUF sub-segment directly into `Bs[64][BK+8]` (`half`)
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
 //   - Hardware transpose on `Bs` via `simdgroup_load(..., true)`.
 
@@ -67,7 +68,7 @@ inline void t1_gguf_store_tile<float>(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename T, typename F, uint BM>
+template <typename T, typename F, uint BM, uint BK, uint NSG>
 [[kernel]] void t1_gguf_mm(
     device const T*          A  [[buffer(0)]],
     device const uint*       QS [[buffer(1)]],
@@ -79,11 +80,15 @@ template <typename T, typename F, uint BM>
     uint                     sg_id [[simdgroup_index_in_threadgroup]],
     uint                     lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64;
-    constexpr uint BK = 32;
-    constexpr uint STRIDE = 40; // +8 half padding for bank-conflict-free 8x8 simdgroup loads
-    constexpr uint TM = BM / 16; // 4 for BM=64, 2 for BM=32
-    constexpr uint TN = 4;       // 32 cols per SG
+    constexpr uint BN = 64u;
+    constexpr uint NT = NSG * 32u;
+    constexpr uint STRIDE = BK + 8u; // +8 half padding for bank-conflict-free 8x8 simdgroup loads
+    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for both (BM=64,NSG=8) and (BM=32,NSG=4)
+    constexpr uint TN = 4u;                     // 32 cols per SG -> 8 accumulators/SG (zero spills)
+    constexpr uint BK4 = BK >> 2;
+    constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
+    constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
+    constexpr uint SEG_SHIFT = (BK == 64u) ? 2u : 1u;
 
     const uint n0 = tg.x * BN;
     const uint m0 = tg.y * BM;
@@ -93,14 +98,15 @@ template <typename T, typename F, uint BM>
     const long a_base = p.a_off + long(b) * p.a_bs;
     const ulong c_base = (ulong(b) * p.m) * p.n;
     const bool a_contig = (p.a_cs == 1);
+    const bool full_m = (m0 + BM <= p.m);
+    const bool a_vec4 = a_contig && ((a_base & 3l) == 0l) && ((p.a_rs & 3l) == 0l);
 
-    // Keep single-buffered 10 KiB SRAM (As + Bs) so M3 Ultra sustains 3 TGs/core occupancy
-    threadgroup half As[BM][STRIDE];
-    threadgroup half Bs[BN][STRIDE];
-    threadgroup float Cs[4][64];
+    alignas(16) threadgroup half As[BM][STRIDE];
+    alignas(16) threadgroup half Bs[BN][STRIDE];
+    threadgroup float Cs[NSG][64];
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8);
-    const uint sg_n = (sg_id & 1) * (TN * 8);
+    const uint sg_m = (sg_id >> 1) * (TM * 8u);
+    const uint sg_n = (sg_id & 1u) * (TN * 8u);
 
     simdgroup_float8x8 acc[TM][TN];
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -109,32 +115,41 @@ template <typename T, typename F, uint BM>
         }
     }
 
-    const uint a_r0 = tid >> 5;   // 0..3
-    const uint a_c  = tid & 31u;  // 0..31 (coalesced across 32 lanes)
-    const uint b_n  = tid >> 1;   // 0..63 (one column per pair of threads)
-    const uint b_sh = tid & 1u;   // 0 or 1 (16-element sub-segment within BK=32)
+    const uint b_n  = tid >> SEG_SHIFT;                  // 0..63 (one column per BK/16 threads)
+    const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);    // 0..3 (BK=64) or 0..1 (BK=32)
     const uint col  = n0 + b_n;
     const ulong qs_row = ulong(col) * (p.k / F::PER);
 
     typename F::SB sb;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
-        // Stage A tile [BM, 32] into half SRAM
-        const uint gk = k0 + a_c;
-        const bool k_ok = gk < p.k;
-        _Pragma("unroll") for (uint r = a_r0; r < BM; r += 4) {
-            const uint gm = m0 + r;
-            half v = half(0.0h);
-            if (gm < p.m && k_ok) {
-                const long idx_a = a_contig
-                    ? (a_base + long(gm) * p.a_rs + long(gk))
-                    : (a_base + long(gm) * p.a_rs + long(gk) * p.a_cs);
-                v = half(t1_to_f32(A[idx_a]));
+        const bool full_k = (k0 + BK <= p.k);
+        // Stage A tile [BM, BK] into half SRAM (vectorized vec4 on aligned interior tiles)
+        if (full_m && full_k && a_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
+                const uint r = vidx >> BK4_SHIFT;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
+                *(threadgroup half4*)(&As[r][c4]) = half4(float4(av));
             }
-            As[r][a_c] = v;
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> BK_SHIFT;
+                const uint c = idx & (BK - 1u);
+                const uint gm = m0 + r;
+                const uint gk = k0 + c;
+                half v = half(0.0h);
+                if (gm < p.m && gk < p.k) {
+                    const long idx_a = a_contig
+                        ? (a_base + long(gm) * p.a_rs + long(gk))
+                        : (a_base + long(gm) * p.a_rs + long(gk) * p.a_cs);
+                    v = half(t1_to_f32(A[idx_a]));
+                }
+                As[r][c] = v;
+            }
         }
 
-        // Dequantize one 16-element GGUF sub-segment per thread directly into Bs[64][40]
-        const uint k_seg = k0 + b_sh * 16u;
+        // Dequantize one 16-element GGUF sub-segment per thread directly into Bs[64][STRIDE]
+        const uint k_seg = k0 + (b_sh << 4u);
         if (col < p.n && k_seg < p.k) {
             if ((k0 & 255u) == 0u) {
                 sb = F::load_sb(MT, col, k_seg, p.k);
@@ -144,13 +159,13 @@ template <typename T, typename F, uint BM>
             _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
                 const uint w = QS[wi + jj];
                 const typename F::Meta mw = F::word(seg_m, jj);
-                const uint dst = b_sh * 16u + jj * F::PER;
+                const uint dst = (b_sh << 4u) + jj * F::PER;
                 _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
                     Bs[b_n][dst + e] = half(F::deq(w, e, mw));
                 }
             }
         } else {
-            const uint dst = b_sh * 16u;
+            const uint dst = b_sh << 4u;
             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
                 Bs[b_n][dst + i] = half(0.0h);
             }
@@ -158,7 +173,7 @@ template <typename T, typename F, uint BM>
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 4 K-steps of 8 each using hardware 8x8 half->float matrix multiply-accumulate
+        // BK / 8 K-steps of 8 each using hardware 8x8 half->float matrix multiply-accumulate
         _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
             simdgroup_half8x8 ma[TM];
             simdgroup_half8x8 mb[TN];
@@ -192,11 +207,11 @@ template <typename T, typename F, uint BM>
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64>(                                                          \
+    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 8>(                                                   \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 32>(                                                          \
+    [[kernel]] void t1_gguf_mm<T, F, 32, 32, 4>(                                                   \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);
 

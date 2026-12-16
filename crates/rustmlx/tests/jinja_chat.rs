@@ -486,8 +486,49 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
             assert!(decoded.contains("<|message_system|>tool_declare<|content_xml|>"), "Inkling 2 tool_declare missing");
             assert!(decoded.contains("<|message_model|>get_weather<|content_invoke_tool_json|>"), "Inkling 2 tool invoke missing");
         } else if path_str.contains("Muse-Glimmer") {
-            assert!(matches!(enc.protocol, ThoughtProtocol::MuseAtem { .. }));
+            assert!(matches!(enc.protocol, ThoughtProtocol::MuseAtem { eom_id: Some(_), .. }));
             assert!(decoded.contains("<atem:invoke name=\"get_weather\">"), "Muse-Glimmer ATEM invoke missing");
+
+            // Verify real `<|eom|>` thought-to-answer transition does NOT stop prematurely on `<|eom|>`.
+            let stops = rustmlx::serve::chat::default_stop_token_ids(&tok);
+            let seq = tok
+                .encode(
+                    " to=self<|message|>step 1<|eom|><|start|>assistant to=user<|message|>Final answer.<|eot|>",
+                    false,
+                )
+                .unwrap();
+            let mut dec = rustmlx::serve::chat::TokenStreamDecoder::new(enc.protocol, true, vec![]);
+            let (mut r, mut c, mut stopped) = (String::new(), String::new(), false);
+            for id in seq {
+                let out = dec.push_token(&tok, &stops, id).unwrap();
+                r.push_str(&out.reasoning_delta);
+                c.push_str(&out.content_delta);
+                if out.stopped {
+                    stopped = true;
+                    break;
+                }
+            }
+            assert!(stopped, "Muse-Glimmer should stop on <|eot|>");
+            assert_eq!(r, "step 1");
+            assert_eq!(c, "Final answer.");
+
+            // Verify `enable_thinking: false` sets `Reasoning strength: none.` and prefills `to=user<|message|>`.
+            let enc_no_think = cfg
+                .encode_openai_request(&tok, &req, &raw_msgs, &tool_defs, &tool_choice, family, true)
+                .unwrap();
+            let decoded_no_think = tok.decode(&enc_no_think.tokens, false).unwrap();
+            assert!(
+                decoded_no_think.contains("Reasoning strength: none."),
+                "Muse-Glimmer disable_thinking should set Reasoning strength: none."
+            );
+            assert!(
+                decoded_no_think.ends_with("<|start|>assistant to=user<|message|>"),
+                "Muse-Glimmer disable_thinking should prefill to=user<|message|>"
+            );
+            assert!(matches!(
+                enc_no_think.protocol,
+                ThoughtProtocol::XmlThink { prefilled_open: false }
+            ));
         }
     }
 
@@ -509,4 +550,81 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
             .unwrap();
         assert!(enc.tokens.len() > 20);
     }
+}
+
+#[test]
+fn muse_atem_eom_and_disable_thinking_hermetic() {
+    let tok_json = r#"{
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 100, "content": "<|start|>", "special": true},
+            {"id": 101, "content": "<|message|>", "special": true},
+            {"id": 102, "content": "<|eom|>", "special": true},
+            {"id": 103, "content": "<|eot|>", "special": true}
+        ],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "f": 5, "g": 6, "h": 7,
+                "i": 8, "l": 9, "m": 10, "n": 11, "o": 12, "p": 13, "r": 14, "s": 15,
+                "t": 16, "u": 17, "v": 18, "w": 19, "y": 20, "H": 21, "R": 22, "F": 23,
+                "Ġ": 24, "=": 25, ":": 26, ".": 27, "!": 28, "1": 29
+            },
+            "merges": []
+        }
+    }"#;
+    let tok = Tokenizer::from_json(&rustmlx::json::parse(tok_json).unwrap()).unwrap();
+    let stops = rustmlx::serve::chat::default_stop_token_ids(&tok);
+    assert!(stops.contains(&102), "<|eom|> must be in default_stop_token_ids");
+
+    // 1. Real Muse-Glimmer ATEM closes `to=self` with `<|eom|>`: must NOT stop early.
+    let proto = ThoughtProtocol::MuseAtem { msg_id: 101, eot_id: 103, eom_id: Some(102) };
+    let seq = tok
+        .encode(" to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>Hi!<|eot|>", false)
+        .unwrap();
+    let mut dec = rustmlx::serve::chat::TokenStreamDecoder::new(proto, true, vec![]);
+    let (mut r, mut c, mut stopped) = (String::new(), String::new(), false);
+    for id in seq {
+        let out = dec.push_token(&tok, &stops, id).unwrap();
+        r.push_str(&out.reasoning_delta);
+        c.push_str(&out.content_delta);
+        if out.stopped {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    assert_eq!(r, "plan");
+    assert_eq!(c, "Hi!");
+
+    // 2. `thinking_disabled` recognizes `chat_template_kwargs.reasoning_strength: "none"`.
+    let req_rs_none = rustmlx::json::parse(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_strength":"none"}}"#).unwrap();
+    assert!(rustmlx::serve::chat::thinking_disabled(&req_rs_none));
+
+    // 3. Per-request `disable_thinking` overrides server default `reasoning_strength: "high"`.
+    let tmpl = "{%- set rs = reasoning_strength if reasoning_strength is defined and reasoning_strength else 'high' -%}Reasoning strength: {{ rs }}.<|start|>assistant";
+    let cfg = ChatRenderConfig::build(&tok, false, true, Some(tmpl), Some(r#"{"reasoning_strength":"high"}"#)).unwrap();
+    let raw_msgs = vec![rustmlx::serve::chat::ChatMessage {
+        role: "user".into(),
+        content: "hi".into(),
+        reasoning: String::new(),
+        cache_prefix_bytes: None,
+    }];
+    let req_off = rustmlx::json::parse(r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}"#).unwrap();
+    let enc = cfg
+        .encode_openai_request(
+            &tok,
+            &req_off,
+            &raw_msgs,
+            &[],
+            &rustmlx::serve::tools::ToolChoice::Auto,
+            ToolFamily::detect(&tok, false),
+            true,
+        )
+        .unwrap();
+    let decoded = tok.decode(&enc.tokens, false).unwrap();
+    assert!(decoded.contains("Reasoning strength: none."), "got: {decoded}");
+    assert!(decoded.ends_with("<|start|>assistant to=user<|message|>"), "got: {decoded}");
 }

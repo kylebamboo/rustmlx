@@ -269,8 +269,8 @@ pub(crate) fn encode_fast_mla_gpu(
     let tk32 = u32::try_from(tk).map_err(|_| Error::Unsupported("FastMlaAttention tk overflow".into()))?;
     let dk32 = u32::try_from(dk).map_err(|_| Error::Unsupported("FastMlaAttention dk overflow".into()))?;
 
-    // Q-tiled `simdgroup_matrix` FlashMLA prefill (`tq > 16`): zero P_scores DRAM scratch.
-    if tq > 16 && ctx.caps.simdgroup_f16_f32 {
+    // Q-tiled `simdgroup_matrix` FlashMLA prefill (`tq > 16`, `dk <= 576`): zero P_scores DRAM scratch.
+    if tq > 16 && dk <= 576 && ctx.caps.simdgroup_f16_f32 {
         let b32 = u32::try_from(b).map_err(|_| Error::Unsupported("FastMlaAttention b overflow".into()))?;
         let h32 = u32::try_from(h).map_err(|_| Error::Unsupported("FastMlaAttention h overflow".into()))?;
         let mut pb = [0u8; 64];

@@ -126,6 +126,14 @@ pub fn thinking_disabled(root: &Json) -> bool {
     {
         return true;
     }
+    if root
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("reasoning_strength"))
+        .and_then(Json::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none"))
+    {
+        return true;
+    }
     matches!(
         root.get("reasoning_effort").and_then(Json::as_str),
         Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none")
@@ -138,8 +146,9 @@ pub fn thinking_disabled(root: &Json) -> bool {
 pub enum ThoughtProtocol {
     /// Standard text or `<think>...</think>` XML tags (Qwen3/3.5/4, DeepSeek-R1, Llama, etc.).
     XmlThink { prefilled_open: bool },
-    /// Muse-Glimmer ATEM: ` to=self<|message|>{thought}<|eot|><|start|>assistant to=user<|message|>{answer}<|eot|>`.
-    MuseAtem { msg_id: u32, eot_id: u32 },
+    /// Muse-Glimmer ATEM: ` to=self<|message|>{thought}<|eom|><|start|>assistant to=user<|message|>{answer}<|eot|>`
+    /// (also accepts `<|eot|>` closing `to=self` for older checkpoints).
+    MuseAtem { msg_id: u32, eot_id: u32, eom_id: Option<u32> },
     /// Gemma 4 channel tags: `<|channel>thought\n{thought}<channel|>{answer}`.
     GemmaChannel { open_id: u32, close_id: u32 },
     /// Inkling 2 control-message blocks: `<|message_thought|><|content_text|>{thought}<|end_message|><|message_model|><|content_text|>{answer}`.

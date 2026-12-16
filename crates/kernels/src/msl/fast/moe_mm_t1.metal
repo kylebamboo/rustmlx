@@ -2,7 +2,7 @@
 // Consumes the existing deterministic `moe_bucket` tile list (`sc`) with zero extra sorting:
 //   - `t1_moe_gguf_mm{32,64}_<fmt>_<dt>`: fused GGUF expert dequant -> half SRAM -> simdgroup_half8x8
 //   - `t1_moe_dense_mm{32,64}_<tag>`: dense expert weights -> half SRAM -> simdgroup_half8x8
-// Grid: `(ceil(N / 64), max_items, 1)`, `128` threads (4 simdgroups, 2x2 layout).
+// Grid: `(ceil(N / 64), max_items, 1)`, `256` threads (8 SGs, `mm64`, `BK=64`) or `128` threads (4 SGs, `mm32`, `BK=32`).
 
 struct T1MoeGatherParams {
     long x_ts, x_js, x_cs, x_off;
@@ -35,18 +35,19 @@ static inline void t1_moe_fill_nan(
     uint len,
     uint n0,
     uint n_total,
-    uint tid
+    uint tid,
+    uint nt
 ) {
     const float qnan = as_type<float>(0x7fc00000u);
     for (uint r = 0; r < len; ++r) {
         const ulong base = ulong(rows[r]) * n_total;
-        for (uint c = tid; c < 64u; c += 128u) {
+        for (uint c = tid; c < 64u; c += nt) {
             if (n0 + c < n_total) Y[base + n0 + c] = t1_from_f32<OutT>(qnan);
         }
     }
 }
 
-template <typename T, typename F, uint BM>
+template <typename T, typename F, uint BM, uint BK, uint NSG>
 [[kernel]] void t1_moe_gguf_mm(
     device const T*             A  [[buffer(0)]],
     device const uint*          QS [[buffer(1)]],
@@ -59,11 +60,15 @@ template <typename T, typename F, uint BM>
     uint                        sg_id [[simdgroup_index_in_threadgroup]],
     uint                        lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64;
-    constexpr uint BK = 32;
-    constexpr uint STRIDE = 40;
-    constexpr uint TM = BM / 16;
-    constexpr uint TN = 4;
+    constexpr uint BN = 64u;
+    constexpr uint NT = NSG * 32u;
+    constexpr uint STRIDE = BK + 8u;
+    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for both (BM=64,NSG=8) and (BM=32,NSG=4)
+    constexpr uint TN = 4u;                     // 8 accumulators/SG (zero spills)
+    constexpr uint BK4 = BK >> 2;
+    constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
+    constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
+    constexpr uint SEG_SHIFT = (BK == 64u) ? 2u : 1u;
 
     uint e, len;
     device const uint* rows;
@@ -71,21 +76,22 @@ template <typename T, typename F, uint BM>
     const uint n0 = tg.x * BN;
     if (n0 >= P.n) return;
     if (e >= P.e) {
-        t1_moe_fill_nan<T>(Y, rows, len, n0, P.n, tid);
+        t1_moe_fill_nan<T>(Y, rows, len, n0, P.n, tid, NT);
         return;
     }
 
-    const uint b_n  = tid >> 1;
-    const uint b_sh = tid & 1u;
+    const uint b_n  = tid >> SEG_SHIFT;
+    const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);
     const uint col_local = n0 + b_n;
     const ulong col_global = ulong(e) * ulong(P.n) + ulong(col_local);
     const ulong qs_row = col_global * ulong(P.k / F::PER);
 
     // Hybrid len < 4 coalesced K-streaming micro-path (e.g. M=4..8 MTP/SpecDec verify):
-    // 4 SGs split the 64 output cols (16 cols/SG); all 32 lanes stream contiguous K in 128B bursts.
+    // NSG SGs split the 64 output cols (8 cols/SG for mm64, 16 cols/SG for mm32).
     if (len < 4u) {
         constexpr uint W_PER_SEG = 16u / F::PER;
-        const uint n_segs = P.k / 16u;
+        constexpr uint COLS_PER_SG = 64u / NSG;
+        const uint n_segs = P.k >> 4;
         const ulong words_per_row = ulong(P.k / F::PER);
         const ulong e_col_base = ulong(e) * ulong(P.n);
         const bool contig = (P.x_cs == 1);
@@ -101,14 +107,14 @@ template <typename T, typename F, uint BM>
                 a_base[r] = 0;
             }
         }
-        const uint sg_c0 = n0 + sg_id * 16u;
-        for (uint c_off = 0u; c_off < 16u; ++c_off) {
+        const uint sg_c0 = n0 + sg_id * COLS_PER_SG;
+        for (uint c_off = 0u; c_off < COLS_PER_SG; ++c_off) {
             const uint col_l = sg_c0 + c_off;
             if (col_l >= P.n) break;
             const ulong wrow = e_col_base + ulong(col_l);
             float acc_s[3] = {0.0f, 0.0f, 0.0f};
             for (uint seg = lane; seg < n_segs; seg += 32u) {
-                const uint k0 = seg * 16u;
+                const uint k0 = seg << 4;
                 const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
                 const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
                 float wv[16];
@@ -151,12 +157,21 @@ template <typename T, typename F, uint BM>
         return;
     }
 
-    threadgroup half As[BM][STRIDE];
-    threadgroup half Bs[BN][STRIDE];
-    threadgroup float Cs[4][64];
+    alignas(16) threadgroup half As[BM][STRIDE];
+    alignas(16) threadgroup half Bs[BN][STRIDE];
+    threadgroup float Cs[NSG][64];
+    threadgroup long row_base[BM];
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8);
-    const uint sg_n = (sg_id & 1) * (TN * 8);
+    // Precompute A row base offsets once (avoids rid/kk div/mod inside the K-loop)
+    if (tid < len) {
+        const uint rid = rows[tid];
+        row_base[tid] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_m = (sg_id >> 1) * (TM * 8u);
+    const uint sg_n = (sg_id & 1u) * (TN * 8u);
+    const bool a_contig = (P.x_cs == 1);
 
     simdgroup_float8x8 acc[TM][TN];
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -165,25 +180,41 @@ template <typename T, typename F, uint BM>
         }
     }
 
-    const uint a_r0 = tid >> 5;
-    const uint a_c  = tid & 31u;
-
     typename F::SB sb;
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
-        const uint gk = k0 + a_c;
-        const bool k_ok = gk < P.k;
-        _Pragma("unroll") for (uint r = a_r0; r < BM; r += 4) {
-            half v = half(0.0h);
-            if (r < len && k_ok) {
-                const uint rid = rows[r];
-                const uint t = rid / P.kk;
-                const uint j = rid % P.kk;
-                v = half(t1_to_f32(A[P.x_off + long(t) * P.x_ts + long(j) * P.x_js + long(gk) * P.x_cs]));
+        const bool full_k = (k0 + BK <= P.k);
+        if (full_k && a_contig) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
+                const uint r = vidx >> BK4_SHIFT;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                half4 hv = half4(0.0h);
+                if (r < len) {
+                    const long rb = row_base[r];
+                    if ((rb & 3l) == 0l) {
+                        const vec<T, 4> av = *(device const vec<T, 4>*)(A + rb + long(k0 + c4));
+                        hv = half4(float4(av));
+                    } else {
+                        device const T* ap = A + rb + long(k0 + c4);
+                        hv = half4(half(t1_to_f32(ap[0])), half(t1_to_f32(ap[1])),
+                                   half(t1_to_f32(ap[2])), half(t1_to_f32(ap[3])));
+                    }
+                }
+                *(threadgroup half4*)(&As[r][c4]) = hv;
             }
-            As[r][a_c] = v;
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> BK_SHIFT;
+                const uint c = idx & (BK - 1u);
+                const uint gk = k0 + c;
+                half v = half(0.0h);
+                if (r < len && gk < P.k) {
+                    v = half(t1_to_f32(A[row_base[r] + long(gk) * P.x_cs]));
+                }
+                As[r][c] = v;
+            }
         }
 
-        const uint k_seg = k0 + b_sh * 16u;
+        const uint k_seg = k0 + (b_sh << 4u);
         if (col_local < P.n && k_seg < P.k) {
             if ((k0 & 255u) == 0u) {
                 sb = F::load_sb(MT, col_global, k_seg, P.k);
@@ -193,13 +224,13 @@ template <typename T, typename F, uint BM>
             _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
                 const uint w = QS[wi + jj];
                 const typename F::Meta mw = F::word(seg_m, jj);
-                const uint dst = b_sh * 16u + jj * F::PER;
+                const uint dst = (b_sh << 4u) + jj * F::PER;
                 _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
                     Bs[b_n][dst + q] = half(F::deq(w, q, mw));
                 }
             }
         } else {
-            const uint dst = b_sh * 16u;
+            const uint dst = b_sh << 4u;
             _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
                 Bs[b_n][dst + i] = half(0.0h);
             }
@@ -248,7 +279,7 @@ template <typename T, typename F, uint BM>
     }
 }
 
-template <typename InT, typename OutT, uint BM>
+template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
 [[kernel]] void t1_moe_dense_mm(
     device const InT*           A  [[buffer(0)]],
     device const InT*           W  [[buffer(1)]],
@@ -260,11 +291,14 @@ template <typename InT, typename OutT, uint BM>
     uint                        sg_id [[simdgroup_index_in_threadgroup]],
     uint                        lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64;
-    constexpr uint BK = 32;
-    constexpr uint STRIDE = 40;
-    constexpr uint TM = BM / 16;
-    constexpr uint TN = 4;
+    constexpr uint BN = 64u;
+    constexpr uint NT = NSG * 32u;
+    constexpr uint STRIDE = BK + 8u;
+    constexpr uint TM = (BM / (NSG / 2u)) / 8u;
+    constexpr uint TN = 4u;
+    constexpr uint BK4 = BK >> 2;
+    constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
+    constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
 
     uint e, len;
     device const uint* rows;
@@ -272,16 +306,23 @@ template <typename InT, typename OutT, uint BM>
     const uint n0 = tg.x * BN;
     if (n0 >= P.n) return;
     if (e >= P.e) {
-        t1_moe_fill_nan<OutT>(Y, rows, len, n0, P.n, tid);
+        t1_moe_fill_nan<OutT>(Y, rows, len, n0, P.n, tid, NT);
         return;
     }
 
-    threadgroup half As[BM][STRIDE];
-    threadgroup half Bs[BN][STRIDE];
-    threadgroup float Cs[4][64];
+    alignas(16) threadgroup half As[BM][STRIDE];
+    alignas(16) threadgroup half Bs[BN][STRIDE];
+    threadgroup float Cs[NSG][64];
+    threadgroup long row_base[BM];
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8);
-    const uint sg_n = (sg_id & 1) * (TN * 8);
+    if (tid < len) {
+        const uint rid = rows[tid];
+        row_base[tid] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_m = (sg_id >> 1) * (TM * 8u);
+    const uint sg_n = (sg_id & 1u) * (TN * 8u);
 
     simdgroup_float8x8 acc[TM][TN];
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -290,30 +331,64 @@ template <typename InT, typename OutT, uint BM>
         }
     }
 
-    const uint r0 = tid >> 5;
-    const uint c  = tid & 31u;
     const long w_ebase = P.w_off + long(e) * P.w_es;
+    const bool a_contig = (P.x_cs == 1);
+    const bool w_contig = (P.w_ks == 1);
+    const bool w_vec4 = w_contig && ((w_ebase & 3l) == 0l) && ((P.w_ns & 3l) == 0l);
+    const bool full_n = (n0 + BN <= P.n);
 
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
-        const uint gk = k0 + c;
-        const bool k_ok = gk < P.k;
-        _Pragma("unroll") for (uint r = r0; r < BM; r += 4) {
-            half v = half(0.0h);
-            if (r < len && k_ok) {
-                const uint rid = rows[r];
-                const uint t = rid / P.kk;
-                const uint j = rid % P.kk;
-                v = half(t1_to_f32(A[P.x_off + long(t) * P.x_ts + long(j) * P.x_js + long(gk) * P.x_cs]));
+        const bool full_k = (k0 + BK <= P.k);
+        if (full_k && a_contig) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
+                const uint r = vidx >> BK4_SHIFT;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                half4 hv = half4(0.0h);
+                if (r < len) {
+                    const long rb = row_base[r];
+                    if ((rb & 3l) == 0l) {
+                        const vec<InT, 4> av = *(device const vec<InT, 4>*)(A + rb + long(k0 + c4));
+                        hv = half4(float4(av));
+                    } else {
+                        device const InT* ap = A + rb + long(k0 + c4);
+                        hv = half4(half(t1_to_f32(ap[0])), half(t1_to_f32(ap[1])),
+                                   half(t1_to_f32(ap[2])), half(t1_to_f32(ap[3])));
+                    }
+                }
+                *(threadgroup half4*)(&As[r][c4]) = hv;
             }
-            As[r][c] = v;
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> BK_SHIFT;
+                const uint c = idx & (BK - 1u);
+                const uint gk = k0 + c;
+                half v = half(0.0h);
+                if (r < len && gk < P.k) {
+                    v = half(t1_to_f32(A[row_base[r] + long(gk) * P.x_cs]));
+                }
+                As[r][c] = v;
+            }
         }
-        _Pragma("unroll") for (uint bn = r0; bn < BN; bn += 4) {
-            const uint gn = n0 + bn;
-            half v = half(0.0h);
-            if (gn < P.n && k_ok) {
-                v = half(t1_to_f32(W[w_ebase + long(gn) * P.w_ns + long(gk) * P.w_ks]));
+
+        if (full_k && full_n && w_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BN * BK4; vidx += NT) {
+                const uint bn = vidx >> BK4_SHIFT;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                const vec<InT, 4> wv = *(device const vec<InT, 4>*)(W + w_ebase + long(n0 + bn) * P.w_ns + long(k0 + c4));
+                *(threadgroup half4*)(&Bs[bn][c4]) = half4(float4(wv));
             }
-            Bs[bn][c] = v;
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BN * BK; idx += NT) {
+                const uint bn = idx >> BK_SHIFT;
+                const uint c = idx & (BK - 1u);
+                const uint gn = n0 + bn;
+                const uint gk = k0 + c;
+                half v = half(0.0h);
+                if (gn < P.n && gk < P.k) {
+                    v = half(t1_to_f32(W[w_ebase + long(gn) * P.w_ns + long(gk) * P.w_ks]));
+                }
+                Bs[bn][c] = v;
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -361,11 +436,11 @@ template <typename InT, typename OutT, uint BM>
 
 #define RX_T1_MOE_GGUF_DT(NAME, F, T, DTAG)                                                        \
     template [[host_name("t1_moe_gguf_mm64_" #NAME "_" #DTAG)]]                                    \
-    [[kernel]] void t1_moe_gguf_mm<T, F, 64>(                                                      \
+    [[kernel]] void t1_moe_gguf_mm<T, F, 64, 64, 8>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_gguf_mm32_" #NAME "_" #DTAG)]]                                    \
-    [[kernel]] void t1_moe_gguf_mm<T, F, 32>(                                                      \
+    [[kernel]] void t1_moe_gguf_mm<T, F, 32, 32, 4>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);
 
@@ -394,11 +469,11 @@ RX_T1_MOE_GGUF_INST(iq3_s,   T1GgufIQ3S)
 
 #define RX_T1_MOE_DENSE_INST(TAG, IN_T, OUT_T)                                                     \
     template [[host_name("t1_moe_dense_mm64_" #TAG)]]                                              \
-    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64>(                                              \
+    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64, 64, 8>(                                       \
         device const IN_T*, device const IN_T*, device OUT_T*,                                     \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_dense_mm32_" #TAG)]]                                              \
-    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 32>(                                              \
+    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 32, 32, 4>(                                       \
         device const IN_T*, device const IN_T*, device OUT_T*,                                     \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);
 
