@@ -250,7 +250,7 @@ impl SharedScheduler {
         self.slots.iter().map(AtomicSlotStatus::snapshot).collect()
     }
 
-    fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
+    pub(super) fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
         if let Some(s) = self.slots.get(id) {
             s.store(is_processing, req_id, n_past, n_decoded);
         }
@@ -593,7 +593,21 @@ pub fn run_engine_loop(
         } else {
             prefill_chunk
         };
-        for slot in &mut slots {
+        let fallback_slots = super::batch_step::step_ready_decode_batch(
+            model,
+            tok,
+            &stop_ids,
+            vocab_trie.as_ref(),
+            kv_cfg,
+            allow_prefix_reuse,
+            mtp_draft_k,
+            &mut radix,
+            sched,
+            &mut clock,
+            &mut slots,
+        );
+        for slot_idx in fallback_slots {
+            let slot = &mut slots[slot_idx];
             let Some(mut act) = slot.active.take() else {
                 continue;
             };

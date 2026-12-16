@@ -7,7 +7,7 @@ use crate::nn::Linear;
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result};
 
 /// Maximum `N_pool` blocks representable as exact consecutive `f32` integers (`2^24`).
-const MAX_EXACT_F32_POOLS: usize = 1 << 24;
+pub(super) const MAX_EXACT_F32_POOLS: usize = 1 << 24;
 
 /// Query-row tile size for dense-mask [`sparse_gqa_attention`].
 pub const SPARSE_Q_TILE: usize = 256;
@@ -76,7 +76,7 @@ fn append_rows_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: 
 }
 
 impl QsaIndexer {
-    fn check_params(&self) -> Result<()> {
+    pub(super) fn check_params(&self) -> Result<()> {
         if self.kpool <= 1
             || self.top_k < self.kpool
             || !self.top_k.is_multiple_of(self.kpool)
@@ -132,7 +132,7 @@ impl QsaIndexer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_caches_and_pool(
+    pub(super) fn update_caches_and_pool(
         &self,
         cur: &Array,
         k_new_pre: Option<Array>,
@@ -216,7 +216,7 @@ impl QsaIndexer {
         Ok((Some(k_pool_slice), next_k_buf, None))
     }
 
-    fn head_scores(
+    pub(super) fn head_scores(
         &self,
         cur: &Array,
         q_raw_pre: Option<Array>,

@@ -2,7 +2,7 @@
 //! memory estimation (`docs/FP_CONTRACT_LINEAR_ATTENTION.md`).
 
 use super::LinearState;
-use crate::{Array, Dtype, Error, Result};
+use crate::{Array, BinaryOp, Dtype, Error, Result};
 
 /// Run `Array::try_gated_delta_rule` as one batched node (`!capture_steps || t <= 1`) or as `t`
 /// chained `T = 1` nodes (`capture_steps && t > 1`, speculative verify `M <= 4`) so every
@@ -50,6 +50,151 @@ pub(crate) fn gdr_with_steps(
     let y = Array::try_concatenate(&y_refs, 1)
         .map_err(|e| Error::Internal(format!("gdr_with_steps concat: {e}")))?;
     Ok((s_cur, y, steps))
+}
+
+/// Ragged `B > 1` batched single-token decode step for [`super::GatedDeltaNet`].
+///
+/// Runs `in_proj` (`la.proj`) once on `h: [1, B, D]` and `out_proj` (`la.out`) once on `[1, B, nv]`
+/// so all projection weights are read once across all `B` slots, while running each slot's
+/// independent recurrent `(conv, S)` update via `fused_t1::forward_t1_fused` (or the exact `T = 1`
+/// fallback when the fused guard does not hold).
+pub(crate) fn gdn_batch_decode_step(
+    la: &super::GatedDeltaNet,
+    h: &Array,
+    prev_states: &[Option<&LinearState>],
+    mm: crate::MatmulImpl,
+) -> Result<(Array, Vec<LinearState>)> {
+    let &[1, b, _] = h.shape() else {
+        return Err(Error::InvalidArgument(format!(
+            "gdn_batch_decode_step expects [1, B, D], got {:?}",
+            h.shape()
+        )));
+    };
+    if b == 0 || b != prev_states.len() {
+        return Err(Error::InvalidArgument(format!(
+            "gdn_batch_decode_step: batch {b} must be positive and match prev_states ({})",
+            prev_states.len()
+        )));
+    }
+    let cfg = &la.cfg;
+    let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
+    let (nk, nv) = (hk * dk, hv * dv);
+    let (dt, dev) = (h.dtype(), h.device());
+
+    let ys = la.proj.forward_with(h, mm)?;
+    let [qkv, z, bl, al] = ys.as_slice() else {
+        return Err(Error::Internal("linear attention projections yield four outputs".into()));
+    };
+
+    let mut posts = Vec::with_capacity(b);
+    let mut next_states = Vec::with_capacity(b);
+    for (s, prev) in prev_states.iter().enumerate() {
+        let qkv_s = qkv.try_slice(1, s, s + 1)?;
+        let z_s = z.try_slice(1, s, s + 1)?;
+        let bl_s = bl.try_slice(1, s, s + 1)?;
+        let al_s = al.try_slice(1, s, s + 1)?;
+        let zero;
+        let st = match prev {
+            Some(st) => st,
+            None => {
+                zero = la.zero_state(1, dt, dev)?;
+                &zero
+            }
+        };
+        if (prev.is_some() || mm == crate::MatmulImpl::Fast)
+            && la.conv_w.dtype() == dt
+            && st.conv.dtype() == dt
+            && qkv_s.dtype() == dt
+            && bl_s.dtype() == dt
+            && al_s.dtype() == dt
+            && z_s.dtype() == dt
+            && la.dt_bias.dtype() == Dtype::F32
+            && la.neg_a.dtype() == Dtype::F32
+            && (la.norm_w.dtype() == dt || la.norm_w.dtype() == Dtype::F32)
+            && dk <= 256
+            && kk >= 1
+        {
+            let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let (post_s, conv_next, s1) = super::fused_t1::forward_t1_fused(
+                &st.conv,
+                &qkv_s,
+                &la.conv_w,
+                &bl_s,
+                &al_s,
+                &la.dt_bias,
+                &la.neg_a,
+                &st.s,
+                &la.norm_w,
+                &z_s,
+                hk,
+                hv,
+                dk,
+                dv,
+                kk,
+                out_tiled_hk,
+                la.sigmoid_gate,
+                la.eps,
+            )?;
+            posts.push(post_s);
+            next_states.push(LinearState { conv: conv_next, s: s1 });
+            continue;
+        }
+        let xp = Array::try_concatenate(&[&st.conv, &qkv_s], 1)?;
+        let rows = (0..kk).map(|j| xp.try_slice(1, j, j + 1)).collect::<Result<Vec<_>>>()?;
+        let c = super::conv_of_rows(&rows, &la.conv_taps, dt)?;
+        let conv_next = xp.try_slice(1, 1, kk)?.try_copy()?;
+        let u = super::silu_f32(&c.try_astype(Dtype::F32)?)?.try_astype(dt)?;
+        let split = |lo: usize, n: usize, heads: usize, hd: usize| -> Result<Array> {
+            u.try_slice(-1, lo, lo + n)?.try_reshape(&[1, 1, heads, hd])
+        };
+        let qk = super::l2_normalize_f32(&split(0, 2 * nk, 2 * hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?
+            .try_binary(&la.qk_scale.on(dev), BinaryOp::Mul)?;
+        let (q, k) = (qk.try_slice(2, 0, hk)?, qk.try_slice(2, hk, 2 * hk)?);
+        let v = split(2 * nk, nv, hv, dv)?.try_astype(Dtype::F32)?;
+        let beta = super::sigmoid_f32(&bl_s.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_astype(Dtype::F32)?;
+        let x = al_s.try_astype(Dtype::F32)?.try_binary(&la.dt_bias, BinaryOp::Add)?;
+        let alpha = la.neg_a.try_binary(&super::softplus_f32(&x)?, BinaryOp::Mul)?.try_exp()?;
+        let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, &st.s)?;
+        let o = y.try_astype(dt)?;
+        let ones = if la.ones.dtype() == dt {
+            la.ones.clone()
+        } else {
+            Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[dv])?
+        };
+        let n = o.try_rms_norm(&ones, la.eps)?;
+        let m = if la.norm_w.dtype() == Dtype::F32 {
+            n.try_astype(Dtype::F32)?.try_binary(&la.norm_w, BinaryOp::Mul)?
+        } else {
+            n.try_binary(&la.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
+        };
+        let zf = z_s.try_reshape(&[1, 1, hv, dv])?.try_astype(Dtype::F32)?;
+        let gate = if la.sigmoid_gate { super::sigmoid_f32(&zf)? } else { super::silu_f32(&zf)? };
+        let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
+        let gt = match la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
+            Some(hk_t) => g
+                .try_reshape(&[1, 1, hk_t, hv / hk_t, dv])?
+                .try_transpose(&[0, 1, 3, 2, 4])?
+                .try_contiguous()?,
+            None => g,
+        };
+        posts.push(gt.try_reshape(&[1, 1, nv])?);
+        next_states.push(LinearState { conv: conv_next, s: s1 });
+    }
+    let post_refs: Vec<&Array> = posts.iter().collect();
+    let post = Array::try_concatenate(&post_refs, 1)?;
+    let out = la.out.forward_with(&post, mm)?;
+    Ok((out, next_states))
+}
+
+impl super::GatedDeltaNet {
+    pub(crate) fn batch_decode_step(
+        &self,
+        h: &Array,
+        prev_states: &[Option<&LinearState>],
+        mm: crate::MatmulImpl,
+    ) -> Result<(Array, Vec<LinearState>)> {
+        gdn_batch_decode_step(self, h, prev_states, mm)
+    }
 }
 
 /// The linear layers' recurrent states for `kv_estimate`: (stored, checkpoint, transient) bytes,

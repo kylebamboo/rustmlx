@@ -8,12 +8,14 @@ use crate::linear::{sigmoid_f32, silu_f32};
 use crate::nn::{KvCache, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
+mod batch_decode;
 mod mtp;
 mod mtp_draft;
 mod ple;
 mod qsa;
 mod qsa_attn;
 mod qsa_select;
+pub(crate) use batch_decode::forward_batch_decode;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use mtp_draft::DraftSampling;
 pub use ple::*;
@@ -401,6 +403,16 @@ pub(crate) fn forward_hidden(
         );
     }
     head_out.try_reshape(&[b * t, c.hidden_size])
+}
+
+#[doc(hidden)]
+pub fn set_capture_res_hc_for_tests(cache: &mut KvCache, enable: bool) {
+    cache.qwen4_capture_res_hc = enable;
+}
+
+#[doc(hidden)]
+pub fn take_last_res_hc_for_tests(cache: &mut KvCache) -> Option<Array> {
+    cache.qwen4_last_res_hc.take()
 }
 
 /// Adjust `KvEstimate` for Qwen4's cached QSA raw indexer keys, PLE dilated conv window,

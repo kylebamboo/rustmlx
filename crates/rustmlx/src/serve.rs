@@ -8,6 +8,7 @@
 //! - `POST /v1/completions` / `POST /completion` (`stream: false` and `stream: true`)
 
 pub mod anthropic;
+mod batch_step;
 pub mod chat;
 pub mod embed;
 pub mod engine;

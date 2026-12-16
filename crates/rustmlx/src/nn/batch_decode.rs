@@ -14,6 +14,23 @@ use crate::kvcache::KvCache;
 use crate::{Array, BinaryOp, Error, Result};
 
 impl LlamaModel {
+    /// Whether `forward_batch_decode` executes a native `B > 1` batched forward (reading weights
+    /// once across all slots) rather than falling back to sequential per-slot `forward()` calls.
+    pub(crate) fn supports_batch_decode(&self) -> bool {
+        if self.adapter.is_some() || self.steer.is_some() {
+            return false;
+        }
+        if self.qwen4.is_some() {
+            return self.attn_impl != crate::AttnImpl::Flash;
+        }
+        self.llama4.is_none()
+            && self.inkling2.is_none()
+            && self.muse.is_none()
+            && self.gemma4.is_none()
+            && self.deepseek2.is_none()
+            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
+    }
+
     /// Advance `B = tokens.len()` independent decode slots by 1 token each, sharing a single pass
     /// over all projection and FFN weights. Returns logits of shape `[B, vocab_size]`.
     pub fn forward_batch_decode(&self, tokens: &[u32], caches: &mut [&mut KvCache]) -> Result<Array> {
@@ -26,6 +43,13 @@ impl LlamaModel {
         }
         if b == 1 {
             return self.forward(tokens, caches[0], true);
+        }
+        if let Some(q4) = &self.qwen4
+            && self.adapter.is_none()
+            && self.steer.is_none()
+            && self.attn_impl != crate::AttnImpl::Flash
+        {
+            return crate::qwen4::forward_batch_decode(self, q4, tokens, caches);
         }
         // Specialized architectures or active adapters/steering fall back cleanly to per-slot forwards.
         let standard_gqa = self.qwen4.is_none()
