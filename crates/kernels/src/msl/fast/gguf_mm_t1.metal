@@ -86,7 +86,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint SG_N = (BN >= 16u) ? 2u : 1u;
     constexpr uint SG_M = NSG / SG_N;
     constexpr uint TM = (BM / SG_M) / 8u; // 2 for mm64/mm32, 1 for mm16
-    constexpr uint TN = (BN / SG_N) / 8u; // 4 for BN=64, 1 for BN=8
+    constexpr uint TN = (BN / SG_N) / 8u; // 4 for BN=64, 2 for BN=32
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 128u) ? 5u : ((BK == 64u) ? 4u : 3u);
     constexpr uint BK_SHIFT  = (BK == 128u) ? 7u : ((BK == 64u) ? 6u : 5u);

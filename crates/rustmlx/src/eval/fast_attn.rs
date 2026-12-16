@@ -1,5 +1,5 @@
 //! Tier T1 `simdgroup_matrix` Flash Attention prefill (`D in {64, 128, 256, 512}`) and
-//! split-K decode P·V (`Tq <= 4, Tk >= 256`) dispatch (`ExecMode::Fast`).
+//! split-K decode P·V (`Tq <= 4`, or `Tq <= 16` when prefill grid `< 64` TGs) dispatch (`ExecMode::Fast`).
 
 use super::NodeEncoder;
 use super::params::{ATTN_DECODE_MAX_TQ, T1_FLASH_MIN_TQ as PARAMS_FLASH_MIN_TQ};
@@ -190,7 +190,8 @@ fn encode_flash_decode(
 
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
-/// - Decode (`Tq <= 4`, `D in {64, 128, 256, 512}`, dense `Tk >= 256` or packed `KvQuant::Q8`):
+/// - Decode (`Tq <= 4`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
+///   dense `Tk >= 256` or packed `KvQuant::Q8`):
 ///   2-dispatch register-resident `t1_attn_flash_decode` + `t1_attn_flash_decode_reduce`
 /// - Otherwise falls back cleanly to T2 `flash::encode_gpu` (`D <= 256`) or `attention::encode_decode`.
 #[allow(clippy::too_many_arguments)]

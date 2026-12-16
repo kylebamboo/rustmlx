@@ -351,9 +351,10 @@ impl KvCache {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
         let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_idx_pool.iter().flatten()).chain(self.qwen4_ple_conv.iter().flatten());
         let ink = self.inkling2_conv.iter().flatten().chain(self.mla_kv.iter().flatten());
-        let spec_lin = self.spec_steps.iter().flat_map(|sp| sp.linear.iter().flatten().flatten()).flat_map(|s| [&s.conv, &s.s]);
+        let spec_lin = self.spec_steps.iter().filter(|sp| sp.lazy_keep.is_empty()).flat_map(|sp| sp.linear.iter().flatten().flatten()).flat_map(|s| [&s.conv, &s.s]);
+        let spec_lazy = self.spec_steps.iter().flat_map(|sp| sp.lazy_keep.iter());
         let spec_ple = self.spec_steps.iter().flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten());
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).chain(spec_lin).chain(spec_ple).collect()
+        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).chain(spec_lin).chain(spec_lazy).chain(spec_ple).collect()
     }
 
     /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
@@ -381,6 +382,7 @@ impl KvCache {
             Some(checkpoint::KvSpecSteps {
                 base_len,
                 linear: spec_lin,
+                lazy_keep: Vec::new(),
                 qwen4_ple_conv: Vec::new(),
                 qwen4_prev_tokens: Vec::new(),
             })
@@ -437,6 +439,7 @@ impl KvCache {
             Some(checkpoint::KvSpecSteps {
                 base_len,
                 linear: spec_lin,
+                lazy_keep: Vec::new(),
                 qwen4_ple_conv: spec_ple,
                 qwen4_prev_tokens: spec_prev_toks,
             })
@@ -444,6 +447,12 @@ impl KvCache {
             None
         };
         self.len += tokens.len();
+    }
+
+    pub(crate) fn set_spec_lazy_keep(&mut self, keep: Vec<Array>) {
+        if let Some(sp) = self.spec_steps.as_mut() {
+            sp.lazy_keep = keep;
+        }
     }
 
     pub(crate) fn commit_inkling2(&mut self, new: NewKv, conv: Vec<Option<Array>>, t: usize) {

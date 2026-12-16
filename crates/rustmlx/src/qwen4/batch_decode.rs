@@ -322,6 +322,8 @@ pub(crate) fn forward_batch_tokens(
             }
         })
         .collect();
+    let mut spec_lazy: Vec<Vec<Array>> = (0..b).map(|_| Vec::new()).collect();
+    let mut all_lin_lazy: Vec<bool> = vec![true; b];
 
     let norm_heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
         let y = y.try_reshape(&[1, m_tot, nh, c.head_dim])?;
@@ -358,7 +360,7 @@ pub(crate) fn forward_batch_tokens(
         let y_attn = match &layer.mixer {
             Mixer::Linear(la) => {
                 let prev_states: Vec<Option<&crate::linear::LinearState>> = caches.iter().map(|ca| ca.linear_state(i)).collect();
-                let (y, next_sts, all_steps) = la.batch_tokens_step(&h_attn, &slot_ranges, &prev_states, mm, capture_spec_steps)?;
+                let (y, next_sts, all_steps, lazy_keep) = la.batch_tokens_step(&h_attn, &slot_ranges, &prev_states, mm, capture_spec_steps)?;
                 for (s, (st, steps)) in next_sts.into_iter().zip(all_steps).enumerate() {
                     new_kv[s].push(None);
                     new_lin[s].push(Some(st));
@@ -366,6 +368,13 @@ pub(crate) fn forward_batch_tokens(
                     new_idx_pool[s].push(None);
                     for (step_vec, sl_st) in spec_lin[s].iter_mut().zip(steps) {
                         step_vec.push(Some(sl_st));
+                    }
+                    if !spec_lin[s].is_empty() {
+                        if !lazy_keep.is_empty() {
+                            spec_lazy[s].extend(lazy_keep.iter().cloned());
+                        } else {
+                            all_lin_lazy[s] = false;
+                        }
                     }
                 }
                 y
@@ -475,6 +484,9 @@ pub(crate) fn forward_batch_tokens(
             std::mem::take(&mut spec_lin[s]),
             std::mem::take(&mut spec_ple[s]),
         );
+        if all_lin_lazy[s] && !spec_lazy[s].is_empty() {
+            ca.set_spec_lazy_keep(std::mem::take(&mut spec_lazy[s]));
+        }
     }
     Ok(logits)
 }

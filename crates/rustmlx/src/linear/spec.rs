@@ -70,7 +70,7 @@ pub(crate) fn gdn_batch_tokens_step(
     prev_states: &[Option<&LinearState>],
     mm: crate::MatmulImpl,
     capture_spec_steps: bool,
-) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>)> {
+) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>, Vec<Array>)> {
     let &[1, m_tot, _] = h.shape() else {
         return Err(Error::InvalidArgument(format!(
             "gdn_batch_tokens_step expects [1, M_tot, D], got {:?}",
@@ -94,12 +94,13 @@ pub(crate) fn gdn_batch_tokens_step(
         return Err(Error::Internal("linear attention projections yield four outputs".into()));
     };
 
-    // Fast path: uniform 1-token batched decode (`2 <= B <= MAX_GDN_BATCH`, `m_tot == B`) uses
-    // zero-copy pointer-array batched GDN (`4` dispatches/layer instead of `6*B + 1`, `0-ULP` T2).
-    let uniform_1tok = (2..=super::batch_t1::MAX_GDN_BATCH).contains(&b)
-        && m_tot == b
-        && slot_ranges.iter().enumerate().all(|(i, &(lo, hi))| lo == i && hi == i + 1);
-    if uniform_1tok
+    // Zero-copy pointer-array batched ragged multi-token decode (`2 <= B <= 16`, `0-ULP` T2):
+    // collapses per-slot GDN dispatches (`~33` -> `4` per layer) with zero `S`-state copies and
+    // zero eager intermediate `S` snapshots (lazy `spec_steps` only evaluate on draft rejection).
+    let ragged_ok = (2..=super::batch_t1::MAX_GDN_BATCH).contains(&b)
+        && slot_ranges.iter().fold(0usize, |cur, &(lo, hi)| if lo == cur && hi > lo { hi } else { usize::MAX }) == m_tot
+        && slot_ranges.iter().all(|&(lo, hi)| hi - lo <= crate::eval::params::GDN_FUSED_MAX_T);
+    if ragged_ok
         && la.conv_w.dtype() == dt
         && qkv.dtype() == dt
         && bl.dtype() == dt
@@ -134,13 +135,13 @@ pub(crate) fn gdn_batch_tokens_step(
         }
         if conv_ok {
             let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
-            let (post, next_states) = super::batch_t1::forward_batch_1tok(
-                &st_convs, &st_ss, qkv, &la.conv_w, bl, al, &la.dt_bias, &la.neg_a,
+            let (post, next_states, all_steps, lazy_keep) = super::batch_t1::forward_batch_mt(
+                &st_convs, &st_ss, slot_ranges, qkv, &la.conv_w, bl, al, &la.dt_bias, &la.neg_a,
                 &la.norm_w, z, hk, hv, dk, dv, kk, out_tiled_hk, la.sigmoid_gate, la.eps,
+                capture_spec_steps,
             )?;
             let out = la.out.forward_with(&post, mm)?;
-            let empty_steps = (0..b).map(|_| Vec::new()).collect();
-            return Ok((out, next_states, empty_steps));
+            return Ok((out, next_states, all_steps, lazy_keep));
         }
     }
 
@@ -252,7 +253,7 @@ pub(crate) fn gdn_batch_tokens_step(
     let post_refs: Vec<&Array> = posts.iter().collect();
     let post = Array::try_concatenate(&post_refs, 1)?;
     let out = la.out.forward_with(&post, mm)?;
-    Ok((out, next_states, all_steps))
+    Ok((out, next_states, all_steps, Vec::new()))
 }
 
 impl super::GatedDeltaNet {
@@ -264,7 +265,7 @@ impl super::GatedDeltaNet {
         prev_states: &[Option<&LinearState>],
         mm: crate::MatmulImpl,
         capture_spec_steps: bool,
-    ) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>)> {
+    ) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>, Vec<Array>)> {
         gdn_batch_tokens_step(self, h, slot_ranges, prev_states, mm, capture_spec_steps)
     }
 }

@@ -299,7 +299,7 @@ RX_INSTANTIATE("gdr_kda_f32_e6", rx_kda_f32, 6)
 RX_INSTANTIATE("gdr_kda_f32_e7", rx_kda_f32, 7)
 RX_INSTANTIATE("gdr_kda_f32_e8", rx_kda_f32, 8)
 
-// ---- Zero-copy pointer-array batched GDN decode (B >= 2, T = 1 per slot, 0-ULP T2) ----
+// ---- Zero-copy pointer-array ragged batched GDN decode (B >= 2, T >= 1 per slot, 0-ULP T2) ----
 
 struct RxGdnConvShiftParams {
     uint c_total, kk, b, qkv_rs;
@@ -310,18 +310,24 @@ template <typename T>
                                         constant ulong*                conv_ptrs [[buffer(1)]],
                                         device typename T::bits*       out       [[buffer(2)]],
                                         constant RxGdnConvShiftParams& P         [[buffer(3)]],
+                                        device const uint2*            ranges    [[buffer(4)]],
                                         uint2 tg  [[threadgroup_position_in_grid]],
                                         uint  tid [[thread_index_in_threadgroup]]) {
     const uint c = tg.x * RX_TG + tid;
     const uint bi = tg.y;
     if (c >= P.c_total || bi >= P.b || P.kk <= 1u) return;
     const uint k1 = P.kk - 1u;
+    const uint2 rg = ranges[bi];
+    const uint lo = rg.x;
+    const uint m = rg.y - lo;
     device const typename T::bits* cin = (device const typename T::bits*)(conv_ptrs[bi]);
     device typename T::bits* dst = out + ulong(bi) * k1 * P.c_total;
-    for (uint j = 0u; j + 1u < k1; ++j) {
-        dst[ulong(j) * P.c_total + c] = cin[ulong(j + 1u) * P.c_total + c];
+    for (uint j = 0u; j < k1; ++j) {
+        const uint src = j + m;
+        dst[ulong(j) * P.c_total + c] = (src < k1)
+            ? cin[ulong(src) * P.c_total + c]
+            : qkv[ulong(lo + (src - k1)) * P.qkv_rs + c];
     }
-    dst[ulong(k1 - 1u) * P.c_total + c] = qkv[ulong(bi) * P.qkv_rs + c];
 }
 
 RX_INSTANTIATE("gdn_conv_shift_batch_f32", rx_gdn_conv_shift_batch, RxF32)
@@ -338,13 +344,14 @@ template <typename T>
                                     device float*                  out       [[buffer(6)]],
                                     constant RxGdnPreParams&       P         [[buffer(7)]],
                                     constant ulong*                conv_ptrs [[buffer(8)]],
+                                    device const uint2*            tok_meta  [[buffer(9)]],
                                     uint2 tg   [[threadgroup_position_in_grid]],
                                     uint  tid  [[thread_index_in_threadgroup]],
                                     uint  lane [[thread_index_in_simdgroup]],
                                     uint  sg   [[simdgroup_index_in_threadgroup]]) {
     const uint tg_x = tg.x;
-    const uint bi = tg.y;
-    if (bi >= P.t) return;
+    const uint mi = tg.y;
+    if (mi >= P.t) return;
     threadgroup float partial[RX_TG / RX_SIMD];
     const ulong nk = ulong(P.hk) * P.dk;
     const ulong nv = ulong(P.hv) * P.dv;
@@ -356,6 +363,11 @@ template <typename T>
     device float* v_out = k_out + b_nk;
     device float* a_out = v_out + b_nv;
     device float* b_out = a_out + b_hv;
+    const uint2 meta = tok_meta[mi];
+    const uint bi = meta.x;
+    const uint step = meta.y;
+    const uint lo = mi - step;
+    const uint k1 = P.kk - 1u;
     device const typename T::bits* cin = (device const typename T::bits*)(conv_ptrs[bi]);
     const uint qkv_rs = P.qkv_rs;
 
@@ -369,9 +381,10 @@ template <typename T>
             const uint c = c_base + tid;
             float conv_acc = 0.0f;
             for (uint j = 0u; j < P.kk; ++j) {
-                const float xj = (j + 1u < P.kk)
-                    ? T::load(cin[ulong(j) * P.c_total + c])
-                    : T::load(qkv[ulong(bi) * qkv_rs + c]);
+                const uint pos = step + j;
+                const float xj = (pos < k1)
+                    ? T::load(cin[ulong(pos) * P.c_total + c])
+                    : T::load(qkv[ulong(lo + (pos - k1)) * qkv_rs + c]);
                 const float wj = T::load(conv_w[ulong(c) * P.kk + j]);
                 const float prod = xj * wj;
                 conv_acc = (j == 0u) ? prod : (conv_acc + prod);
@@ -384,7 +397,7 @@ template <typename T>
         const float inv = rsqrt(ss + P.eps);
         if (tid < P.dk) {
             const float normed = u_val * inv;
-            const ulong dst = (ulong(bi) * P.hk + head) * P.dk + tid;
+            const ulong dst = (ulong(mi) * P.hk + head) * P.dk + tid;
             if (is_q) q_out[dst] = canon(normed * P.q_scale);
             else      k_out[dst] = canon(normed);
         }
@@ -392,14 +405,15 @@ template <typename T>
         const uint h = tg_x - 2u * P.hk;
         if (h >= P.hv) return;
         const uint c_base = 2u * uint(nk) + h * P.dv;
-        const ulong v_base = (ulong(bi) * P.hv + h) * P.dv;
+        const ulong v_base = (ulong(mi) * P.hv + h) * P.dv;
         for (uint d = tid; d < P.dv; d += RX_TG) {
             const uint c = c_base + d;
             float conv_acc = 0.0f;
             for (uint j = 0u; j < P.kk; ++j) {
-                const float xj = (j + 1u < P.kk)
-                    ? T::load(cin[ulong(j) * P.c_total + c])
-                    : T::load(qkv[ulong(bi) * qkv_rs + c]);
+                const uint pos = step + j;
+                const float xj = (pos < k1)
+                    ? T::load(cin[ulong(pos) * P.c_total + c])
+                    : T::load(qkv[ulong(lo + (pos - k1)) * qkv_rs + c]);
                 const float wj = T::load(conv_w[ulong(c) * P.kk + j]);
                 const float prod = xj * wj;
                 conv_acc = (j == 0u) ? prod : (conv_acc + prod);
@@ -408,10 +422,10 @@ template <typename T>
             v_out[v_base + d] = canon(T::load(T::store(rx_gdn_silu(c_dt))));
         }
         if (tid == 0u) {
-            const ulong bh = ulong(bi) * P.hv + h;
-            const float bf = T::load(bl[ulong(bi) * P.bl_rs + h]);
+            const ulong bh = ulong(mi) * P.hv + h;
+            const float bf = T::load(bl[ulong(mi) * P.bl_rs + h]);
             b_out[bh] = canon(T::load(T::store(rx_gdn_sigmoid(bf))));
-            const float af = T::load(al[ulong(bi) * P.al_rs + h]) + dt_bias[h];
+            const float af = T::load(al[ulong(mi) * P.al_rs + h]) + dt_bias[h];
             a_out[bh] = canon(rx_exp(neg_a[h] * rx_gdn_softplus(af)));
         }
     }
@@ -430,6 +444,7 @@ template <uint NE>
                                     constant ulong*       s_ptrs [[buffer(5)]],
                                     device float*         out    [[buffer(6)]],
                                     constant RxGdrParams& P      [[buffer(7)]],
+                                    device const uint2*   ranges [[buffer(8)]],
                                     uint3 tg   [[threadgroup_position_in_grid]],
                                     uint  sg   [[simdgroup_index_in_threadgroup]],
                                     uint  lane [[thread_index_in_simdgroup]]) {
@@ -438,43 +453,56 @@ template <uint NE>
     const uint h = tg.y, b = tg.z;
     if (h >= P.hv || b >= P.b) return;
     const uint kh = h / (P.hv / P.hk);
+    const uint2 rg = ranges[b];
+    const uint lo = rg.x;
+    const uint hi = rg.y;
     device const float* s_in = (device const float*)(s_ptrs[b]);
     const ulong in_row = (ulong(h) * P.dv + j) * P.dk;
     const ulong out_row = ((ulong(b) * P.hv + h) * P.dv + j) * P.dk;
     device float* y = out + ulong(P.b) * P.hv * P.dv * P.dk;
-    const ulong qk = (ulong(b) * P.hk + kh) * P.dk;
-    const ulong g = ulong(b) * P.hv + h;
 
-    const float a = alpha[g];
-    const float bt = beta[g];
-    const float vj = v[g * P.dv + j];
-
-    float s[NE], kk[NE], qq[NE];
-    float p = 0.0f;
+    float s[NE];
     _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
         const uint i = lane + RX_SIMD * e;
-        const bool ok = i < P.dk;
-        s[e] = ok ? s_in[in_row + i] : 0.0f;
-        kk[e] = ok ? k[qk + i] : 0.0f;
-        qq[e] = ok ? q[qk + i] : 0.0f;
-        if (ok) {
-            s[e] = s[e] * a;
-            p = fma(s[e], kk[e], p);
-        }
+        s[e] = (i < P.dk) ? s_in[in_row + i] : 0.0f;
     }
-    const float kv = rx_butterfly_sum(p);
-    const float d = (vj - kv) * bt;
-    float o = 0.0f;
+    for (uint m = lo; m < hi; ++m) {
+        const ulong qk = (ulong(m) * P.hk + kh) * P.dk;
+        const ulong g = ulong(m) * P.hv + h;
+        const float a = alpha[g];
+        const float bt = beta[g];
+        const float vj = v[g * P.dv + j];
+        float kk[NE], qq[NE];
+        float p = 0.0f;
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + RX_SIMD * e;
+            if (i < P.dk) {
+                kk[e] = k[qk + i];
+                qq[e] = q[qk + i];
+                s[e] = s[e] * a;
+                p = fma(s[e], kk[e], p);
+            } else {
+                kk[e] = 0.0f;
+                qq[e] = 0.0f;
+            }
+        }
+        const float kv = rx_butterfly_sum(p);
+        const float d = (vj - kv) * bt;
+        float o = 0.0f;
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + RX_SIMD * e;
+            if (i < P.dk) {
+                s[e] = fma(kk[e], d, s[e]);
+                o = fma(s[e], qq[e], o);
+            }
+        }
+        o = rx_butterfly_sum(o);
+        if (lane == 0) y[g * P.dv + j] = canon(o);
+    }
     _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
         const uint i = lane + RX_SIMD * e;
-        if (i < P.dk) {
-            s[e] = fma(kk[e], d, s[e]);
-            o = fma(s[e], qq[e], o);
-            out[out_row + i] = canon(s[e]);
-        }
+        if (i < P.dk) out[out_row + i] = canon(s[e]);
     }
-    o = rx_butterfly_sum(o);
-    if (lane == 0) y[g * P.dv + j] = canon(o);
 }
 
 RX_INSTANTIATE("gdr_t1_batch_f32_e1", rx_gdr_t1_batch_f32, 1)

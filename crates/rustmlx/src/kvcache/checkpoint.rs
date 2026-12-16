@@ -67,6 +67,7 @@ pub(crate) struct KvPrefixSnapshot {
 pub(crate) struct KvSpecSteps {
     pub(crate) base_len: usize,
     pub(crate) linear: Vec<super::NewLinear>,
+    pub(crate) lazy_keep: Vec<Array>,
     pub(crate) qwen4_ple_conv: Vec<Vec<Option<Array>>>,
     pub(crate) qwen4_prev_tokens: Vec<Vec<u32>>,
 }
