@@ -31,12 +31,17 @@ kernel void t1_dense_mm_impl(
     alignas(16) threadgroup Stage Bs[BK * B_STRIDE];
     threadgroup float Cs[NSG][64];
 
-    const uint sg_r = sg >> 1;            // 0..(NSG/2 - 1)
-    const uint sg_c = sg & 1u;            // 0..1
-    constexpr uint SG_M = BM / (NSG / 2); // 16 for both (BM=64,NSG=8) and (BM=32,NSG=4)
-    constexpr uint SG_N = BN / 2;         // 32 (BN=64)
-    constexpr uint TM = SG_M / 8;         // 2
-    constexpr uint TN = SG_N / 8;         // 4 -> 8 accumulators/SG (zero spills)
+    constexpr uint SG_N_CNT = (BN >= 16u) ? 2u : 1u;
+    constexpr uint SG_M_CNT = NSG / SG_N_CNT;
+    const uint sg_r = (SG_N_CNT == 2u) ? (sg >> 1) : sg;
+    const uint sg_c = (SG_N_CNT == 2u) ? (sg & 1u) : 0u;
+    constexpr uint SG_M = BM / SG_M_CNT; // 16 for mm64/mm32, 8 for mm16
+    constexpr uint SG_N = BN / SG_N_CNT; // 32 for mm64/mm32, 8 for mm16
+    constexpr uint TM = SG_M / 8;        // 2 for mm64/mm32, 1 for mm16
+    constexpr uint TN = SG_N / 8;        // 4 for mm64/mm32, 1 for mm16
+    constexpr uint BN4 = BN >> 2;
+    constexpr uint BN4_SHIFT = (BN == 64u) ? 4u : 1u;
+    constexpr uint BN_SHIFT = (BN == 64u) ? 6u : 3u;
 
     simdgroup_matrix<float, 8, 8> acc[TM][TN];
     _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
@@ -87,11 +92,11 @@ kernel void t1_dense_mm_impl(
             }
         }
 
-        // Cooperative load B tile [BK, BN] (BK=32, BN=64)
+        // Cooperative load B tile [BK, BN] (BK=32, BN=64 or 8)
         if (full_k && full_n && b_row_vec4) {
-            _Pragma("unroll") for (uint vidx = tid; vidx < BK * 16u; vidx += NT) {
-                const uint r = vidx >> 4;
-                const uint c4 = (vidx & 15u) << 2;
+            _Pragma("unroll") for (uint vidx = tid; vidx < BK * BN4; vidx += NT) {
+                const uint r = vidx >> BN4_SHIFT;
+                const uint c4 = (vidx & (BN4 - 1u)) << 2;
                 const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(k0 + r) * p.b_rs + long(n0 + c4));
                 *(threadgroup vec<Stage, 4>*)(Bs + r * B_STRIDE + c4) = vec<Stage, 4>(v);
             }
@@ -109,8 +114,8 @@ kernel void t1_dense_mm_impl(
             }
         } else if (full_k && full_n && b_row_contig) {
             _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
-                const uint r = idx >> 6;
-                const uint c = idx & 63u;
+                const uint r = idx >> BN_SHIFT;
+                const uint c = idx & (BN - 1u);
                 Bs[r * B_STRIDE + c] = Stage(B[b_base + long(k0 + r) * p.b_rs + long(n0 + c)]);
             }
         } else if (full_k && full_n && b_col_contig) {
@@ -121,8 +126,8 @@ kernel void t1_dense_mm_impl(
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
-                const uint r = idx >> 6;
-                const uint c = idx & 63u;
+                const uint r = idx >> BN_SHIFT;
+                const uint c = idx & (BN - 1u);
                 const uint gr = k0 + r;
                 const uint gc = n0 + c;
                 Stage v = Stage(0.0f);
@@ -203,9 +208,16 @@ RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, 
 RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 64, 32, 8)
 RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 64, 32, 8)
 
-// Small-M 32x64x32 tiles (`8 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG)
+// Small-M 32x64x32 tiles (`17 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG)
 RX_INSTANTIATE("t1_dense_mm32_f16",      t1_dense_mm_impl, half,   half,        half,   32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_f16_f32",  t1_dense_mm_impl, half,   half,        float,  32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_f32",      t1_dense_mm_impl, float,  float,       float,  32, 64, 32, 4)
+
+// Narrow-N / Small-M 16x8x32 tiles (`8 <= M <= 16`, 2 SGs / 64 threads -> 1 accumulator/SG, 8x grid)
+RX_INSTANTIATE("t1_dense_mm16_f16",      t1_dense_mm_impl, half,   half,        half,   16, 8,  32, 2)
+RX_INSTANTIATE("t1_dense_mm16_f16_f32",  t1_dense_mm_impl, half,   half,        float,  16, 8,  32, 2)
+RX_INSTANTIATE("t1_dense_mm16_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 16, 8,  32, 2)
+RX_INSTANTIATE("t1_dense_mm16_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  16, 8,  32, 2)
+RX_INSTANTIATE("t1_dense_mm16_f32",      t1_dense_mm_impl, float,  float,       float,  16, 8,  32, 2)

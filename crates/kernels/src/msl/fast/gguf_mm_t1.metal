@@ -3,7 +3,8 @@
 // intermediate global-memory dequantization buffer:
 //   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64
 //   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32
-//   - Each thread dequantizes one 16-element GGUF sub-segment directly into `Bs[64][BK+8]` (`half`)
+//   - `mm16`:  64 threads (2 simdgroups, 2x1 layout), BM = 16, BN = 8,  BK = 128
+//   - Each thread dequantizes one 16-element GGUF sub-segment directly into `Bs[BN][BK+8]` (`half`)
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
 //   - Hardware transpose on `Bs` via `simdgroup_load(..., true)`.
 
@@ -82,12 +83,14 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
 ) {
     constexpr uint NT = NSG * 32u;
     constexpr uint STRIDE = BK + 8u; // +8 half padding for bank-conflict-free 8x8 simdgroup loads
-    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for mm64 (64/4/8), mm32 (32/2/8), mm16 (16/1/8)
-    constexpr uint TN = (BN / 2u) / 8u;         // 4 for BN=64, 2 for BN=32 (4-8 accumulators/SG)
+    constexpr uint SG_N = (BN >= 16u) ? 2u : 1u;
+    constexpr uint SG_M = NSG / SG_N;
+    constexpr uint TM = (BM / SG_M) / 8u; // 2 for mm64/mm32, 1 for mm16
+    constexpr uint TN = (BN / SG_N) / 8u; // 4 for BN=64, 1 for BN=8
     constexpr uint BK4 = BK >> 2;
-    constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
-    constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
-    constexpr uint SEG_SHIFT = (BK == 64u) ? 2u : 1u;
+    constexpr uint BK4_SHIFT = (BK == 128u) ? 5u : ((BK == 64u) ? 4u : 3u);
+    constexpr uint BK_SHIFT  = (BK == 128u) ? 7u : ((BK == 64u) ? 6u : 5u);
+    constexpr uint SEG_SHIFT = (BK == 128u) ? 3u : ((BK == 64u) ? 2u : 1u);
 
     const uint n0 = tg.x * BN;
     const uint m0 = tg.y * BM;
@@ -104,8 +107,8 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     alignas(16) threadgroup half Bs[BN][STRIDE];
     threadgroup float Cs[NSG][64];
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8u);
-    const uint sg_n = (sg_id & 1u) * (TN * 8u);
+    const uint sg_m = ((SG_N == 2u) ? (sg_id >> 1) : sg_id) * (TM * 8u);
+    const uint sg_n = ((SG_N == 2u) ? (sg_id & 1u) : 0u) * (TN * 8u);
 
     simdgroup_float8x8 acc[TM][TN];
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -114,8 +117,8 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         }
     }
 
-    const uint b_n  = tid >> SEG_SHIFT;                  // 0..63 (one column per BK/16 threads)
-    const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);    // 0..3 (BK=64) or 0..1 (BK=32)
+    const uint b_n  = tid >> SEG_SHIFT;                  // 0..BN-1 (one column per BK/16 threads)
+    const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);    // 0..BK/16-1 (8 for BK=128, 4 for 64, 2 for 32)
     const uint col  = n0 + b_n;
     const ulong qs_row = ulong(col) * (p.k / F::PER);
 
@@ -147,7 +150,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             }
         }
 
-        // Dequantize one 16-element GGUF sub-segment per thread directly into Bs[64][STRIDE]
+        // Dequantize one 16-element GGUF sub-segment per thread directly into Bs[BN][STRIDE]
         const uint k_seg = k0 + (b_sh << 4u);
         if (col < p.n && k_seg < p.k) {
             if ((k0 & 255u) == 0u) {
@@ -214,7 +217,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm16_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 16, 32, 32, 2>(                                               \
+    [[kernel]] void t1_gguf_mm<T, F, 16, 8, 128, 2>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);
 

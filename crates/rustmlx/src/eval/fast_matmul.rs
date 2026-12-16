@@ -42,7 +42,7 @@ impl T1DenseParams {
     }
 }
 
-/// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mm{64,32}_*` (`simdgroup_matrix` 8x8) when
+/// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mm{64,32,16}_*` (`simdgroup_matrix` 8x8) when
 /// hardware supports `Apple7+` and `M >= 8`, falling back to T2 `matvec` for tiny `M < 8` decode
 /// rows (which are memory-bandwidth bound).
 pub(crate) fn encode_gpu(
@@ -65,10 +65,12 @@ pub(crate) fn encode_gpu(
         return matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup());
     }
 
-    let (bm, tg_threads, kname) = if !super::params::use_t1_gemm_mm64(p.m) {
-        (32usize, 128usize, format!("t1_dense_mm32_{tag}"))
+    let (bm, bn, tg_threads, kname) = if p.m <= 16 {
+        (16usize, 8usize, 64usize, format!("t1_dense_mm16_{tag}"))
+    } else if !super::params::use_t1_gemm_mm64(p.m) {
+        (32usize, 64usize, 128usize, format!("t1_dense_mm32_{tag}"))
     } else {
-        (64usize, 256usize, format!("t1_dense_mm64_{tag}"))
+        (64usize, 64usize, 256usize, format!("t1_dense_mm64_{tag}"))
     };
     let dp = T1DenseParams {
         m: p.m,
@@ -91,7 +93,7 @@ pub(crate) fn encode_gpu(
     enc.set_buffer(2, out.buffer(), 0);
     enc.set_bytes(3, &dp.to_bytes());
     let grid = MTLSize::new(
-        (p.n as usize).div_ceil(64),
+        (p.n as usize).div_ceil(bn),
         (p.m as usize).div_ceil(bm),
         p.batch as usize,
     );
