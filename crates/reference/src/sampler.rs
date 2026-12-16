@@ -214,13 +214,13 @@ impl SamplerState {
 }
 
 #[inline]
-fn uniform_one(subkey: [u32; 2]) -> f32 {
+pub(crate) fn uniform_one(subkey: [u32; 2]) -> f32 {
     uniform_from_bits(philox4x32([0, 0, 0, DOMAIN_BITS], subkey)[0])
 }
 
 /// Negation of `x` preserving sign bit (so `sort_key(neg(x))` gives descending order).
 #[inline]
-fn neg_f32(x: f32) -> f32 {
+pub(crate) fn neg_f32(x: f32) -> f32 {
     f32::from_bits(x.to_bits() ^ 0x8000_0000)
 }
 
@@ -350,7 +350,7 @@ fn sample_mirostat_v2(
 /// Sparse Philox Gumbel-max categorical draw over `(vocab_id, logit)` pairs in ascending `vocab_id`
 /// order. Identical bit-for-bit to full-vocabulary `argmax(x + gumbel(k_step))` where omitted
 /// entries are `-inf`.
-fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> u32 {
+pub(crate) fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> u32 {
     let mut max_entry: Option<(u32, f32)> = None;
     for &(id, logit) in surviving {
         if logit.is_nan() {
@@ -479,7 +479,6 @@ pub fn sample_token_in_place(
     // Fast temperature-only path (no penalties/DRY/Mirostat/top_n_sigma/truncation filters):
     // fuses flush + div(val, temp) + max_val into one pass and skips `-inf` masked entries.
     let typical_p = flush(params.typical_p);
-    let top_p_flushed = flush(params.top_p);
     let min_p = flush(params.min_p);
     let xtc_prob = flush(params.xtc_probability);
     let xtc_thresh = flush(params.xtc_threshold);
@@ -494,29 +493,43 @@ pub fn sample_token_in_place(
         && !has_penalties
         && !has_dry
         && params.top_n_sigma <= 0.0
-        && !(k_on || typical_on || p_on || min_p_on || xtc_on)
     {
-        let mut max_idx: Option<usize> = None;
-        let mut max_val = f32::NEG_INFINITY;
-        for (i, slot) in x.iter_mut().enumerate() {
-            let raw = *slot;
-            if raw == f32::NEG_INFINITY {
-                continue;
+        if !(k_on || typical_on || p_on || min_p_on || xtc_on) {
+            let mut max_idx: Option<usize> = None;
+            let mut max_val = f32::NEG_INFINITY;
+            for (i, slot) in x.iter_mut().enumerate() {
+                let raw = *slot;
+                if raw == f32::NEG_INFINITY {
+                    continue;
+                }
+                let scaled = div(flush(raw), params.temperature);
+                *slot = scaled;
+                if scaled.is_nan() {
+                    return Ok(i as u32);
+                }
+                if scaled > max_val {
+                    max_val = scaled;
+                    max_idx = Some(i);
+                }
             }
-            let scaled = div(flush(raw), params.temperature);
-            *slot = scaled;
-            if scaled.is_nan() {
-                return Ok(i as u32);
-            }
-            if scaled > max_val {
-                max_val = scaled;
-                max_idx = Some(i);
-            }
+            let Some(mi) = max_idx else {
+                return Ok(0);
+            };
+            return Ok(gumbel_max_from_max(x, mi, k_step));
         }
-        let Some(mi) = max_idx else {
-            return Ok(0);
-        };
-        return Ok(gumbel_max_from_max(x, mi, k_step));
+        if k_on {
+            let min_keep = params.min_keep.max(1).min(v);
+            let keep = params.top_k.max(min_keep);
+            let cands = crate::sampler_sparse::select_top_k_fused(
+                x,
+                params.temperature,
+                keep,
+                min_keep,
+            );
+            return Ok(crate::sampler_sparse::finish_filtered_cands(
+                cands, params, min_keep, k_step,
+            ));
+        }
     }
 
     for val in x.iter_mut() {
@@ -577,140 +590,31 @@ pub fn sample_token_in_place(
     }
 
     let min_keep = params.min_keep.max(1).min(v);
-    let mut cands: Vec<(u32, f32)> = x
-        .iter()
-        .enumerate()
-        .filter(|&(_, &val)| val != f32::NEG_INFINITY)
-        .map(|(i, &val)| (i as u32, val))
-        .collect();
-    cands.sort_by_key(|&(i, val)| ((sort_key(neg_f32(val)) as u64) << 32) | i as u64);
-    if cands.len() < min_keep {
-        for (i, &val) in x.iter().enumerate() {
-            if val == f32::NEG_INFINITY {
-                cands.push((i as u32, val));
-                if cands.len() >= min_keep {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 1. top_k
-    if k_on {
+    let cands = if k_on {
         let keep = params.top_k.max(min_keep);
-        if cands.len() > keep {
-            cands.truncate(keep);
-        }
-    }
-
-    // 2. typical_p
-    if typical_on && cands.len() > min_keep {
-        let xs: Vec<f32> = cands.iter().map(|&(_, l)| l).collect();
-        let p = softmax_row(&xs);
-        if p[0].is_nan() {
-            cands.truncate(min_keep);
-        } else {
-            let mut h = 0.0f32;
-            for &pj in &p {
-                if pj > 0.0 {
-                    h = add(h, mul(neg_f32(pj), log_f32(pj)));
-                }
-            }
-            let mut ord: Vec<(usize, f32)> = p
-                .iter()
-                .enumerate()
-                .map(|(j, &pj)| {
-                    let d = if pj > 0.0 {
-                        sub(neg_f32(log_f32(pj)), h).abs()
-                    } else {
-                        f32::INFINITY
-                    };
-                    (j, d)
-                })
-                .collect();
-            ord.sort_by_key(|&(j, d)| ((sort_key(d) as u64) << 32) | j as u64);
-            let mut cum = 0.0f32;
-            let mut keep_n = ord.len();
-            for (pos, &(j, _)) in ord.iter().enumerate() {
-                cum = add(cum, p[j]);
-                if cum > typical_p && pos + 1 >= min_keep {
-                    keep_n = pos + 1;
-                    break;
-                }
-            }
-            let mut keep_mask = vec![false; cands.len()];
-            for &(j, _) in &ord[..keep_n] {
-                keep_mask[j] = true;
-            }
-            let mut idx = 0usize;
-            cands.retain(|_| {
-                let k = keep_mask[idx];
-                idx += 1;
-                k
-            });
-        }
-    }
-
-    // 3. top_p (exact nucleus prefix rule of fp-contract/sampling.md)
-    if p_on && cands.len() > min_keep {
-        let xs: Vec<f32> = cands.iter().map(|&(_, l)| l).collect();
-        let p = softmax_row(&xs);
-        let mut acc = 0.0f32;
-        let mut keep_n = 1usize;
-        for (j, &pj) in p.iter().enumerate() {
-            if j == 0 {
-                acc = add(acc, pj);
-                keep_n = 1;
-                continue;
-            }
-            let keep = j < min_keep || acc < top_p_flushed;
-            acc = add(acc, pj);
-            if keep {
-                keep_n = j + 1;
-            } else {
-                break;
-            }
-        }
-        cands.truncate(keep_n.max(min_keep));
-    }
-
-    // 4. min_p
-    if min_p_on && cands.len() > min_keep {
-        let max_logit = cands[0].1;
-        let keep_n = if min_p >= 1.0 || !max_logit.is_finite() {
-            cands
-                .iter()
-                .enumerate()
-                .take_while(|&(j, &(_, l))| j < min_keep || l >= max_logit)
-                .count()
-        } else {
-            let min_logit = add(max_logit, log_f32(min_p));
-            cands
-                .iter()
-                .enumerate()
-                .take_while(|&(j, &(_, l))| j < min_keep || l >= min_logit)
-                .count()
-        };
-        cands.truncate(keep_n.max(min_keep));
-    }
-
-    // 5. XTC ("Exclude Top Choices") with isolated `k_step.fold_in(0x5854_4300)` coin draw
-    if xtc_on && cands.len() >= 2 {
-        let u_xtc = uniform_one(fold_in(k_step, XTC_FOLD_TAG));
-        if u_xtc <= xtc_prob {
-            let xs: Vec<f32> = cands.iter().map(|&(_, l)| l).collect();
-            let p = softmax_row(&xs);
-            let above = p.iter().take_while(|&&pj| pj >= xtc_thresh).count();
-            if above >= 2 {
-                let remove = (above - 1).min(cands.len().saturating_sub(min_keep));
-                if remove > 0 {
-                    cands.drain(0..remove);
+        crate::sampler_sparse::select_top_k_prescaled(x, keep, min_keep)
+    } else {
+        let mut cands: Vec<(u32, f32)> = x
+            .iter()
+            .enumerate()
+            .filter(|&(_, &val)| val != f32::NEG_INFINITY)
+            .map(|(i, &val)| (i as u32, val))
+            .collect();
+        cands.sort_by_key(|&(i, val)| ((sort_key(neg_f32(val)) as u64) << 32) | i as u64);
+        if cands.len() < min_keep {
+            for (i, &val) in x.iter().enumerate() {
+                if val == f32::NEG_INFINITY {
+                    cands.push((i as u32, val));
+                    if cands.len() >= min_keep {
+                        break;
+                    }
                 }
             }
         }
-    }
+        cands
+    };
 
-    // Final draw in ascending vocabulary-ID order
-    cands.sort_unstable_by_key(|&(id, _)| id);
-    Ok(sparse_categorical_sorted_ids(&cands, k_step))
+    Ok(crate::sampler_sparse::finish_filtered_cands(
+        cands, params, min_keep, k_step,
+    ))
 }

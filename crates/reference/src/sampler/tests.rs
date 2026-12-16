@@ -190,3 +190,113 @@ fn large_vocab_gumbel_upper_bound_pruning_is_zero_ulp() {
         }
     }
 }
+
+#[test]
+fn top_k_single_pass_heap_and_sparse_filters_are_zero_ulp() {
+    let mut rng = Rng::new(0xdead_beef);
+    let root = key_from_seed(4242);
+    let v = 4096usize;
+
+    // 1. Dense fused top-k vs base_contract_oracle across sharp peaks, ties, subnormals, NaNs, -0.0, -inf.
+    for step in 0..24u32 {
+        let mut row: Vec<f32> = (0..v).map(|_| rng.uniform(-15.0, 5.0)).collect();
+        // Mask ~60% of tokens to -inf (simulating dense grammar state inside JSON string)
+        for (i, slot) in row.iter_mut().enumerate() {
+            if (i + step as usize) % 5 < 3 {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        // Inject edge values: exact ties, +/-0.0, subnormal, large negative overflow, occasional NaN
+        row[13] = 12.25;
+        row[999] = 12.25;
+        row[2001] = -0.0;
+        row[2002] = 0.0;
+        row[2003] = f32::from_bits(1); // smallest positive subnormal
+        row[2004] = -3.0e38; // overflows to -inf when divided by temp=0.3
+        if step == 5 {
+            row[777] = f32::NAN;
+        }
+        if step == 6 {
+            row.fill(f32::NEG_INFINITY);
+            row[42] = 1.5;
+        }
+        for &(temp, top_k, top_p) in &[
+            (0.3f32, 20usize, 0.95f32),
+            (0.3, 1, 1.0),
+            (0.7, 40, 0.9),
+            (1.0, 5, 0.95),
+        ] {
+            let params = SamplerChainParams {
+                temperature: temp,
+                top_k,
+                top_p,
+                ..SamplerChainParams::default()
+            };
+            let mut st = SamplerState::new(&params, DryBreakers::default(), &[]);
+            let k_step = fold_in(root, step);
+            let got = sample_token(&row, &params, &mut st, k_step).unwrap();
+            let want = base_contract_oracle(&row, temp, top_k, top_p, k_step);
+            assert_eq!(got, want, "fused step={step} temp={temp} top_k={top_k} top_p={top_p}");
+        }
+    }
+
+    // 2. Sparse grammar filter path (top_k + top_p + min_p + typical_p + xtc) vs dense sample_token_in_place.
+    for step in 0..24u32 {
+        let mut dense = vec![f32::NEG_INFINITY; v];
+        let mut pairs: Vec<(u32, f32)> = Vec::new();
+        for i in (0..v).step_by(7) {
+            let val = if i == 70 || i == 140 { 9.5 } else { rng.uniform(-10.0, 6.0) };
+            dense[i] = val;
+            pairs.push((i as u32, val));
+        }
+        if step == 3 {
+            // Fewer than min_keep finite pairs -> sparse returns Ok(None) and falls back cleanly
+            dense.fill(f32::NEG_INFINITY);
+            dense[11] = 2.0;
+            pairs = vec![(11, 2.0)];
+        }
+        for params in [
+            SamplerChainParams {
+                temperature: 0.3,
+                top_k: 20,
+                top_p: 0.95,
+                min_p: 0.05,
+                ..SamplerChainParams::default()
+            },
+            SamplerChainParams {
+                temperature: 0.6,
+                top_k: 12,
+                top_p: 0.9,
+                min_p: 0.02,
+                typical_p: 0.95,
+                xtc_probability: 0.5,
+                xtc_threshold: 0.1,
+                min_keep: 3,
+                ..SamplerChainParams::default()
+            },
+            SamplerChainParams {
+                temperature: 0.3,
+                top_k: 0,
+                top_p: 0.95,
+                min_p: 0.05,
+                ..SamplerChainParams::default()
+            },
+        ] {
+            let k_step = fold_in(root, step);
+            let mut st_d = SamplerState::new(&params, DryBreakers::default(), &[]);
+            let want = sample_token(&dense, &params, &mut st_d, k_step).unwrap();
+            let st_s = SamplerState::new(&params, DryBreakers::default(), &[]);
+            let mut sp = pairs.clone();
+            match sample_token_sparse(&mut sp, v, &params, &st_s, k_step).unwrap() {
+                Some(got) => assert_eq!(got, want, "sparse mismatch step={step} params={params:?}"),
+                None => assert!(pairs.len() < params.min_keep.max(1)),
+            }
+            // Also verify prescaled path (when repeat_penalty is active with history)
+            let mut p_pen = params.clone();
+            p_pen.repeat_penalty = 1.1;
+            let mut st_p = SamplerState::new(&p_pen, DryBreakers::default(), &[70, 140]);
+            let tok_pen = sample_token(&dense, &p_pen, &mut st_p, k_step).unwrap();
+            assert!((tok_pen as usize) < v);
+        }
+    }
+}

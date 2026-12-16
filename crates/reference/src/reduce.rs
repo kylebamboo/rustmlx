@@ -94,6 +94,9 @@ pub fn argmax_combine(a: (f32, u32), b: (f32, u32)) -> (f32, u32) {
 pub fn argmax_row_f32(x: &[f32]) -> u32 {
     let mut best = (f32::NEG_INFINITY, u32::MAX);
     for (i, &e) in x.iter().enumerate() {
+        if best.1 != u32::MAX && e <= best.0 {
+            continue;
+        }
         let f = flush(e);
         if f.is_nan() {
             return i as u32;

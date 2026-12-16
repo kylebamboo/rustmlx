@@ -690,8 +690,11 @@ fn host_mask_evaluated_row_is_zero_ulp_and_zero_gpu_dispatch() {
         let (mut st_gpu, mut st_host, k) = (SamplerState::new(&params, DryBreakers::default(), &[]), SamplerState::new(&params, DryBreakers::default(), &[]), Key::new(12345).fold_in(0));
         let t_gpu = sample_chain(&gpu_masked, &params, &mut st_gpu, k).unwrap();
         let HostMaskStep::Sparse(pairs) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else { panic!("expected Sparse"); };
-        assert!(reference::sampler::sample_token_sparse(pairs, nv, &params, &st_host, k.0).unwrap().is_none());
+        assert_eq!(reference::sampler::sample_token_sparse(pairs, nv, &params, &st_host, k.0).unwrap(), Some(t_gpu));
         assert_eq!(sample_chain_f32(gs_host.materialize_sparse_into_dense(nv), &params, &mut st_host, k).unwrap(), t_gpu);
+        let p_dense = SamplerChainParams { temperature: 0.7, top_n_sigma: 1.0, ..Default::default() };
+        let HostMaskStep::Sparse(pairs2) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else { panic!("expected Sparse"); };
+        assert!(reference::sampler::sample_token_sparse(pairs2, nv, &p_dense, &st_host, k.0).unwrap().is_none());
     }
 }
 
