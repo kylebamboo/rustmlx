@@ -482,9 +482,10 @@ impl GatedDeltaNet {
         mm: crate::MatmulImpl,
     ) -> Result<(Array, LinearState)> {
         self.forward_adapted_spec(h, state, lora, mm, false)
-            .map(|(o, st, _)| (o, st))
+            .map(|(o, st, _, _)| (o, st))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn forward_adapted_spec(
         &self,
         h: &Array,
@@ -492,7 +493,7 @@ impl GatedDeltaNet {
         lora: &[Option<&crate::lora::LoraLayer>; 5],
         mm: crate::MatmulImpl,
         capture_steps: bool,
-    ) -> Result<(Array, LinearState, Vec<LinearState>)> {
+    ) -> Result<(Array, LinearState, Vec<LinearState>, Vec<Array>)> {
         let cfg = &self.cfg;
         let (b, t) = (h.shape()[0], h.shape()[1]);
         let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
@@ -527,7 +528,7 @@ impl GatedDeltaNet {
             && kk >= 1
         {
             let out_tiled_hk = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
-            let (post, conv_next, s1, steps) = fused_t1::forward_t1_fused(
+            let (post, conv_next, s1, steps, lazy_keep) = fused_t1::forward_t1_fused(
                 &st.conv,
                 qkv,
                 &self.conv_w,
@@ -549,7 +550,7 @@ impl GatedDeltaNet {
                 capture_steps,
             )?;
             let out = self.out.forward_with(&post, mm)?;
-            return Ok((out, LinearState { conv: conv_next, s: s1 }, steps));
+            return Ok((out, LinearState { conv: conv_next, s: s1 }, steps, lazy_keep));
         }
         // conv over [previous window | new rows], then SiLU; the next window is the last K-1 rows
         let xp = Array::try_concatenate(&[&st.conv, qkv], 1)?;
@@ -576,6 +577,11 @@ impl GatedDeltaNet {
         let alpha = self.neg_a.try_binary(&softplus_f32(&x)?, BinaryOp::Mul)?.try_exp()?;
         let (s1, y, step_states) =
             spec::gdr_with_steps(&xp, kk, &q, &k, &v, &alpha, &beta, &st.s, t, capture_steps)?;
+        let lazy_keep = if capture_steps && t > 1 {
+            vec![xp, q, k, v, alpha, beta]
+        } else {
+            Vec::new()
+        };
         let o = y.try_astype(dt)?;
         let ones = if self.ones.dtype() == dt { self.ones.clone() } else { Array::scalar(1.0, o.device())?.try_astype(dt)?.try_broadcast_to(&[dv])? };
         let n = o.try_rms_norm(&ones, self.eps)?;
@@ -599,7 +605,7 @@ impl GatedDeltaNet {
         let out = self.out.forward_with(&gt.try_reshape(&[b, t, nv])?, mm)?;
         // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
         let [out] = crate::lora::adapt_all(vec![out], &g_flat, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
-        Ok((out, LinearState { conv: conv_next, s: s1 }, step_states))
+        Ok((out, LinearState { conv: conv_next, s: s1 }, step_states, lazy_keep))
     }
 }
 

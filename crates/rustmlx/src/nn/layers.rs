@@ -404,7 +404,7 @@ impl Projections {
     }
 
     /// Tier T1 fused `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`) for
-    /// GPU decode (`ExecMode::Fast`, `rows == 1` or L2-resident small FFN with `rows in 2..=4`).
+    /// GPU decode (`ExecMode::Fast`, `rows == 1`, L2-resident `rows in 2..=4`, or `t1_gguf_mm16_act` for `rows in 5..=16`).
     pub(crate) fn try_fast_gguf_act(&self, x: &Array, is_geglu: bool, mm: crate::MatmulImpl) -> Result<Option<Array>> {
         if mm != crate::MatmulImpl::Fast || x.device() != crate::Device::Gpu || x.ndim() < 2 {
             return Ok(None);
@@ -416,10 +416,11 @@ impl Projections {
         let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = self else {
             return Ok(None);
         };
-        // For rows > 1, `t1_gguf_qmv_act` dispatches `grid.z = rows`; only fuse when `[2*N, K]`
+        // For rows in 2..=4, `t1_gguf_qmv_act` dispatches `grid.z = rows`; only fuse when `[2*N, K]`
         // is small enough to stay L2-resident (e.g., shared experts), avoiding weight amplification
-        // on large dense MLPs where `t1_gguf_qmv_m4` streams weights once.
-        if rows > 1 && sizes[0] > 2048 {
+        // on large dense MLPs where `t1_gguf_qmv_m4` streams weights once. For `rows in 5..=16`,
+        // `t1_gguf_mm16_act` uses `simdgroup_matrix` tiling and reads weights once for all `N`.
+        if rows > 1 && rows <= 4 && sizes[0] > 2048 {
             return Ok(None);
         }
         if sizes.len() != 2

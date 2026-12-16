@@ -141,7 +141,8 @@ pub(crate) fn try_encode_gpu(
 }
 
 /// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[rows, K] @ [2*N, K]^T` + SwiGLU|GeGLU,
-/// `rows in 1..=4`, contiguous row-major `x`) via `t1_gguf_qmv_act_<fmt>_<dt>`.
+/// `rows in 1..=T1_GGUF_ACT_MAX_ROWS`, contiguous row-major `x`) via `t1_gguf_qmv_act` (`rows <= 4`)
+/// or `simdgroup_matrix` `t1_gguf_mm16_act` (`rows in 5..=16`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_act_gpu(
     ctx: &kernels::Context,
@@ -157,6 +158,30 @@ pub(crate) fn encode_act_gpu(
     let n = node.shape()[node.ndim() - 1];
     let k = x.shape()[x.ndim() - 1];
     let batch: usize = x.shape()[..x.ndim() - 1].iter().product();
+    if batch > 4 && ctx.caps.simdgroup_f16_f32 {
+        let gp = T1GgufParams {
+            m: batch as u32,
+            n: n as u32,
+            k: k as u32,
+            batch: u32::from(is_geglu),
+            a_bs: 0,
+            a_rs: k as i64,
+            a_cs: 1,
+            a_off: x.offset() as i64,
+        };
+        let kname = format!("t1_gguf_mm16_act_{}_{}", fmt.name(), node.dtype().name());
+        let pso = ctx.pipeline(&kname)?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        for j in 1..3 {
+            enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+        }
+        enc.set_buffer(3, out.buffer(), 0);
+        enc.set_bytes(4, &gp.to_bytes());
+        let grid = MTLSize::new(n.div_ceil(16), batch.div_ceil(16), 1);
+        enc.dispatch_threadgroups(grid, MTLSize::x(128));
+        return Ok(1);
+    }
     // `try_fast_gguf_act` guarantees `x` is row-major (`try_contiguous()`), so rows are spaced
     // by `k` elements regardless of size-1 dimension strides (e.g., transposed `[2, 1, K]`).
     let a_bs = k as i64;

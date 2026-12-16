@@ -366,7 +366,7 @@ pub(crate) fn forward_t1_fused(
     sigmoid_gate: bool,
     eps: f32,
     capture_spec_steps: bool,
-) -> Result<(Array, Array, Array, Vec<super::LinearState>)> {
+) -> Result<(Array, Array, Array, Vec<super::LinearState>, Vec<Array>)> {
     let dt = st_conv.dtype();
     let dev = st_conv.device();
     let t = qkv.shape()[1];
@@ -376,11 +376,11 @@ pub(crate) fn forward_t1_fused(
     let t_nv = t * nv;
     let t_hv = t * hv;
     let pre_len = 2 * t_nk + t_nv + 2 * t_hv;
-    let xp = Array::try_concatenate(&[st_conv, qkv], 1)?;
+    let xp = Array::try_concatenate(&[st_conv, qkv], 1)?.try_contiguous()?;
     let conv_next = xp.try_slice(1, t, t + kk - 1)?.try_copy()?;
 
     let pre_ins = vec![
-        xp.try_contiguous()?,
+        xp.clone(),
         conv_w.try_contiguous()?,
         keep_unit_last_stride(bl)?,
         keep_unit_last_stride(al)?,
@@ -434,5 +434,10 @@ pub(crate) fn forward_t1_fused(
         dev,
         post_ins,
     )?;
-    Ok((post, conv_next, s1, steps))
+    let lazy_keep = if capture_spec_steps && t > 1 {
+        vec![xp, pre]
+    } else {
+        Vec::new()
+    };
+    Ok((post, conv_next, s1, steps, lazy_keep))
 }

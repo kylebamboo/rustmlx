@@ -267,6 +267,8 @@ pub(crate) fn forward_hidden(
     } else {
         Vec::new()
     };
+    let mut spec_lazy: Vec<Array> = Vec::new();
+    let mut all_lin_lazy = true;
 
     for (i, (layer, ql)) in model.layers.iter().zip(&q4.layers).enumerate() {
         let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
@@ -296,13 +298,20 @@ pub(crate) fn forward_hidden(
             Mixer::Linear(la) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i)).cloned();
                 let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                let (y, st, step_sts) = la.forward_adapted_spec(&h_attn, prev.as_ref(), &ads, model.effective_matmul(), cap_steps)?;
+                let (y, st, step_sts, lazy_keep) = la.forward_adapted_spec(&h_attn, prev.as_ref(), &ads, model.effective_matmul(), cap_steps)?;
                 new_kv.push(None);
                 new_lin.push(Some(st));
                 new_idx_k.push(None);
                 new_idx_pool.push(None);
                 for (dst, sl) in spec_lin.iter_mut().zip(step_sts) {
                     dst.push(Some(sl));
+                }
+                if cap_steps {
+                    if !lazy_keep.is_empty() {
+                        spec_lazy.extend(lazy_keep);
+                    } else {
+                        all_lin_lazy = false;
+                    }
                 }
                 y
             }
@@ -422,6 +431,9 @@ pub(crate) fn forward_hidden(
             spec_lin,
             spec_ple,
         );
+        if all_lin_lazy && !spec_lazy.is_empty() {
+            ca.set_spec_lazy_keep(spec_lazy);
+        }
     }
     head_out.try_reshape(&[b * t, c.hidden_size])
 }

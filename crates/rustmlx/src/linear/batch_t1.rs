@@ -562,7 +562,7 @@ mod tests {
             )?;
             let mut single_posts = Vec::new();
             for bi in 0..b {
-                let (p, cn, s1, _) = forward_t1_fused(
+                let (p, cn, s1, _, _) = forward_t1_fused(
                     &convs[bi], &qkv.try_slice(1, bi, bi + 1)?, &cw,
                     &bl.try_slice(1, bi, bi + 1)?, &al.try_slice(1, bi, bi + 1)?,
                     &dtb, &na, &ss[bi], &nw, &z.try_slice(1, bi, bi + 1)?,
@@ -584,7 +584,7 @@ mod tests {
             )?;
             let mut sp2 = Vec::new();
             for bi in 0..b {
-                let (p, cn, s1, _) = forward_t1_fused(
+                let (p, cn, s1, _, _) = forward_t1_fused(
                     &b_states[bi].conv, &qkv.try_slice(1, bi, bi + 1)?, &cw,
                     &bl.try_slice(1, bi, bi + 1)?, &al.try_slice(1, bi, bi + 1)?,
                     &dtb, &na, &b_states[bi].s, &nw, &z.try_slice(1, bi, bi + 1)?,
@@ -633,7 +633,7 @@ mod tests {
             )?;
             let mut single_posts = Vec::new();
             for bi in 0..b {
-                let (p, _cn, s1, _) = forward_t1_fused(
+                let (p, _cn, s1, _, _) = forward_t1_fused(
                     &convs[bi], &qkv.try_slice(1, bi, bi + 1)?, &cw,
                     &bl.try_slice(1, bi, bi + 1)?, &al.try_slice(1, bi, bi + 1)?,
                     &dtb, &na, &ss[bi], &nw, &z.try_slice(1, bi, bi + 1)?,
@@ -692,12 +692,17 @@ mod tests {
 
             let mut single_posts = Vec::new();
             for (bi, &(lo, hi)) in ranges.iter().enumerate() {
-                let (p, cn, s1, steps) = forward_t1_fused(
+                let (p, cn, s1, steps, lk) = forward_t1_fused(
                     &convs[bi], &qkv.try_slice(1, lo, hi)?, &cw,
                     &bl.try_slice(1, lo, hi)?, &al.try_slice(1, lo, hi)?,
                     &dtb, &na, &ss[bi], &nw, &z.try_slice(1, lo, hi)?,
                     hk, hv, dk, dv, kk, 2, false, 1e-6, true,
                 )?;
+                if hi - lo > 1 {
+                    assert_eq!(lk.len(), 2);
+                    crate::eval(&[&p, &cn, &s1, &lk[0], &lk[1]])?;
+                    assert!(!steps[0].s.is_evaluated(), "B=1 spec step S must stay lazy until rollback");
+                }
                 assert_eq!(b_states[bi].conv.to_bits()?, cn.to_bits()?, "ragged conv slot {bi} {dev:?} {dt:?}");
                 assert_eq!(b_states[bi].s.to_bits()?, s1.to_bits()?, "ragged s slot {bi} {dev:?} {dt:?}");
                 assert_eq!(b_steps[bi].len(), steps.len());

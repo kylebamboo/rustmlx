@@ -54,7 +54,7 @@ fn t1_gemm_and_act_thresholds_locked() {
     assert_eq!(T1_GEMM_MIN_M, 8);
     assert_eq!(T1_GGUF_MIN_M, T1_GEMM_MIN_M);
     assert_eq!(T1_GEMM_MM64_MIN_M, 32);
-    assert_eq!(T1_GGUF_ACT_MAX_ROWS, 4);
+    assert_eq!(T1_GGUF_ACT_MAX_ROWS, 16);
 
     for m in [1u32, 4, 7] {
         assert!(!use_t1_gemm(m));

@@ -275,7 +275,7 @@ impl Array {
     }
 
     /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`)
-    /// for small-batch GPU decode (`ExecMode::Fast`, `1..=4` token rows). `w` must have shape `[2 * N, K]`.
+    /// for small-batch GPU decode (`ExecMode::Fast`, `1..=16` token rows). `w` must have shape `[2 * N, K]`.
     pub fn try_fast_gguf_act(&self, w: &GgufWeight, is_geglu: bool) -> Result<Array> {
         self.require_float("fast_gguf_act")?;
         let nd = self.ndim();

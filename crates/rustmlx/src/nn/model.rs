@@ -482,6 +482,8 @@ impl LlamaModel {
         } else {
             Vec::new()
         };
+        let mut spec_lazy: Vec<Array> = Vec::new();
+        let mut all_lin_lazy = true;
         steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for (i, layer) in self.layers.iter().enumerate() {
@@ -493,11 +495,18 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, st, step_sts) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.effective_matmul(), cap_steps)?;
+                    let (y, st, step_sts, lazy_keep) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.effective_matmul(), cap_steps)?;
                     new_kv.push(None);
                     new_lin.push(Some(st));
                     for (dst, sl) in spec_lin.iter_mut().zip(step_sts) {
                         dst.push(Some(sl));
+                    }
+                    if cap_steps {
+                        if !lazy_keep.is_empty() {
+                            spec_lazy.extend(lazy_keep);
+                        } else {
+                            all_lin_lazy = false;
+                        }
                     }
                     x = add(&x, &y)?;
                     x = add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?;
@@ -553,6 +562,9 @@ impl LlamaModel {
         }
         if let Some(cache) = cache {
             cache.commit_spec(new_kv, new_lin, t, spec_lin);
+            if all_lin_lazy && !spec_lazy.is_empty() {
+                cache.set_spec_lazy_keep(spec_lazy);
+            }
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }

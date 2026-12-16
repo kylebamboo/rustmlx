@@ -456,6 +456,30 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         let exact_d_geg = rustmlx::gemma4::geglu(&g_ex, &u_ex).unwrap().to_vec().unwrap();
         check_close(&fast_d_geg, &exact_d_geg, 1e-3, 1e-3, &format!("T1 Dense QMV GeGLU {fmt:?}"));
 
+        // Multi-row fused `t1_gguf_mm16_act` (M = 7 partial tile and M = 16 full tile)
+        for m_rows in [7usize, 16usize] {
+            let xm_vals: Vec<f32> = (0..m_rows * k).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
+            let xm = Array::from_slice(&xm_vals, &[1, m_rows, k], Device::Gpu).unwrap();
+            let gum_exact = xm.try_gguf_matmul(&w_gu).unwrap();
+            let gm_ex = gum_exact.try_slice(-1, 0, n).unwrap();
+            let um_ex = gum_exact.try_slice(-1, n, 2 * n).unwrap();
+            let fast_m_swi = xm.try_fast_gguf_act(&w_gu, false).unwrap().to_vec().unwrap();
+            let exact_m_swi = Array::try_swiglu(&gm_ex, &um_ex).unwrap().to_vec().unwrap();
+            check_close(&fast_m_swi, &exact_m_swi, 1e-2, 1e-2, &format!("T1 MM16 Act SwiGLU M={m_rows} {fmt:?}"));
+            let fast_m_geg = xm.try_fast_gguf_act(&w_gu, true).unwrap().to_vec().unwrap();
+            let exact_m_geg = rustmlx::gemma4::geglu(&gm_ex, &um_ex).unwrap().to_vec().unwrap();
+            check_close(&fast_m_geg, &exact_m_geg, 1e-2, 1e-2, &format!("T1 MM16 Act GeGLU M={m_rows} {fmt:?}"));
+            if m_rows == 16 {
+                let gum_t1 = xm.try_fast_gguf_matmul(&w_gu).unwrap();
+                let gm_t1 = gum_t1.try_slice(-1, 0, n).unwrap();
+                let um_t1 = gum_t1.try_slice(-1, n, 2 * n).unwrap();
+                let unfused_swi = Array::try_swiglu(&gm_t1, &um_t1).unwrap().to_vec().unwrap();
+                check_close(&fast_m_swi, &unfused_swi, 1e-4, 1e-4, &format!("T1 MM16 Act vs unfused MM16 SwiGLU {fmt:?}"));
+                let unfused_geg = rustmlx::gemma4::geglu(&gm_t1, &um_t1).unwrap().to_vec().unwrap();
+                check_close(&fast_m_geg, &unfused_geg, 1e-4, 1e-4, &format!("T1 MM16 Act vs unfused MM16 GeGLU {fmt:?}"));
+            }
+        }
+
         // Regression test: large |g| (> 10.67 -> inner > 44.36) must never NaN under MathMode::Fast
         // fast::tanh (Gemma 4 26B long-context GeGLU overflow regression).
         let x_big_vals = vec![50.0f32; k];

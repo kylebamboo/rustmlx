@@ -4,10 +4,11 @@
 use super::LinearState;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
-/// Run `Array::try_gated_delta_rule` as one batched node (`!capture_steps || t <= 1`) or as `t`
-/// chained `T = 1` nodes (`capture_steps && t > 1`, speculative verify `M <= 4`) so every
-/// intermediate `(conv, s)` prefix state `1 .. t` is captured with `0-ULP` bit-identity and zero
-/// Metal shader changes.
+/// Run `Array::try_gated_delta_rule` as one `T = t` node. When `capture_steps && t > 1`
+/// (speculative verify), also build `t - 1` lazy prefix replay nodes (`0..step+1`) from `s0` so
+/// `KvCache::truncate_speculative` can rewind rejected draft tokens with `0-ULP` bit-identity
+/// while the happy path (100% draft accept) runs 1 `GatedDeltaRule` dispatch and 0 intermediate
+/// `S` snapshots.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gdr_with_steps(
     xp: &Array,
@@ -21,35 +22,24 @@ pub(crate) fn gdr_with_steps(
     t: usize,
     capture_steps: bool,
 ) -> Result<(Array, Array, Vec<LinearState>)> {
+    let (s1, y) = Array::try_gated_delta_rule(q, k, v, alpha, beta, s0)?;
     if !capture_steps || t <= 1 {
-        let (s1, y) = Array::try_gated_delta_rule(q, k, v, alpha, beta, s0)?;
         let s1 = if t > 1 { s1.try_copy()? } else { s1 };
         return Ok((s1, y, Vec::new()));
     }
-    let mut s_cur = s0.clone();
-    let mut ys = Vec::with_capacity(t);
     let mut steps = Vec::with_capacity(t - 1);
-    for step in 0..t {
-        let qs = q.try_slice(1, step, step + 1)?;
-        let ks = k.try_slice(1, step, step + 1)?;
-        let vs = v.try_slice(1, step, step + 1)?;
-        let as_ = alpha.try_slice(1, step, step + 1)?;
-        let bs = beta.try_slice(1, step, step + 1)?;
-        let (sn, yn) = Array::try_gated_delta_rule(&qs, &ks, &vs, &as_, &bs, &s_cur)?;
-        if step + 1 < t {
-            let conv_p = xp.try_slice(1, step + 1, step + 1 + kk - 1)?.try_copy()?;
-            steps.push(LinearState {
-                conv: conv_p,
-                s: sn.clone(),
-            });
-        }
-        s_cur = sn;
-        ys.push(yn);
+    for step in 0..t - 1 {
+        let m = step + 1;
+        let qs = q.try_slice(1, 0, m)?;
+        let ks = k.try_slice(1, 0, m)?;
+        let vs = v.try_slice(1, 0, m)?;
+        let as_ = alpha.try_slice(1, 0, m)?;
+        let bs = beta.try_slice(1, 0, m)?;
+        let (sn, _) = Array::try_gated_delta_rule(&qs, &ks, &vs, &as_, &bs, s0)?;
+        let conv_p = xp.try_slice(1, m, m + kk - 1)?.try_copy()?;
+        steps.push(LinearState { conv: conv_p, s: sn });
     }
-    let y_refs: Vec<&Array> = ys.iter().collect();
-    let y = Array::try_concatenate(&y_refs, 1)
-        .map_err(|e| Error::Internal(format!("gdr_with_steps concat: {e}")))?;
-    Ok((s_cur, y, steps))
+    Ok((s1, y, steps))
 }
 
 /// Ragged `B > 1` batched multi-token step for [`super::GatedDeltaNet`].
@@ -148,6 +138,7 @@ pub(crate) fn gdn_batch_tokens_step(
     let mut posts = Vec::with_capacity(b);
     let mut next_states = Vec::with_capacity(b);
     let mut all_steps = Vec::with_capacity(b);
+    let mut fallback_lazy = Vec::new();
     for (&(lo, hi), prev) in slot_ranges.iter().zip(prev_states) {
         let t = hi.saturating_sub(lo);
         if t == 0 || hi > m_tot {
@@ -182,7 +173,7 @@ pub(crate) fn gdn_batch_tokens_step(
             && kk >= 1
         {
             let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
-            let (post_s, conv_next, s1, steps) = super::fused_t1::forward_t1_fused(
+            let (post_s, conv_next, s1, steps, keep_s) = super::fused_t1::forward_t1_fused(
                 &st.conv,
                 &qkv_s,
                 &la.conv_w,
@@ -206,6 +197,7 @@ pub(crate) fn gdn_batch_tokens_step(
             posts.push(post_s);
             next_states.push(LinearState { conv: conv_next, s: s1 });
             all_steps.push(steps);
+            fallback_lazy.extend(keep_s);
             continue;
         }
         let xp = Array::try_concatenate(&[&st.conv, &qkv_s], 1)?;
@@ -224,6 +216,9 @@ pub(crate) fn gdn_batch_tokens_step(
         let x = al_s.try_astype(Dtype::F32)?.try_binary(&la.dt_bias, BinaryOp::Add)?;
         let alpha = la.neg_a.try_binary(&super::softplus_f32(&x)?, BinaryOp::Mul)?.try_exp()?;
         let (s1, y, steps) = gdr_with_steps(&xp, kk, &q, &k, &v, &alpha, &beta, &st.s, t, capture_spec_steps)?;
+        if capture_spec_steps && t > 1 {
+            fallback_lazy.extend([xp, q, k, v, alpha, beta]);
+        }
         let o = y.try_astype(dt)?;
         let ones = if la.ones.dtype() == dt {
             la.ones.clone()
@@ -253,7 +248,7 @@ pub(crate) fn gdn_batch_tokens_step(
     let post_refs: Vec<&Array> = posts.iter().collect();
     let post = Array::try_concatenate(&post_refs, 1)?;
     let out = la.out.forward_with(&post, mm)?;
-    Ok((out, next_states, all_steps, Vec::new()))
+    Ok((out, next_states, all_steps, fallback_lazy))
 }
 
 impl super::GatedDeltaNet {
