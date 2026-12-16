@@ -113,11 +113,13 @@ pub(crate) fn encode_gpu(
         }
         Prim::FastGatherGgufAct { fmt, is_geglu } => {
             let (x, idx) = (&inputs[0], &inputs[1]);
-            let (n, k) = (node.shape()[2], x.shape()[2]);
+            let (n, k, e) = (node.shape()[2], x.shape()[2], inputs[2].shape()[0]);
             let rows = x.shape()[0] * x.shape()[1];
-            let mut p = gather_params(x, idx, inputs[2].shape()[0], n, k)?;
-            if super::fast_dispatch::try_encode_qmv_act(ctx, enc, fmt, is_geglu, dt, inputs, ins, out, &mut p, n, k, rows)? {
-                return Ok(1);
+            let mut p = gather_params(x, idx, e, n, k)?;
+            if let Some(d) = super::fast_dispatch::try_encode_act(
+                ctx, enc, fmt, is_geglu, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+            )? {
+                return Ok(d);
             }
             let fallback = if is_geglu { Prim::GatherGgufGeglu(fmt) } else { Prim::GatherGgufSwiGlu(fmt) };
             encode_gpu((ctx, enc), fallback, node, inputs, ins, out, bucket)

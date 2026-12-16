@@ -5,6 +5,8 @@
 //! `"gemma4"` SPM-BPE tokenizer + `<0xXX>` fallback, native QLoRA (`GPU == CPU`, chunked == unchunked
 //! loss, PEFT round-trip), mutation checks, and fail-closed refusals (`docs/FP_CONTRACT_GEMMA4.md`).
 
+mod batch_decode;
+
 use rustmlx::finetune::{FullTrainConfig, FullTrainer};
 use rustmlx::gemma4::{geglu, gelu_tanh_f32};
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};

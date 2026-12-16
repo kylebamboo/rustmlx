@@ -3,6 +3,9 @@
 //! 5:1 SWA / global `k_eq_v` unit-scale attention (`head_dim = 256 / 512`), proportional RoPE,
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
+mod batch_decode;
+pub(crate) use batch_decode::forward_batch_tokens;
+
 use crate::inkling2::tanh_f32;
 use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};
 use crate::llama4::scaled_tables_with_freqs;
@@ -358,7 +361,7 @@ pub(crate) fn forward_hidden_tapped(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_gemma4_moe(
+pub(super) fn run_gemma4_moe(
     moe: &Gemma4MoeBranch,
     u: &Array,
     rows: usize,

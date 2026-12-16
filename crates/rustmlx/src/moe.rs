@@ -41,6 +41,11 @@ pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 /// coalesced `t1_moe_gguf_qmv_act` and `t1_moe_gguf_qmv` kernels (2 dispatches/layer, zero empty TGs).
 pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 33;
 
+/// Maximum average rows per expert at which bucketed T1 GGUF MoE (`rows >= 33`) uses the coalesced
+/// bucketed QMV kernels (`t1_moe_gguf_bucket_qmv{_act}`, `BN = 8`, fused `gate+up+SwiGLU|GeGLU`,
+/// reading each active expert's weights once across up to 4 tokens per chunk) instead of `mm32`.
+pub(crate) const FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT: usize = 4;
+
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
 /// (`RxMmSmall`) instead of 64-row ones (`RxMmBig`). Measured on M3 Ultra (`Qwen4-35B-A3B`
 /// `E = 256, k = 8` at `M = 2048` -> `64` avg rows/expert): `96` keeps 256-expert `M = 2048`
@@ -63,7 +68,11 @@ pub(crate) enum MoeBucket<'a> {
 }
 
 /// `(rows, experts, bm, scratch_bytes)` when `prim` runs the bucketed MoE prefill schedule.
-pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize, usize, usize, usize)>> {
+pub(crate) fn bucket_spec(
+    prim: Prim,
+    inputs: &[Array],
+    has_simdgroup_f16: bool,
+) -> Result<Option<(usize, usize, usize, usize)>> {
     let is_gather = matches!(
         prim,
         Prim::GatherMatmul
@@ -74,19 +83,30 @@ pub(crate) fn bucket_spec(prim: Prim, inputs: &[Array]) -> Result<Option<(usize,
             | Prim::GatherQMatmulT { .. }
             | Prim::GatherGgufMatmul(_)
             | Prim::FastGatherGgufMatmul(_)
+            | Prim::FastGatherGgufAct { .. }
             | Prim::GatherGgufMatmulT(_)
     );
     if !is_gather {
         return Ok(None);
     }
     let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
-    let is_fast_bucketed = match prim {
-        Prim::FastGatherMatmul => rows >= FAST_GATHER_BUCKET_MIN_ROWS,
-        Prim::FastGatherGgufMatmul(fmt) => {
-            rows >= FAST_GATHER_BUCKET_MIN_ROWS && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
-        }
-        _ => false,
-    };
+    let k = inputs[0].shape()[2];
+    let is_fast_bucketed = has_simdgroup_f16
+        && match prim {
+            Prim::FastGatherMatmul => rows >= FAST_GATHER_BUCKET_MIN_ROWS,
+            Prim::FastGatherGgufMatmul(fmt) => {
+                rows >= FAST_GATHER_BUCKET_MIN_ROWS && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+            }
+            Prim::FastGatherGgufAct { fmt, .. } => {
+                rows >= FAST_GATHER_BUCKET_MIN_ROWS
+                    && k.is_multiple_of(32)
+                    && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+            }
+            _ => false,
+        };
+    if !is_fast_bucketed && matches!(prim, Prim::FastGatherGgufAct { .. }) {
+        return Ok(None);
+    }
     if !is_fast_bucketed
         && matches!(
             prim,
@@ -271,24 +291,30 @@ impl Array {
         Array::op(Prim::FastGatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
     }
 
-    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`T * slots <= 16`)
-    /// stay on the fused `gather_gguf_qmatvec_swiglu` kernel; prefill/MTP rows use `FastGatherGgufMatmul`.
+    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`<= 32`) use
+    /// unbucketed `t1_moe_gguf_qmv_act`; sparse batches (`33..=E*4`, e.g. `B=4` MTP `M_tot=16`)
+    /// stay fused on bucketed `t1_moe_gguf_bucket_qmv_act` (sharing `moe_bucket` with `down`).
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
-        let max_qmv = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
-            FAST_GATHER_BUCKET_MIN_ROWS - 1
+        let rows = shape[0] * shape[1];
+        let e = gate.shape()[0];
+        let k = self.shape()[2];
+        let fused_t1 = crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
+        let max_rows = if fused_t1 {
+            let bucket_max = if k.is_multiple_of(32) { e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) } else { 0 };
+            (FAST_GATHER_BUCKET_MIN_ROWS - 1).max(bucket_max)
         } else {
             GATHER_QMV_MAX_ROWS
         };
-        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > max_qmv {
+        if gate.format() != up.format() || gate.shape() != up.shape() || rows > max_rows {
             return Array::try_swiglu(
                 &self.try_fast_gather_gguf_matmul(idx, gate)?,
                 &self.try_fast_gather_gguf_matmul(idx, up)?,
             );
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
-        let prim = if crate::eval::fast_quant::supports_t1_fused_gguf(gate.format()) {
+        let prim = if fused_t1 {
             Prim::FastGatherGgufAct { fmt: gate.format(), is_geglu: false }
         } else {
             Prim::GatherGgufSwiGlu(gate.format())
@@ -325,8 +351,16 @@ impl Array {
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
         let use_fast = mm == crate::MatmulImpl::Fast
             && crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
-        let max_qmv = if use_fast { FAST_GATHER_BUCKET_MIN_ROWS - 1 } else { GATHER_QMV_MAX_ROWS };
-        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > max_qmv {
+        let rows = shape[0] * shape[1];
+        let e = gate.shape()[0];
+        let k = self.shape()[2];
+        let max_qmv = if use_fast {
+            let bucket_max = if k.is_multiple_of(32) { e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) } else { 0 };
+            (FAST_GATHER_BUCKET_MIN_ROWS - 1).max(bucket_max)
+        } else {
+            GATHER_QMV_MAX_ROWS
+        };
+        if gate.format() != up.format() || gate.shape() != up.shape() || rows > max_qmv {
             let g = if mm == crate::MatmulImpl::Fast {
                 self.try_fast_gather_gguf_matmul(idx, gate)?
             } else {

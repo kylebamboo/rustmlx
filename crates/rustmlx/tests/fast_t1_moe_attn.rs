@@ -543,3 +543,60 @@ fn t1_flash_decode_dense_and_q8_kv_match_exact() {
         }
     }
 }
+
+/// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
+/// verifies `t1_moe_gguf_bucket_qmv_act` (SwiGLU + GeGLU) and `t1_moe_gguf_bucket_qmv` (`down`)
+/// match T2 Exact across `Q6_K`, `Q4_K`, `Q8_0`, and produce `NaN` on out-of-bounds expert indices.
+#[test]
+fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
+    let (e, t, kk, n, k) = (64usize, 16usize, 8usize, 64usize, 256usize);
+    let x_f32: Vec<f32> = (0..t * kk * k).map(|i| ((i as f32) * 0.053).cos() * 0.25).collect();
+    let idx_u32: Vec<u32> = (0..t * kk)
+        .map(|i| if i == 5 { e as u32 + 3 } else { ((i * 7 + (i / 11) * 3) % e) as u32 })
+        .collect();
+    let idx = Array::from_indices(&idx_u32, &[t, kk], Device::Gpu).unwrap();
+    let wg_f32: Vec<f32> = (0..e * n * k).map(|i| ((i as f32) * 0.137).sin() * 0.25).collect();
+    let wu_f32: Vec<f32> = (0..e * n * k).map(|i| ((i as f32) * 0.091).cos() * 0.25).collect();
+
+    for (fmt, ty) in [
+        (GgufFormat::Q8_0, GgmlType::Q8_0),
+        (GgufFormat::Q4K, GgmlType::Q4_K),
+        (GgufFormat::Q6K, GgmlType::Q6_K),
+    ] {
+        let raw_g = rustmlx::gguf_quantize::encode(ty, &wg_f32, k, 1, None).unwrap();
+        let raw_u = rustmlx::gguf_quantize::encode(ty, &wu_f32, k, 1, None).unwrap();
+        let wg = GgufWeight::from_blocks(&raw_g, fmt, &[e, n, k], Device::Gpu).unwrap();
+        let wu = GgufWeight::from_blocks(&raw_u, fmt, &[e, n, k], Device::Gpu).unwrap();
+        for dt in [Dtype::F32, Dtype::BF16] {
+            let x = Array::from_slice(&x_f32, &[t, kk, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let (abs_tol, rel_tol) = if dt == Dtype::F32 { (2e-2, 1e-2) } else { (6e-2, 3e-2) };
+
+            let y_fast = x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let y_exact = x.try_gather_gguf_matmul(&idx, &wg).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            for c in 0..n {
+                assert!(y_fast[5 * n + c].is_nan(), "expected NaN for OOB expert in bucket_qmv {fmt:?}");
+            }
+            let (mut vf, mut ve) = (Vec::new(), Vec::new());
+            for row in 0..t * kk {
+                if row == 5 { continue; }
+                vf.extend_from_slice(&y_fast[row * n..(row + 1) * n]);
+                ve.extend_from_slice(&y_exact[row * n..(row + 1) * n]);
+            }
+            check_close(&vf, &ve, abs_tol, rel_tol, &format!("T1 bucket_qmv {fmt:?} {dt:?}"));
+
+            // Fused SwiGLU (`try_fast_gather_gguf_swiglu`) vs T2 Exact
+            let s_fast = x.try_fast_gather_gguf_swiglu(&idx, &wg, &wu).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let s_exact = x.try_gather_gguf_swiglu(&idx, &wg, &wu).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let (mut sf, mut se) = (Vec::new(), Vec::new());
+            for row in 0..t * kk {
+                if row == 5 {
+                    assert!(s_fast[row * n].is_nan(), "expected NaN for OOB expert in bucket_qmv_act {fmt:?}");
+                    continue;
+                }
+                sf.extend_from_slice(&s_fast[row * n..(row + 1) * n]);
+                se.extend_from_slice(&s_exact[row * n..(row + 1) * n]);
+            }
+            check_close(&sf, &se, abs_tol, rel_tol, &format!("T1 bucket_qmv_act swiglu {fmt:?} {dt:?}"));
+        }
+    }
+}

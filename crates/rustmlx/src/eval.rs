@@ -309,7 +309,7 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                 };
                 // Bucketed MoE prefill gathers (`gate`, `up`, `down`, and MoE backward VJPs) over
                 // the same `idx` tensor share one deterministic `moe_bucket` dispatch + buffer.
-                let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &inputs)? } else { None } {
+                let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &inputs, ctx.caps.simdgroup_f16_f32)? } else { None } {
                     Some((rows, e, bm, bytes)) => {
                         let idx_off = inputs[1].offset();
                         let found = batch

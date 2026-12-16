@@ -257,6 +257,11 @@ impl SharedScheduler {
     }
 }
 
+/// Pick at most one prefilling slot per tick (fewest remaining tokens, earliest `started_at`, lowest `slot_id`).
+fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize, usize, Instant, usize)>) -> Option<usize> {
+    candidates.into_iter().filter(|&(_, rem, _, _)| rem > 0).min_by_key(|&(_, r, t, id)| (r, t, id)).map(|(i, ..)| i)
+}
+
 /// Run the cooperative multi-slot GPU scheduler loop on the calling thread until shutdown.
 pub fn run_engine_loop(
     model: &LlamaModel,
@@ -582,18 +587,10 @@ pub fn run_engine_loop(
             let _ = rj.tx.send(mapped);
         }
 
-        // 2. Cooperative round-robin step across all active slots.
-        //    When any sibling slot is actively decoding SSE tokens, clamp prefilling slots to
-        //    COOP_PREFILL_MICRO_CHUNK (256 tokens) to bound p99 ITL jitter without losing 0-ULP
-        //    chunk invariance.
-        let has_active_decode = slots
-            .iter()
-            .any(|s| s.active.as_ref().is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len()));
-        let step_prefill_chunk = if has_active_decode {
-            prefill_chunk.min(COOP_PREFILL_MICRO_CHUNK)
-        } else {
-            prefill_chunk
-        };
+        // 2. Cooperative batched decode + shortest-remaining-prefill-first scheduling.
+        //    Pick at most ONE prefilling slot per tick (fewest remaining prompt tokens, then
+        //    earliest `started_at`, then lowest `slot.id`) so concurrent cold bursts finish
+        //    sequentially (`1x, 2x, 3x, 4x`) instead of stalling every slot to `Nx` TTFT.
         let fallback_slots = super::batch_step::step_ready_decode_batch(
             model,
             tok,
@@ -608,14 +605,35 @@ pub fn run_engine_loop(
             &mut clock,
             &mut slots,
         );
+        let has_active_decode = slots
+            .iter()
+            .any(|s| s.active.as_ref().is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len()));
+        let step_prefill_chunk = if has_active_decode {
+            prefill_chunk.min(COOP_PREFILL_MICRO_CHUNK)
+        } else {
+            prefill_chunk
+        };
+        let chosen_prefill = pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
+            let slot = &slots[idx];
+            let act = slot.active.as_ref()?;
+            let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
+            Some((idx, rem, act.started_at, slot.id))
+        }));
         for slot_idx in fallback_slots {
+            let is_prefilling = slots[slot_idx]
+                .active
+                .as_ref()
+                .is_some_and(|a| a.prefill_pos < a.job.prompt_tokens.len());
+            if is_prefilling && chosen_prefill != Some(slot_idx) {
+                continue;
+            }
             let slot = &mut slots[slot_idx];
             let Some(mut act) = slot.active.take() else {
                 continue;
             };
             if act.job.cancelled.load(Ordering::Relaxed) {
                 eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
-                if let Err(e) = super::radix::flush_pending_mtp(slot.mtp_state.as_ref()) {
+                if let Err(e) = super::radix::flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()) {
                     eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
                     if let Some(ms) = slot.mtp_state.as_mut() {
                         ms.clear();
@@ -705,5 +723,23 @@ pub fn run_engine_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_next_prefill_slot;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shortest_remaining_prefill_finishes_cold_burst_sequentially() {
+        let (t0, mut rem, mut order) = (Instant::now(), [8192usize; 4], Vec::new());
+        while rem.iter().any(|&r| r > 0) {
+            let Some(c) = pick_next_prefill_slot((0..4).map(|i| (i, rem[i], t0 + Duration::from_millis(i as u64), i))) else { break };
+            rem[c] = rem[c].saturating_sub(2048);
+            if rem[c] == 0 { order.push(c); }
+        }
+        assert_eq!(order, vec![0, 1, 2, 3]);
+        assert_eq!(pick_next_prefill_slot([(0, 0, t0, 0), (1, 0, t0, 1)]), None);
     }
 }

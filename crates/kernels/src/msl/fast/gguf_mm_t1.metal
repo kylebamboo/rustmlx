@@ -68,7 +68,7 @@ inline void t1_gguf_store_tile<float>(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename T, typename F, uint BM, uint BK, uint NSG>
+template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
 [[kernel]] void t1_gguf_mm(
     device const T*          A  [[buffer(0)]],
     device const uint*       QS [[buffer(1)]],
@@ -80,11 +80,10 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
     uint                     sg_id [[simdgroup_index_in_threadgroup]],
     uint                     lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64u;
     constexpr uint NT = NSG * 32u;
     constexpr uint STRIDE = BK + 8u; // +8 half padding for bank-conflict-free 8x8 simdgroup loads
-    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for both (BM=64,NSG=8) and (BM=32,NSG=4)
-    constexpr uint TN = 4u;                     // 32 cols per SG -> 8 accumulators/SG (zero spills)
+    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for mm64 (64/4/8), mm32 (32/2/8), mm16 (16/1/8)
+    constexpr uint TN = (BN / 2u) / 8u;         // 4 for BN=64, 2 for BN=32 (4-8 accumulators/SG)
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
     constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
@@ -207,11 +206,15 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 8>(                                                   \
+    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 32, 32, 4>(                                                   \
+    [[kernel]] void t1_gguf_mm<T, F, 32, 64, 32, 4>(                                               \
+        device const T*, device const uint*, device const uint*, device T*,                        \
+        constant T1GgufParams&, uint3, uint, uint, uint);                                          \
+    template [[host_name("t1_gguf_mm16_" #NAME "_" #DTAG)]]                                        \
+    [[kernel]] void t1_gguf_mm<T, F, 16, 32, 32, 2>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);
 

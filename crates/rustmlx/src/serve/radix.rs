@@ -216,12 +216,13 @@ pub(super) fn sample_one(
     sample_chain(logits, params, sampler, key)
 }
 
-pub(super) fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>) -> Result<()> {
-    if let Some(ms) = mtp_state {
-        let roots = ms.arrays();
-        if roots.iter().any(|a| !a.is_evaluated()) {
-            crate::eval(&roots)?;
-        }
+pub(super) fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>, mtp_last_hc: Option<&Array>) -> Result<()> {
+    let mut roots: Vec<&Array> = mtp_state.map_or_else(Vec::new, Qwen4MtpState::arrays);
+    if let Some(h) = mtp_last_hc {
+        roots.push(h);
+    }
+    if roots.iter().any(|a| !a.is_evaluated()) {
+        crate::eval(&roots)?;
     }
     Ok(())
 }
@@ -477,7 +478,7 @@ pub(super) fn step_slot(
         };
         let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
         if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s)? {
-            flush_pending_mtp(slot.mtp_state.as_ref())?;
+            flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
             return Ok(true);
         }
         s
@@ -507,7 +508,7 @@ pub(super) fn step_slot(
                 }
                 act.mtp_stats.forced_tokens += 1;
                 if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
-                    flush_pending_mtp(slot.mtp_state.as_ref())?;
+                    flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
                     return Ok(true);
                 }
                 batch_in.push(ftok);

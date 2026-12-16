@@ -116,8 +116,7 @@ pub(crate) fn gdn_batch_tokens_step(
                 &zero
             }
         };
-        if (!capture_spec_steps || t == 1)
-            && crate::eval::params::use_gdn_fused_decode(1, t)
+        if crate::eval::params::use_gdn_fused_decode(1, t)
             && (prev.is_some() || mm == crate::MatmulImpl::Fast)
             && la.conv_w.dtype() == dt
             && st.conv.dtype() == dt
@@ -132,7 +131,7 @@ pub(crate) fn gdn_batch_tokens_step(
             && kk >= 1
         {
             let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
-            let (post_s, conv_next, s1) = super::fused_t1::forward_t1_fused(
+            let (post_s, conv_next, s1, steps) = super::fused_t1::forward_t1_fused(
                 &st.conv,
                 &qkv_s,
                 &la.conv_w,
@@ -151,10 +150,11 @@ pub(crate) fn gdn_batch_tokens_step(
                 out_tiled_hk,
                 la.sigmoid_gate,
                 la.eps,
+                capture_spec_steps,
             )?;
             posts.push(post_s);
             next_states.push(LinearState { conv: conv_next, s: s1 });
-            all_steps.push(Vec::new());
+            all_steps.push(steps);
             continue;
         }
         let xp = Array::try_concatenate(&[&st.conv, &qkv_s], 1)?;

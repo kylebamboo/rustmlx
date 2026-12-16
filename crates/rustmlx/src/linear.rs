@@ -513,7 +513,6 @@ impl GatedDeltaNet {
         // is not re-read T times across T*80 half-occupied threadgroups.
         if (state.is_some() || mm == crate::MatmulImpl::Fast)
             && crate::eval::params::use_gdn_fused_decode(b, t)
-            && !capture_steps
             && lora.iter().all(Option::is_none)
             && self.conv_w.dtype() == dt
             && st.conv.dtype() == dt
@@ -528,7 +527,7 @@ impl GatedDeltaNet {
             && kk >= 1
         {
             let out_tiled_hk = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
-            let (post, conv_next, s1) = fused_t1::forward_t1_fused(
+            let (post, conv_next, s1, steps) = fused_t1::forward_t1_fused(
                 &st.conv,
                 qkv,
                 &self.conv_w,
@@ -547,9 +546,10 @@ impl GatedDeltaNet {
                 out_tiled_hk,
                 self.sigmoid_gate,
                 self.eps,
+                capture_steps,
             )?;
             let out = self.out.forward_with(&post, mm)?;
-            return Ok((out, LinearState { conv: conv_next, s: s1 }, Vec::new()));
+            return Ok((out, LinearState { conv: conv_next, s: s1 }, steps));
         }
         // conv over [previous window | new rows], then SiLU; the next window is the last K-1 rows
         let xp = Array::try_concatenate(&[&st.conv, qkv], 1)?;

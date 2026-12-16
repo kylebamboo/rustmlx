@@ -23,10 +23,12 @@ impl LlamaModel {
         if self.qwen4.is_some() {
             return self.attn_impl != crate::AttnImpl::Flash;
         }
+        if self.gemma4.is_some() {
+            return true;
+        }
         self.llama4.is_none()
             && self.inkling2.is_none()
             && self.muse.is_none()
-            && self.gemma4.is_none()
             && self.deepseek2.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
     }
@@ -70,6 +72,12 @@ impl LlamaModel {
             && self.attn_impl != crate::AttnImpl::Flash
         {
             return crate::qwen4::forward_batch_tokens(self, q4, slot_tokens, caches, capture_spec_steps);
+        }
+        if let Some(g4) = &self.gemma4
+            && self.adapter.is_none()
+            && self.steer.is_none()
+        {
+            return crate::gemma4::forward_batch_tokens(self, g4, slot_tokens, caches);
         }
         // Specialized architectures or active adapters/steering fall back cleanly to per-slot forwards.
         let standard_gqa = self.qwen4.is_none()

@@ -154,7 +154,7 @@ fn sample_for_slot(
     let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
     let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
     if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
-        flush_pending_mtp(slot.mtp_state.as_ref())?;
+        flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
         return Ok(None);
     }
     Ok(Some(s))
@@ -201,7 +201,7 @@ fn run_decode_chunk(
                 }
             }
             if finished {
-                flush_pending_mtp(slot.mtp_state.as_ref())?;
+                flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
                 if let Some(act) = slot.active.take() {
                     complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
                 }
@@ -311,7 +311,6 @@ fn run_decode_chunk(
     let mut sync_slot_indices: Vec<usize> = Vec::new();
     let mut sync_hcs: Vec<Array> = Vec::new();
     let mut sync_tokens: Vec<Vec<u32>> = Vec::new();
-    let mut eval_hc_indices: Vec<usize> = Vec::new();
     let mut completed_indices: Vec<usize> = Vec::new();
     let mut row_cursor = 0usize;
     *clock += 1;
@@ -329,7 +328,6 @@ fn run_decode_chunk(
                 // `propose_draft_batch` already committed the anchor token (`ms.len() == L`);
                 // keep `ms` intact and retain `hc_opt` for the next step (matching `radix.rs:554-568`).
                 slot.mtp_last_hc = hc_opt;
-                eval_hc_indices.push(p.idx);
             } else if let (Some(_), Some(ms), Some(prev), Some(ch_hc)) =
                 (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.as_ref(), hc_opt)
             {
@@ -399,11 +397,9 @@ fn run_decode_chunk(
                 }
                 if done {
                     slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?);
-                    eval_hc_indices.push(p.idx);
                     completed_indices.push(p.idx);
                 } else {
                     slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_copy()?);
-                    eval_hc_indices.push(p.idx);
                     let cached_len = slot.cached_tokens.len();
                     if let Some(act_ref) = slot.active.as_mut() {
                         act_ref.pending_token = Some(v_tok);
@@ -431,6 +427,9 @@ fn run_decode_chunk(
     }
 
     // 5. Sync `blk.N` KV/QSA state across all slots in ONE batched `populate_state_only_batch` call.
+    //    Keep non-completed slots' MTP sync lazy (matching `radix.rs:637-640`) so it fuses into the
+    //    next tick's `propose_draft_batch` step 0 `eval` (4 GPU drains/tick instead of 5); only
+    //    drain synchronously for slots that just completed this tick.
     if let Some(mtp) = q4_mtp
         && !sync_slot_indices.is_empty()
     {
@@ -441,18 +440,13 @@ fn run_decode_chunk(
             mtp.populate_state_only_batch(model, &hc_refs, &tok_refs, &mut mtp_states)?;
         }
     }
-    if !sync_slot_indices.is_empty() || !eval_hc_indices.is_empty() {
+    if !completed_indices.is_empty() {
         let mut roots: Vec<&Array> = Vec::new();
-        for &idx in &sync_slot_indices {
+        for &idx in &completed_indices {
+            roots.extend(slots[idx].cache.arrays());
             if let Some(ms) = slots[idx].mtp_state.as_ref() {
                 roots.extend(ms.arrays());
             }
-            if let Some(ref h) = slots[idx].mtp_last_hc {
-                roots.push(h);
-            }
-        }
-        for &idx in &eval_hc_indices {
-            roots.extend(slots[idx].cache.arrays());
             if let Some(ref h) = slots[idx].mtp_last_hc {
                 roots.push(h);
             }
@@ -484,7 +478,7 @@ pub(super) fn step_ready_decode_batch(
             && let Some(act) = slot.active.take()
         {
             eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
-            if let Err(e) = flush_pending_mtp(slot.mtp_state.as_ref()) {
+            if let Err(e) = flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()) {
                 eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
                 if let Some(ms) = slot.mtp_state.as_mut() {
                     ms.clear();
@@ -535,7 +529,7 @@ pub(super) fn step_ready_decode_batch(
         } else {
             Vec::new()
         };
-        let cache_ok = model.qwen4.is_none()
+        let cache_ok = (model.qwen4.is_none() && model.gemma4.is_none())
             || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
         if !cache_ok {
             act.pending_token = Some(sampled);

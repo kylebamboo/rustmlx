@@ -319,9 +319,10 @@ pub(crate) fn run_post_cpu(
     Ok(out)
 }
 
-/// Dispatch helper called from `GatedDeltaNet::forward_adapted_spec` when `B == 1, T == 1`,
-/// `!capture_steps`, `lora[4].is_none()`, `conv_w.dtype() == dt`, and `dk <= 256`.
-#[allow(clippy::too_many_arguments)]
+/// Dispatch helper called from `GatedDeltaNet::forward_adapted_spec` and `gdn_batch_tokens_step`
+/// when `B == 1, T in 1..=GDN_FUSED_MAX_T`, `lora.is_none()`, `conv_w.dtype() == dt`, `dk <= 256`.
+/// Supports `capture_spec_steps` via `spec::gdr_with_steps` (0-ULP identical to unfused path).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn forward_t1_fused(
     st_conv: &Array,
     qkv: &Array,
@@ -341,7 +342,8 @@ pub(crate) fn forward_t1_fused(
     out_tiled_hk: usize,
     sigmoid_gate: bool,
     eps: f32,
-) -> Result<(Array, Array, Array)> {
+    capture_spec_steps: bool,
+) -> Result<(Array, Array, Array, Vec<super::LinearState>)> {
     let dt = st_conv.dtype();
     let dev = st_conv.device();
     let t = qkv.shape()[1];
@@ -382,8 +384,18 @@ pub(crate) fn forward_t1_fused(
     let alpha = pre.try_slice(0, 2 * t_nk + t_nv, 2 * t_nk + t_nv + t_hv)?.try_reshape(&[1, t, hv])?;
     let beta = pre.try_slice(0, 2 * t_nk + t_nv + t_hv, pre_len)?.try_reshape(&[1, t, hv])?;
 
-    let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, st_s)?;
-    let s1 = if t > 1 { s1.try_copy()? } else { s1 };
+    let (s1, y, steps) = super::spec::gdr_with_steps(
+        &xp,
+        kk,
+        &q,
+        &k,
+        &v,
+        &alpha,
+        &beta,
+        st_s,
+        t,
+        capture_spec_steps,
+    )?;
 
     let post_ins = vec![y.try_contiguous()?, norm_w.try_contiguous()?, z.try_contiguous()?];
     let post = Array::op(
@@ -399,5 +411,5 @@ pub(crate) fn forward_t1_fused(
         dev,
         post_ins,
     )?;
-    Ok((post, conv_next, s1))
+    Ok((post, conv_next, s1, steps))
 }

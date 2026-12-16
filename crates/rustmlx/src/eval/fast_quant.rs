@@ -115,10 +115,12 @@ pub(crate) fn try_encode_gpu(
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
         return Ok(true);
     }
-    let (bm, tg_threads, variant) = if !super::params::use_t1_gemm_mm64(p.m) {
-        (32usize, 128usize, "mm32")
+    let (bm, bn, tg_threads, variant) = if p.m <= 16 {
+        (16usize, 32usize, 64usize, "mm16")
+    } else if !super::params::use_t1_gemm_mm64(p.m) {
+        (32usize, 64usize, 128usize, "mm32")
     } else {
-        (64usize, 256usize, "mm64")
+        (64usize, 64usize, 256usize, "mm64")
     };
     let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
     let pso = ctx.pipeline(&kname)?;
@@ -130,7 +132,7 @@ pub(crate) fn try_encode_gpu(
     enc.set_buffer(3, out.buffer(), 0);
     enc.set_bytes(4, &gp.to_bytes());
     let grid = MTLSize::new(
-        (p.n as usize).div_ceil(64),
+        (p.n as usize).div_ceil(bn),
         (p.m as usize).div_ceil(bm),
         p.batch as usize,
     );
