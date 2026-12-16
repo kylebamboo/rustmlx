@@ -3,36 +3,30 @@
 //   - `t1_moe_gguf_bucket_qmv_<fmt>_<dt>`: single bucketed expert matvec (`down_proj`)
 //   - `t1_moe_gguf_bucket_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1)`
 // Consumes `moe_bucket` (`sc` in buffer(7)), streaming each active expert's quantized weights ONCE
-// across 2 rows per chunk in the bucket (`BN = 8`, 4 SGs, `NR = 2`, 0 SRAM, 0 barriers, 0 stack spills).
+// across up to 4 rows per chunk (`BN = 8`, 4 SGs, `NR = 2`, 0 SRAM, 0 barriers, 0 stack spills).
 // Grid: indirect `{ceil(N / 8), n_active_items, 1}`, 128 threads.
 
 template <typename T>
-static inline void t1_moe_load_x16(
+static inline float4 t1_moe_load4(
     device const T* X,
     long x_row,
-    bool contig,
-    bool aligned4,
+    uint ko,
     long x_cs,
-    uint k0,
-    thread float (&xv)[16]
+    bool aligned4,
+    bool contig
 ) {
     if (aligned4) {
-        device const vec<T, 4>* vp = reinterpret_cast<device const vec<T, 4>*>(X + x_row + k0);
-        _Pragma("unroll") for (uint q = 0; q < 4u; ++q) {
-            const float4 fv = float4(vp[q]);
-            xv[q * 4u + 0u] = fv.x;
-            xv[q * 4u + 1u] = fv.y;
-            xv[q * 4u + 2u] = fv.z;
-            xv[q * 4u + 3u] = fv.w;
-        }
-    } else if (contig) {
-        device const T* xp = X + x_row + k0;
-        _Pragma("unroll") for (uint i = 0; i < 16u; ++i) xv[i] = t1_to_f32(xp[i]);
-    } else {
-        _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-            xv[i] = t1_to_f32(X[x_row + long(k0 + i) * x_cs]);
-        }
+        return float4(*reinterpret_cast<device const vec<T, 4>*>(X + x_row + ko));
     }
+    if (contig) {
+        device const T* xp = X + x_row + ko;
+        return float4(t1_to_f32(xp[0]), t1_to_f32(xp[1]), t1_to_f32(xp[2]), t1_to_f32(xp[3])); // lint: allow-scalar-cast (unaligned fallback)
+    }
+    return float4(
+        t1_to_f32(X[x_row + long(ko + 0u) * x_cs]),
+        t1_to_f32(X[x_row + long(ko + 1u) * x_cs]),
+        t1_to_f32(X[x_row + long(ko + 2u) * x_cs]),
+        t1_to_f32(X[x_row + long(ko + 3u) * x_cs]));
 }
 
 template <typename T, typename F>
@@ -49,6 +43,7 @@ template <typename T, typename F>
 ) {
     constexpr uint NR = 2u;
     constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     if (n_base >= P.n) return;
 
@@ -71,93 +66,127 @@ template <typename T, typename F>
         return;
     }
 
+    const bool has_c1 = (n_base + 1u) < P.n;
+    const ulong wrow0 = ulong(e) * P.n + ulong(n_base);
+    const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
     const ulong words_per_row = ulong(P.k / F::PER);
-    const ulong e_col_base = ulong(e) * P.n;
 
-    // 2 rows per chunk with zero dynamically-indexed arrays (avoids Metal stack spills of `xv[4][16]`).
-    for (uint m_off = 0u; m_off < len; m_off += 2u) {
-        const bool has_m1 = (m_off + 1u) < len;
+    // Stream up to 4 rows per weight pass with zero `xv[16]` arrays (0 stack spills, 1 weight read for M=1..4).
+    for (uint m_off = 0u; m_off < len; m_off += 4u) {
+        const uint rem = len - m_off;
         const uint r0_id = rows[m_off];
         const long xr0 = P.x_off + long(r0_id / P.kk) * P.x_ts + long(r0_id % P.kk) * P.x_js;
         const bool al0 = contig && ((xr0 & 3l) == 0l);
-        const uint r1_id = has_m1 ? rows[m_off + 1u] : r0_id;
-        const long xr1 = has_m1 ? (P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js) : xr0;
-        const bool al1 = has_m1 && contig && ((xr1 & 3l) == 0l);
 
-        float acc0_0 = 0.0f, acc0_1 = 0.0f;
-        float acc1_0 = 0.0f, acc1_1 = 0.0f;
-
-        if (!has_m1) {
+        if (rem == 1u) {
+            float acc0 = 0.0f, acc1 = 0.0f;
             for (uint seg = lane; seg < n_segs; seg += 32u) {
                 const uint k0 = seg << 4;
-                float xv0[16];
-                t1_moe_load_x16(X, xr0, contig, al0, P.x_cs, k0, xv0);
-                _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                    const uint col = n_base + r;
-                    if (col < P.n) {
-                        const ulong wrow = e_col_base + col;
-                        const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
-                        const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
-                        float a0 = 0.0f;
-                        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                            const uint w = QS[qbase + j];
-                            const typename F::Meta mw = F::word(ms, j);
-                            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ++ex) {
-                                a0 = fma(xv0[j * F::PER + ex], F::deq(w, ex, mw), a0);
-                            }
+                const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
+                const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
+                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint w0 = QS[qb0 + j];
+                    const uint w1 = QS[qb1 + j];
+                    const typename F::Meta mw0 = F::word(ms0, j);
+                    const typename F::Meta mw1 = F::word(ms1, j);
+                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                        const uint ko = k0 + j * F::PER + (q << 2);
+                        const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
+                        const float4 dw0 = float4(
+                            F::deq(w0, (q << 2) + 0u, mw0), F::deq(w0, (q << 2) + 1u, mw0),
+                            F::deq(w0, (q << 2) + 2u, mw0), F::deq(w0, (q << 2) + 3u, mw0));
+                        acc0 += dot(xv, dw0);
+                        if (has_c1) {
+                            const float4 dw1 = float4(
+                                F::deq(w1, (q << 2) + 0u, mw1), F::deq(w1, (q << 2) + 1u, mw1),
+                                F::deq(w1, (q << 2) + 2u, mw1), F::deq(w1, (q << 2) + 3u, mw1));
+                            acc1 += dot(xv, dw1);
                         }
-                        if (r == 0u) acc0_0 += a0; else acc0_1 += a0;
                     }
                 }
             }
             const ulong y0 = ulong(r0_id) * P.n;
-            const float s0_0 = simd_sum(acc0_0);
-            const float s0_1 = simd_sum(acc0_1);
+            const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(s0_0);
-                if (n_base + 1u < P.n) Y[y0 + n_base + 1u] = t1_from_f32<T>(s0_1);
+                Y[y0 + n_base] = t1_from_f32<T>(s0);
+                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(s1);
             }
         } else {
+            const uint r1_id = rows[m_off + 1u];
+            const long xr1 = P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js;
+            const bool al1 = contig && ((xr1 & 3l) == 0l);
+            const uint r2_id = (rem > 2u) ? rows[m_off + 2u] : r0_id;
+            const long xr2 = (rem > 2u) ? (P.x_off + long(r2_id / P.kk) * P.x_ts + long(r2_id % P.kk) * P.x_js) : xr0;
+            const bool al2 = (rem > 2u) && contig && ((xr2 & 3l) == 0l);
+            const uint r3_id = (rem > 3u) ? rows[m_off + 3u] : r0_id;
+            const long xr3 = (rem > 3u) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
+            const bool al3 = (rem > 3u) && contig && ((xr3 & 3l) == 0l);
+
+            float4 acc0 = float4(0.0f);
+            float4 acc1 = float4(0.0f);
             for (uint seg = lane; seg < n_segs; seg += 32u) {
                 const uint k0 = seg << 4;
-                float xv0[16];
-                float xv1[16];
-                t1_moe_load_x16(X, xr0, contig, al0, P.x_cs, k0, xv0);
-                t1_moe_load_x16(X, xr1, contig, al1, P.x_cs, k0, xv1);
-                _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                    const uint col = n_base + r;
-                    if (col < P.n) {
-                        const ulong wrow = e_col_base + col;
-                        const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
-                        const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
-                        float a0 = 0.0f, a1 = 0.0f;
-                        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                            const uint w = QS[qbase + j];
-                            const typename F::Meta mw = F::word(ms, j);
-                            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ++ex) {
-                                const float wv = F::deq(w, ex, mw);
-                                const uint xi = j * F::PER + ex;
-                                a0 = fma(xv0[xi], wv, a0);
-                                a1 = fma(xv1[xi], wv, a1);
-                            }
+                const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
+                const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
+                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint w0 = QS[qb0 + j];
+                    const uint w1 = QS[qb1 + j];
+                    const typename F::Meta mw0 = F::word(ms0, j);
+                    const typename F::Meta mw1 = F::word(ms1, j);
+                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                        const uint ko = k0 + j * F::PER + (q << 2);
+                        const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
+                        const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
+                        const float4 x2 = (rem > 2u) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
+                        const float4 x3 = (rem > 3u) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
+                        const float4 dw0 = float4(
+                            F::deq(w0, (q << 2) + 0u, mw0), F::deq(w0, (q << 2) + 1u, mw0),
+                            F::deq(w0, (q << 2) + 2u, mw0), F::deq(w0, (q << 2) + 3u, mw0));
+                        acc0.x += dot(x0, dw0);
+                        acc0.y += dot(x1, dw0);
+                        if (rem > 2u) acc0.z += dot(x2, dw0);
+                        if (rem > 3u) acc0.w += dot(x3, dw0);
+                        if (has_c1) {
+                            const float4 dw1 = float4(
+                                F::deq(w1, (q << 2) + 0u, mw1), F::deq(w1, (q << 2) + 1u, mw1),
+                                F::deq(w1, (q << 2) + 2u, mw1), F::deq(w1, (q << 2) + 3u, mw1));
+                            acc1.x += dot(x0, dw1);
+                            acc1.y += dot(x1, dw1);
+                            if (rem > 2u) acc1.z += dot(x2, dw1);
+                            if (rem > 3u) acc1.w += dot(x3, dw1);
                         }
-                        if (r == 0u) { acc0_0 += a0; acc1_0 += a1; }
-                        else         { acc0_1 += a0; acc1_1 += a1; }
                     }
                 }
             }
-            const ulong y0 = ulong(r0_id) * P.n;
-            const ulong y1 = ulong(r1_id) * P.n;
-            const float s0_0 = simd_sum(acc0_0), s0_1 = simd_sum(acc0_1);
-            const float s1_0 = simd_sum(acc1_0), s1_1 = simd_sum(acc1_1);
+            const float s00 = simd_sum(acc0.x), s01 = simd_sum(acc1.x);
+            const float s10 = simd_sum(acc0.y), s11 = simd_sum(acc1.y);
+            const float s20 = (rem > 2u) ? simd_sum(acc0.z) : 0.0f;
+            const float s21 = (rem > 2u) ? simd_sum(acc1.z) : 0.0f;
+            const float s30 = (rem > 3u) ? simd_sum(acc0.w) : 0.0f;
+            const float s31 = (rem > 3u) ? simd_sum(acc1.w) : 0.0f;
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(s0_0);
-                Y[y1 + n_base] = t1_from_f32<T>(s1_0);
-                if (n_base + 1u < P.n) {
-                    Y[y0 + n_base + 1u] = t1_from_f32<T>(s0_1);
-                    Y[y1 + n_base + 1u] = t1_from_f32<T>(s1_1);
+                const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
+                Y[y0 + n_base] = t1_from_f32<T>(s00);
+                Y[y1 + n_base] = t1_from_f32<T>(s10);
+                if (has_c1) {
+                    Y[y0 + n_base + 1u] = t1_from_f32<T>(s01);
+                    Y[y1 + n_base + 1u] = t1_from_f32<T>(s11);
+                }
+                if (rem > 2u) {
+                    const ulong y2 = ulong(r2_id) * P.n;
+                    Y[y2 + n_base] = t1_from_f32<T>(s20);
+                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(s21);
+                }
+                if (rem > 3u) {
+                    const ulong y3 = ulong(r3_id) * P.n;
+                    Y[y3 + n_base] = t1_from_f32<T>(s30);
+                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(s31);
                 }
             }
         }
@@ -191,6 +220,7 @@ template <typename T, typename F>
 ) {
     constexpr uint NR = 2u;
     constexpr uint W_PER_SEG = 16u / F::PER;
+    constexpr uint Q_PER_W = F::PER / 4u;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     if (n_base >= P.n) return;
 
@@ -213,106 +243,145 @@ template <typename T, typename F>
         return;
     }
 
+    const bool has_c1 = (n_base + 1u) < P.n;
+    const ulong wrow0 = ulong(e) * P.n + ulong(n_base);
+    const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
     const ulong words_per_row = ulong(P.k / F::PER);
-    const ulong e_col_base = ulong(e) * P.n;
 
-    for (uint m_off = 0u; m_off < len; m_off += 2u) {
-        const bool has_m1 = (m_off + 1u) < len;
+    for (uint m_off = 0u; m_off < len; m_off += 4u) {
+        const uint rem = len - m_off;
         const uint r0_id = rows[m_off];
         const long xr0 = P.x_off + long(r0_id / P.kk) * P.x_ts + long(r0_id % P.kk) * P.x_js;
         const bool al0 = contig && ((xr0 & 3l) == 0l);
-        const uint r1_id = has_m1 ? rows[m_off + 1u] : r0_id;
-        const long xr1 = has_m1 ? (P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js) : xr0;
-        const bool al1 = has_m1 && contig && ((xr1 & 3l) == 0l);
 
-        float g0_0 = 0.0f, g0_1 = 0.0f, u0_0 = 0.0f, u0_1 = 0.0f;
-        float g1_0 = 0.0f, g1_1 = 0.0f, u1_0 = 0.0f, u1_1 = 0.0f;
-
-        if (!has_m1) {
+        if (rem == 1u) {
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
             for (uint seg = lane; seg < n_segs; seg += 32u) {
                 const uint k0 = seg << 4;
-                float xv0[16];
-                t1_moe_load_x16(X, xr0, contig, al0, P.x_cs, k0, xv0);
-                _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                    const uint col = n_base + r;
-                    if (col < P.n) {
-                        const ulong wrow = e_col_base + col;
-                        const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
-                        const typename F::Meta mg = F::seg(G_MT, wrow, k0, P.k);
-                        const typename F::Meta mu = F::seg(U_MT, wrow, k0, P.k);
-                        float ag = 0.0f, au = 0.0f;
-                        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                            const uint wg = G_QS[qbase + j];
-                            const uint wu = U_QS[qbase + j];
-                            const typename F::Meta mwg = F::word(mg, j);
-                            const typename F::Meta mwu = F::word(mu, j);
-                            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ++ex) {
-                                const float xval = xv0[j * F::PER + ex];
-                                ag = fma(xval, F::deq(wg, ex, mwg), ag);
-                                au = fma(xval, F::deq(wu, ex, mwu), au);
-                            }
+                const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
+                const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
+                const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
+                const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
+                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint wg0 = G_QS[qb0 + j], wu0 = U_QS[qb0 + j];
+                    const uint wg1 = G_QS[qb1 + j], wu1 = U_QS[qb1 + j];
+                    const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+                    const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                        const uint ko = k0 + j * F::PER + (q << 2);
+                        const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
+                        const float4 dg0 = float4(
+                            F::deq(wg0, (q << 2) + 0u, mwg0), F::deq(wg0, (q << 2) + 1u, mwg0),
+                            F::deq(wg0, (q << 2) + 2u, mwg0), F::deq(wg0, (q << 2) + 3u, mwg0));
+                        const float4 du0 = float4(
+                            F::deq(wu0, (q << 2) + 0u, mwu0), F::deq(wu0, (q << 2) + 1u, mwu0),
+                            F::deq(wu0, (q << 2) + 2u, mwu0), F::deq(wu0, (q << 2) + 3u, mwu0));
+                        g0 += dot(xv, dg0);
+                        u0 += dot(xv, du0);
+                        if (has_c1) {
+                            const float4 dg1 = float4(
+                                F::deq(wg1, (q << 2) + 0u, mwg1), F::deq(wg1, (q << 2) + 1u, mwg1),
+                                F::deq(wg1, (q << 2) + 2u, mwg1), F::deq(wg1, (q << 2) + 3u, mwg1));
+                            const float4 du1 = float4(
+                                F::deq(wu1, (q << 2) + 0u, mwu1), F::deq(wu1, (q << 2) + 1u, mwu1),
+                                F::deq(wu1, (q << 2) + 2u, mwu1), F::deq(wu1, (q << 2) + 3u, mwu1));
+                            g1 += dot(xv, dg1);
+                            u1 += dot(xv, du1);
                         }
-                        if (r == 0u) { g0_0 += ag; u0_0 += au; }
-                        else         { g0_1 += ag; u0_1 += au; }
                     }
                 }
             }
             const ulong y0 = ulong(r0_id) * P.n;
-            const float sg0 = simd_sum(g0_0), su0 = simd_sum(u0_0);
-            const float sg1 = simd_sum(g0_1), su1 = simd_sum(u0_1);
+            const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
+            const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
             if (lane == 0u) {
                 Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg0, su0, P.aux));
-                if (n_base + 1u < P.n) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux));
+                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux));
             }
         } else {
+            const uint r1_id = rows[m_off + 1u];
+            const long xr1 = P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js;
+            const bool al1 = contig && ((xr1 & 3l) == 0l);
+            const uint r2_id = (rem > 2u) ? rows[m_off + 2u] : r0_id;
+            const long xr2 = (rem > 2u) ? (P.x_off + long(r2_id / P.kk) * P.x_ts + long(r2_id % P.kk) * P.x_js) : xr0;
+            const bool al2 = (rem > 2u) && contig && ((xr2 & 3l) == 0l);
+            const uint r3_id = (rem > 3u) ? rows[m_off + 3u] : r0_id;
+            const long xr3 = (rem > 3u) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
+            const bool al3 = (rem > 3u) && contig && ((xr3 & 3l) == 0l);
+
+            float4 g0 = float4(0.0f), u0 = float4(0.0f);
+            float4 g1 = float4(0.0f), u1 = float4(0.0f);
             for (uint seg = lane; seg < n_segs; seg += 32u) {
                 const uint k0 = seg << 4;
-                float xv0[16];
-                float xv1[16];
-                t1_moe_load_x16(X, xr0, contig, al0, P.x_cs, k0, xv0);
-                t1_moe_load_x16(X, xr1, contig, al1, P.x_cs, k0, xv1);
-                _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-                    const uint col = n_base + r;
-                    if (col < P.n) {
-                        const ulong wrow = e_col_base + col;
-                        const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
-                        const typename F::Meta mg = F::seg(G_MT, wrow, k0, P.k);
-                        const typename F::Meta mu = F::seg(U_MT, wrow, k0, P.k);
-                        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-                        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                            const uint wg = G_QS[qbase + j];
-                            const uint wu = U_QS[qbase + j];
-                            const typename F::Meta mwg = F::word(mg, j);
-                            const typename F::Meta mwu = F::word(mu, j);
-                            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ++ex) {
-                                const float vg = F::deq(wg, ex, mwg);
-                                const float vu = F::deq(wu, ex, mwu);
-                                const uint xi = j * F::PER + ex;
-                                ag0 = fma(xv0[xi], vg, ag0);
-                                au0 = fma(xv0[xi], vu, au0);
-                                ag1 = fma(xv1[xi], vg, ag1);
-                                au1 = fma(xv1[xi], vu, au1);
-                            }
+                const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
+                const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
+                const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
+                const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
+                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                    const uint wg0 = G_QS[qb0 + j], wu0 = U_QS[qb0 + j];
+                    const uint wg1 = G_QS[qb1 + j], wu1 = U_QS[qb1 + j];
+                    const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+                    const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                        const uint ko = k0 + j * F::PER + (q << 2);
+                        const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
+                        const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
+                        const float4 x2 = (rem > 2u) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
+                        const float4 x3 = (rem > 3u) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
+                        const float4 dg0 = float4(
+                            F::deq(wg0, (q << 2) + 0u, mwg0), F::deq(wg0, (q << 2) + 1u, mwg0),
+                            F::deq(wg0, (q << 2) + 2u, mwg0), F::deq(wg0, (q << 2) + 3u, mwg0));
+                        const float4 du0 = float4(
+                            F::deq(wu0, (q << 2) + 0u, mwu0), F::deq(wu0, (q << 2) + 1u, mwu0),
+                            F::deq(wu0, (q << 2) + 2u, mwu0), F::deq(wu0, (q << 2) + 3u, mwu0));
+                        g0.x += dot(x0, dg0); u0.x += dot(x0, du0);
+                        g0.y += dot(x1, dg0); u0.y += dot(x1, du0);
+                        if (rem > 2u) { g0.z += dot(x2, dg0); u0.z += dot(x2, du0); }
+                        if (rem > 3u) { g0.w += dot(x3, dg0); u0.w += dot(x3, du0); }
+                        if (has_c1) {
+                            const float4 dg1 = float4(
+                                F::deq(wg1, (q << 2) + 0u, mwg1), F::deq(wg1, (q << 2) + 1u, mwg1),
+                                F::deq(wg1, (q << 2) + 2u, mwg1), F::deq(wg1, (q << 2) + 3u, mwg1));
+                            const float4 du1 = float4(
+                                F::deq(wu1, (q << 2) + 0u, mwu1), F::deq(wu1, (q << 2) + 1u, mwu1),
+                                F::deq(wu1, (q << 2) + 2u, mwu1), F::deq(wu1, (q << 2) + 3u, mwu1));
+                            g1.x += dot(x0, dg1); u1.x += dot(x0, du1);
+                            g1.y += dot(x1, dg1); u1.y += dot(x1, du1);
+                            if (rem > 2u) { g1.z += dot(x2, dg1); u1.z += dot(x2, du1); }
+                            if (rem > 3u) { g1.w += dot(x3, dg1); u1.w += dot(x3, du1); }
                         }
-                        if (r == 0u) { g0_0 += ag0; u0_0 += au0; g1_0 += ag1; u1_0 += au1; }
-                        else         { g0_1 += ag0; u0_1 += au0; g1_1 += ag1; u1_1 += au1; }
                     }
                 }
             }
-            const ulong y0 = ulong(r0_id) * P.n;
-            const ulong y1 = ulong(r1_id) * P.n;
-            const float sg00 = simd_sum(g0_0), su00 = simd_sum(u0_0);
-            const float sg01 = simd_sum(g0_1), su01 = simd_sum(u0_1);
-            const float sg10 = simd_sum(g1_0), su10 = simd_sum(u1_0);
-            const float sg11 = simd_sum(g1_1), su11 = simd_sum(u1_1);
+            const float sg00 = simd_sum(g0.x), su00 = simd_sum(u0.x), sg01 = simd_sum(g1.x), su01 = simd_sum(u1.x);
+            const float sg10 = simd_sum(g0.y), su10 = simd_sum(u0.y), sg11 = simd_sum(g1.y), su11 = simd_sum(u1.y);
+            const float sg20 = (rem > 2u) ? simd_sum(g0.z) : 0.0f, su20 = (rem > 2u) ? simd_sum(u0.z) : 0.0f;
+            const float sg21 = (rem > 2u) ? simd_sum(g1.z) : 0.0f, su21 = (rem > 2u) ? simd_sum(u1.z) : 0.0f;
+            const float sg30 = (rem > 3u) ? simd_sum(g0.w) : 0.0f, su30 = (rem > 3u) ? simd_sum(u0.w) : 0.0f;
+            const float sg31 = (rem > 3u) ? simd_sum(g1.w) : 0.0f, su31 = (rem > 3u) ? simd_sum(u1.w) : 0.0f;
             if (lane == 0u) {
+                const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
                 Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg00, su00, P.aux));
                 Y[y1 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg10, su10, P.aux));
-                if (n_base + 1u < P.n) {
+                if (has_c1) {
                     Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg01, su01, P.aux));
                     Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg11, su11, P.aux));
+                }
+                if (rem > 2u) {
+                    const ulong y2 = ulong(r2_id) * P.n;
+                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg20, su20, P.aux));
+                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg21, su21, P.aux));
+                }
+                if (rem > 3u) {
+                    const ulong y3 = ulong(r3_id) * P.n;
+                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg30, su30, P.aux));
+                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg31, su31, P.aux));
                 }
             }
         }
