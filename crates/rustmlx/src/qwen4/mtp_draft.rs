@@ -10,11 +10,48 @@
 use super::{Qwen4MtpHead, Qwen4MtpState};
 use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
 use crate::nn::LlamaModel;
+use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
 use crate::{Array, Error, Result};
+
+/// Coupled stochastic sampling context for MTP drafting: when `params.temperature > 0.0`, MTP
+/// samples each draft token with the **exact same Philox key** (`Key::new(seed).fold_in(step)`)
+/// that the target verifier uses, matching target draws under common random numbers while keeping
+/// exact-match verification strictly `0-ULP` lossless.
+pub struct DraftSampling<'a> {
+    pub params: &'a SamplerChainParams,
+    pub state: &'a SamplerState,
+    pub seed: u64,
+    pub base_step: usize,
+}
 
 enum PickedDraft {
     Token(u32),
     DeadEnd,
+}
+
+fn sample_draft_row(
+    row: &mut [f32],
+    ds: &DraftSampling<'_>,
+    local_state: &mut SamplerState,
+    draft_offset: usize,
+) -> Result<u32> {
+    let step = ds.base_step.saturating_add(draft_offset);
+    let s32 = u32::try_from(step)
+        .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+    let key = Key::new(ds.seed).fold_in(s32);
+    sample_chain_f32_in_place(row, ds.params, local_state, key)
+}
+
+fn note_forced_token(ds: Option<&DraftSampling<'_>>, local_state: &mut Option<SamplerState>, tok: u32) {
+    if let (Some(ds), Some(st)) = (ds, local_state.as_mut()) {
+        if ds.params.mirostat == 2 {
+            st.mirostat_mu = reference::ops::add(
+                st.mirostat_mu,
+                reference::ops::mul(ds.params.mirostat_eta, ds.params.mirostat_tau),
+            );
+        }
+        st.accept(tok);
+    }
 }
 
 fn pick_draft_token(
@@ -22,7 +59,11 @@ fn pick_draft_token(
     cur_hc: &Array,
     logits: &Array,
     grammar: &mut Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+    sampling: Option<&DraftSampling<'_>>,
+    local_state: &mut Option<SamplerState>,
+    draft_offset: usize,
 ) -> Result<PickedDraft> {
+    let stochastic = sampling.filter(|s| s.params.temperature > 0.0);
     if let Some((probe, trie)) = grammar.as_mut() {
         let vocab = *logits
             .shape()
@@ -33,6 +74,7 @@ fn pick_draft_token(
                 let mut roots = state.arrays();
                 roots.push(cur_hc);
                 crate::eval(&roots)?;
+                note_forced_token(stochastic, local_state, only_tok);
                 return Ok(PickedDraft::Token(only_tok));
             }
             Ok(DraftMaskPlan::Multiple) => {
@@ -40,7 +82,15 @@ fn pick_draft_token(
                 roots.push(cur_hc);
                 roots.push(logits);
                 crate::eval(&roots)?;
-                return Ok(PickedDraft::Token(probe.masked_argmax_evaluated(logits)?));
+                let tok = if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
+                    let row = probe.masked_row_evaluated(logits)?;
+                    let t = sample_draft_row(row, ds, st, draft_offset)?;
+                    st.accept(t);
+                    t
+                } else {
+                    probe.masked_argmax_evaluated(logits)?
+                };
+                return Ok(PickedDraft::Token(tok));
             }
             Ok(DraftMaskPlan::Dormant) => {}
             Err(_) => {
@@ -50,6 +100,16 @@ fn pick_draft_token(
                 return Ok(PickedDraft::DeadEnd);
             }
         }
+    }
+    if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
+        let mut roots = state.arrays();
+        roots.push(cur_hc);
+        roots.push(logits);
+        crate::eval(&roots)?;
+        let mut row = logits.to_vec()?;
+        let t = sample_draft_row(&mut row, ds, st, draft_offset)?;
+        st.accept(t);
+        return Ok(PickedDraft::Token(t));
     }
     let arg = logits.try_argmax(-1)?;
     let mut roots = state.arrays();
@@ -95,7 +155,33 @@ impl Qwen4MtpHead {
         state: &mut Qwen4MtpState,
         stop_ids: &[u32],
         max_draft: usize,
+        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+    ) -> Result<Vec<u32>> {
+        self.propose_draft_with_sampling(
+            model,
+            res_hc_last,
+            verified_tok,
+            state,
+            stop_ids,
+            max_draft,
+            grammar,
+            None,
+        )
+    }
+
+    /// As [`Qwen4MtpHead::propose_draft_with_grammar`], optionally coupling stochastic draft
+    /// sampling (`temperature > 0`) to the target verifier's exact Philox step key (`DraftSampling`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_draft_with_sampling(
+        &self,
+        model: &LlamaModel,
+        res_hc_last: &Array,
+        verified_tok: u32,
+        state: &mut Qwen4MtpState,
+        stop_ids: &[u32],
+        max_draft: usize,
         mut grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>,
     ) -> Result<Vec<u32>> {
         if max_draft == 0 {
             self.populate_state_only(model, res_hc_last, &[verified_tok], state)?;
@@ -103,6 +189,15 @@ impl Qwen4MtpHead {
             return Ok(Vec::new());
         }
 
+        let mut local_state = sampling
+            .filter(|ds| ds.params.temperature > 0.0)
+            .map(|ds| {
+                if ds.params.uses_history() || ds.params.mirostat == 2 {
+                    ds.state.clone()
+                } else {
+                    SamplerState::new(ds.params, crate::random::DryBreakers::default(), &[])
+                }
+            });
         let mut draft = Vec::with_capacity(max_draft);
         let mut prefix_stopped = false;
         if let Some((probe, trie)) = grammar.as_mut()
@@ -117,6 +212,7 @@ impl Qwen4MtpHead {
                     prefix_stopped = true;
                     break;
                 }
+                note_forced_token(sampling, &mut local_state, ftok);
                 draft.push(ftok);
             }
         }
@@ -133,7 +229,15 @@ impl Qwen4MtpHead {
             let vlen = state.len();
             let logits =
                 logits_opt.ok_or_else(|| Error::Internal("MTP missing draft logits".into()))?;
-            let PickedDraft::Token(d1) = pick_draft_token(state, &hc0, &logits, &mut grammar)?
+            let PickedDraft::Token(d1) = pick_draft_token(
+                state,
+                &hc0,
+                &logits,
+                &mut grammar,
+                sampling,
+                &mut local_state,
+                draft.len(),
+            )?
             else {
                 state.truncate(vlen);
                 return Ok(draft);
@@ -171,6 +275,7 @@ impl Qwen4MtpHead {
                         hit_stop = true;
                         break;
                     }
+                    note_forced_token(sampling, &mut local_state, ftok);
                     draft.push(ftok);
                 }
                 if hit_stop || draft.len() >= max_draft {
@@ -189,7 +294,15 @@ impl Qwen4MtpHead {
             unfed_idx += 1;
             let l =
                 l_opt.ok_or_else(|| Error::Internal("MTP missing chained draft logits".into()))?;
-            let PickedDraft::Token(dk) = pick_draft_token(state, &next_hc, &l, &mut grammar)?
+            let PickedDraft::Token(dk) = pick_draft_token(
+                state,
+                &next_hc,
+                &l,
+                &mut grammar,
+                sampling,
+                &mut local_state,
+                draft.len(),
+            )?
             else {
                 break;
             };

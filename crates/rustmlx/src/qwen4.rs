@@ -15,6 +15,7 @@ mod qsa;
 mod qsa_attn;
 mod qsa_select;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
+pub use mtp_draft::DraftSampling;
 pub use ple::*;
 pub use qsa::*;
 pub use qsa_attn::try_fast_qsa_attention;

@@ -18,7 +18,7 @@ use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::{KvCache, LlamaModel};
 use crate::qwen4::Qwen4MtpState;
-use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32};
+use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32_in_place};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
@@ -174,7 +174,7 @@ pub(super) fn publish_completed_anchors(
     }
 }
 
-fn sample_one(
+pub(super) fn sample_one(
     logits: &Array,
     params: &SamplerChainParams,
     sampler: &mut SamplerState,
@@ -197,7 +197,7 @@ fn sample_one(
                 return Ok(only_tok);
             }
             HostMaskStep::Masked(masked_row) => {
-                return sample_chain_f32(masked_row, params, sampler, key);
+                return sample_chain_f32_in_place(masked_row, params, sampler, key);
             }
             HostMaskStep::Dormant => {}
         }
@@ -230,7 +230,7 @@ fn send_delta(
 /// Emit one verified token through `act.decoder`, `act.grammar_session`, `act.tool_parser`, and
 /// `act.job.tx`. Returns `Ok(true)` if the job finished (`stop`, `tool_calls`, `max_new`, or
 /// client disconnect), or `Ok(false)` to continue decoding.
-fn emit_verified_token(
+pub(super) fn emit_verified_token(
     tok: &Tokenizer,
     stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>,
@@ -549,8 +549,22 @@ pub(super) fn step_slot(
         let kd = mtp_draft_k.min(3).min(rem_budget);
         let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
         let g_draft = g_probe.as_mut().zip(vocab_trie);
-        let draft =
-            mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft)?;
+        let draft_sampling = crate::qwen4::DraftSampling {
+            params: &act.job.params,
+            state: &act.sampler,
+            seed: act.job.seed,
+            base_step: act.completion_tokens,
+        };
+        let draft = mtp.propose_draft_with_sampling(
+            model,
+            &prev_hc,
+            sampled,
+            ms,
+            stop_ids,
+            kd,
+            g_draft,
+            Some(&draft_sampling),
+        )?;
         if draft.is_empty() {
             let next = model.forward(&[sampled], &mut slot.cache, true)?;
             let nhc = slot.cache.qwen4_last_res_hc.take();
@@ -607,19 +621,18 @@ pub(super) fn step_slot(
                     let mtp_in = batch_hc.try_slice(1, 0, i)?;
                     mtp.populate_state_only(model, &mtp_in, &draft[..i], ms)?;
                 }
-                let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
-                {
+                if done {
+                    let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
                     let mut roots = slot.cache.arrays();
                     if i > 0 {
                         roots.extend(ms.arrays());
                     }
                     roots.push(&lhc);
                     crate::eval(&roots)?;
-                }
-                slot.mtp_last_hc = Some(lhc);
-                if done {
+                    slot.mtp_last_hc = Some(lhc);
                     return Ok(true);
                 }
+                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?);
                 act.pending_token = Some(v_tok);
                 return Ok(false);
             }

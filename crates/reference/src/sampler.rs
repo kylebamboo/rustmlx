@@ -398,6 +398,42 @@ fn sparse_categorical_sorted_ids(surviving: &[(u32, f32)], k_step: [u32; 2]) -> 
     if has_finite_or_pos_inf { best_id } else { 0 }
 }
 
+fn gumbel_max_from_max(x: &[f32], mi: usize, k_step: [u32; 2]) -> u32 {
+    let m_id = mi as u32;
+    let m_words = philox4x32([m_id / 4, 0, 0, DOMAIN_BITS], k_step);
+    let mut best_floor = add(
+        x[mi],
+        gumbel_from_uniform(uniform_from_bits(m_words[(m_id % 4) as usize])),
+    );
+    let mut best_id = 0u32;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut any = false;
+    let mut cached_blk = u32::MAX;
+    let mut cached_words = [0u32; 4];
+    for (i, &logit) in x.iter().enumerate() {
+        if logit == f32::NEG_INFINITY || add(logit, GUMBEL_MAX_UPPER) < best_floor {
+            continue;
+        }
+        let id = i as u32;
+        let blk = id / 4;
+        if blk != cached_blk {
+            cached_words = philox4x32([blk, 0, 0, DOMAIN_BITS], k_step);
+            cached_blk = blk;
+        }
+        let g = gumbel_from_uniform(uniform_from_bits(cached_words[(id % 4) as usize]));
+        let score = add(logit, g);
+        if !any || score > best_score {
+            any = true;
+            best_score = score;
+            best_id = id;
+            if score > best_floor {
+                best_floor = score;
+            }
+        }
+    }
+    if any { best_id } else { 0 }
+}
+
 /// Sample one token ID (`0..logits.len()`) at step key `k_step`, updating `state.mirostat_mu` if
 /// Mirostat v2 is active (caller commits `state.accept(tok)` when the token is accepted).
 pub fn sample_token(
@@ -406,19 +442,91 @@ pub fn sample_token(
     state: &mut SamplerState,
     k_step: [u32; 2],
 ) -> Result<u32, String> {
+    let mut x: Vec<f32> = logits.to_vec();
+    sample_token_in_place(&mut x, params, state, k_step)
+}
+
+/// Zero-allocation in-place variant of [`sample_token`] that reuses caller-owned `x` (e.g.
+/// `GrammarSession::masked_buf`), skipping `-inf` elements in the temperature-only fast path.
+pub fn sample_token_in_place(
+    x: &mut [f32],
+    params: &SamplerChainParams,
+    state: &mut SamplerState,
+    k_step: [u32; 2],
+) -> Result<u32, String> {
     params.validate()?;
-    let v = logits.len();
+    let v = x.len();
     if v == 0 {
         return Err("sample_token requires a non-empty vocabulary row".into());
     }
-    let mut x: Vec<f32> = logits.iter().map(|&val| flush(val)).collect();
+
+    let has_penalties = (flush(params.repeat_penalty) != 1.0
+        || flush(params.frequency_penalty) != 0.0
+        || flush(params.presence_penalty) != 0.0)
+        && params.repeat_last_n != 0
+        && !state.history.is_empty();
+    let has_dry = flush(params.dry_multiplier) > 0.0
+        && params.dry_penalty_last_n != 0
+        && !state.history.is_empty();
+
+    // Fast greedy short-circuit when no penalties/DRY are active (argmax_row_f32 flushes in-place).
+    if params.temperature == 0.0 && !has_penalties && !has_dry {
+        return Ok(argmax_row_f32(x));
+    }
+
+    // Fast temperature-only path (no penalties/DRY/Mirostat/top_n_sigma/truncation filters):
+    // fuses flush + div(val, temp) + max_val into one pass and skips `-inf` masked entries.
+    let typical_p = flush(params.typical_p);
+    let top_p_flushed = flush(params.top_p);
+    let min_p = flush(params.min_p);
+    let xtc_prob = flush(params.xtc_probability);
+    let xtc_thresh = flush(params.xtc_threshold);
+    let k_on = params.top_k >= 1 && params.top_k < v;
+    let typical_on = typical_p < 1.0;
+    let p_on = params.top_p < 1.0;
+    let min_p_on = min_p > 0.0;
+    let xtc_on = xtc_prob > 0.0 && xtc_thresh <= 0.5;
+
+    if params.temperature > 0.0
+        && params.mirostat != 2
+        && !has_penalties
+        && !has_dry
+        && params.top_n_sigma <= 0.0
+        && !(k_on || typical_on || p_on || min_p_on || xtc_on)
+    {
+        let mut max_idx: Option<usize> = None;
+        let mut max_val = f32::NEG_INFINITY;
+        for (i, slot) in x.iter_mut().enumerate() {
+            let raw = *slot;
+            if raw == f32::NEG_INFINITY {
+                continue;
+            }
+            let scaled = div(flush(raw), params.temperature);
+            *slot = scaled;
+            if scaled.is_nan() {
+                return Ok(i as u32);
+            }
+            if scaled > max_val {
+                max_val = scaled;
+                max_idx = Some(i);
+            }
+        }
+        let Some(mi) = max_idx else {
+            return Ok(0);
+        };
+        return Ok(gumbel_max_from_max(x, mi, k_step));
+    }
+
+    for val in x.iter_mut() {
+        *val = flush(*val);
+    }
 
     // Stage 1: Repetition, frequency, and presence penalties.
-    apply_penalties(&mut x, &state.history, params);
+    apply_penalties(x, &state.history, params);
 
     // Stage 2: DRY sequence-level repetition penalty.
     apply_dry(
-        &mut x,
+        x,
         &state.history,
         flush(params.dry_multiplier),
         flush(params.dry_base),
@@ -429,7 +537,7 @@ pub fn sample_token(
 
     // Stage 3: Greedy short-circuit (temperature == 0.0).
     if params.temperature == 0.0 {
-        return Ok(argmax_row_f32(&x));
+        return Ok(argmax_row_f32(x));
     }
 
     // Stage 4: Mirostat v2 branch.
@@ -437,26 +545,16 @@ pub fn sample_token(
         if let Some(nan_idx) = x.iter().position(|val| val.is_nan()) {
             return Ok(nan_idx as u32);
         }
-        return Ok(sample_mirostat_v2(&mut x, params, state, k_step));
+        return Ok(sample_mirostat_v2(x, params, state, k_step));
     }
 
     // Stage 5: Standard filter chain (top_n_sigma -> temp -> top_k -> typical_p -> top_p -> min_p -> XTC -> Gumbel-max).
-    apply_top_n_sigma(&mut x, params.top_n_sigma);
+    apply_top_n_sigma(x, params.top_n_sigma);
     for val in x.iter_mut() {
-        *val = div(*val, params.temperature);
+        if *val != f32::NEG_INFINITY {
+            *val = div(*val, params.temperature);
+        }
     }
-
-    let typical_p = flush(params.typical_p);
-    let top_p_flushed = flush(params.top_p);
-    let min_p = flush(params.min_p);
-    let xtc_prob = flush(params.xtc_probability);
-    let xtc_thresh = flush(params.xtc_threshold);
-
-    let k_on = params.top_k >= 1 && params.top_k < v;
-    let typical_on = typical_p < 1.0;
-    let p_on = params.top_p < 1.0;
-    let min_p_on = min_p > 0.0;
-    let xtc_on = xtc_prob > 0.0 && xtc_thresh <= 0.5;
 
     if !(k_on || typical_on || p_on || min_p_on || xtc_on) {
         let mut max_idx: Option<usize> = None;
@@ -473,39 +571,7 @@ pub fn sample_token(
         let Some(mi) = max_idx else {
             return Ok(0);
         };
-        let m_id = mi as u32;
-        let m_words = philox4x32([m_id / 4, 0, 0, DOMAIN_BITS], k_step);
-        let mut best_floor = add(
-            x[mi],
-            gumbel_from_uniform(uniform_from_bits(m_words[(m_id % 4) as usize])),
-        );
-        let mut best_id = 0u32;
-        let mut best_score = f32::NEG_INFINITY;
-        let mut any = false;
-        let mut cached_blk = u32::MAX;
-        let mut cached_words = [0u32; 4];
-        for (i, &logit) in x.iter().enumerate() {
-            if logit == f32::NEG_INFINITY || add(logit, GUMBEL_MAX_UPPER) < best_floor {
-                continue;
-            }
-            let id = i as u32;
-            let blk = id / 4;
-            if blk != cached_blk {
-                cached_words = philox4x32([blk, 0, 0, DOMAIN_BITS], k_step);
-                cached_blk = blk;
-            }
-            let g = gumbel_from_uniform(uniform_from_bits(cached_words[(id % 4) as usize]));
-            let score = add(logit, g);
-            if !any || score > best_score {
-                any = true;
-                best_score = score;
-                best_id = id;
-                if score > best_floor {
-                    best_floor = score;
-                }
-            }
-        }
-        return Ok(if any { best_id } else { 0 });
+        return Ok(gumbel_max_from_max(x, mi, k_step));
     }
 
     let min_keep = params.min_keep.max(1).min(v);

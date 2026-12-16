@@ -92,8 +92,17 @@ pub fn argmax_combine(a: (f32, u32), b: (f32, u32)) -> (f32, u32) {
 /// Index of the first maximum (first NaN if any). Identity (-inf, u32::MAX) loses every
 /// comparison. Callers reject empty rows.
 pub fn argmax_row_f32(x: &[f32]) -> u32 {
-    let v: Vec<(f32, u32)> = x.iter().enumerate().map(|(i, &e)| (flush(e), i as u32)).collect();
-    tree(&v, (f32::NEG_INFINITY, u32::MAX), argmax_combine).1
+    let mut best = (f32::NEG_INFINITY, u32::MAX);
+    for (i, &e) in x.iter().enumerate() {
+        let f = flush(e);
+        if f.is_nan() {
+            return i as u32;
+        }
+        if best.1 == u32::MAX || f > best.0 {
+            best = (f, i as u32);
+        }
+    }
+    best.1
 }
 
 #[cfg(test)]

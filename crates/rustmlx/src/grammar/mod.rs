@@ -198,7 +198,7 @@ impl GrammarSession {
                     &mut self.masked_buf,
                     vocab,
                 )?;
-                Ok(HostMaskStep::Masked(&self.masked_buf[..vocab]))
+                Ok(HostMaskStep::Masked(&mut self.masked_buf[..vocab]))
             }
         }
     }
@@ -300,32 +300,39 @@ impl GrammarDraftProbe<'_> {
         }
     }
 
-    /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
-    /// + `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory.
-    pub fn masked_argmax_evaluated(&mut self, logits: &Array) -> Result<u32> {
+    /// Materialize `where(keep_buf, f32(logits), -inf)` into `self.masked_buf` and return a
+    /// mutable slice for zero-allocation in-place sampling (used by coupled Philox MTP drafting).
+    pub fn masked_row_evaluated(&mut self, logits: &Array) -> Result<&mut [f32]> {
         let shape = logits.shape();
         let vocab = match shape {
             [v] | [1, v] if *v > 0 => *v,
             _ => {
                 return Err(Error::InvalidArgument(format!(
-                    "masked_argmax_evaluated expects [V] or [1, V] logits with V >= 1, got {shape:?}"
+                    "masked_row_evaluated expects [V] or [1, V] logits with V >= 1, got {shape:?}"
                 )));
             }
         };
         if !logits.dtype().is_float() {
             return Err(Error::InvalidArgument(format!(
-                "masked_argmax_evaluated expects float logits, got {:?}",
+                "masked_row_evaluated expects float logits, got {:?}",
                 logits.dtype()
             )));
         }
         if self.keep_buf.len() < vocab {
             return Err(Error::InvalidArgument(format!(
-                "masked_argmax_evaluated keep_buf len {} < vocab {vocab}",
+                "masked_row_evaluated keep_buf len {} < vocab {vocab}",
                 self.keep_buf.len()
             )));
         }
         apply_keep_mask_into(logits, &self.keep_buf[..vocab], self.masked_buf, vocab)?;
-        Ok(reference::reduce::argmax_row_f32(&self.masked_buf[..vocab]))
+        Ok(&mut self.masked_buf[..vocab])
+    }
+
+    /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
+    /// + `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory.
+    pub fn masked_argmax_evaluated(&mut self, logits: &Array) -> Result<u32> {
+        let row = self.masked_row_evaluated(logits)?;
+        Ok(reference::reduce::argmax_row_f32(row))
     }
 
     pub fn accept_token(&mut self, trie: &VocabByteTrie, sampled: u32) -> Result<()> {
@@ -567,5 +574,5 @@ pub enum HostMaskStep<'a> {
     /// Only one token ID is grammar-legal (`p(tok) == 1.0` without evaluating `sample_chain`).
     Forced(u32),
     /// Multiple tokens are legal; slice holds `where(keep, f32(logits), -inf)` in host/unified memory.
-    Masked(&'a [f32]),
+    Masked(&'a mut [f32]),
 }

@@ -19,7 +19,7 @@ mod chain;
 pub use chain::{
     DRY_MAX_BREAKER_CHARS, DRY_MAX_TAIL_TOKENS, DryBreakers, MIROSTAT_V2_FOLD_TAG,
     SamplerChainParams, SamplerState, XTC_FOLD_TAG, default_dry_breakers,
-    dry_breakers_from_tokenizer, sample_chain, sample_chain_f32,
+    dry_breakers_from_tokenizer, sample_chain, sample_chain_f32, sample_chain_f32_in_place,
 };
 
 /// A Philox key. `Key::new(seed)`; derive subkeys with [`Key::split`] / [`Key::fold_in`].
