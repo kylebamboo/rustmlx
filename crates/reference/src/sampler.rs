@@ -434,6 +434,8 @@ fn gumbel_max_from_max(x: &[f32], mi: usize, k_step: [u32; 2]) -> u32 {
     if any { best_id } else { 0 }
 }
 
+pub use crate::sampler_sparse::sample_token_sparse;
+
 /// Sample one token ID (`0..logits.len()`) at step key `k_step`, updating `state.mirostat_mu` if
 /// Mirostat v2 is active (caller commits `state.accept(tok)` when the token is accepted).
 pub fn sample_token(

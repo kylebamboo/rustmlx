@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// Minimum collapsed row count (`M`) for fused T1 `simdgroup_matrix` GGUF GEMM.
 /// Below `8` rows (single-token decode and small MTP drafts), the streaming `gguf_qmatvec`
 /// kernels are memory-bandwidth bound and faster.
-pub(crate) const T1_GGUF_MIN_M: u32 = 8;
+pub(crate) const T1_GGUF_MIN_M: u32 = super::params::T1_GEMM_MIN_M;
 
 /// Formats backed by fused `t1_gguf_mm{32,64}_<fmt>_<dt>` shaders in `gguf_mm_t1.metal`.
 pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
@@ -115,7 +115,7 @@ pub(crate) fn try_encode_gpu(
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
         return Ok(true);
     }
-    let (bm, tg_threads, variant) = if p.m < 32 {
+    let (bm, tg_threads, variant) = if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 128usize, "mm32")
     } else {
         (64usize, 256usize, "mm64")

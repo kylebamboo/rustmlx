@@ -507,13 +507,12 @@ impl GatedDeltaNet {
                 &zero
             }
         };
-        // Fused B=1, T>=1 GDN fast path (0-ULP T2): collapses 10-15 non-projection dispatches per
-        // GDN layer into 3 (`gdn_pre_t1`, `gdr`, `gdn_post_norm_t1`) for cached decode, MTP verify,
-        // and fast-mode prefill. Skipped when `state.is_none() && !mm.fast` so full-model autodiff
-        // (`grad`) stays on the differentiable graph.
+        // Fused B=1, T<=8 GDN fast path (0-ULP T2): collapses 10-15 non-projection dispatches per
+        // GDN layer into 3 (`gdn_pre_t1`, `gdr`, `gdn_post_norm_t1`) for cached decode (T=1) and
+        // MTP verify (T<=8). Large prefill chunks (T>8) stay on the bulk prefill path so `conv_w`
+        // is not re-read T times across T*80 half-occupied threadgroups.
         if (state.is_some() || mm == crate::MatmulImpl::Fast)
-            && b == 1
-            && (1..=65535).contains(&t)
+            && crate::eval::params::use_gdn_fused_decode(b, t)
             && !capture_steps
             && lora.iter().all(Option::is_none)
             && self.conv_w.dtype() == dt

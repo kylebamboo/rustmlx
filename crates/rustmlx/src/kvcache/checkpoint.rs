@@ -410,7 +410,8 @@ impl KvCache {
     }
 
     /// Drop any temporary intermediate step handles after a speculative batch is fully accepted.
-    pub(crate) fn clear_speculative(&mut self) {
+    #[doc(hidden)]
+    pub fn clear_speculative(&mut self) {
         self.spec_steps = None;
         self.capture_spec_steps = false;
     }
@@ -418,7 +419,8 @@ impl KvCache {
     /// Run `model.forward(tokens, self, false)` while capturing intermediate recurrent states for
     /// `base_len + 1 .. base_len + tokens.len()` so [`KvCache::truncate_speculative`] can rewind
     /// to any accepted prefix in O(1) without re-forwarding.
-    pub(crate) fn forward_speculative(
+    #[doc(hidden)]
+    pub fn forward_speculative(
         &mut self,
         model: &crate::nn::LlamaModel,
         tokens: &[u32],
@@ -441,7 +443,8 @@ impl KvCache {
 
     /// Truncate `self` in O(1) after a [`KvCache::forward_speculative`] pass to `keep`
     /// (`base_len + 1 <= keep <= self.len`), restoring the exact recurrent state at `keep`.
-    pub(crate) fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
+    #[doc(hidden)]
+    pub fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
         self.capture_spec_steps = false;
         if !self.has_recurrent_state() {
             self.spec_steps = None;

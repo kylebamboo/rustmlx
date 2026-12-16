@@ -24,11 +24,11 @@ pub const QWEN4_MTP_DEFAULT_K: usize = 3;
 /// state), rewinding rejected draft positions is an O(1) length update (`truncate`).
 #[derive(Clone)]
 pub struct Qwen4MtpState {
-    config: KvCacheConfig,
-    kv: Option<(Array, Array)>,
-    idx_k: Option<Array>,
-    idx_pool: Option<Array>,
-    len: usize,
+    pub(super) config: KvCacheConfig,
+    pub(super) kv: Option<(Array, Array)>,
+    pub(super) idx_k: Option<Array>,
+    pub(super) idx_pool: Option<Array>,
+    pub(super) len: usize,
 }
 
 impl Qwen4MtpState {
@@ -101,7 +101,7 @@ impl Qwen4MtpState {
         total
     }
 
-    fn store_rows(&self, x: &Array) -> Result<Array> {
+    pub(super) fn store_rows(&self, x: &Array) -> Result<Array> {
         let target_dt = self.config.store_dt(x.dtype());
         if x.dtype() == target_dt {
             Ok(x.clone())

@@ -240,3 +240,80 @@ fn four_slot_concurrent_batch_decode_matches_single_slot_bit_identically() {
     assert_eq!(got_greedy, ref_greedy, "4-slot greedy batch decode diverged from 1-slot reference");
     assert_eq!(got_seeded, ref_seeded, "4-slot seeded batch decode diverged from 1-slot reference");
 }
+
+fn post_chat_json_schema(addr: SocketAddr, prompt: &str, max_tokens: usize, temp: f32, seed: u64) -> (String, String, u64) {
+    let body = format!(
+        r#"{{"model":"batch-decode-test","messages":[{{"role":"user","content":"{prompt}"}}],"max_tokens":{max_tokens},"temperature":{temp},"seed":{seed},"stream":false,"cache_prompt":false,"response_format":{{"type":"json_schema","json_schema":{{"name":"rec","strict":true,"schema":{{"type":"object","properties":{{"a":{{"type":"boolean"}},"b":{{"type":"integer","minimum":0,"maximum":9}}}},"required":["a","b"],"additionalProperties":false}}}}}}}}"#
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    s.flush().unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
+    let code: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert_eq!(code, 200, "unexpected HTTP {code}: {payload}");
+    let v = json::parse(payload).unwrap();
+    let choice = &v.get("choices").unwrap().as_array().unwrap()[0];
+    let content = choice.get("message").unwrap().get("content").unwrap().as_str().unwrap().to_string();
+    let finish = choice.get("finish_reason").unwrap().as_str().unwrap().to_string();
+    let n_comp = v.get("usage").unwrap().get("completion_tokens").unwrap().as_u64().unwrap();
+    (content, finish, n_comp)
+}
+
+#[test]
+fn four_slot_concurrent_strict_json_forced_runs_match_single_slot() {
+    let prompts = [
+        "alpha",
+        "bravo charlie delta",
+        "echo foxtrot golf hotel india juliet",
+        "kilo lima mike november oscar papa quebec romeo sierra",
+    ];
+    let (h1, jh1) = spawn_server(1);
+    let a1 = h1.local_addr();
+    let ref_greedy: Vec<_> = prompts.iter().map(|p| post_chat_json_schema(a1, p, 64, 0.0, 42)).collect();
+    let ref_t03: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| post_chat_json_schema(a1, p, 64, 0.3, 200 + i as u64))
+        .collect();
+    h1.shutdown();
+    jh1.join().unwrap();
+
+    for (i, (text, finish, _)) in ref_greedy.iter().enumerate() {
+        if finish == "stop" {
+            let parsed = json::parse(text).unwrap_or_else(|e| panic!("prompt {i} invalid JSON `{text}`: {e}"));
+            assert!(parsed.get("a").and_then(|v| v.as_bool()).is_some());
+        }
+    }
+
+    let (h4, jh4) = spawn_server(4);
+    let a4 = h4.local_addr();
+    let run_concurrent = |temp: f32, base_seed: u64, per_idx_seed: bool| {
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let b = Arc::clone(&barrier);
+                let p = prompts[i];
+                let seed = if per_idx_seed { base_seed + i as u64 } else { base_seed };
+                std::thread::spawn(move || {
+                    b.wait();
+                    post_chat_json_schema(a4, p, 64, temp, seed)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+    };
+    let got_greedy = run_concurrent(0.0, 42, false);
+    let got_t03 = run_concurrent(0.3, 200, true);
+    h4.shutdown();
+    jh4.join().unwrap();
+
+    assert_eq!(got_greedy, ref_greedy, "4-slot strict-JSON greedy diverged from 1-slot");
+    assert_eq!(got_t03, ref_t03, "4-slot strict-JSON temp=0.3 diverged from 1-slot");
+}

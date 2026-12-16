@@ -662,35 +662,36 @@ fn host_mask_evaluated_row_is_zero_ulp_and_zero_gpu_dispatch() {
         // sibling test (`serve_with_listener`) dispatches on the GPU during the <5 us host call.
         let zero_gpu = (0..16).any(|_| {
             let disp_before = rustmlx::alloc::dispatches();
-            host_bits = match gs_host.mask_evaluated_row(&row, &trie).unwrap() {
-                HostMaskStep::Masked(slice) => slice.iter().map(|v| v.to_bits()).collect(),
-                _ => panic!("expected HostMaskStep::Masked"),
+            let got_sparse = match gs_host.mask_evaluated_row(&row, &trie).unwrap() {
+                HostMaskStep::Sparse(_) => true,
+                HostMaskStep::Masked(s) => { host_bits = s.iter().map(|v| v.to_bits()).collect(); false }
+                _ => panic!("expected HostMaskStep::Sparse or Masked"),
             };
+            if got_sparse {
+                host_bits = gs_host.materialize_sparse_into_dense(nv).iter().map(|v| v.to_bits()).collect();
+            }
             let mut probe = gs_host.draft_probe();
             assert!(matches!(probe.prepare_draft_mask(nv, &trie).unwrap(), DraftMaskPlan::Multiple));
             host_argmax = probe.masked_argmax_evaluated(&row).unwrap();
             rustmlx::alloc::dispatches() == disp_before
         });
-
         assert!(zero_gpu, "mask_evaluated_row must issue 0 GPU dispatches");
         assert_eq!(host_bits, gpu_bits, "0-ULP mismatch for dtype {dt:?}");
         assert_eq!(host_argmax, gpu_argmax, "argmax mismatch for dtype {dt:?}");
-
-        // Coupled Philox sampler parity:
-        let params = SamplerChainParams {
-            temperature: 0.7,
-            top_k: 8,
-            ..Default::default()
-        };
-        let mut st_gpu = SamplerState::new(&params, DryBreakers::default(), &[]);
-        let mut st_host = SamplerState::new(&params, DryBreakers::default(), &[]);
-        let k = Key::new(12345).fold_in(0);
+        for temp in [0.0f32, 0.3f32] {
+            let tp = SamplerChainParams { temperature: temp, ..Default::default() };
+            let (mut st_g, st_h, k) = (SamplerState::new(&tp, DryBreakers::default(), &[]), SamplerState::new(&tp, DryBreakers::default(), &[]), Key::new(54321).fold_in(7));
+            let t_gpu = sample_chain(&gpu_masked, &tp, &mut st_g, k).unwrap();
+            let HostMaskStep::Sparse(pairs) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else { panic!("expected Sparse"); };
+            let t_sparse = reference::sampler::sample_token_sparse(pairs, nv, &tp, &st_h, k.0).unwrap().unwrap();
+            assert_eq!(t_sparse, t_gpu, "sparse != GPU for dt={dt:?}, temp={temp}");
+        }
+        let params = SamplerChainParams { temperature: 0.7, top_k: 8, ..Default::default() };
+        let (mut st_gpu, mut st_host, k) = (SamplerState::new(&params, DryBreakers::default(), &[]), SamplerState::new(&params, DryBreakers::default(), &[]), Key::new(12345).fold_in(0));
         let t_gpu = sample_chain(&gpu_masked, &params, &mut st_gpu, k).unwrap();
-        let HostMaskStep::Masked(slice) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else {
-            unreachable!();
-        };
-        let t_host = sample_chain_f32(slice, &params, &mut st_host, k).unwrap();
-        assert_eq!(t_host, t_gpu);
+        let HostMaskStep::Sparse(pairs) = gs_host.mask_evaluated_row(&row, &trie).unwrap() else { panic!("expected Sparse"); };
+        assert!(reference::sampler::sample_token_sparse(pairs, nv, &params, &st_host, k.0).unwrap().is_none());
+        assert_eq!(sample_chain_f32(gs_host.materialize_sparse_into_dense(nv), &params, &mut st_host, k).unwrap(), t_gpu);
     }
 }
 

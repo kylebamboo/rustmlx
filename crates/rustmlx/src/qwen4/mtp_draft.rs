@@ -13,6 +13,82 @@ use crate::nn::LlamaModel;
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
 use crate::{Array, Error, Result};
 
+/// Explicit policy controlling whether MTP drafting uses greedy argmax or coupled Philox sampling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DraftPolicy {
+    /// Always draft with greedy argmax (highest acceptance on low temperatures and tight grammars).
+    Greedy,
+    /// Always use coupled Philox sampling when `temperature > 0.0`.
+    CoupledStochastic,
+    /// Stay greedy at low temperature or under active grammar, and only enable coupled stochastic
+    /// drafting when `temperature >= min_temp` and rolling acceptance rate stays `>= min_accept_rate`.
+    Adaptive {
+        min_temp: f32,
+        min_accept_rate: f32,
+        allow_under_grammar: bool,
+    },
+}
+
+impl Default for DraftPolicy {
+    fn default() -> Self {
+        Self::Adaptive {
+            min_temp: 0.5,
+            min_accept_rate: 0.55,
+            allow_under_grammar: false,
+        }
+    }
+}
+
+impl DraftPolicy {
+    /// Decide whether a draft step should use coupled Philox stochastic sampling vs greedy argmax.
+    pub fn use_stochastic(
+        self,
+        temperature: f32,
+        grammar_active: bool,
+        rolling_accept_rate: Option<f32>,
+    ) -> bool {
+        if !(temperature > 0.0 && temperature.is_finite()) {
+            return false;
+        }
+        match self {
+            Self::Greedy => false,
+            Self::CoupledStochastic => true,
+            Self::Adaptive { min_temp, min_accept_rate, allow_under_grammar } => {
+                if temperature < min_temp || (grammar_active && !allow_under_grammar) {
+                    return false;
+                }
+                rolling_accept_rate.is_none_or(|r| r >= min_accept_rate)
+            }
+        }
+    }
+}
+
+/// Per-request speculative MTP & forced-run telemetry (always recorded even under greedy drafting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MtpRequestStats {
+    pub proposed: usize,
+    pub accepted: usize,
+    pub draft_steps: usize,
+    pub forced_tokens: usize,
+}
+
+impl MtpRequestStats {
+    pub fn accept_rate(&self) -> Option<f32> {
+        (self.proposed > 0).then_some(self.accepted as f32 / self.proposed as f32)
+    }
+
+    pub fn log_suffix(&self) -> String {
+        if self.proposed == 0 && self.forced_tokens == 0 {
+            return String::new();
+        }
+        let pct = self.accept_rate().map_or(0.0, |r| 100.0 * r);
+        format!(
+            ", mtp={}/{} ({pct:.1}%, steps={}, forced={})",
+            self.accepted, self.proposed, self.draft_steps, self.forced_tokens
+        )
+    }
+}
+
 /// Coupled stochastic sampling context for MTP drafting: when `params.temperature > 0.0`, MTP
 /// samples each draft token with the **exact same Philox key** (`Key::new(seed).fold_in(step)`)
 /// that the target verifier uses, matching target draws under common random numbers while keeping
@@ -102,6 +178,31 @@ fn pick_draft_token(
         }
     }
     if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
+        // Stay on GPU (1 u32 readback, zero 1 MB CPU copy) when basic sampling params apply.
+        let step = ds.base_step.saturating_add(draft_offset);
+        let s32 = u32::try_from(step)
+            .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+        let key = Key::new(ds.seed).fold_in(s32);
+        let v = *logits.shape().last().unwrap_or(&0);
+        if ds.params.is_basic()
+            && logits.device() == crate::Device::Gpu
+            && v > 0
+            && v <= kernels::MAX_ROW
+        {
+            let sp = crate::random::SamplingParams {
+                temperature: ds.params.temperature,
+                top_k: ds.params.top_k,
+                top_p: ds.params.top_p,
+            };
+            let sampled = crate::random::sample(logits, &sp, key)?;
+            let mut roots = state.arrays();
+            roots.push(cur_hc);
+            roots.push(&sampled);
+            crate::eval(&roots)?;
+            let t = sampled.to_bits()?[0];
+            st.accept(t);
+            return Ok(PickedDraft::Token(t));
+        }
         let mut roots = state.arrays();
         roots.push(cur_hc);
         roots.push(logits);
@@ -322,5 +423,44 @@ impl Qwen4MtpHead {
         // overwritten with true main-decoder `res_hc` once verified.
         state.truncate(verified_mtp_len);
         Ok(draft)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DraftPolicy, MtpRequestStats};
+
+    #[test]
+    fn adaptive_draft_policy_keeps_temp03_and_strict_json_greedy() {
+        let pol = DraftPolicy::default();
+        // temp=0.3 (strict JSON or unconstrained) MUST stay greedy to avoid draft-head entropy tax.
+        assert!(!pol.use_stochastic(0.0, false, None));
+        assert!(!pol.use_stochastic(f32::NAN, false, None));
+        assert!(!pol.use_stochastic(f32::INFINITY, false, None));
+        assert!(!DraftPolicy::CoupledStochastic.use_stochastic(f32::NAN, false, None));
+        assert!(!pol.use_stochastic(0.3, false, None));
+        assert!(!pol.use_stochastic(0.3, true, Some(0.90)));
+        // Active tight grammar stays greedy even at higher temperature.
+        assert!(!pol.use_stochastic(0.8, true, Some(0.90)));
+        // High temp + dormant grammar enables stochastic drafting while acceptance stays healthy,
+        // and auto-reverts to greedy if acceptance drops below min_accept_rate.
+        assert!(pol.use_stochastic(0.8, false, None));
+        assert!(pol.use_stochastic(0.8, false, Some(0.65)));
+        assert!(!pol.use_stochastic(0.8, false, Some(0.40)));
+        assert!(!DraftPolicy::Greedy.use_stochastic(0.9, false, Some(0.99)));
+        assert!(DraftPolicy::CoupledStochastic.use_stochastic(0.3, true, Some(0.1)));
+    }
+
+    #[test]
+    fn mtp_request_stats_formats_acceptance_even_when_greedy() {
+        let mut st = MtpRequestStats::default();
+        assert_eq!(st.accept_rate(), None);
+        assert!(st.log_suffix().is_empty());
+        st.proposed = 12;
+        st.accepted = 9;
+        st.draft_steps = 4;
+        st.forced_tokens = 15;
+        assert_eq!(st.accept_rate(), Some(0.75));
+        assert!(st.log_suffix().contains("mtp=9/12 (75.0%, steps=4, forced=15)"));
     }
 }

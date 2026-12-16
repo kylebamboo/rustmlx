@@ -429,6 +429,191 @@ impl GrammarPdaState {
         res?;
         Ok((count, single_tok))
     }
+
+    /// Single-pass sparse-or-dense allowed-token collector.
+    ///
+    /// Collects allowed token IDs into `sparse_ids` without touching `keep_u32` (avoiding the
+    /// `993 KiB` memset and double trie walk) as long as the count stays `<= SPARSE_ALLOWED_MAX`.
+    /// Spills to `keep_u32` only when more than `SPARSE_ALLOWED_MAX` tokens are legal.
+    pub fn fill_allowed_sparse_or_mask(
+        &self,
+        trie: &VocabByteTrie,
+        vocab_limit: usize,
+        sparse_ids: &mut Vec<u32>,
+        keep_u32: &mut Vec<u32>,
+    ) -> Result<AllowedOutcome> {
+        sparse_ids.clear();
+        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
+        let mut dense = false;
+        let mut count = 0usize;
+        let mut single_tok = None;
+
+        if self.accepting {
+            for &sid in &trie.stop_ids {
+                if (sid as usize) < vocab_limit {
+                    sparse_ids.push(sid);
+                }
+            }
+        }
+
+        let cg = &*self.grammar.inner;
+        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.states[self.state_id as usize].has_terms {
+            sparse_ids.sort_unstable();
+            sparse_ids.dedup();
+            return Ok(match sparse_ids.len() {
+                0 => AllowedOutcome::DeadEnd,
+                1 => AllowedOutcome::Forced(sparse_ids[0]),
+                _ => AllowedOutcome::Sparse,
+            });
+        }
+
+        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
+        local_dfs.clear();
+        local_dfs.push((0, self.state_id));
+
+        let res = (|| -> Result<()> {
+            while let Some((node_idx, sid)) = local_dfs.pop() {
+                cache.ensure_full_row(cg, sid)?;
+                let union = cache.states[sid as usize].union_bytes;
+                let row = cache.states[sid as usize].trans;
+
+                for edge in trie.edges_of(node_idx) {
+                    if !union.contains(edge.byte) {
+                        continue;
+                    }
+                    let next_sid = row[edge.byte as usize];
+                    if next_sid == DEAD_STATE {
+                        continue;
+                    }
+                    let cn = &trie.nodes[edge.child as usize];
+                    if cn.edge_len == 0 {
+                        collect_slice(
+                            trie.tokens_at(edge.child),
+                            vocab_limit,
+                            all_in_bounds,
+                            &mut dense,
+                            sparse_ids,
+                            keep_u32,
+                            &mut count,
+                            &mut single_tok,
+                        );
+                        continue;
+                    }
+                    if !cache.states[next_sid as usize].row_ready
+                        || !cache.states[next_sid as usize].utf8_checked
+                    {
+                        cache.ensure_full_row(cg, next_sid)?;
+                    }
+                    let nst = &cache.states[next_sid as usize];
+                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
+                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
+                            (cn.utf8_ok_mask & (1u8 << s)) != 0
+                                && cn.subtree_bytes.ascii_is_subset_of(asc)
+                        });
+                    if bulk {
+                        collect_slice(
+                            trie.subtree_tokens_of(edge.child),
+                            vocab_limit,
+                            all_in_bounds,
+                            &mut dense,
+                            sparse_ids,
+                            keep_u32,
+                            &mut count,
+                            &mut single_tok,
+                        );
+                        continue;
+                    }
+                    collect_slice(
+                        trie.tokens_at(edge.child),
+                        vocab_limit,
+                        all_in_bounds,
+                        &mut dense,
+                        sparse_ids,
+                        keep_u32,
+                        &mut count,
+                        &mut single_tok,
+                    );
+                    if nst.has_terms {
+                        local_dfs.push((edge.child, next_sid));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        local_dfs.clear();
+        cache.dfs_stack = local_dfs;
+        res?;
+
+        if !dense {
+            sparse_ids.sort_unstable();
+            sparse_ids.dedup();
+            return Ok(match sparse_ids.len() {
+                0 => AllowedOutcome::DeadEnd,
+                1 => AllowedOutcome::Forced(sparse_ids[0]),
+                _ => AllowedOutcome::Sparse,
+            });
+        }
+        if count == 0 {
+            Ok(AllowedOutcome::DeadEnd)
+        } else if let Some(tok) = single_tok {
+            Ok(AllowedOutcome::Forced(tok))
+        } else {
+            Ok(AllowedOutcome::Dense)
+        }
+    }
+}
+
+/// Maximum allowed-token count kept in sparse sorted `Vec<u32>` form before spilling to `keep_u32`.
+pub const SPARSE_ALLOWED_MAX: usize = 2048;
+
+/// Outcome of [`GrammarPdaState::fill_allowed_sparse_or_mask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllowedOutcome {
+    DeadEnd,
+    Forced(u32),
+    Sparse,
+    Dense,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn collect_slice(
+    toks: &[u32],
+    vocab_limit: usize,
+    all_in_bounds: bool,
+    dense: &mut bool,
+    sparse_ids: &mut Vec<u32>,
+    keep_u32: &mut Vec<u32>,
+    count: &mut usize,
+    single_tok: &mut Option<u32>,
+) {
+    if toks.is_empty() {
+        return;
+    }
+    if !*dense {
+        if sparse_ids.len().saturating_add(toks.len()) <= SPARSE_ALLOWED_MAX {
+            if all_in_bounds {
+                sparse_ids.extend_from_slice(toks);
+            } else {
+                for &tid in toks {
+                    if (tid as usize) < vocab_limit {
+                        sparse_ids.push(tid);
+                    }
+                }
+            }
+            return;
+        }
+        // Spill to dense `keep_u32`.
+        if keep_u32.len() != vocab_limit {
+            keep_u32.resize(vocab_limit, 0);
+        }
+        keep_u32[..vocab_limit].fill(0);
+        *dense = true;
+        mark_slice(sparse_ids, &mut keep_u32[..vocab_limit], all_in_bounds, count, single_tok);
+        sparse_ids.clear();
+    }
+    mark_slice(toks, &mut keep_u32[..vocab_limit], all_in_bounds, count, single_tok);
 }
 
 #[inline]

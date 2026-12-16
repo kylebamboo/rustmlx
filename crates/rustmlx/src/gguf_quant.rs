@@ -287,7 +287,7 @@ impl Array {
         if w.shape.len() != 2
             || !two_n.is_multiple_of(2)
             || two_n == 0
-            || !(1..=4).contains(&rows)
+            || !(1..=crate::eval::params::T1_GGUF_ACT_MAX_ROWS).contains(&rows)
             || self.shape()[nd - 1] != k
             || self.device() != Device::Gpu
             || w.device() != Device::Gpu

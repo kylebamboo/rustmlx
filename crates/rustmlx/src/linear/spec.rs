@@ -52,27 +52,35 @@ pub(crate) fn gdr_with_steps(
     Ok((s_cur, y, steps))
 }
 
-/// Ragged `B > 1` batched single-token decode step for [`super::GatedDeltaNet`].
+/// Ragged `B > 1` batched multi-token step for [`super::GatedDeltaNet`].
 ///
-/// Runs `in_proj` (`la.proj`) once on `h: [1, B, D]` and `out_proj` (`la.out`) once on `[1, B, nv]`
-/// so all projection weights are read once across all `B` slots, while running each slot's
-/// independent recurrent `(conv, S)` update via `fused_t1::forward_t1_fused` (or the exact `T = 1`
-/// fallback when the fused guard does not hold).
-pub(crate) fn gdn_batch_decode_step(
+/// Runs `in_proj` (`la.proj`) once on `h: [1, M_tot, D]` and `out_proj` (`la.out`) once on
+/// `[1, M_tot, nv]` so all projection weights are read once across all `B` slots and their ragged
+/// token spans `slot_ranges[s] = (lo, hi)` (`m_s = hi - lo >= 1`), while running each slot's
+/// independent recurrent `(conv, S)` update (`0-ULP` identical to per-slot `forward_adapted_spec`).
+///
+/// When `capture_spec_steps` is true and a slot has `m_s > 1`, returns `m_s - 1` intermediate
+/// [`LinearState`] prefix snapshots for that slot so [`crate::kvcache::KvCache::truncate_speculative`]
+/// can rewind rejected draft tokens in O(1).
+#[allow(clippy::type_complexity)]
+pub(crate) fn gdn_batch_tokens_step(
     la: &super::GatedDeltaNet,
     h: &Array,
+    slot_ranges: &[(usize, usize)],
     prev_states: &[Option<&LinearState>],
     mm: crate::MatmulImpl,
-) -> Result<(Array, Vec<LinearState>)> {
-    let &[1, b, _] = h.shape() else {
+    capture_spec_steps: bool,
+) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>)> {
+    let &[1, m_tot, _] = h.shape() else {
         return Err(Error::InvalidArgument(format!(
-            "gdn_batch_decode_step expects [1, B, D], got {:?}",
+            "gdn_batch_tokens_step expects [1, M_tot, D], got {:?}",
             h.shape()
         )));
     };
-    if b == 0 || b != prev_states.len() {
+    let b = slot_ranges.len();
+    if b == 0 || b != prev_states.len() || m_tot == 0 {
         return Err(Error::InvalidArgument(format!(
-            "gdn_batch_decode_step: batch {b} must be positive and match prev_states ({})",
+            "gdn_batch_tokens_step: batch {b} (m_tot={m_tot}) must be positive and match prev_states ({})",
             prev_states.len()
         )));
     }
@@ -88,11 +96,18 @@ pub(crate) fn gdn_batch_decode_step(
 
     let mut posts = Vec::with_capacity(b);
     let mut next_states = Vec::with_capacity(b);
-    for (s, prev) in prev_states.iter().enumerate() {
-        let qkv_s = qkv.try_slice(1, s, s + 1)?;
-        let z_s = z.try_slice(1, s, s + 1)?;
-        let bl_s = bl.try_slice(1, s, s + 1)?;
-        let al_s = al.try_slice(1, s, s + 1)?;
+    let mut all_steps = Vec::with_capacity(b);
+    for (&(lo, hi), prev) in slot_ranges.iter().zip(prev_states) {
+        let t = hi.saturating_sub(lo);
+        if t == 0 || hi > m_tot {
+            return Err(Error::InvalidArgument(format!(
+                "gdn_batch_tokens_step: invalid slot range [{lo}..{hi}) for m_tot={m_tot}"
+            )));
+        }
+        let qkv_s = qkv.try_slice(1, lo, hi)?;
+        let z_s = z.try_slice(1, lo, hi)?;
+        let bl_s = bl.try_slice(1, lo, hi)?;
+        let al_s = al.try_slice(1, lo, hi)?;
         let zero;
         let st = match prev {
             Some(st) => st,
@@ -101,7 +116,9 @@ pub(crate) fn gdn_batch_decode_step(
                 &zero
             }
         };
-        if (prev.is_some() || mm == crate::MatmulImpl::Fast)
+        if (!capture_spec_steps || t == 1)
+            && crate::eval::params::use_gdn_fused_decode(1, t)
+            && (prev.is_some() || mm == crate::MatmulImpl::Fast)
             && la.conv_w.dtype() == dt
             && st.conv.dtype() == dt
             && qkv_s.dtype() == dt
@@ -137,15 +154,16 @@ pub(crate) fn gdn_batch_decode_step(
             )?;
             posts.push(post_s);
             next_states.push(LinearState { conv: conv_next, s: s1 });
+            all_steps.push(Vec::new());
             continue;
         }
         let xp = Array::try_concatenate(&[&st.conv, &qkv_s], 1)?;
-        let rows = (0..kk).map(|j| xp.try_slice(1, j, j + 1)).collect::<Result<Vec<_>>>()?;
+        let rows = (0..kk).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
         let c = super::conv_of_rows(&rows, &la.conv_taps, dt)?;
-        let conv_next = xp.try_slice(1, 1, kk)?.try_copy()?;
+        let conv_next = xp.try_slice(1, t, t + kk - 1)?.try_copy()?;
         let u = super::silu_f32(&c.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-        let split = |lo: usize, n: usize, heads: usize, hd: usize| -> Result<Array> {
-            u.try_slice(-1, lo, lo + n)?.try_reshape(&[1, 1, heads, hd])
+        let split = |s_lo: usize, n: usize, heads: usize, hd: usize| -> Result<Array> {
+            u.try_slice(-1, s_lo, s_lo + n)?.try_reshape(&[1, t, heads, hd])
         };
         let qk = super::l2_normalize_f32(&split(0, 2 * nk, 2 * hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?
             .try_binary(&la.qk_scale.on(dev), BinaryOp::Mul)?;
@@ -154,7 +172,7 @@ pub(crate) fn gdn_batch_decode_step(
         let beta = super::sigmoid_f32(&bl_s.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_astype(Dtype::F32)?;
         let x = al_s.try_astype(Dtype::F32)?.try_binary(&la.dt_bias, BinaryOp::Add)?;
         let alpha = la.neg_a.try_binary(&super::softplus_f32(&x)?, BinaryOp::Mul)?.try_exp()?;
-        let (s1, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, &st.s)?;
+        let (s1, y, steps) = gdr_with_steps(&xp, kk, &q, &k, &v, &alpha, &beta, &st.s, t, capture_spec_steps)?;
         let o = y.try_astype(dt)?;
         let ones = if la.ones.dtype() == dt {
             la.ones.clone()
@@ -167,33 +185,37 @@ pub(crate) fn gdn_batch_decode_step(
         } else {
             n.try_binary(&la.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
         };
-        let zf = z_s.try_reshape(&[1, 1, hv, dv])?.try_astype(Dtype::F32)?;
+        let zf = z_s.try_reshape(&[1, t, hv, dv])?.try_astype(Dtype::F32)?;
         let gate = if la.sigmoid_gate { super::sigmoid_f32(&zf)? } else { super::silu_f32(&zf)? };
         let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
         let gt = match la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
             Some(hk_t) => g
-                .try_reshape(&[1, 1, hk_t, hv / hk_t, dv])?
+                .try_reshape(&[1, t, hk_t, hv / hk_t, dv])?
                 .try_transpose(&[0, 1, 3, 2, 4])?
                 .try_contiguous()?,
             None => g,
         };
-        posts.push(gt.try_reshape(&[1, 1, nv])?);
+        posts.push(gt.try_reshape(&[1, t, nv])?);
         next_states.push(LinearState { conv: conv_next, s: s1 });
+        all_steps.push(steps);
     }
     let post_refs: Vec<&Array> = posts.iter().collect();
     let post = Array::try_concatenate(&post_refs, 1)?;
     let out = la.out.forward_with(&post, mm)?;
-    Ok((out, next_states))
+    Ok((out, next_states, all_steps))
 }
 
 impl super::GatedDeltaNet {
-    pub(crate) fn batch_decode_step(
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn batch_tokens_step(
         &self,
         h: &Array,
+        slot_ranges: &[(usize, usize)],
         prev_states: &[Option<&LinearState>],
         mm: crate::MatmulImpl,
-    ) -> Result<(Array, Vec<LinearState>)> {
-        gdn_batch_decode_step(self, h, prev_states, mm)
+        capture_spec_steps: bool,
+    ) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>)> {
+        gdn_batch_tokens_step(self, h, slot_ranges, prev_states, mm, capture_spec_steps)
     }
 }
 

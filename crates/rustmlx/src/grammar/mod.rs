@@ -17,7 +17,7 @@ pub use cache::{
 };
 pub use gbnf::compile_gbnf;
 pub use json_schema::{compile_json_object_grammar, compile_json_schema};
-pub use pda::{ByteSet, ForcedProbe, Grammar, GrammarPdaState};
+pub use pda::{AllowedOutcome, ByteSet, ForcedProbe, Grammar, GrammarPdaState, SPARSE_ALLOWED_MAX};
 pub use vocab_trie::VocabByteTrie;
 
 use crate::{Array, Dtype, Error, Result};
@@ -50,6 +50,9 @@ pub struct GrammarSession {
     preamble_ids: Vec<u32>,
     keep_buf: Vec<u32>,
     masked_buf: Vec<f32>,
+    raw_u16_buf: Vec<u16>,
+    sparse_ids: Vec<u32>,
+    sparse_pairs: Vec<(u32, f32)>,
 }
 
 impl GrammarSession {
@@ -70,6 +73,9 @@ impl GrammarSession {
             preamble_ids: Vec::new(),
             keep_buf: vec![0u32; vocab_size],
             masked_buf: vec![0.0f32; vocab_size],
+            raw_u16_buf: Vec::new(),
+            sparse_ids: Vec::with_capacity(256),
+            sparse_pairs: Vec::with_capacity(256),
         })
     }
 
@@ -147,6 +153,7 @@ impl GrammarSession {
             self.gate_open,
             self.allow_strip_newlines,
             &self.preamble_ids,
+            &mut self.sparse_ids,
             &mut self.keep_buf,
             logits,
             trie,
@@ -179,28 +186,49 @@ impl GrammarSession {
                 logits.dtype()
             )));
         }
-        match prepare_keep_mask_inner(
+        match prepare_keep_mask_sparse_or_dense(
             &self.pda,
             self.active,
             self.gate_open,
             self.allow_strip_newlines,
             &self.preamble_ids,
+            &mut self.sparse_ids,
             &mut self.keep_buf,
             vocab,
             trie,
         )? {
             KeepMaskOutcome::Dormant => Ok(HostMaskStep::Dormant),
             KeepMaskOutcome::Forced(only_tok) => Ok(HostMaskStep::Forced(only_tok)),
-            KeepMaskOutcome::Multiple => {
+            KeepMaskOutcome::Sparse => {
+                logits.read_f32_sparse_into(&self.sparse_ids, &mut self.sparse_pairs)?;
+                Ok(HostMaskStep::Sparse(&mut self.sparse_pairs))
+            }
+            KeepMaskOutcome::Dense => {
                 apply_keep_mask_into(
                     logits,
                     &self.keep_buf[..vocab],
                     &mut self.masked_buf,
+                    &mut self.raw_u16_buf,
                     vocab,
                 )?;
                 Ok(HostMaskStep::Masked(&mut self.masked_buf[..vocab]))
             }
         }
+    }
+
+    /// Materialize the last `HostMaskStep::Sparse` pairs into `self.masked_buf` (`-inf` everywhere
+    /// else) when a sampler filter requires a full `vocab`-length slice, avoiding a full-vocab read.
+    pub fn materialize_sparse_into_dense(&mut self, vocab: usize) -> &mut [f32] {
+        if self.masked_buf.len() < vocab {
+            self.masked_buf.resize(vocab, f32::NEG_INFINITY);
+        }
+        self.masked_buf[..vocab].fill(f32::NEG_INFINITY);
+        for &(id, val) in &self.sparse_pairs {
+            if (id as usize) < vocab {
+                self.masked_buf[id as usize] = val;
+            }
+        }
+        &mut self.masked_buf[..vocab]
     }
 
     /// Advance the active PDA state after `sampled` is accepted. No-op while dormant or when
@@ -238,6 +266,10 @@ impl GrammarSession {
             preamble_ids: self.preamble_ids.clone(),
             keep_buf: &mut self.keep_buf,
             masked_buf: &mut self.masked_buf,
+            raw_u16_buf: &mut self.raw_u16_buf,
+            sparse_ids: &mut self.sparse_ids,
+            sparse_pairs: &mut self.sparse_pairs,
+            last_sparse: false,
         }
     }
 }
@@ -251,6 +283,10 @@ pub struct GrammarDraftProbe<'a> {
     preamble_ids: Vec<u32>,
     keep_buf: &'a mut Vec<u32>,
     masked_buf: &'a mut Vec<f32>,
+    raw_u16_buf: &'a mut Vec<u16>,
+    sparse_ids: &'a mut Vec<u32>,
+    sparse_pairs: &'a mut Vec<(u32, f32)>,
+    last_sparse: bool,
 }
 
 /// Pre-evaluation outcome of [`GrammarDraftProbe::prepare_draft_mask`].
@@ -277,6 +313,7 @@ impl GrammarDraftProbe<'_> {
             self.gate_open,
             self.allow_strip_newlines,
             &self.preamble_ids,
+            self.sparse_ids,
             self.keep_buf,
             logits,
             trie,
@@ -284,24 +321,30 @@ impl GrammarDraftProbe<'_> {
     }
 
     pub fn prepare_draft_mask(&mut self, vocab: usize, trie: &VocabByteTrie) -> Result<DraftMaskPlan> {
-        match prepare_keep_mask_inner(
+        self.last_sparse = false;
+        match prepare_keep_mask_sparse_or_dense(
             &self.pda,
             self.active,
             self.gate_open,
             self.allow_strip_newlines,
             &self.preamble_ids,
+            self.sparse_ids,
             self.keep_buf,
             vocab,
             trie,
         )? {
             KeepMaskOutcome::Dormant => Ok(DraftMaskPlan::Dormant),
             KeepMaskOutcome::Forced(tok) => Ok(DraftMaskPlan::Forced(tok)),
-            KeepMaskOutcome::Multiple => Ok(DraftMaskPlan::Multiple),
+            KeepMaskOutcome::Sparse => {
+                self.last_sparse = true;
+                Ok(DraftMaskPlan::Multiple)
+            }
+            KeepMaskOutcome::Dense => Ok(DraftMaskPlan::Multiple),
         }
     }
 
     /// Materialize `where(keep_buf, f32(logits), -inf)` into `self.masked_buf` and return a
-    /// mutable slice for zero-allocation in-place sampling (used by coupled Philox MTP drafting).
+    /// mutable slice for zero-allocation in-place sampling.
     pub fn masked_row_evaluated(&mut self, logits: &Array) -> Result<&mut [f32]> {
         let shape = logits.shape();
         let vocab = match shape {
@@ -318,19 +361,55 @@ impl GrammarDraftProbe<'_> {
                 logits.dtype()
             )));
         }
+        if self.last_sparse {
+            logits.read_f32_sparse_into(self.sparse_ids, self.sparse_pairs)?;
+            if self.masked_buf.len() < vocab {
+                self.masked_buf.resize(vocab, f32::NEG_INFINITY);
+            }
+            self.masked_buf[..vocab].fill(f32::NEG_INFINITY);
+            for &(id, val) in self.sparse_pairs.iter() {
+                if (id as usize) < vocab {
+                    self.masked_buf[id as usize] = val;
+                }
+            }
+            return Ok(&mut self.masked_buf[..vocab]);
+        }
         if self.keep_buf.len() < vocab {
             return Err(Error::InvalidArgument(format!(
                 "masked_row_evaluated keep_buf len {} < vocab {vocab}",
                 self.keep_buf.len()
             )));
         }
-        apply_keep_mask_into(logits, &self.keep_buf[..vocab], self.masked_buf, vocab)?;
+        apply_keep_mask_into(
+            logits,
+            &self.keep_buf[..vocab],
+            self.masked_buf,
+            self.raw_u16_buf,
+            vocab,
+        )?;
         Ok(&mut self.masked_buf[..vocab])
     }
 
     /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
-    /// + `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory.
+    /// and `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory, using the
+    /// O(`K`) sparse reader when `prepare_draft_mask` produced a sparse allowed set.
     pub fn masked_argmax_evaluated(&mut self, logits: &Array) -> Result<u32> {
+        if self.last_sparse {
+            logits.read_f32_sparse_into(self.sparse_ids, self.sparse_pairs)?;
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for &(id, raw) in self.sparse_pairs.iter() {
+                let v = reference::fp::flush(raw);
+                if v.is_nan() {
+                    return Ok(id);
+                }
+                if v > best_val {
+                    best_val = v;
+                    best_id = id;
+                }
+            }
+            return Ok(best_id);
+        }
         let row = self.masked_row_evaluated(logits)?;
         Ok(reference::reduce::argmax_row_f32(row))
     }
@@ -361,16 +440,18 @@ impl GrammarDraftProbe<'_> {
 enum KeepMaskOutcome {
     Dormant,
     Forced(u32),
-    Multiple,
+    Sparse,
+    Dense,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_keep_mask_inner(
+fn prepare_keep_mask_sparse_or_dense(
     pda: &GrammarPdaState,
     active: bool,
     gate_open: bool,
     allow_strip_newlines: bool,
     preamble_ids: &[u32],
+    sparse_ids: &mut Vec<u32>,
     keep_buf: &mut Vec<u32>,
     vocab: usize,
     trie: &VocabByteTrie,
@@ -378,35 +459,17 @@ fn prepare_keep_mask_inner(
     if !gate_open {
         return Ok(KeepMaskOutcome::Dormant);
     }
-    if active {
-        match pda.probe_forced_token(trie, vocab)? {
-            ForcedProbe::DeadEnd => {
-                return Err(Error::InvalidArgument(
-                    "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
-                ));
-            }
-            ForcedProbe::Forced(only_tok) => {
-                return Ok(KeepMaskOutcome::Forced(only_tok));
-            }
-            ForcedProbe::Multiple => {}
-        }
-    }
-    if keep_buf.len() != vocab {
-        keep_buf.resize(vocab, 0);
-    }
-    let (mut count, mut single) = pda.fill_allowed_mask(trie, &mut keep_buf[..vocab])?;
-    if count == 0 {
+    let outcome = pda.fill_allowed_sparse_or_mask(trie, vocab, sparse_ids, keep_buf)?;
+    if matches!(outcome, AllowedOutcome::DeadEnd) {
         return Err(Error::InvalidArgument(
             "grammar PDA reached dead-end state with 0 allowed vocabulary tokens".into(),
         ));
     }
     if !active {
+        let mut extras = Vec::new();
         for &pid in preamble_ids {
-            let idx = pid as usize;
-            if idx < vocab && keep_buf[idx] == 0 {
-                keep_buf[idx] = 1;
-                count += 1;
-                single = None;
+            if (pid as usize) < vocab {
+                extras.push(pid);
             }
         }
         if allow_strip_newlines {
@@ -418,30 +481,62 @@ fn prepare_keep_mask_inner(
                 };
                 cur = edges[pos].child;
                 for &tid in trie.tokens_at(cur) {
-                    let idx = tid as usize;
-                    if idx < vocab && keep_buf[idx] == 0 {
-                        keep_buf[idx] = 1;
-                        count += 1;
-                        single = None;
+                    if (tid as usize) < vocab {
+                        extras.push(tid);
                     }
                 }
             }
         }
-        let _ = count;
+        if !extras.is_empty() {
+            match outcome {
+                AllowedOutcome::Forced(tok) => {
+                    sparse_ids.clear();
+                    sparse_ids.push(tok);
+                    sparse_ids.extend_from_slice(&extras);
+                    sparse_ids.sort_unstable();
+                    sparse_ids.dedup();
+                    return Ok(if sparse_ids.len() == 1 {
+                        KeepMaskOutcome::Forced(sparse_ids[0])
+                    } else {
+                        KeepMaskOutcome::Sparse
+                    });
+                }
+                AllowedOutcome::Sparse => {
+                    sparse_ids.extend_from_slice(&extras);
+                    sparse_ids.sort_unstable();
+                    sparse_ids.dedup();
+                    return Ok(if sparse_ids.len() == 1 {
+                        KeepMaskOutcome::Forced(sparse_ids[0])
+                    } else {
+                        KeepMaskOutcome::Sparse
+                    });
+                }
+                AllowedOutcome::Dense => {
+                    for id in extras {
+                        keep_buf[id as usize] = 1;
+                    }
+                    return Ok(KeepMaskOutcome::Dense);
+                }
+                AllowedOutcome::DeadEnd => {}
+            }
+        }
     }
-    if let Some(only_tok) = single {
-        return Ok(KeepMaskOutcome::Forced(only_tok));
-    }
-    Ok(KeepMaskOutcome::Multiple)
+    Ok(match outcome {
+        AllowedOutcome::DeadEnd => unreachable!(),
+        AllowedOutcome::Forced(tok) => KeepMaskOutcome::Forced(tok),
+        AllowedOutcome::Sparse => KeepMaskOutcome::Sparse,
+        AllowedOutcome::Dense => KeepMaskOutcome::Dense,
+    })
 }
 
 fn apply_keep_mask_into(
     logits: &Array,
     keep: &[u32],
     out: &mut Vec<f32>,
+    raw_u16: &mut Vec<u16>,
     vocab: usize,
 ) -> Result<()> {
-    logits.read_f32_into(out)?;
+    logits.read_f32_with_scratch(out, raw_u16)?;
     if out.len() != vocab {
         return Err(Error::Internal(format!(
             "grammar mask read {} elements for vocab={vocab}",
@@ -466,6 +561,7 @@ fn mask_logits_inner(
     gate_open: bool,
     allow_strip_newlines: bool,
     preamble_ids: &[u32],
+    sparse_ids: &mut Vec<u32>,
     keep_buf: &mut Vec<u32>,
     logits: &Array,
     trie: &VocabByteTrie,
@@ -474,19 +570,31 @@ fn mask_logits_inner(
         .shape()
         .last()
         .ok_or_else(|| Error::InvalidArgument("grammar mask_logits expects >= 1-D logits".into()))?;
-    match prepare_keep_mask_inner(
+    match prepare_keep_mask_sparse_or_dense(
         pda,
         active,
         gate_open,
         allow_strip_newlines,
         preamble_ids,
+        sparse_ids,
         keep_buf,
         vocab,
         trie,
     )? {
         KeepMaskOutcome::Dormant => Ok(None),
         KeepMaskOutcome::Forced(only_tok) => Ok(Some(MaskStep::Forced(only_tok))),
-        KeepMaskOutcome::Multiple => {
+        outcome @ (KeepMaskOutcome::Sparse | KeepMaskOutcome::Dense) => {
+            if matches!(outcome, KeepMaskOutcome::Sparse) {
+                if keep_buf.len() != vocab {
+                    keep_buf.resize(vocab, 0);
+                }
+                keep_buf[..vocab].fill(0);
+                for &id in sparse_ids.iter() {
+                    if (id as usize) < vocab {
+                        keep_buf[id as usize] = 1;
+                    }
+                }
+            }
             let dev = logits.device();
             let l32 = logits.try_astype(Dtype::F32)?;
             let keep_arr = Array::from_indices(&keep_buf[..vocab], &[vocab], dev)?
@@ -573,6 +681,9 @@ pub enum HostMaskStep<'a> {
     Dormant,
     /// Only one token ID is grammar-legal (`p(tok) == 1.0` without evaluating `sample_chain`).
     Forced(u32),
-    /// Multiple tokens are legal; slice holds `where(keep, f32(logits), -inf)` in host/unified memory.
+    /// `2..=SPARSE_ALLOWED_MAX` tokens are legal; sorted `(token_id, f32_logit)` pairs read
+    /// directly in O(`K`) without copying or zeroing the full vocabulary.
+    Sparse(&'a mut [(u32, f32)]),
+    /// More than `SPARSE_ALLOWED_MAX` tokens are legal; full slice holds `where(keep, f32(logits), -inf)`.
     Masked(&'a mut [f32]),
 }

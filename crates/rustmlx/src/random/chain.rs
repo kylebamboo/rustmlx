@@ -110,23 +110,11 @@ pub fn sample_chain_f32_in_place(
         .map_err(Error::InvalidArgument)
 }
 
-fn is_materialized(a: &Array) -> bool {
-    if a.is_evaluated() {
-        return true;
-    }
-    match a.pending() {
-        Some((crate::array::Prim::View, ins)) if ins.len() == 1 => is_materialized(&ins[0]),
-        _ => false,
-    }
-}
-
 /// Sample one token ID from a 1-row `[V]` or `[1, V]` `logits` array using the stateful
 /// `llama.cpp`-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 ///
-/// If `logits` has already been evaluated (e.g. alongside KV cache arrays, or a `Prim::View` slice
-/// thereof), reads directly from unified memory with zero additional GPU dispatches; otherwise
-/// evaluates `logits` once first. Updates `state.mirostat_mu` when `params.mirostat == 2`; caller
-/// invokes `state.accept(tok)` once the token is accepted into sequence history.
+/// Updates `state.mirostat_mu` when `params.mirostat == 2`; caller invokes `state.accept(tok)`
+/// once the token is accepted into sequence history.
 pub fn sample_chain(
     logits: &Array,
     params: &SamplerChainParams,
@@ -150,8 +138,7 @@ pub fn sample_chain(
         )));
     }
     params.validate().map_err(Error::InvalidArgument)?;
-    if !is_materialized(logits)
-        && params.is_basic()
+    if params.is_basic()
         && logits.device() == crate::Device::Gpu
         && v <= kernels::MAX_ROW
     {

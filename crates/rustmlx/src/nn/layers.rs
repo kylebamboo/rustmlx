@@ -410,7 +410,7 @@ impl Projections {
             return Ok(None);
         }
         let rows: usize = x.shape()[..x.ndim() - 1].iter().product();
-        if !(1..=4).contains(&rows) {
+        if !(1..=crate::eval::params::T1_GGUF_ACT_MAX_ROWS).contains(&rows) {
             return Ok(None);
         }
         let Projections::Fused { layer: Linear::Gguf { w, bias: None }, sizes } = self else {

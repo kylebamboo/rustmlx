@@ -34,13 +34,15 @@ mod argmax;
 mod argsort;
 mod attention;
 mod cpu;
+#[cfg(test)]
+mod dispatch_tests;
 pub(crate) mod fast_attn;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 mod gpu;
 pub(crate) mod matmul;
 mod order;
-mod params;
+pub(crate) mod params;
 mod plan;
 pub(crate) mod profile;
 pub(crate) mod quant;

@@ -1,25 +1,40 @@
-//! Cooperative `B > 1` batched single-token decode step for [`super::engine::run_engine_loop`].
+//! Cooperative `B > 1` ragged batched decode step for [`super::engine::run_engine_loop`].
 //!
-//! Partitions active serving slots into ragged `B > 1` batched decode (`LlamaModel::forward_batch_decode`,
-//! up to [`MAX_DECODE_BATCH`] slots sharing one weight read and one [`crate::eval`]) and fallback
-//! slots (`step_slot`, keeping `K = 3` MTP / PLD speculation for `B == 1`, prefill, and Rank 8
-//! grammar forced-token fast-forward).
+//! Partitions active serving slots into ragged `B > 1` batched multi-token forward passes
+//! (`LlamaModel::forward_batch_tokens`, up to [`MAX_DECODE_BATCH`] slots sharing ONE weight read and
+//! ONE [`crate::eval`]) — keeping **both** Rank 8 grammar forced-token fast-forward runs AND Rank 9
+//! Qwen4 `blk.N` MTP speculative verification (`K <= 3`, batched `propose_draft_batch` + batched
+//! `populate_state_only_batch`) inside the same batch!
 
 use super::engine::{JobEvent, SharedScheduler};
 use super::radix::{
     ActiveJob, EngineSlot, RadixPrefixCache, emit_verified_token, flush_pending_mtp,
     publish_completed_anchors, sample_one,
 };
-use crate::grammar::VocabByteTrie;
+use crate::grammar::{GrammarDraftProbe, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::{KvCache, LlamaModel};
-use crate::qwen4::Qwen4MtpHead;
+use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 const MAX_DECODE_BATCH: usize = 4;
+
+struct ReadySlot {
+    idx: usize,
+    sampled: u32,
+    forced_run: Vec<u32>,
+}
+
+struct ChunkSlotPlan {
+    idx: usize,
+    tokens: Vec<u32>,
+    draft_len: usize,
+    mtp_anchor_committed: bool,
+    base_len: usize,
+}
 
 fn collect_mut_caches<'a>(slots: &'a mut [EngineSlot], indices: &[usize]) -> Result<Vec<&'a mut KvCache>> {
     let mut out = Vec::with_capacity(indices.len());
@@ -39,6 +54,39 @@ fn collect_mut_caches<'a>(slots: &'a mut [EngineSlot], indices: &[usize]) -> Res
     Ok(out)
 }
 
+#[allow(clippy::type_complexity)]
+fn collect_mut_mtp_and_probes<'a>(
+    slots: &'a mut [EngineSlot],
+    indices: &[usize],
+) -> Result<(Vec<&'a mut Qwen4MtpState>, Vec<Option<GrammarDraftProbe<'a>>>)> {
+    let mut mtp_out = Vec::with_capacity(indices.len());
+    let mut probe_out = Vec::with_capacity(indices.len());
+    let (mut rest, mut offset) = (slots, 0usize);
+    for &idx in indices {
+        if idx < offset || idx - offset >= rest.len() {
+            return Err(Error::Internal("batch mtp slot indices not strictly sorted".into()));
+        }
+        let (_, tail) = rest.split_at_mut(idx - offset);
+        let (head, next_rest) = tail
+            .split_first_mut()
+            .ok_or_else(|| Error::Internal("batch mtp empty tail".into()))?;
+        let ms = head
+            .mtp_state
+            .as_mut()
+            .ok_or_else(|| Error::Internal("batch mtp slot missing mtp_state".into()))?;
+        let probe = head
+            .active
+            .as_mut()
+            .and_then(|a| a.grammar_session.as_mut())
+            .map(GrammarSession::draft_probe);
+        mtp_out.push(ms);
+        probe_out.push(probe);
+        rest = next_rest;
+        offset = idx + 1;
+    }
+    Ok((mtp_out, probe_out))
+}
+
 fn complete_slot(
     slot: &mut EngineSlot, act: &ActiveJob, radix: &mut RadixPrefixCache,
     sched: &SharedScheduler, allow_prefix_reuse: bool, clock: &mut u64,
@@ -47,9 +95,9 @@ fn complete_slot(
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
     let n_gen = act.completion_tokens;
     eprintln!(
-        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode)",
+        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{})",
         slot.id, act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
-        n_gen.saturating_sub(1) as f64 / dec_s
+        n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix()
     );
     *clock += 1;
     slot.last_used = *clock;
@@ -82,12 +130,12 @@ fn fail_slot(
     sched.update_slot(slot.id, false, None, 0, 0);
 }
 
-fn route_to_fallback(slots: &mut [EngineSlot], items: &[(usize, u32)], fallback: &mut Vec<usize>) {
-    for &(idx, tok_s) in items {
-        if let Some(act) = slots[idx].active.as_mut() {
-            act.pending_token = Some(tok_s);
+fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &mut Vec<usize>) {
+    for item in items {
+        if let Some(act) = slots[item.idx].active.as_mut() {
+            act.pending_token = Some(item.sampled);
         }
-        fallback.push(idx);
+        fallback.push(item.idx);
     }
 }
 
@@ -112,62 +160,311 @@ fn sample_for_slot(
     Ok(Some(s))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_decode_chunk(
-    model: &LlamaModel, q4_mtp: Option<&Qwen4MtpHead>, sched: &SharedScheduler,
-    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[(usize, u32)],
+    model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
+    q4_mtp: Option<&Qwen4MtpHead>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
+    mtp_draft_k: usize, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
+    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot],
 ) -> Result<()> {
-    let chunk_indices: Vec<usize> = chunk.iter().map(|&(i, _)| i).collect();
-    let chunk_tokens: Vec<u32> = chunk.iter().map(|&(_, t)| t).collect();
-    let logits = {
-        let mut chunk_caches = collect_mut_caches(slots, &chunk_indices)?;
-        model.forward_batch_decode(&chunk_tokens, &mut chunk_caches)?
-    };
-    let mut single_lhcs: Vec<Option<Array>> = Vec::with_capacity(chunk.len());
-    for &(idx, tok_s) in chunk {
-        let slot = &mut slots[idx];
-        let lhc = match (
-            q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.as_ref(), slot.cache.qwen4_last_res_hc.take(),
-        ) {
-            (Some(mtp), Some(ms), Some(prev), Some(ch_hc)) if ms.len() + 1 == slot.cached_tokens.len() => {
-                Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &[tok_s], ms)?)
-            }
-            (_, ms_opt, _, _) => {
-                if let Some(ms) = ms_opt {
-                    ms.clear();
+    // 1. Emit any grammar forced-run tokens up front (identical to `radix.rs:487-502`),
+    //    and collect per-slot token plans (`forced_run` or candidate MTP / 1-token decode).
+    let mut plans: Vec<ChunkSlotPlan> = Vec::with_capacity(chunk.len());
+    let mut mtp_plan_pos: Vec<usize> = Vec::new();
+    let mut mtp_slot_indices: Vec<usize> = Vec::new();
+    let mut mtp_k_per_slot: Vec<usize> = Vec::new();
+    let mut mtp_anchors: Vec<u32> = Vec::new();
+    let mut mtp_prev_hcs: Vec<Array> = Vec::new();
+
+    for item in chunk {
+        let slot = &mut slots[item.idx];
+        if !item.forced_run.is_empty() {
+            let mut batch_in = Vec::with_capacity(1 + item.forced_run.len());
+            batch_in.push(item.sampled);
+            let mut finished = false;
+            {
+                let Some(act) = slot.active.as_mut() else { continue };
+                let prompt_len = act.job.prompt_tokens.len();
+                for &ftok in &item.forced_run {
+                    if act.job.params.mirostat == 2 {
+                        act.sampler.mirostat_mu = reference::ops::add(
+                            act.sampler.mirostat_mu,
+                            reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
+                        );
+                    }
+                    act.mtp_stats.forced_tokens += 1;
+                    if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
+                        finished = true;
+                        break;
+                    }
+                    batch_in.push(ftok);
                 }
-                None
             }
+            if finished {
+                flush_pending_mtp(slot.mtp_state.as_ref())?;
+                if let Some(act) = slot.active.take() {
+                    complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
+                }
+                continue;
+            }
+            let base_len = slot.cache.len();
+            plans.push(ChunkSlotPlan {
+                idx: item.idx,
+                tokens: batch_in,
+                draft_len: 0,
+                mtp_anchor_committed: false,
+                base_len,
+            });
+            continue;
+        }
+
+        let Some(act) = slot.active.as_ref() else { continue };
+        let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+        let can_mtp = allow_spec_lookup
+            && q4_mtp.is_some()
+            && mtp_draft_k > 0
+            && rem_budget > 0
+            && slot.mtp_state.as_ref().is_some_and(|ms| ms.len() + 1 == slot.cached_tokens.len())
+            && slot.mtp_last_hc.is_some()
+            && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k.min(3));
+        if can_mtp && let Some(prev_hc) = slot.mtp_last_hc.clone() {
+            let kd = mtp_draft_k.min(3).min(rem_budget);
+            mtp_plan_pos.push(plans.len());
+            mtp_slot_indices.push(item.idx);
+            mtp_k_per_slot.push(kd);
+            mtp_anchors.push(item.sampled);
+            mtp_prev_hcs.push(prev_hc);
+        }
+        let base_len = slot.cache.len();
+        plans.push(ChunkSlotPlan {
+            idx: item.idx,
+            tokens: vec![item.sampled],
+            draft_len: 0,
+            mtp_anchor_committed: false,
+            base_len,
+        });
+    }
+    if plans.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Propose greedy (optionally grammar-constrained) MTP drafts across all eligible slots
+    //    in ONE batched `blk.N` weight read per draft step.
+    if let Some(mtp) = q4_mtp
+        && !mtp_slot_indices.is_empty()
+    {
+        let prev_refs: Vec<&Array> = mtp_prev_hcs.iter().collect();
+        let drafts = {
+            let (mut mtp_states, mut mtp_probes) = collect_mut_mtp_and_probes(slots, &mtp_slot_indices)?;
+            let probe_args: Vec<Option<(&mut GrammarDraftProbe, &VocabByteTrie)>> = mtp_probes
+                .iter_mut()
+                .map(|p| p.as_mut().zip(vocab_trie))
+                .collect();
+            mtp.propose_draft_batch(
+                model,
+                &prev_refs,
+                &mtp_anchors,
+                &mut mtp_states,
+                stop_ids,
+                &mtp_k_per_slot,
+                probe_args,
+            )?
         };
-        single_lhcs.push(lhc);
+        for (&ppos, draft) in mtp_plan_pos.iter().zip(drafts) {
+            plans[ppos].mtp_anchor_committed = true;
+            if !draft.is_empty() {
+                plans[ppos].draft_len = draft.len();
+                plans[ppos].tokens.extend_from_slice(&draft);
+            }
+        }
+    }
+
+    // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens`) + ONE `eval`
+    //    across all slots (forced-run, MTP-drafted, and 1-token decode together).
+    let any_spec = plans.iter().any(|p| p.draft_len > 0);
+    let plan_indices: Vec<usize> = plans.iter().map(|p| p.idx).collect();
+    let token_slices: Vec<&[u32]> = plans.iter().map(|p| p.tokens.as_slice()).collect();
+    let all_logits = {
+        let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
+        model.forward_batch_tokens(&token_slices, &mut chunk_caches, any_spec)?
+    };
+    let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());
+    for p in &plans {
+        batch_hcs.push(slots[p.idx].cache.qwen4_last_res_hc.take());
     }
     {
         let mut roots: Vec<&Array> = Vec::new();
-        for (k, &(idx, _)) in chunk.iter().enumerate() {
-            let slot = &slots[idx];
-            roots.extend(slot.cache.arrays());
-            if let Some(ms) = slot.mtp_state.as_ref() {
-                roots.extend(ms.arrays());
-            }
-            if let Some(ref h) = single_lhcs[k] {
+        for (p, hc_opt) in plans.iter().zip(&batch_hcs) {
+            roots.extend(slots[p.idx].cache.arrays());
+            if let Some(h) = hc_opt {
                 roots.push(h);
             }
         }
-        roots.push(&logits);
+        roots.push(&all_logits);
         crate::eval(&roots)?;
     }
-    let mut row_logits = Vec::with_capacity(chunk.len());
-    for k in 0..chunk.len() {
-        row_logits.push(logits.try_slice(0, k, k + 1)?);
-    }
+
+    // 4. Verify MTP drafts (or commit forced-run / 1-token outputs) and collect all `blk.N`
+    //    KV-sync inputs for ONE batched `populate_state_only_batch` call.
+    //    Keep `slot.active` intact across `?` calls and defer `complete_slot` until after Step 5
+    //    so any error cleanly triggers `fail_slot` on every slot in the chunk.
+    let mut sync_slot_indices: Vec<usize> = Vec::new();
+    let mut sync_hcs: Vec<Array> = Vec::new();
+    let mut sync_tokens: Vec<Vec<u32>> = Vec::new();
+    let mut eval_hc_indices: Vec<usize> = Vec::new();
+    let mut completed_indices: Vec<usize> = Vec::new();
+    let mut row_cursor = 0usize;
     *clock += 1;
-    for ((&(idx, tok_s), lhc), row) in chunk.iter().zip(single_lhcs).zip(row_logits) {
+
+    for (p, hc_opt) in plans.iter().zip(batch_hcs) {
+        let m = p.tokens.len();
+        let (lo, hi) = (row_cursor, row_cursor + m);
+        row_cursor = hi;
+        let slot = &mut slots[p.idx];
+
+        if p.draft_len == 0 {
+            slot.cache.clear_speculative();
+            // Non-speculative slot (forced-run, 1-token decode, or empty MTP draft).
+            if p.mtp_anchor_committed {
+                // `propose_draft_batch` already committed the anchor token (`ms.len() == L`);
+                // keep `ms` intact and retain `hc_opt` for the next step (matching `radix.rs:554-568`).
+                slot.mtp_last_hc = hc_opt;
+                eval_hc_indices.push(p.idx);
+            } else if let (Some(_), Some(ms), Some(prev), Some(ch_hc)) =
+                (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.as_ref(), hc_opt)
+            {
+                if ms.len() + 1 == slot.cached_tokens.len() {
+                    let mtp_in = if m == 1 {
+                        prev.clone()
+                    } else {
+                        let prefix = ch_hc.try_slice(1, 0, m - 1)?;
+                        Array::try_concatenate(&[prev, &prefix], 1)?
+                    };
+                    sync_slot_indices.push(p.idx);
+                    sync_hcs.push(mtp_in);
+                    sync_tokens.push(p.tokens.clone());
+                    slot.mtp_last_hc = Some(ch_hc.try_slice(1, m - 1, m)?.try_copy()?);
+                } else {
+                    ms.clear();
+                    slot.mtp_last_hc = None;
+                }
+            } else if let Some(ms) = slot.mtp_state.as_mut() {
+                ms.clear();
+                slot.mtp_last_hc = None;
+            }
+            slot.cached_tokens.extend_from_slice(&p.tokens);
+            let cached_len = slot.cached_tokens.len();
+            if let Some(act) = slot.active.as_mut() {
+                act.next_logits = Some(all_logits.try_slice(0, hi - 1, hi)?);
+                sched.update_slot(slot.id, true, Some(act.job.req_id), cached_len, act.completion_tokens);
+            }
+            continue;
+        }
+
+        // Speculative MTP verification slot (`tokens = [sampled, draft[0..draft_len]]`).
+        let batch_hc = hc_opt.ok_or_else(|| Error::Internal("Qwen4 batch MTP verify missing res_hc".into()))?;
+        if slot.active.is_none() {
+            continue;
+        }
+        slot.cached_tokens.push(p.tokens[0]);
+        let draft = &p.tokens[1..];
+        if let Some(act_ref) = slot.active.as_mut() {
+            act_ref.mtp_stats.draft_steps += 1;
+            act_ref.mtp_stats.proposed += draft.len();
+        }
+        let mut rejected_or_done = false;
+        for (i, &d_tok) in draft.iter().enumerate() {
+            let row = all_logits.try_slice(0, lo + i, lo + i + 1)?;
+            let (v_tok, done) = {
+                let Some(act_ref) = slot.active.as_mut() else { break };
+                let prompt_len = act_ref.job.prompt_tokens.len();
+                let g_step = act_ref.grammar_session.as_mut().zip(vocab_trie);
+                let v_tok = sample_one(
+                    &row, &act_ref.job.params, &mut act_ref.sampler, g_step, act_ref.job.seed, act_ref.completion_tokens,
+                )?;
+                let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok)?;
+                if v_tok == d_tok {
+                    act_ref.mtp_stats.accepted += 1;
+                }
+                (v_tok, done)
+            };
+            if done || v_tok != d_tok {
+                let keep = p.base_len + 1 + i;
+                slot.cache.truncate_speculative(keep)?;
+                slot.cached_tokens.truncate(keep);
+                if i > 0 {
+                    sync_slot_indices.push(p.idx);
+                    sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
+                    sync_tokens.push(draft[..i].to_vec());
+                }
+                if done {
+                    slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?);
+                    eval_hc_indices.push(p.idx);
+                    completed_indices.push(p.idx);
+                } else {
+                    slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_copy()?);
+                    eval_hc_indices.push(p.idx);
+                    let cached_len = slot.cached_tokens.len();
+                    if let Some(act_ref) = slot.active.as_mut() {
+                        act_ref.pending_token = Some(v_tok);
+                        sched.update_slot(slot.id, true, Some(act_ref.job.req_id), cached_len, act_ref.completion_tokens);
+                    }
+                }
+                rejected_or_done = true;
+                break;
+            }
+            slot.cached_tokens.push(v_tok);
+        }
+        if !rejected_or_done {
+            slot.cache.clear_speculative();
+            let n_d = draft.len();
+            sync_slot_indices.push(p.idx);
+            sync_hcs.push(batch_hc.try_slice(1, 0, n_d)?);
+            sync_tokens.push(draft.to_vec());
+            slot.mtp_last_hc = Some(batch_hc.try_slice(1, n_d, n_d + 1)?.try_copy()?);
+            let cached_len = slot.cached_tokens.len();
+            if let Some(act_ref) = slot.active.as_mut() {
+                act_ref.next_logits = Some(all_logits.try_slice(0, lo + n_d, lo + n_d + 1)?);
+                sched.update_slot(slot.id, true, Some(act_ref.job.req_id), cached_len, act_ref.completion_tokens);
+            }
+        }
+    }
+
+    // 5. Sync `blk.N` KV/QSA state across all slots in ONE batched `populate_state_only_batch` call.
+    if let Some(mtp) = q4_mtp
+        && !sync_slot_indices.is_empty()
+    {
+        let hc_refs: Vec<&Array> = sync_hcs.iter().collect();
+        let tok_refs: Vec<&[u32]> = sync_tokens.iter().map(Vec::as_slice).collect();
+        {
+            let (mut mtp_states, _) = collect_mut_mtp_and_probes(slots, &sync_slot_indices)?;
+            mtp.populate_state_only_batch(model, &hc_refs, &tok_refs, &mut mtp_states)?;
+        }
+    }
+    if !sync_slot_indices.is_empty() || !eval_hc_indices.is_empty() {
+        let mut roots: Vec<&Array> = Vec::new();
+        for &idx in &sync_slot_indices {
+            if let Some(ms) = slots[idx].mtp_state.as_ref() {
+                roots.extend(ms.arrays());
+            }
+            if let Some(ref h) = slots[idx].mtp_last_hc {
+                roots.push(h);
+            }
+        }
+        for &idx in &eval_hc_indices {
+            roots.extend(slots[idx].cache.arrays());
+            if let Some(ref h) = slots[idx].mtp_last_hc {
+                roots.push(h);
+            }
+        }
+        if !roots.is_empty() {
+            crate::eval(&roots)?;
+        }
+    }
+    for idx in completed_indices {
         let slot = &mut slots[idx];
-        slot.mtp_last_hc = lhc;
-        slot.cached_tokens.push(tok_s);
-        let cached_len = slot.cached_tokens.len();
-        if let Some(act) = slot.active.as_mut() {
-            act.next_logits = Some(row);
-            sched.update_slot(slot.id, true, Some(act.job.req_id), cached_len, act.completion_tokens);
+        if let Some(act) = slot.active.take() {
+            complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
         }
     }
     Ok(())
@@ -178,7 +475,7 @@ fn run_decode_chunk(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
-    kv_cfg: KvCacheConfig, allow_prefix_reuse: bool, mtp_draft_k: usize,
+    kv_cfg: KvCacheConfig, allow_prefix_reuse: bool, allow_spec_lookup: bool, mtp_draft_k: usize,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> Vec<usize> {
     // 1. Cancellation pass across all active slots.
@@ -204,7 +501,7 @@ pub(super) fn step_ready_decode_batch(
 
     // 2. Pre-forward sample & partition pass across remaining active slots.
     let mut fallback_slots = Vec::new();
-    let mut ready_decode: Vec<(usize, u32)> = Vec::new();
+    let mut ready_decode: Vec<ReadySlot> = Vec::new();
     for (idx, slot) in slots.iter_mut().enumerate() {
         let Some(mut act) = slot.active.take() else { continue };
         if act.prefill_pos < act.job.prompt_tokens.len() {
@@ -224,40 +521,40 @@ pub(super) fn step_ready_decode_batch(
             }
         };
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
-        let has_forced_run = if rem_budget > 0
+        let forced_run = if rem_budget > 0
             && act.job.stop_strings.is_empty()
             && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
         {
             match gs.peek_forced_run(trie, rem_budget) {
-                Ok(run) => !run.is_empty(),
+                Ok(run) => run,
                 Err(e) => {
                     fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
                     continue;
                 }
             }
         } else {
-            false
+            Vec::new()
         };
         let cache_ok = model.qwen4.is_none()
             || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
-        if has_forced_run || !cache_ok {
+        if !cache_ok {
             act.pending_token = Some(sampled);
             slot.active = Some(act);
             fallback_slots.push(idx);
         } else {
             slot.active = Some(act);
-            ready_decode.push((idx, sampled));
+            ready_decode.push(ReadySlot { idx, sampled, forced_run });
         }
     }
 
-    // 3. Single-slot or unsupported models fall back to `step_slot` (preserving K=3 MTP / PLD).
+    // 3. Single-slot or unsupported models fall back to `step_slot`.
     if ready_decode.len() < 2 || !model.supports_batch_decode() {
         route_to_fallback(slots, &ready_decode, &mut fallback_slots);
         fallback_slots.sort_unstable();
         return fallback_slots;
     }
 
-    // 4. Batched forward in chunks of MAX_DECODE_BATCH.
+    // 4. Ragged multi-token batched forward in chunks of MAX_DECODE_BATCH.
     let q4_mtp = model
         .qwen4
         .as_deref()
@@ -268,9 +565,12 @@ pub(super) fn step_ready_decode_batch(
             route_to_fallback(slots, chunk, &mut fallback_slots);
             continue;
         }
-        if let Err(e) = run_decode_chunk(model, q4_mtp, sched, clock, slots, chunk) {
-            for &(idx, _) in chunk {
-                let slot = &mut slots[idx];
+        if let Err(e) = run_decode_chunk(
+            model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
+            mtp_draft_k, radix, sched, clock, slots, chunk,
+        ) {
+            for item in chunk {
+                let slot = &mut slots[item.idx];
                 if let Some(act) = slot.active.take() {
                     fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
                 }

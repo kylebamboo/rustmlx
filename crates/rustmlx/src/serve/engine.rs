@@ -539,6 +539,7 @@ pub fn run_engine_loop(
                 started_at: Instant::now(),
                 prefill_done_at: None,
                 pld_miss: false,
+                mtp_stats: crate::qwen4::MtpRequestStats::default(),
             });
         }
 
@@ -600,6 +601,7 @@ pub fn run_engine_loop(
             vocab_trie.as_ref(),
             kv_cfg,
             allow_prefix_reuse,
+            allow_spec_lookup,
             mtp_draft_k,
             &mut radix,
             sched,
@@ -652,14 +654,15 @@ pub fn run_engine_loop(
                     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
                     let n_gen = act.completion_tokens;
                     eprintln!(
-                        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode)",
+                        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{})",
                         slot.id,
                         act.job.req_id,
                         act.job.prompt_tokens.len(),
                         act.reused_tokens,
                         n_gen,
                         elapsed,
-                        n_gen.saturating_sub(1) as f64 / dec_s
+                        n_gen.saturating_sub(1) as f64 / dec_s,
+                        act.mtp_stats.log_suffix()
                     );
                     clock += 1;
                     slot.last_used = clock;

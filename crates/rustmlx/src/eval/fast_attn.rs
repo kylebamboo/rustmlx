@@ -1,7 +1,8 @@
 //! Tier T1 `simdgroup_matrix` Flash Attention prefill (`D in {64, 128, 256, 512}`) and
-//! split-K decode P·V (`Tq <= 4, Tk >= 512`) dispatch (`ExecMode::Fast`).
+//! split-K decode P·V (`Tq <= 4, Tk >= 256`) dispatch (`ExecMode::Fast`).
 
 use super::NodeEncoder;
+use super::params::{ATTN_DECODE_MAX_TQ, T1_FLASH_MIN_TQ as PARAMS_FLASH_MIN_TQ};
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask};
 use crate::layout::kv_head_stride;
@@ -10,9 +11,9 @@ use kernels::metal::MTLSize;
 use std::sync::Arc;
 
 /// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` flash prefill.
-pub(crate) const T1_FLASH_MIN_TQ: usize = 16;
+pub(crate) const T1_FLASH_MIN_TQ: usize = PARAMS_FLASH_MIN_TQ;
 /// Maximum query sequence length (`Tq`) for T1 split-K decode P·V.
-pub(crate) const T1_DECODE_SPLITK_MAX_TQ: usize = 4;
+pub(crate) const T1_DECODE_SPLITK_MAX_TQ: usize = ATTN_DECODE_MAX_TQ;
 
 struct T1FlashAttnParams {
     b: u32,
@@ -210,14 +211,14 @@ pub(crate) fn encode_gpu(
     let (hkv, tk) = (ks[1], ks[2]);
     let is_q8 = k.dtype() == crate::Dtype::U32;
 
-    if tq <= super::ATTN_DECODE_MAX_TQ
+    if super::params::use_t1_flash_decode(tq, tk, is_q8)
         && matches!(d, 64 | 128 | 256 | 512)
-        && (is_q8 || (ctx.caps.simdgroup_f16_f32 && tk >= 256))
+        && (is_q8 || ctx.caps.simdgroup_f16_f32)
     {
         return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch);
     }
 
-    if !ctx.caps.simdgroup_f16_f32 || tq < T1_FLASH_MIN_TQ || !matches!(d, 64 | 128 | 256 | 512) {
+    if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 128 | 256 | 512) {
         if d <= 256 {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
             return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);

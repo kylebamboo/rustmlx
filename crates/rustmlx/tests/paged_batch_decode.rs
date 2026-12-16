@@ -413,3 +413,102 @@ fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
     let _ = std::fs::remove_file(&path);
     run_res
 }
+
+/// Ragged multi-token Qwen4 `forward_batch_tokens` (`[1, 4, 2, 3]`, `M_tot = 10`) with
+/// `capture_spec_steps = true` + `truncate_speculative` rollback + MoE expert disagreement across
+/// slots: asserts `0-ULP` bit-identity vs 4 independent `forward_speculative` calls on GPU & CPU,
+/// plus tight `ExecMode::Fast` parity.
+#[test]
+fn qwen4_ragged_multi_token_spec_and_truncate_0ulp() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("rustmlx-qwen4-ragged-spec-{}.gguf", std::process::id()));
+    write_tiny_qwen4_gguf(&path)?;
+
+    // 4 slots at ragged offsets (2, 5 with EOS=3, 9, 12) exercising AllCausal + Gathered QSA
+    // and distinct token sets so MoE router picks different experts across slots.
+    let prompts: [&[u32]; 4] = [
+        &[1, 5],
+        &[2, 3, 7, 11, 13],
+        &[4, 6, 8, 10, 12, 14, 16, 18, 20],
+        &[31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9],
+    ];
+    // Step 1 ragged lengths [1, 4, 2, 3] (M_tot = 10); Step 2 after rollback [2, 3, 1, 2] (M_tot = 8).
+    let step1: [&[u32]; 4] = [&[9], &[15, 21, 3, 27], &[14, 18], &[25, 11, 6]];
+    let step2: [&[u32]; 4] = [&[10, 12], &[22, 24, 26], &[19], &[7, 8]];
+
+    let run_res = (|| -> Result<()> {
+        for dev in [Device::Gpu, Device::Cpu] {
+            let model = rustmlx::gguf::Gguf::open(&path, dev)?.load_model()?;
+            let mut caches_single: Vec<_> = (0..4).map(|_| model.new_cache()).collect();
+            let mut caches_batch: Vec<_> = (0..4).map(|_| model.new_cache()).collect();
+            for s in 0..4 {
+                let _ = model.forward(prompts[s], &mut caches_single[s], true)?.to_bits()?;
+                let _ = model.forward(prompts[s], &mut caches_batch[s], true)?.to_bits()?;
+                rustmlx::qwen4::set_capture_res_hc_for_tests(&mut caches_single[s], true);
+                rustmlx::qwen4::set_capture_res_hc_for_tests(&mut caches_batch[s], true);
+            }
+
+            let base_lens: Vec<usize> = caches_batch.iter().map(|c| c.len()).collect();
+
+            // Step 1: ragged [1, 4, 2, 3] with capture_spec_steps = true.
+            let mut single_rows = Vec::with_capacity(4);
+            let mut single_hcs = Vec::with_capacity(4);
+            for s in 0..4 {
+                single_rows.push(caches_single[s].forward_speculative(&model, step1[s])?);
+                single_hcs.push(rustmlx::qwen4::take_last_res_hc_for_tests(&mut caches_single[s]));
+            }
+            let s_refs: Vec<&Array> = single_rows.iter().collect();
+            let single_bits = Array::try_concatenate(&s_refs, 0)?.to_bits()?;
+
+            let mut c_refs: Vec<_> = caches_batch.iter_mut().collect();
+            let batch_bits = model.forward_batch_tokens(&step1, &mut c_refs, true)?.to_bits()?;
+            assert_eq!(batch_bits, single_bits, "Qwen4 ragged step1 != single-seq on {dev:?}");
+
+            for (s, sh) in single_hcs.into_iter().enumerate() {
+                let bh = rustmlx::qwen4::take_last_res_hc_for_tests(&mut caches_batch[s]).unwrap();
+                let sh = sh.unwrap();
+                assert_eq!(bh.shape(), sh.shape());
+                assert_eq!(bh.to_bits()?, sh.to_bits()?, "Qwen4 ragged step1 res_hc slot {s} on {dev:?}");
+            }
+
+            // Rewind slot 1 (keep base+2 of 4), slot 3 (keep base+1 of 3); accept all on slots 0 & 2.
+            caches_single[1].truncate_speculative(base_lens[1] + 2)?;
+            caches_batch[1].truncate_speculative(base_lens[1] + 2)?;
+            caches_single[3].truncate_speculative(base_lens[3] + 1)?;
+            caches_batch[3].truncate_speculative(base_lens[3] + 1)?;
+            caches_single[2].clear_speculative();
+            caches_batch[2].clear_speculative();
+
+            // Step 2: verify post-rollback caches stay 0-ULP bit-identical!
+            let mut single_rows2 = Vec::with_capacity(4);
+            for s in 0..4 {
+                single_rows2.push(caches_single[s].forward_speculative(&model, step2[s])?);
+            }
+            let s_refs2: Vec<&Array> = single_rows2.iter().collect();
+            let single_bits2 = Array::try_concatenate(&s_refs2, 0)?.to_bits()?;
+            let mut c_refs2: Vec<_> = caches_batch.iter_mut().collect();
+            let batch_bits2 = model.forward_batch_tokens(&step2, &mut c_refs2, true)?.to_bits()?;
+            assert_eq!(batch_bits2, single_bits2, "Qwen4 post-truncate step2 != single-seq on {dev:?}");
+        }
+
+        // Verify ExecMode::Fast ragged [1, 4, 2, 3] matches Exact within tight tolerance on GPU.
+        let mut m_fast = rustmlx::gguf::Gguf::open(&path, Device::Gpu)?.load_model()?;
+        m_fast.exec_mode = ExecMode::Fast;
+        let m_exact = rustmlx::gguf::Gguf::open(&path, Device::Gpu)?.load_model()?;
+        let mut cf: Vec<_> = (0..4).map(|_| m_fast.new_cache()).collect();
+        let mut ce: Vec<_> = (0..4).map(|_| m_exact.new_cache()).collect();
+        for s in 0..4 {
+            let _ = m_fast.forward(prompts[s], &mut cf[s], true)?.to_bits()?;
+            let _ = m_exact.forward(prompts[s], &mut ce[s], true)?.to_bits()?;
+        }
+        let mut cf_refs: Vec<_> = cf.iter_mut().collect();
+        let mut ce_refs: Vec<_> = ce.iter_mut().collect();
+        let lf = m_fast.forward_batch_tokens(&step1, &mut cf_refs, true)?.to_vec()?;
+        let le = m_exact.forward_batch_tokens(&step1, &mut ce_refs, true)?.to_vec()?;
+        let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_d < 1e-2, "Qwen4 Fast vs Exact ragged [1,4,2,3] max_d={max_d}");
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(&path);
+    run_res
+}

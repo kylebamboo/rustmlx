@@ -10,14 +10,15 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 mod batch_decode;
 mod mtp;
+mod mtp_batch;
 mod mtp_draft;
 mod ple;
 mod qsa;
 mod qsa_attn;
 mod qsa_select;
-pub(crate) use batch_decode::forward_batch_decode;
+pub(crate) use batch_decode::forward_batch_tokens;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
-pub use mtp_draft::DraftSampling;
+pub use mtp_draft::{DraftPolicy, DraftSampling, MtpRequestStats};
 pub use ple::*;
 pub use qsa::*;
 pub use qsa_attn::try_fast_qsa_attention;

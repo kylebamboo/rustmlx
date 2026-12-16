@@ -7,14 +7,66 @@ use kernels::{AttnParams, MAX_DIMS, MatmulParams};
 use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, UnaryOp};
 
-/// Query rows per head up to which attention uses the three-stage decode schedule (wide
-/// parallelism over keys) instead of one threadgroup per query row. Bit-identical.
-pub(super) const ATTN_DECODE_MAX_TQ: usize = 4;
+/// Query rows per head up to which attention uses the decode schedule (wide parallelism over keys)
+/// instead of prefill tiling. Shared across T2 attention, T2 flash, and T1 split-K decode.
+pub(crate) const ATTN_DECODE_MAX_TQ: usize = 4;
+
+/// Minimum key length (`Tk`) for T1 split-K flash decode P·V on non-Q8 KV caches.
+pub(crate) const T1_DECODE_SPLITK_MIN_TK: usize = 256;
+
+/// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` prefill (Flash, QSA, RelSink, MLA).
+pub(crate) const T1_FLASH_MIN_TQ: usize = 16;
+
+/// Minimum `M` rows for T1 `simdgroup_matrix` GEMM (`mm32`/`mm64`); `M < 8` uses coalesced QMV/matvec.
+pub(crate) const T1_GEMM_MIN_M: u32 = 8;
+
+/// Minimum `M` rows for T1 `mm64` (256-thread 8-SG tile) vs `mm32` (128-thread 4-SG tile).
+pub(crate) const T1_GEMM_MM64_MIN_M: u32 = 32;
+
+/// Maximum `T` for the fused decode-oriented `GdnPreT1`/`GdnPostNormT1` kernels (`b == 1`).
+///
+/// Measured crossover on M3 Ultra (`Qwen4-35B-A3B`): keeps single-token decode (`T = 1`) and
+/// `K = 3` MTP verify (`T = 4`, plus small forced runs up to `8`) fused while preventing `512..2048`
+/// prefill chunks from re-reading `conv_w` `T` times across half-occupied threadgroups (`-13%` regression).
+pub(crate) const GDN_FUSED_MAX_T: usize = 8;
+
+/// Maximum rows for fused T1 `FastGgufAct` (gate+up+SwiGLU/GeGLU QMV).
+pub(crate) const T1_GGUF_ACT_MAX_ROWS: usize = 4;
 
 /// Keys from which attention with more than ATTN_DECODE_MAX_TQ query rows uses the chunked
 /// three-stage prefill schedule (tiled matmuls for scores and P @ V) instead of one
 /// threadgroup per query row. Bit-identical; this only picks the faster schedule.
 pub(super) const ATTN_PREFILL_MIN_TK: usize = 1;
+
+#[inline]
+pub(crate) const fn use_gdn_fused_decode(b: usize, t: usize) -> bool {
+    b == 1 && t >= 1 && t <= GDN_FUSED_MAX_T
+}
+
+#[inline]
+pub(crate) const fn use_t1_gemm(m: u32) -> bool {
+    m >= T1_GEMM_MIN_M
+}
+
+#[inline]
+pub(crate) const fn use_t1_gemm_mm64(m: u32) -> bool {
+    m >= T1_GEMM_MM64_MIN_M
+}
+
+#[inline]
+pub(crate) const fn use_t1_flash_decode(tq: usize, tk: usize, is_q8: bool) -> bool {
+    tq >= 1 && tq <= ATTN_DECODE_MAX_TQ && (is_q8 || tk >= T1_DECODE_SPLITK_MIN_TK)
+}
+
+#[inline]
+pub(crate) const fn use_t1_flash_prefill(tq: usize) -> bool {
+    tq >= T1_FLASH_MIN_TQ
+}
+
+#[inline]
+pub(crate) const fn use_t1_mla_prefill(tq: usize, dk: usize) -> bool {
+    tq >= T1_FLASH_MIN_TQ && dk <= 576
+}
 
 /// Fused-attention parameters; `scale` is rounded to the dtype (as the unfused graph's
 /// scalar array would be).

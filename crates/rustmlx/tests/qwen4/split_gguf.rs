@@ -592,6 +592,69 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         for (ag, ac) in st_dg.arrays().iter().zip(&st_dc.arrays()) {
             assert_eq!(bits(ag), bits(ac));
         }
+
+        // Case C: Batched `propose_draft_batch` + `populate_state_only_batch` across 3 slots at
+        // ragged offsets/depths (`K = [3, 2, 3]`, mixed grammar + unconstrained) matches sequential
+        // `propose_draft_with_grammar` + `populate_state_only` 0-ULP on GPU!
+        let mut st_seq: Vec<_> = (0..3)
+            .map(|_| rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default()))
+            .collect();
+        let mut st_bat: Vec<_> = (0..3)
+            .map(|_| rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default()))
+            .collect();
+        // Pre-seed ragged offsets (1, 2, 3) via populate_state_only vs populate_state_only_batch.
+        let hc3_g = Array::try_concatenate(&[&hc_g, &hc_g.try_slice(1, 0, 1).unwrap()], 1).unwrap();
+        let seed_hcs = [
+            hc3_g.try_slice(1, 0, 1).unwrap(),
+            hc3_g.try_slice(1, 0, 2).unwrap(),
+            hc3_g.clone(),
+        ];
+        let seed_toks: [&[u32]; 3] = [&[5], &[5, 6], &[5, 6, 7]];
+        for s in 0..3 {
+            mtp_g.populate_state_only(&mg, &seed_hcs[s], seed_toks[s], &mut st_seq[s]).unwrap();
+        }
+        let seed_hc_refs: Vec<&Array> = seed_hcs.iter().collect();
+        let mut st_bat_refs: Vec<_> = st_bat.iter_mut().collect();
+        mtp_g.populate_state_only_batch(&mg, &seed_hc_refs, &seed_toks, &mut st_bat_refs).unwrap();
+        for s in 0..3 {
+            assert_eq!(st_bat[s].len(), st_seq[s].len());
+            for (ab, asq) in st_bat[s].arrays().iter().zip(&st_seq[s].arrays()) {
+                assert_eq!(bits(ab), bits(asq), "populate_state_only_batch slot {s} != seq");
+            }
+        }
+        let anchors = [8u32, 9, 10];
+        let ks = [3usize, 2, 3];
+        let prev_hcs = [
+            hc3_g.try_slice(1, 0, 1).unwrap(),
+            hc3_g.try_slice(1, 1, 2).unwrap(),
+            hc3_g.try_slice(1, 2, 3).unwrap(),
+        ];
+        let mut d_seq = Vec::with_capacity(3);
+        for s in 0..3 {
+            let mut pr = (s == 1).then(|| gs.draft_probe());
+            let g_arg = pr.as_mut().map(|p| (p, &trie));
+            d_seq.push(
+                mtp_g.propose_draft_with_grammar(&mg, &prev_hcs[s], anchors[s], &mut st_seq[s], &[3], ks[s], g_arg).unwrap(),
+            );
+        }
+        let prev_refs: Vec<&Array> = prev_hcs.iter().collect();
+        let mut pr1 = gs.draft_probe();
+        let mut st_bat_refs2: Vec<_> = st_bat.iter_mut().collect();
+        let d_bat = mtp_g
+            .propose_draft_batch(
+                &mg,
+                &prev_refs,
+                &anchors,
+                &mut st_bat_refs2,
+                &[3],
+                &ks,
+                vec![None, Some((&mut pr1, &trie)), None],
+            )
+            .unwrap();
+        assert_eq!(d_bat, d_seq, "propose_draft_batch != sequential propose_draft_with_grammar");
+        for s in 0..3 {
+            assert_eq!(st_bat[s].len(), st_seq[s].len(), "propose_draft_batch state len slot {s}");
+        }
     }
 
     std::fs::remove_dir_all(&dir).ok();

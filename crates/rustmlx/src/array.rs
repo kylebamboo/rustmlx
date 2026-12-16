@@ -470,6 +470,13 @@ impl Array {
     /// reading contiguous row-major `f32`/`f16`/`bf16` unified memory directly without
     /// per-element strided index division or intermediate `Vec<u32>` allocations.
     pub fn read_f32_into(&self, out: &mut Vec<f32>) -> Result<()> {
+        let mut scratch = Vec::new();
+        self.read_f32_with_scratch(out, &mut scratch)
+    }
+
+    /// Zero-allocation variant of [`Self::read_f32_into`] that reuses caller-owned `raw_u16`
+    /// scratch when widening contiguous `f16`/`bf16` unified memory into `out`.
+    pub fn read_f32_with_scratch(&self, out: &mut Vec<f32>, raw_u16: &mut Vec<u16>) -> Result<()> {
         self.eval()?;
         let n = self.size();
         if n == 0 {
@@ -487,10 +494,11 @@ impl Array {
                     return Ok(());
                 }
                 Dtype::F16 | Dtype::BF16 => {
-                    let raw = storage.buffer().to_vec::<u16>(off, n)?;
+                    raw_u16.resize(n, 0);
+                    storage.buffer().read(off, &mut raw_u16[..n])?;
                     out.clear();
                     out.reserve(n);
-                    out.extend(raw.into_iter().map(|b| dt.load(u32::from(b))));
+                    out.extend(raw_u16[..n].iter().map(|&b| dt.load(u32::from(b))));
                     return Ok(());
                 }
                 Dtype::U32 => {}
@@ -501,6 +509,69 @@ impl Array {
         out.clear();
         out.reserve(n);
         out.extend((0..n).map(|i| dt.load(data[strided_offset(i, self.shape(), self.strides(), self.offset())])));
+        Ok(())
+    }
+
+    /// Read only the `f32`-widened elements at `indices` (each `< self.size()`) into `out` as
+    /// `(index, value)` pairs without copying the rest of the array (O(`indices.len()`)).
+    pub fn read_f32_sparse_into(&self, indices: &[u32], out: &mut Vec<(u32, f32)>) -> Result<()> {
+        self.eval()?;
+        let n = self.size();
+        out.clear();
+        out.reserve(indices.len());
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let dt = self.dtype();
+        let storage = self.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
+        let canon_nan = dt != Dtype::F32;
+        if self.is_row_major() {
+            let off = self.offset();
+            match dt {
+                Dtype::F32 => {
+                    let mut v = [0.0f32; 1];
+                    for &id in indices {
+                        let i = id as usize;
+                        if i >= n {
+                            return Err(Error::InvalidArgument(format!("sparse index {i} >= {n}")));
+                        }
+                        storage.buffer().read(off + i, &mut v)?;
+                        out.push((id, v[0]));
+                    }
+                    return Ok(());
+                }
+                Dtype::F16 | Dtype::BF16 => {
+                    let mut raw = [0u16; 1];
+                    for &id in indices {
+                        let i = id as usize;
+                        if i >= n {
+                            return Err(Error::InvalidArgument(format!("sparse index {i} >= {n}")));
+                        }
+                        storage.buffer().read(off + i, &mut raw)?;
+                        let mut val = dt.load(u32::from(raw[0]));
+                        if canon_nan && val.is_nan() {
+                            val = f32::from_bits(Dtype::F32.store(val));
+                        }
+                        out.push((id, val));
+                    }
+                    return Ok(());
+                }
+                Dtype::U32 => {}
+            }
+        }
+        let (lo, hi) = span(self.shape(), self.strides(), self.offset());
+        let data = Win::new(storage.read_bits_range(dt, lo, hi)?, lo);
+        for &id in indices {
+            let i = id as usize;
+            if i >= n {
+                return Err(Error::InvalidArgument(format!("sparse index {i} >= {n}")));
+            }
+            let mut val = dt.load(data[strided_offset(i, self.shape(), self.strides(), self.offset())]);
+            if canon_nan && val.is_nan() {
+                val = f32::from_bits(Dtype::F32.store(val));
+            }
+            out.push((id, val));
+        }
         Ok(())
     }
 

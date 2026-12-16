@@ -34,22 +34,42 @@ impl LlamaModel {
     /// Advance `B = tokens.len()` independent decode slots by 1 token each, sharing a single pass
     /// over all projection and FFN weights. Returns logits of shape `[B, vocab_size]`.
     pub fn forward_batch_decode(&self, tokens: &[u32], caches: &mut [&mut KvCache]) -> Result<Array> {
-        let b = tokens.len();
+        let slices: Vec<&[u32]> = tokens.iter().map(std::slice::from_ref).collect();
+        self.forward_batch_tokens(&slices, caches, false)
+    }
+
+    /// Advance `B = slot_tokens.len()` independent slots by ragged token spans `[m_0, ..., m_{B-1}]`
+    /// (`M_tot = sum(m_s)`), sharing a single pass over all projection and FFN/MoE weights.
+    ///
+    /// When `capture_spec_steps` is true, each slot with `m_s > 1` captures intermediate recurrent /
+    /// PLE prefix states so [`KvCache::truncate_speculative`] can rewind rejected draft tokens in O(1).
+    /// Returns flattened logits of shape `[M_tot, vocab_size]`.
+    pub fn forward_batch_tokens(
+        &self,
+        slot_tokens: &[&[u32]],
+        caches: &mut [&mut KvCache],
+        capture_spec_steps: bool,
+    ) -> Result<Array> {
+        let b = slot_tokens.len();
         if b == 0 || b != caches.len() {
             return Err(Error::InvalidArgument(format!(
-                "forward_batch_decode: tokens ({b}) must be non-empty and match caches ({})",
+                "forward_batch_tokens: slot_tokens ({b}) must be non-empty and match caches ({})",
                 caches.len()
             )));
         }
         if b == 1 {
-            return self.forward(tokens, caches[0], true);
+            return if capture_spec_steps {
+                caches[0].forward_speculative(self, slot_tokens[0])
+            } else {
+                self.forward(slot_tokens[0], caches[0], false)
+            };
         }
         if let Some(q4) = &self.qwen4
             && self.adapter.is_none()
             && self.steer.is_none()
             && self.attn_impl != crate::AttnImpl::Flash
         {
-            return crate::qwen4::forward_batch_decode(self, q4, tokens, caches);
+            return crate::qwen4::forward_batch_tokens(self, q4, slot_tokens, caches, capture_spec_steps);
         }
         // Specialized architectures or active adapters/steering fall back cleanly to per-slot forwards.
         let standard_gqa = self.qwen4.is_none()
@@ -64,8 +84,13 @@ impl LlamaModel {
         if !standard_gqa {
             let undos: Vec<_> = caches.iter().map(|ca| ca.graph_undo()).collect();
             let mut rows = Vec::with_capacity(b);
-            for (s, &tok) in tokens.iter().enumerate() {
-                match self.forward(&[tok], caches[s], true) {
+            for (s, &toks) in slot_tokens.iter().enumerate() {
+                let res = if capture_spec_steps {
+                    caches[s].forward_speculative(self, toks)
+                } else {
+                    self.forward(toks, caches[s], false)
+                };
+                match res {
                     Ok(r) => rows.push(r),
                     Err(e) => {
                         for (ca, u) in caches.iter_mut().zip(undos) {
@@ -90,10 +115,17 @@ impl LlamaModel {
         let c = &self.config;
         let dev = self.device;
         let n_layers = self.layers.len();
-        for (s, ca) in caches.iter().enumerate() {
+        let mut m_tot = 0usize;
+        for (s, (toks, ca)) in slot_tokens.iter().zip(caches.iter()).enumerate() {
+            if toks.is_empty() {
+                return Err(Error::InvalidArgument(format!(
+                    "forward_batch_tokens: slot[{s}] has 0 tokens"
+                )));
+            }
+            m_tot += toks.len();
             if ca.num_layers() != n_layers {
                 return Err(Error::InvalidArgument(format!(
-                    "forward_batch_decode: cache[{s}] has {} layers, model has {n_layers}",
+                    "forward_batch_tokens: cache[{s}] has {} layers, model has {n_layers}",
                     ca.num_layers()
                 )));
             }
@@ -104,33 +136,39 @@ impl LlamaModel {
         let fast = self.exec_mode == crate::ExecMode::Fast;
         let add = |a: &Array, rhs: &Array| a.try_binary(rhs, BinaryOp::Add);
 
-        // Precompute per-slot RoPE tables at each slot's independent offset.
+        // Precompute per-slot RoPE tables and flattened offsets.
         let mut rope_tables = Vec::with_capacity(b);
-        for ca in caches.iter() {
+        let mut spans = Vec::with_capacity(b);
+        let mut flat_tokens = Vec::with_capacity(m_tot);
+        let mut cursor = 0usize;
+        for (&toks, ca) in slot_tokens.iter().zip(caches.iter()) {
+            let m = toks.len();
             let off = ca.len();
             let off32 = u32::try_from(off)
                 .map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
             rope_tables.push(crate::rope::scaled_tables(
                 off32,
-                1,
+                m,
                 rotary,
                 c.rope_theta,
                 &c.rope_scaling,
-                (off + 1) as u64,
+                (off + m) as u64,
                 dev,
             )?);
+            spans.push((cursor, cursor + m, m));
+            flat_tokens.extend_from_slice(toks);
+            cursor += m;
         }
 
-        // Shape `[1, B, hidden_size]` so every linear projection sees `M = B, batch = 1`
-        // (`t1_gguf_qmv_m4` for `B in 2..=4`), sharing a single weight read across all B slots.
-        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[1, b, c.hidden_size])?;
+        // Shape `[1, M_tot, hidden_size]` so every linear projection shares one weight read.
+        let mut x = self.embed.forward(&flat_tokens, dev)?.try_reshape(&[1, m_tot, c.hidden_size])?;
         let mut new_kv: Vec<Vec<Option<(Array, Array)>>> =
             (0..b).map(|_| Vec::with_capacity(n_layers)).collect();
         let new_lin: Vec<Vec<Option<crate::linear::LinearState>>> =
             (0..b).map(|_| vec![None; n_layers]).collect();
 
-        let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-            let y = y.try_reshape(&[1, 1, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+        let norm_heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+            let y = y.try_reshape(&[1, m_tot, nh, c.head_dim])?;
             match norm {
                 Some(nm) => nm.forward(&y),
                 None => Ok(y),
@@ -147,28 +185,35 @@ impl LlamaModel {
                 return Err(Error::Internal("qkv yields three outputs".into()));
             };
             let (yq, gate) = if a.output_gate {
-                let qg = yq.try_reshape(&[1, b, c.num_heads, 2 * c.head_dim])?;
+                let qg = yq.try_reshape(&[1, m_tot, c.num_heads, 2 * c.head_dim])?;
                 let gate = qg
                     .try_slice(-1, c.head_dim, 2 * c.head_dim)?
-                    .try_reshape(&[1, b, c.num_heads * c.head_dim])?;
+                    .try_reshape(&[1, m_tot, c.num_heads * c.head_dim])?;
                 (qg.try_slice(-1, 0, c.head_dim)?, Some(gate))
             } else {
                 (yq.clone(), None)
             };
+            let q_normed = norm_heads(&yq, c.num_heads, &a.q_norm)?;
+            let k_normed = norm_heads(yk, c.num_kv_heads, &a.k_norm)?;
+            let v_heads = yv.try_reshape(&[1, m_tot, c.num_kv_heads, c.head_dim])?;
 
             let mut slot_outs = Vec::with_capacity(b);
-            for s in 0..b {
+            for (s, &(lo, hi, m)) in spans.iter().enumerate() {
                 let (cos_s, sin_s) = &rope_tables[s];
-                let q_s = heads(&yq.try_slice(1, s, s + 1)?, c.num_heads, &a.q_norm)?
+                let q_s = q_normed
+                    .try_slice(1, lo, hi)?
+                    .try_transpose(&[0, 2, 1, 3])?
                     .try_rope(cos_s, sin_s, false)?;
-                let k_s = heads(&yk.try_slice(1, s, s + 1)?, c.num_kv_heads, &a.k_norm)?
+                let k_s = k_normed
+                    .try_slice(1, lo, hi)?
+                    .try_transpose(&[0, 2, 1, 3])?
                     .try_rope(cos_s, sin_s, false)?;
-                let v_s = heads(&yv.try_slice(1, s, s + 1)?, c.num_kv_heads, &None)?;
+                let v_s = v_heads.try_slice(1, lo, hi)?.try_transpose(&[0, 2, 1, 3])?;
                 let (o_s, kv_s) = caches[s].attend_mode(i, &q_s, &k_s, &v_s, scale, self.attn_impl, fast)?;
                 new_kv[s].push(Some(kv_s));
                 slot_outs.push(
                     o_s.try_transpose(&[0, 2, 1, 3])?
-                        .try_reshape(&[1, 1, c.num_heads * c.head_dim])?,
+                        .try_reshape(&[1, m, c.num_heads * c.head_dim])?,
                 );
             }
             let o_refs: Vec<&Array> = slot_outs.iter().collect();
@@ -187,14 +232,14 @@ impl LlamaModel {
         }
 
         // Build final norm + lm_head before committing caches so any error leaves caches untouched.
-        let h_flat = x.try_reshape(&[b, c.hidden_size])?;
+        let h_flat = x.try_reshape(&[m_tot, c.hidden_size])?;
         let normed = self.norm.forward(&h_flat)?;
         let logits = match &self.lm_head {
             Some(head) => head.forward_with(&normed, mm)?,
             None => self.embed.linear().forward_with(&normed, mm)?,
         };
-        for ((ca, kv), lin) in caches.iter_mut().zip(new_kv).zip(new_lin) {
-            ca.commit(kv, lin, 1);
+        for (((ca, kv), lin), &(_, _, m)) in caches.iter_mut().zip(new_kv).zip(new_lin).zip(&spans) {
+            ca.commit(kv, lin, m);
         }
         Ok(logits)
     }

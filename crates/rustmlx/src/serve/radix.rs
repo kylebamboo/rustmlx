@@ -17,7 +17,7 @@ use super::tools::{ToolCallDelta, ToolStreamParser};
 use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::{KvCache, LlamaModel};
-use crate::qwen4::Qwen4MtpState;
+use crate::qwen4::{MtpRequestStats, Qwen4MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32_in_place};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
@@ -85,6 +85,7 @@ pub(super) struct ActiveJob {
     pub(super) started_at: Instant,
     pub(super) prefill_done_at: Option<Instant>,
     pub(super) pld_miss: bool,
+    pub(super) mtp_stats: MtpRequestStats,
 }
 
 pub(super) struct EngineSlot {
@@ -185,10 +186,11 @@ pub(super) fn sample_one(
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
     let key = Key::new(seed).fold_in(s32);
     if let Some((gs, trie)) = grammar {
+        let vocab = logits.size();
+        let mut need_dense = false;
         match gs.mask_evaluated_row(logits, trie)? {
             HostMaskStep::Forced(only_tok) => {
                 if params.mirostat == 2 {
-                    // Surprise of probability-1 token is `-log2(1) = 0`: `mu -= eta * (0 - tau)`.
                     sampler.mirostat_mu = reference::ops::add(
                         sampler.mirostat_mu,
                         reference::ops::mul(params.mirostat_eta, params.mirostat_tau),
@@ -196,10 +198,19 @@ pub(super) fn sample_one(
                 }
                 return Ok(only_tok);
             }
-            HostMaskStep::Masked(masked_row) => {
-                return sample_chain_f32_in_place(masked_row, params, sampler, key);
+            HostMaskStep::Sparse(pairs) => {
+                if let Some(tok) = reference::sampler::sample_token_sparse(pairs, vocab, params, sampler, key.0)
+                    .map_err(Error::InvalidArgument)?
+                {
+                    return Ok(tok);
+                }
+                need_dense = true;
             }
+            HostMaskStep::Masked(row) => return sample_chain_f32_in_place(row, params, sampler, key),
             HostMaskStep::Dormant => {}
+        }
+        if need_dense {
+            return sample_chain_f32_in_place(gs.materialize_sparse_into_dense(vocab), params, sampler, key);
         }
     }
     sample_chain(logits, params, sampler, key)
@@ -494,6 +505,7 @@ pub(super) fn step_slot(
                         reference::ops::mul(act.job.params.mirostat_eta, act.job.params.mirostat_tau),
                     );
                 }
+                act.mtp_stats.forced_tokens += 1;
                 if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
                     flush_pending_mtp(slot.mtp_state.as_ref())?;
                     return Ok(true);
@@ -549,22 +561,8 @@ pub(super) fn step_slot(
         let kd = mtp_draft_k.min(3).min(rem_budget);
         let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
         let g_draft = g_probe.as_mut().zip(vocab_trie);
-        let draft_sampling = crate::qwen4::DraftSampling {
-            params: &act.job.params,
-            state: &act.sampler,
-            seed: act.job.seed,
-            base_step: act.completion_tokens,
-        };
-        let draft = mtp.propose_draft_with_sampling(
-            model,
-            &prev_hc,
-            sampled,
-            ms,
-            stop_ids,
-            kd,
-            g_draft,
-            Some(&draft_sampling),
-        )?;
+        let draft =
+            mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft)?;
         if draft.is_empty() {
             let next = model.forward(&[sampled], &mut slot.cache, true)?;
             let nhc = slot.cache.qwen4_last_res_hc.take();
@@ -598,21 +596,16 @@ pub(super) fn step_slot(
             crate::eval(&roots)?;
         }
         slot.cached_tokens.push(sampled);
+        act.mtp_stats.draft_steps += 1;
+        act.mtp_stats.proposed += draft.len();
         for (i, &d_tok) in draft.iter().enumerate() {
             let row = all_logits.try_slice(0, i, i + 1)?;
-            let g_step = match (act.grammar_session.as_mut(), vocab_trie) {
-                (Some(gs), Some(tr)) => Some((gs, tr)),
-                _ => None,
-            };
-            let v_tok = sample_one(
-                &row,
-                &act.job.params,
-                &mut act.sampler,
-                g_step,
-                act.job.seed,
-                act.completion_tokens,
-            )?;
+            let g_step = act.grammar_session.as_mut().zip(vocab_trie);
+            let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens)?;
             let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
+            if v_tok == d_tok {
+                act.mtp_stats.accepted += 1;
+            }
             if done || v_tok != d_tok {
                 let keep = base_len + 1 + i;
                 slot.cache.truncate_speculative(keep)?;

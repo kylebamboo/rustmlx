@@ -35,4 +35,5 @@ pub mod reduce;
 pub mod rng;
 pub mod rope;
 pub mod sampler;
+mod sampler_sparse;
 pub mod sort;

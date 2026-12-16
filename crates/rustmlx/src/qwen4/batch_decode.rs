@@ -14,7 +14,10 @@ use crate::linear::{conv_of_rows, sigmoid_f32, silu_f32};
 use crate::nn::{KvCache, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result};
 
-struct SlotRope {
+struct SlotSpan {
+    lo: usize,
+    hi: usize,
+    m: usize,
     off: usize,
     off32: u32,
     end: u64,
@@ -22,25 +25,28 @@ struct SlotRope {
     sin: Array,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ple_batch_step(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ple_batch_tokens(
     ple: &PleLayer,
     res_hc: &Array,
     ple_emb: &Array,
     caches: &[&mut KvCache],
+    slots: &[SlotSpan],
     layer_idx: usize,
     hc: usize,
     d: usize,
     mm: crate::MatmulImpl,
     unit_d: &Array,
-) -> Result<(Array, Vec<Array>)> {
+    capture_spec_steps: bool,
+) -> Result<(Array, Vec<Array>, Vec<Vec<Array>>)> {
     let b = caches.len();
+    let m_tot = slots.last().map_or(0, |s| s.hi);
     let (dt, dev) = (res_hc.dtype(), res_hc.device());
     let hc_dim = hc * d;
 
-    // Batched projections across [1, B, ...] read ple.key and ple.value weights once.
+    // Batched projections across [1, M_tot, ...] read ple.key and ple.value weights once.
     let key = grouped_rms_norm_with(
-        &ple.key.forward_with(ple_emb, mm)?.try_reshape(&[1, b, hc, d])?,
+        &ple.key.forward_with(ple_emb, mm)?.try_reshape(&[1, m_tot, hc, d])?,
         &ple.norm_key,
         ple.eps,
         Some(unit_d),
@@ -57,14 +63,15 @@ fn ple_batch_step(
     let neg_or_zero = Array::try_where(&s.try_compare(&zero, CompareOp::Lt)?, &neg_one, &zero)?;
     let sgn = Array::try_where(&s.try_compare(&zero, CompareOp::Gt)?, &one, &neg_or_zero)?;
     let gate = sigmoid_f32(&sgn.try_binary(&mag, BinaryOp::Mul)?.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-    let gated = val.try_reshape(&[1, b, 1, d])?.try_binary(&gate, BinaryOp::Mul)?;
-    let normed = grouped_rms_norm_with(&gated, &ple.norm_conv, ple.eps, Some(unit_d))?.try_reshape(&[1, b, hc_dim])?;
+    let gated = val.try_reshape(&[1, m_tot, 1, d])?.try_binary(&gate, BinaryOp::Mul)?;
+    let normed = grouped_rms_norm_with(&gated, &ple.norm_conv, ple.eps, Some(unit_d))?.try_reshape(&[1, m_tot, hc_dim])?;
 
     let hist = ple.conv_kernel.saturating_sub(1) * ple.ngram_size;
     let mut conv_outs = Vec::with_capacity(b);
     let mut next_hists = Vec::with_capacity(b);
-    for (slot_i, ca) in caches.iter().enumerate() {
-        let normed_s = normed.try_slice(1, slot_i, slot_i + 1)?;
+    let mut all_step_hists = Vec::with_capacity(b);
+    for (ca, sl) in caches.iter().zip(slots) {
+        let normed_s = normed.try_slice(1, sl.lo, sl.hi)?;
         let prev_c = ca.qwen4_ple_conv.get(layer_idx).and_then(Option::as_ref);
         let padded = if hist == 0 {
             normed_s
@@ -80,21 +87,34 @@ fn ple_batch_step(
             Array::try_concatenate(&[h0, &normed_s], 1)?
         };
         let rows: Vec<Array> = (0..ple.conv_kernel)
-            .map(|k| padded.try_slice(1, k * ple.ngram_size, k * ple.ngram_size + 1))
+            .map(|k| padded.try_slice(1, k * ple.ngram_size, k * ple.ngram_size + sl.m))
             .collect::<Result<_>>()?;
         let conv_raw = conv_of_rows(&rows, &ple.conv_taps, dt)?;
-        let conv_out_s = silu_f32(&conv_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_reshape(&[1, 1, hc, d])?;
+        let conv_out_s = silu_f32(&conv_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_reshape(&[1, sl.m, hc, d])?;
         let next_hist = if hist == 0 {
             zero.try_broadcast_to(&[1, 0, hc_dim])?
         } else {
-            padded.try_slice(1, 1, 1 + hist)?.try_copy()?
+            padded.try_slice(1, sl.m, sl.m + hist)?.try_copy()?
         };
+        let mut step_hists = Vec::new();
+        if capture_spec_steps && sl.m > 1 {
+            step_hists.reserve(sl.m - 1);
+            for p in 1..sl.m {
+                let sh = if hist == 0 {
+                    next_hist.clone()
+                } else {
+                    padded.try_slice(1, p, p + hist)?.try_copy()?
+                };
+                step_hists.push(sh);
+            }
+        }
         conv_outs.push(conv_out_s);
         next_hists.push(next_hist);
+        all_step_hists.push(step_hists);
     }
     let refs: Vec<&Array> = conv_outs.iter().collect();
     let delta = gated.try_binary(&Array::try_concatenate(&refs, 1)?, BinaryOp::Add)?;
-    Ok((res_hc.try_binary(&delta, BinaryOp::Add)?, next_hists))
+    Ok((res_hc.try_binary(&delta, BinaryOp::Add)?, next_hists, all_step_hists))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -102,7 +122,7 @@ fn qsa_batch_select(
     idx: &QsaIndexer,
     h_attn: &Array,
     caches: &[&mut KvCache],
-    slots: &[SlotRope],
+    slots: &[SlotSpan],
     layer_idx: usize,
     rotary: usize,
     rope_theta: f64,
@@ -114,7 +134,7 @@ fn qsa_batch_select(
     let b_top = idx.top_k / r;
     let mut any_sparse = false;
     for sl in slots {
-        let t_k = sl.off + 1;
+        let t_k = sl.off + sl.m;
         let n_pool = t_k / r;
         if n_pool > MAX_EXACT_F32_POOLS {
             return Err(Error::Unsupported("QSA pool count exceeds 2^24 exact f32 index limit".into()));
@@ -123,7 +143,7 @@ fn qsa_batch_select(
         any_sparse |= n_pool > b_top;
     }
 
-    // Batched indexer projections across [1, B, D] read qk_proj / q_proj / k_proj weights once.
+    // Batched indexer projections across [1, M_tot, D] read qk_proj / q_proj / k_proj weights once.
     let q_out = idx.num_heads * idx.head_dim;
     let (q_all, k_all) = if any_sparse {
         if let Some(qk) = &idx.qk_proj {
@@ -142,9 +162,9 @@ fn qsa_batch_select(
     let mut sels = Vec::with_capacity(b);
     let mut next_ks = Vec::with_capacity(b);
     let mut next_pools = Vec::with_capacity(b);
-    for (s, (ca, sl)) in caches.iter().zip(slots).enumerate() {
-        let cur_s = h_attn.try_slice(1, s, s + 1)?;
-        let k_pre_s = k_all.try_slice(1, s, s + 1)?;
+    for (ca, sl) in caches.iter().zip(slots) {
+        let cur_s = h_attn.try_slice(1, sl.lo, sl.hi)?;
+        let k_pre_s = k_all.try_slice(1, sl.lo, sl.hi)?;
         let prev_ik = ca.qwen4_idx_k.get(layer_idx).and_then(Option::as_ref);
         let prev_ip = ca.qwen4_idx_pool.get(layer_idx).and_then(Option::as_ref);
         let (k_pool, next_k, next_pool) = idx.update_caches_and_pool(
@@ -162,18 +182,23 @@ fn qsa_batch_select(
         )?;
         next_ks.push(next_k);
         next_pools.push(next_pool);
-        let n_pool = (sl.off + 1) / r;
+        let n_pool = (sl.off + sl.m) / r;
         let sel_s = match k_pool.filter(|_| n_pool > b_top) {
             None => QsaSelection::AllCausal,
             Some(kp) => {
-                let q_pre_s = q_all.as_ref().map(|qa| qa.try_slice(1, s, s + 1)).transpose()?;
+                let q_pre_s = q_all.as_ref().map(|qa| qa.try_slice(1, sl.lo, sl.hi)).transpose()?;
                 let s_vis = idx.head_scores(&cur_s, q_pre_s, &kp, &sl.cos, &sl.sin, mm)?;
-                let p1 = sl.off + 1;
-                let nv = (p1 / r).min(n_pool);
-                let m0 = nv.min(b_top) * r + (p1 - nv * r);
-                let max_keys = (b_top * r).max(m0);
+                let mut row_counts = Vec::with_capacity(sl.m);
+                let mut max_keys = b_top * r;
+                for q_i in 0..sl.m {
+                    let p1 = sl.off + q_i + 1;
+                    let nv = (p1 / r).min(n_pool);
+                    let m_i = nv.min(b_top) * r + (p1 - nv * r);
+                    max_keys = max_keys.max(m_i);
+                    row_counts.push(m_i);
+                }
                 let (key_idx, counts) = super::qsa_select::try_qsa_select(&s_vis, sl.off, n_pool, r, b_top, max_keys)?;
-                QsaSelection::Gathered { key_idx, counts, row_counts: vec![m0], max_keys }
+                QsaSelection::Gathered { key_idx, counts, row_counts, max_keys }
             }
         };
         sels.push(sel_s);
@@ -181,17 +206,27 @@ fn qsa_batch_select(
     Ok((sels, next_ks, next_pools))
 }
 
-/// Ragged `B > 1` batched single-token decode for Qwen4 hybrid models, returning `[B, vocab_size]`.
-pub(crate) fn forward_batch_decode(
+/// Ragged `B >= 1` batched multi-token forward for Qwen4 hybrid models.
+///
+/// Flattens `slot_tokens[s]` of lengths `[m_0, ..., m_{B-1}]` (`M_tot = sum(m_s)`) into a single
+/// `[1, M_tot, D]` / `[1, M_tot, H_c, D]` pass so every model weight is read once across all
+/// slots (and `SparseMoe` automatically engages expert bucketing + `t1_moe_gguf_mm32` when
+/// `M_tot * top_k >= 33`), while updating each slot's independent KV/QSA/GDN/PLE state at its
+/// own context offset (`0-ULP` identical to sequential per-slot `forward_speculative` under `Exact`).
+///
+/// Returns flattened logits of shape `[M_tot, vocab_size]`, where slot `s`'s logits occupy rows
+/// `[sum(m_0..m_{s-1}) .. sum(m_0..m_s)]`.
+pub(crate) fn forward_batch_tokens(
     model: &LlamaModel,
     q4: &Qwen4Extra,
-    tokens: &[u32],
+    slot_tokens: &[&[u32]],
     caches: &mut [&mut KvCache],
+    capture_spec_steps: bool,
 ) -> Result<Array> {
-    let b = tokens.len();
+    let b = slot_tokens.len();
     if b == 0 || b != caches.len() {
         return Err(Error::InvalidArgument(format!(
-            "Qwen4 forward_batch_decode: tokens ({b}) must be non-empty and match caches ({})",
+            "Qwen4 forward_batch_tokens: slot_tokens ({b}) must be non-empty and match caches ({})",
             caches.len()
         )));
     }
@@ -202,13 +237,18 @@ pub(crate) fn forward_batch_decode(
         return Err(Error::Unsupported("Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash".into()));
     }
     let n = model.layers.len();
-    for (s, ca) in caches.iter().enumerate() {
+    let mut m_tot = 0usize;
+    for (s, (toks, ca)) in slot_tokens.iter().zip(caches.iter()).enumerate() {
+        if toks.is_empty() {
+            return Err(Error::InvalidArgument(format!("Qwen4 forward_batch_tokens: slot[{s}] has 0 tokens")));
+        }
+        m_tot += toks.len();
         if ca.poisoned {
             return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
         }
         if ca.num_layers() != n {
             return Err(Error::InvalidArgument(format!(
-                "Qwen4 forward_batch_decode: cache[{s}] has {} layers, model has {n}",
+                "Qwen4 forward_batch_tokens: cache[{s}] has {} layers, model has {n}",
                 ca.num_layers()
             )));
         }
@@ -224,23 +264,31 @@ pub(crate) fn forward_batch_decode(
     let fast_attn = model.exec_mode == crate::ExecMode::Fast;
 
     let mut slots = Vec::with_capacity(b);
-    for ca in caches.iter() {
+    let mut slot_ranges = Vec::with_capacity(b);
+    let mut flat_tokens = Vec::with_capacity(m_tot);
+    let mut cursor = 0usize;
+    for (&toks, ca) in slot_tokens.iter().zip(caches.iter()) {
+        let m = toks.len();
         let off = ca.len();
         let off32 = u32::try_from(off).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-        let end = (off + 1) as u64;
-        let (cos, sin) = crate::rope::scaled_tables(off32, 1, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
-        slots.push(SlotRope { off, off32, end, cos, sin });
+        let end = (off + m) as u64;
+        let (cos, sin) = crate::rope::scaled_tables(off32, m, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
+        let (lo, hi) = (cursor, cursor + m);
+        slots.push(SlotSpan { lo, hi, m, off, off32, end, cos, sin });
+        slot_ranges.push((lo, hi));
+        flat_tokens.extend_from_slice(toks);
+        cursor = hi;
     }
 
-    let emb = model.embed.forward(tokens, dev)?;
+    let emb = model.embed.forward(&flat_tokens, dev)?;
     let (dt, hc) = (emb.dtype(), q4.config.hc_count);
-    let mut res_hc = emb.try_reshape(&[1, b, 1, c.hidden_size])?.try_broadcast_to(&[1, b, hc, c.hidden_size])?.try_contiguous()?;
+    let mut res_hc = emb.try_reshape(&[1, m_tot, 1, c.hidden_size])?.try_broadcast_to(&[1, m_tot, hc, c.hidden_size])?.try_contiguous()?;
 
     let ple_emb = match (&q4.config.ple, &q4.ple_table) {
         (Some(pc), Some(tbl)) => {
             let mut parts = Vec::with_capacity(b);
-            for (s, ca) in caches.iter().enumerate() {
-                parts.push(tbl.gather(&ca.qwen4_prev_tokens, &tokens[s..s + 1], 1, pc, dt, dev)?);
+            for (&toks, ca) in slot_tokens.iter().zip(caches.iter()) {
+                parts.push(tbl.gather(&ca.qwen4_prev_tokens, toks, 1, pc, dt, dev)?);
             }
             let refs: Vec<&Array> = parts.iter().collect();
             Some(Array::try_concatenate(&refs, 1)?)
@@ -254,9 +302,29 @@ pub(crate) fn forward_batch_decode(
     let mut new_idx_k: Vec<Vec<Option<Array>>> = (0..b).map(|_| Vec::with_capacity(n)).collect();
     let mut new_idx_pool: Vec<Vec<Option<Array>>> = (0..b).map(|_| Vec::with_capacity(n)).collect();
     let mut new_ple_conv: Vec<Vec<Option<Array>>> = (0..b).map(|_| Vec::with_capacity(n)).collect();
+    let mut spec_lin: Vec<Vec<Vec<Option<crate::linear::LinearState>>>> = slots
+        .iter()
+        .map(|sl| {
+            if capture_spec_steps && sl.m > 1 {
+                (0..sl.m - 1).map(|_| Vec::with_capacity(n)).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut spec_ple: Vec<Vec<Vec<Option<Array>>>> = slots
+        .iter()
+        .map(|sl| {
+            if capture_spec_steps && sl.m > 1 {
+                (0..sl.m - 1).map(|_| Vec::with_capacity(n)).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
 
-    let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-        let y = y.try_reshape(&[1, 1, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+    let norm_heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+        let y = y.try_reshape(&[1, m_tot, nh, c.head_dim])?;
         match norm {
             Some(nm) => nm.forward(&y),
             None => Ok(y),
@@ -266,14 +334,21 @@ pub(crate) fn forward_batch_decode(
     for (i, (layer, ql)) in model.layers.iter().zip(&q4.layers).enumerate() {
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
-            let (r1, next_cs) = ple_batch_step(ple, &res_hc, pe, caches, i, hc, c.hidden_size, mm, &q4.unit_d)?;
+            let (r1, next_cs, step_cs) =
+                ple_batch_tokens(ple, &res_hc, pe, caches, &slots, i, hc, c.hidden_size, mm, &q4.unit_d, capture_spec_steps)?;
             res_hc = r1;
-            for (dst, nc) in new_ple_conv.iter_mut().zip(next_cs) {
+            for ((dst, nc), (sp_dst, scs)) in new_ple_conv.iter_mut().zip(next_cs).zip(spec_ple.iter_mut().zip(step_cs)) {
                 dst.push(Some(nc));
+                for (step_vec, sc) in sp_dst.iter_mut().zip(scs) {
+                    step_vec.push(Some(sc));
+                }
             }
         } else {
-            for dst in &mut new_ple_conv {
+            for (dst, sp_dst) in new_ple_conv.iter_mut().zip(&mut spec_ple) {
                 dst.push(None);
+                for step_vec in sp_dst {
+                    step_vec.push(None);
+                }
             }
         }
 
@@ -283,12 +358,15 @@ pub(crate) fn forward_batch_decode(
         let y_attn = match &layer.mixer {
             Mixer::Linear(la) => {
                 let prev_states: Vec<Option<&crate::linear::LinearState>> = caches.iter().map(|ca| ca.linear_state(i)).collect();
-                let (y, next_sts) = la.batch_decode_step(&h_attn, &prev_states, mm)?;
-                for (s, st) in next_sts.into_iter().enumerate() {
+                let (y, next_sts, all_steps) = la.batch_tokens_step(&h_attn, &slot_ranges, &prev_states, mm, capture_spec_steps)?;
+                for (s, (st, steps)) in next_sts.into_iter().zip(all_steps).enumerate() {
                     new_kv[s].push(None);
                     new_lin[s].push(Some(st));
                     new_idx_k[s].push(None);
                     new_idx_pool[s].push(None);
+                    for (step_vec, sl_st) in spec_lin[s].iter_mut().zip(steps) {
+                        step_vec.push(Some(sl_st));
+                    }
                 }
                 y
             }
@@ -315,19 +393,23 @@ pub(crate) fn forward_batch_decode(
                 let qkv = a.qkv.forward_with(&h_attn, mm)?;
                 let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                 let (yq, gate) = if a.output_gate {
-                    let qg = yq.try_reshape(&[1, b, c.num_heads, 2 * c.head_dim])?;
-                    let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, b, c.num_heads * c.head_dim])?;
+                    let qg = yq.try_reshape(&[1, m_tot, c.num_heads, 2 * c.head_dim])?;
+                    let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, m_tot, c.num_heads * c.head_dim])?;
                     (qg.try_slice(-1, 0, c.head_dim)?, Some(gate))
                 } else {
                     (yq.clone(), None)
                 };
+                // Hoist q_norm / k_norm across all M_tot tokens once (last-axis norm is 0-ULP identical).
+                let q_normed = norm_heads(&yq, c.num_heads, &a.q_norm)?;
+                let k_normed = norm_heads(yk, c.num_kv_heads, &a.k_norm)?;
+                let v_heads = yv.try_reshape(&[1, m_tot, c.num_kv_heads, c.head_dim])?;
 
                 let mut slot_outs = Vec::with_capacity(b);
                 for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {
-                    let q_s = heads(&yq.try_slice(1, s, s + 1)?, c.num_heads, &a.q_norm)?.try_rope(&sl.cos, &sl.sin, false)?;
-                    let k_s = heads(&yk.try_slice(1, s, s + 1)?, c.num_kv_heads, &a.k_norm)?.try_rope(&sl.cos, &sl.sin, false)?;
-                    let v_s = heads(&yv.try_slice(1, s, s + 1)?, c.num_kv_heads, &None)?;
-                    let need = sl.off + 1;
+                    let q_s = q_normed.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(&sl.cos, &sl.sin, false)?;
+                    let k_s = k_normed.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(&sl.cos, &sl.sin, false)?;
+                    let v_s = v_heads.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?;
+                    let need = sl.off + sl.m;
                     let target = ca.config().rows_at(need);
                     let (kn, vn) = (ca.store_rows(&k_s)?, ca.store_rows(&v_s)?);
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
@@ -340,7 +422,10 @@ pub(crate) fn forward_batch_decode(
                     };
                     new_kv[s].push(Some((kb, vb)));
                     new_lin[s].push(None);
-                    slot_outs.push(o_s.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, 1, c.num_heads * c.head_dim])?);
+                    for step_vec in &mut spec_lin[s] {
+                        step_vec.push(None);
+                    }
+                    slot_outs.push(o_s.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, sl.m, c.num_heads * c.head_dim])?);
                 }
                 let o_refs: Vec<&Array> = slot_outs.iter().collect();
                 let o = Array::try_concatenate(&o_refs, 1)?;
@@ -361,13 +446,13 @@ pub(crate) fn forward_batch_decode(
 
     // Build head_hc, logits, and captured res_hc slices BEFORE committing any cache (atomic error).
     let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, mm, Some(&q4.unit_d))?;
-    let logits = model.logits_from_hidden(&head_out.try_reshape(&[b, c.hidden_size])?)?;
+    let logits = model.logits_from_hidden(&head_out.try_reshape(&[m_tot, c.hidden_size])?)?;
     let captured_hc: Vec<Option<Array>> = caches
         .iter()
-        .enumerate()
-        .map(|(s, ca)| {
+        .zip(&slots)
+        .map(|(ca, sl)| {
             if ca.qwen4_capture_res_hc {
-                Ok(Some(res_hc.try_slice(1, s, s + 1)?.try_copy()?))
+                Ok(Some(res_hc.try_slice(1, sl.lo, sl.hi)?.try_copy()?))
             } else {
                 Ok(None)
             }
@@ -385,10 +470,10 @@ pub(crate) fn forward_batch_decode(
             std::mem::take(&mut new_idx_k[s]),
             std::mem::take(&mut new_idx_pool[s]),
             std::mem::take(&mut new_ple_conv[s]),
-            &tokens[s..s + 1],
+            slot_tokens[s],
             hist_toks,
-            Vec::new(),
-            Vec::new(),
+            std::mem::take(&mut spec_lin[s]),
+            std::mem::take(&mut spec_ple[s]),
         );
     }
     Ok(logits)
