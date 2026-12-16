@@ -68,8 +68,9 @@ RX_INSTANTIATE("gdr_t1_f32_e8", rx_gdr_t1_f32, 8)
 
 struct RxGdnPreParams {
     uint hk, hv, dk, dv;
-    uint kk, c_total, write_conv_f32, t;
+    uint kk, c_total, bl_rs, t;
     float eps, q_scale;
+    uint al_rs, _pad;
 };
 
 static inline float rx_gdn_silu(float x) { return x / (1.0f + rx_exp(-x)); }
@@ -158,9 +159,9 @@ template <typename T>
         }
         if (tid == 0u) {
             const ulong th = ulong(ti) * P.hv + h;
-            const float bf = T::load(bl[th]);
+            const float bf = T::load(bl[ulong(ti) * P.bl_rs + h]);
             b_out[th] = canon(T::load(T::store(rx_gdn_sigmoid(bf))));
-            const float af = T::load(al[th]) + dt_bias[h];
+            const float af = T::load(al[ulong(ti) * P.al_rs + h]) + dt_bias[h];
             a_out[th] = canon(rx_exp(neg_a[h] * rx_gdn_softplus(af)));
         }
     }
@@ -172,7 +173,7 @@ RX_INSTANTIATE("gdn_pre_t1_bf16", rx_gdn_pre_t1, RxBF16)
 
 struct RxGdnPostParams {
     uint hv, dv, out_tiled_hk, norm_w_f32;
-    uint sigmoid_gate, t, _pad1, _pad2;
+    uint sigmoid_gate, t, z_rs, _pad2;
     float eps, _pad3;
 };
 
@@ -213,7 +214,7 @@ template <typename T>
         const float m = (P.norm_w_f32 != 0u)
             ? (n * nw_f32[d])
             : T::load(T::store(n * T::load(nw_t[d])));
-        const float zf = T::load(z[base + d]);
+        const float zf = T::load(z[ulong(ti) * P.z_rs + ulong(h) * P.dv + d]);
         const float gate = (P.sigmoid_gate != 0u) ? rx_gdn_sigmoid(zf) : rx_gdn_silu(zf);
         out[dst_base + d] = T::store(m * gate);
     }

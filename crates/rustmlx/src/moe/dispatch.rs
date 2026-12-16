@@ -73,17 +73,20 @@ pub(crate) fn encode_gpu(
         }
         Prim::RouteTopK { k } => {
             let x = &inputs[0];
+            let rs = if x.shape()[0] <= 1 { x.shape()[1] } else { x.strides()[0] as usize };
             enc.set_pipeline(&*ctx.pipeline(&format!("moe_route_topk_{}", x.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, out.buffer(), 0);
             enc.set_value(2, u32_of(x.shape()[1], "experts")?);
             enc.set_value(3, k);
             enc.set_value(4, u32_of(x.offset(), "route offset")?);
+            enc.set_value(5, u32_of(rs, "route row_stride")?);
             enc.dispatch_threadgroups(MTLSize::x(x.shape()[0]), MTLSize::x(THREADGROUP));
             Ok(1)
         }
         Prim::RouteWeights { norm } => {
             let (x, idx) = (&inputs[0], &inputs[1]);
+            let rs = if x.shape()[0] <= 1 { x.shape()[1] } else { x.strides()[0] as usize };
             enc.set_pipeline(&*ctx.pipeline(&format!("moe_route_weights_{}_{}", x.dtype().name(), dt.name()))?);
             enc.set_buffer(0, ins[0].buffer(), 0);
             enc.set_buffer(1, ins[1].buffer(), idx.offset() * 4);
@@ -92,6 +95,7 @@ pub(crate) fn encode_gpu(
             enc.set_value(4, u32_of(idx.shape()[1], "slots")?);
             enc.set_value(5, u32_of(x.offset(), "route offset")?);
             enc.set_value(6, u32::from(norm));
+            enc.set_value(7, u32_of(rs, "route row_stride")?);
             enc.dispatch_threadgroups(MTLSize::x(x.shape()[0]), MTLSize::x(THREADGROUP));
             Ok(1)
         }
@@ -481,9 +485,10 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let x = &inputs[0];
             let xb = bits_of(&ins[0], x)?;
             let (t, e) = (x.shape()[0], x.shape()[1]);
+            let rs = if t <= 1 { e } else { x.strides()[0] as usize };
             let f32b = |v: f32| f32::from_bits(Dtype::F32.store(v));
             let p_row = |r: usize| -> Vec<f32> {
-                let row: Vec<f32> = (0..e).map(|c| x.dtype().load(xb[x.offset() + r * e + c])).collect();
+                let row: Vec<f32> = (0..e).map(|c| x.dtype().load(xb[x.offset() + r * rs + c])).collect();
                 reference::norm::softmax_row(&row).into_iter().map(f32b).collect()
             };
             if let Prim::RouteTopK { k } = prim {

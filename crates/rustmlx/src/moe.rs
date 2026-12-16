@@ -487,7 +487,11 @@ pub fn route(logits: &Array, k: usize, norm: bool, dt: Dtype) -> Result<(Array, 
     if k == 0 || k > e || e > MAX_EXPERTS || !dt.is_float() {
         return Err(fail());
     }
-    let l = logits.try_contiguous()?;
+    let l = if logits.strides()[1] == 1 && logits.strides()[0] >= 0 && u32::try_from(logits.strides()[0]).is_ok() {
+        logits.clone()
+    } else {
+        logits.try_contiguous()?
+    };
     let idx = Array::op(Prim::RouteTopK { k: k as u32 }, Dtype::U32, vec![t, k], l.device(), vec![l.clone()])?;
     let w = Array::op(Prim::RouteWeights { norm }, dt, vec![t, k], l.device(), vec![l, idx.clone()])?;
     Ok((idx, w))

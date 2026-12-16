@@ -1,13 +1,6 @@
-// Mixture of experts (docs/FP_CONTRACT.md "Mixture of experts"). Twin of
-// crates/reference/src/moe.rs (top-k) and the CPU stream of the gathered matmul.
-//
-// - moe_topk: per row, the k entries first in the selection order (larger first, flushed,
-//   -0 == +0, ties to the lower index, NaN last), written in ascending index order.
-// - gather_qmatvec / gather_qmatmul / gather_matmul: y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T
-//   for packed experts W [E, N, K] (MLX-quantised or dense). Every output is defined as
-//   quantized_matmul's (segmented chains over f32 weights) / matmul's (one chain); only the
-//   schedule differs. An index
-//   >= E gives a row of the canonical NaN. Buffers bound are fixed (never one per expert).
+// Mixture of experts (docs/FP_CONTRACT.md "Mixture of experts"): twin of reference::moe + CPU.
+// - moe_topk / moe_route_*: selection order (larger first, flushed, ties -> lower, NaN last).
+// - gather_*: y[t, j] = x[t, j] @ W[idx[t, j]]^T (idx >= E -> canonical NaN; fixed bindings).
 
 // Must match `kernels::GatherParams::to_bytes`.
 struct RxGatherParams {
@@ -103,6 +96,7 @@ template <typename T>
                                constant uint&                 E [[buffer(2)]],
                                constant uint&                 K [[buffer(3)]],
                                constant uint&             x_off [[buffer(4)]],
+                               constant uint&        row_stride [[buffer(5)]],
                                uint row  [[threadgroup_position_in_grid]],
                                uint tid  [[thread_position_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
@@ -111,7 +105,7 @@ template <typename T>
     threadgroup uint keys[RX_MOE_MAX_E];
     threadgroup ushort idx[RX_MOE_MAX_E];
     threadgroup uint sg_sums[RX_TG / RX_SIMD];
-    device const typename T::bits* xr = x + x_off + ulong(row) * E;
+    device const typename T::bits* xr = x + x_off + ulong(row) * row_stride;
     float m, s;
     rx_route_softmax<T>(xr, E, tid, lane, sg, partial, m, s);
     for (uint e = tid; e < E; e += RX_TG) keys[e] = rx_desc_key(RxF32::load(RxF32::store(rx_exp(T::load(xr[e]) - m) / s)));
@@ -126,12 +120,13 @@ template <typename T, typename W>
                                   constant uint&                 K    [[buffer(4)]],
                                   constant uint&             x_off    [[buffer(5)]],
                                   constant uint&              norm    [[buffer(6)]],
+                                  constant uint&        row_stride    [[buffer(7)]],
                                   uint row  [[threadgroup_position_in_grid]],
                                   uint tid  [[thread_position_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[RX_TG / RX_SIMD];
-    device const typename T::bits* xr = x + x_off + ulong(row) * E;
+    device const typename T::bits* xr = x + x_off + ulong(row) * row_stride;
     device const uint* ir = idx + ulong(row) * K;
     float m, s;
     rx_route_softmax<T>(xr, E, tid, lane, sg, partial, m, s);

@@ -520,7 +520,7 @@ impl SparseMoe {
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let (logits, sh_gate_raw) = if t <= 32
+        let (logits, sh_gate_raw) = if t <= 64
             && let Some(s) = &self.shared
             && let Some(g) = &s.gate
             && let Some(fused) = lookup_router_shared_gate(&self.router, g)
@@ -530,6 +530,12 @@ impl SparseMoe {
             (both.try_slice(1, 0, e)?, Some(both.try_slice(1, e, e + 1)?))
         } else {
             (self.router.forward_with(&h, mm)?, None)
+        };
+        // Emit shared-expert MLP before routed experts so the concurrent scheduler overlaps it
+        // with `RouteTopK`, `RouteWeights`, and `moe_bucket` barriers (`0-ULP` identical).
+        let sh_mlp_out = match &self.shared {
+            Some(s) => Some(s.mlp.forward_with(&h, mm)?),
+            None => None,
         };
         let (idx, w, hb) = if self.sigmoid_pre_input {
             let l32 = logits.try_astype(Dtype::F32)?;
@@ -571,8 +577,7 @@ impl SparseMoe {
         } else {
             combine(&w, &y)?
         };
-        if let Some(s) = &self.shared {
-            let mut sh = s.mlp.forward_with(&h, mm)?;
+        if let (Some(s), Some(mut sh)) = (&self.shared, sh_mlp_out) {
             if let Some(g) = &s.gate {
                 let g_out = match sh_gate_raw {
                     Some(raw) => raw.try_broadcast_to(&[t, d])?,

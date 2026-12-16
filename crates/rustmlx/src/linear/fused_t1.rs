@@ -17,25 +17,27 @@ struct GdnPreParams {
     dv: u32,
     kk: u32,
     c_total: u32,
-    write_conv_f32: u32,
+    bl_rs: u32,
     t: u32,
     eps: f32,
     q_scale: f32,
+    al_rs: u32,
 }
 
 impl GdnPreParams {
-    fn to_bytes(&self) -> [u8; 40] {
-        let mut out = [0u8; 40];
+    fn to_bytes(&self) -> [u8; 48] {
+        let mut out = [0u8; 48];
         out[0..4].copy_from_slice(&self.hk.to_ne_bytes());
         out[4..8].copy_from_slice(&self.hv.to_ne_bytes());
         out[8..12].copy_from_slice(&self.dk.to_ne_bytes());
         out[12..16].copy_from_slice(&self.dv.to_ne_bytes());
         out[16..20].copy_from_slice(&self.kk.to_ne_bytes());
         out[20..24].copy_from_slice(&self.c_total.to_ne_bytes());
-        out[24..28].copy_from_slice(&self.write_conv_f32.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.bl_rs.to_ne_bytes());
         out[28..32].copy_from_slice(&self.t.to_ne_bytes());
         out[32..36].copy_from_slice(&self.eps.to_ne_bytes());
         out[36..40].copy_from_slice(&self.q_scale.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.al_rs.to_ne_bytes());
         out
     }
 }
@@ -47,6 +49,7 @@ struct GdnPostParams {
     norm_w_f32: u32,
     sigmoid_gate: u32,
     t: u32,
+    z_rs: u32,
     eps: f32,
 }
 
@@ -59,11 +62,22 @@ impl GdnPostParams {
         out[12..16].copy_from_slice(&self.norm_w_f32.to_ne_bytes());
         out[16..20].copy_from_slice(&self.sigmoid_gate.to_ne_bytes());
         out[20..24].copy_from_slice(&self.t.to_ne_bytes());
-        // 24..32: _pad1..2
+        out[24..28].copy_from_slice(&self.z_rs.to_ne_bytes());
         out[32..36].copy_from_slice(&self.eps.to_ne_bytes());
-        // 36..40: _pad3
         out
     }
+}
+
+fn keep_unit_last_stride(a: &Array) -> Result<Array> {
+    if a.ndim() == 3 && a.strides()[2] == 1 && a.strides()[1] >= 0 && u32::try_from(a.strides()[1]).is_ok() {
+        Ok(a.clone())
+    } else {
+        a.try_contiguous()
+    }
+}
+
+fn row_stride_3d(a: &Array, default: u32) -> u32 {
+    if a.ndim() == 3 && a.shape()[1] > 1 { a.strides()[1] as u32 } else { default }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,10 +109,11 @@ pub(crate) fn encode_pre_gpu(
         dv,
         kk,
         c_total,
-        write_conv_f32: 0,
+        bl_rs: row_stride_3d(&inputs[2], hv),
         t,
         eps: 1e-6,
         q_scale: reference::ops::rsqrt(dk as f32),
+        al_rs: row_stride_3d(&inputs[3], hv),
     };
     enc.set_bytes(7, &params.to_bytes());
     let grid = MTLSize::new((2 * hk + hv) as usize, t as usize, 1);
@@ -135,6 +150,7 @@ pub(crate) fn encode_post_gpu(
         norm_w_f32: u32::from(inputs[1].dtype() == Dtype::F32),
         sigmoid_gate: u32::from(sigmoid_gate),
         t,
+        z_rs: row_stride_3d(&inputs[2], hv * dv),
         eps: f32::from_bits(eps_bits),
     };
     enc.set_bytes(4, &params.to_bytes());
@@ -216,6 +232,8 @@ pub(crate) fn run_pre_cpu(
         dt.load(dt.store(silu_cpu(c_dt)))
     };
 
+    let bl_rs = row_stride_3d(&inputs[2], hv as u32) as usize;
+    let al_rs = row_stride_3d(&inputs[3], hv as u32) as usize;
     for ti in 0..t {
         // Q and K heads
         for tg in 0..2 * hk {
@@ -247,9 +265,9 @@ pub(crate) fn run_pre_cpu(
                 out[v_off + d] = Dtype::F32.store(conv_silu(ti, c_base + d));
             }
             let th = ti * hv + h;
-            let bf = dt.load(bl_b[bo + th]);
+            let bf = dt.load(bl_b[bo + ti * bl_rs + h]);
             let beta_v = dt.load(dt.store(sigmoid_cpu(bf)));
-            let af = add(dt.load(al_b[ao + th]), f32::from_bits(dtb_b[dtbo + h]));
+            let af = add(dt.load(al_b[ao + ti * al_rs + h]), f32::from_bits(dtb_b[dtbo + h]));
             let alpha_v = reference::math::exp_f32(mul(f32::from_bits(na_b[nao + h]), softplus_cpu(af)));
             out[2 * t_nk + t_nv + th] = Dtype::F32.store(alpha_v);
             out[2 * t_nk + t_nv + t_hv + th] = Dtype::F32.store(beta_v);
@@ -284,9 +302,11 @@ pub(crate) fn run_post_cpu(
     let nw_dt = inputs[1].dtype();
     let mut out = vec![0u32; t * hv * dv];
 
+    let z_rs = row_stride_3d(&inputs[2], (hv * dv) as u32) as usize;
     for ti in 0..t {
         for h in 0..hv {
             let base = (ti * hv + h) * dv;
+            let z_base = ti * z_rs + h * dv;
             let mut o_vals = vec![0.0f32; dv];
             let mut sq = vec![0.0f32; dv];
             for d in 0..dv {
@@ -310,7 +330,7 @@ pub(crate) fn run_post_cpu(
                 } else {
                     dt.load(dt.store(mul(n, nw)))
                 };
-                let zf = dt.load(zb[zo + base + d]);
+                let zf = dt.load(zb[zo + z_base + d]);
                 let gate = if sigmoid_gate { sigmoid_cpu(zf) } else { silu_cpu(zf) };
                 out[dst_base + d] = dt.store(mul(m, gate));
             }
@@ -359,8 +379,8 @@ pub(crate) fn forward_t1_fused(
     let pre_ins = vec![
         xp.try_contiguous()?,
         conv_w.try_contiguous()?,
-        bl.try_contiguous()?,
-        al.try_contiguous()?,
+        keep_unit_last_stride(bl)?,
+        keep_unit_last_stride(al)?,
         dt_bias.try_contiguous()?,
         neg_a.try_contiguous()?,
     ];
@@ -397,7 +417,7 @@ pub(crate) fn forward_t1_fused(
         capture_spec_steps,
     )?;
 
-    let post_ins = vec![y.try_contiguous()?, norm_w.try_contiguous()?, z.try_contiguous()?];
+    let post_ins = vec![y.try_contiguous()?, norm_w.try_contiguous()?, keep_unit_last_stride(z)?];
     let post = Array::op(
         Prim::GdnPostNormT1 {
             hv: hv as u32,
