@@ -323,19 +323,28 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
   - `rustmlx steer`: frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; [STEER_RESULTS.md](STEER_RESULTS.md)).
   - **Build & CI velocity:** per-domain 8-way sharded `MTLBinaryArchive` (`kern.osversion` + GPU + source key, `FailOnBinaryArchiveMiss`, debounced reopen-flush + `atexit` flush) and multi-core `policy::run_tests` (`make check` across 94 binaries in ~2m).
 
+## Wave 5: T1 QMV split, native MLA (`DeepSeek2` / `GLM-4.7-Flash` / `GLM-5.3`), speculative decoding & shader lint (done)
+
+- **T1 QMV register split, all 17 GGUF formats & native `float4(vec)` loads (`msl/fast/`):**
+  - Extended T1 fused `gguf_mm_t1.metal` + `gguf_qmv_t1.metal` to all **17** GGUF formats (adding `IQ2_XXS/XS/S` and `IQ3_XXS/S`), split `t1_gguf_qmv` into dedicated low-register `m1`/`m4`/`m7` kernels + `t1_gguf_qmv_act` (cutting Qwen4 `tq=4` MTP verify QMV `18.54 ms -> 8.80 ms`, `-49.5%`, `3.08x -> 1.49x` scaling), and vectorized `vec<T, 4>` + native `float4(vec)` decode loads across `mla_attn_t1`, `gguf_qmv_t1`, `moe_qmv_t1`, `moe_mm_t1`, and `flash_decode_t1` (with `shader_lint.rs` enforcing native vector casts, clamped `fast::tanh`, and zero raw `metal::*` / `volatile` in `make check`).
+- **Unified speculative decoding (`spec.rs`, `generate --draft-model --draft-k`, `tests/speculative.rs`):**
+  - Generic draft-model + target-verify loop with rollback and exact residual sampling; 100% greedy parity verified on real Qwen3-8B self-speculation.
+- **Native MLA (`DeepSeek-V2/V3/R1`, `Kimi K2`, `GLM-4.7-Flash 30B-A3B`) & GLM-5.3 primitives (`mla.rs`, `deepseek2.rs`, `glm5.rs`, `mla_attn_t1.metal`, `mla_prefill_t1.metal`):**
+  - Absorbed `W_uk`/`W_uv` latent attention over a single-head compressed KV cache (`KvCache::mla_kv` with CoW-safe in-place `WriteSlice` donation), V3 sigmoid grouped top-k MoE routing, T2 `0-ULP` `Prim::MlaAttention`, T1 Q-tiled `simdgroup_matrix` FlashMLA prefill (`t1_attn_mla_prefill`, 30 KiB SRAM, zero `P_scores` scratch), and single-pass `vec4` Split-K decode (`t1_attn_mla_splitk`).
+  - Verified on real 47-layer **GLM-4.7-Flash 30B-A3B** (`UD-Q4_K_XL`, `glm4` BPE pre-tokenizer, `key_length_mla`/`value_length_mla`): `320 tok/s` (`6.40 s`) `2k` BF16 prefill, **`45.6 tok/s`** `2k` decode (`3.06×` over `--exact` `14.9 tok/s`, `t1_mla_attn` `2.88 ms`), `25.5 tok/s` `10k` decode, 100% 64-tok parity across `F32`/`BF16`/`F16` KV and `--exact`.
+  - Shipped `0-ULP` GPU == CPU GLM-5.3 primitives (`tests/glm5_components.rs`): KDA channel-wise diagonal decay (`gdr_kda_f32`), mHC Sinkhorn-Knopp doubly-stochastic residual mixer, and causal DSA top-k indexer + `DsaIndexShareCache` + sparse latent attention.
+
 ## What remains (prioritised)
 
-1. **Raw `T_q = 1` single-token decode & remaining `T1` attention/decode headroom:**
-   - Dual-mode `ExecMode::Fast` (`simdgroup_matrix` dense, 12-format fused GGUF, batched MoE, and Flash Attention prefill) shipped (`1.36×–1.56×` GPU prefill speedup; `KLD = 7.24e-7`, `100.0%` top-1 match vs `--exact`). Remaining compute headroom:
-     - Fuse `GatedDeltaNet` recurrent decode steps (`30` linear layers/tok on Qwen4/Qwen3.5) and merge remaining unstacked GGUF projections (`0-ULP` T2).
-     - Extend T1 `simdgroup_matrix` prefill to Qwen4 QSA (`qsa_attention`) and Inkling 2 `rel_sink_attention`, add split-K decode attention P·V reduction, and resident cross-chunk score scratch at 128k.
-2. **True `B > 1` continuous batching, block-table paged KV pool (Plan E), & `kqueue` HTTP ingress:**
+1. **True `B > 1` continuous batching, block-table paged KV pool (Plan E), & `kqueue` HTTP ingress:**
    - Replace thread-per-connection sockets in `rustmlx::serve` with a zero-dependency `kqueue` event loop + non-blocking admission tokenization, while keeping `kernels`/`eval`/`reference` synchronous.
    - Add ragged multi-slot batched decode (`B > 1` sharing one weight read per step) over a refcounted block-table `KvPool` (`[blocks, Hkv, 256, D]`), preserving `0-ULP` single-sequence equivalence.
+2. **Incremental single-sequence kernel polish (demand-driven):**
+   - Long-context (`10k+`) MLA decode & prefill tuning (software-pipelined K double-buffering, `W_uk`/`W_uv` + FP16 `attn_q_b` dense-mm slice, `half4` SRAM staging in prefill attention if profiles justify it).
+   - End-to-end `glm_moe_dsa` GGUF loader wiring once a real `GLM-5.3` / `GLM-5.3-Flash` GGUF checkpoint with `blk.N.indexer_*` / KDA / mHC tensors is published.
 3. **Hardware FP baselines on M1, M2, and M5 (`Portability` below):**
-   - `Apple M3 Ultra` and `Apple M4 Pro` baselines are committed (`0` mismatches). Collect and commit `scripts/fp-baseline.sh --tests` records on M1 (Apple7), M2 (Apple8), and M5 (Apple10).
-4. **Demand-driven architectures, VLM encoders & niche quants:**
-   - **Native MLA** (`DeepSeek-V2/V3/R1` absorbed latent `[c_kv | k_rope]` cache, `Later: native MLA` below) when a concrete checkpoint is targeted.
+   - `Apple M3 Ultra` and `Apple M4 Pro` baselines are committed (`0` mismatches). Collect and commit `scripts/fp-baseline.sh --tests` records on M1 (Apple7), M2 (Apple8), and M5 (Apple10); `GpuCaps::metal4_tensor` is plumbed for future M5 Metal-4 tensor ops.
+4. **Demand-driven extensions (parked):**
    - **Vision towers (VLM)** for Qwen3/3.5-VL, Gemma 4, and Llama 4 multimodal inputs.
    - **Niche GGUF quants & offline quantiser threading:** `IQ1_S`/`IQ1_M`, `TQ1_0`/`TQ2_0`, `MXFP4`/`NVFP4` decoders, `IQ2`/`IQ3` encoders, and multi-threaded byte-identical CPU `rustmlx quantize`.
 
@@ -397,29 +406,9 @@ a committed baseline.
   if ever, is a separately contracted path.
 - GitHub's macOS arm64 runners are VMs without Metal access, so CI cannot collect baselines.
 
-## Later: native MLA (Multi-head Latent Attention)
-Only when a concrete MLA checkpoint is wanted (DeepSeek-V2/V3/R1 and converted models; Qwen
-and Llama use GQA). MLA is an architecture, not a new primitive. It trains a low-rank
-bottleneck so the cache holds per token only
-- a content latent `c_kv = W_DKV h` (e.g. 512), and
-- a small decoupled RoPE key (e.g. 64),
+## Native MLA (Multi-head Latent Attention) — done
 
-so 576 scalars per token per layer. Compare about 2048 for GQA with 8 KV heads and 32768 for full
-MHA with 128 heads of 128. Keys and values come from up-projections:
-`k_c = W_UK c_kv`, `v_c = W_UV c_kv`. RoPE does not commute with the compression, so each key is
-split into a content part from the latent (not rotated) and a positional slice that gets RoPE and is
-cached separately. A score is the sum of the two contributions.
-- Loader: a config-gated branch reading the down/up projections (`kv_a`/`kv_b` or equivalent) and the
-  decoupled-RoPE weights instead of `k_proj`/`v_proj`.
-- Cache: latent plus RoPE key instead of per-head K/V. It can be quantised too (orthogonal to MLA, as
-  is GQA).
-- Attention, two options. (a) Reconstruct K/V by up-projection, then use the existing kernels.
-  (b) Absorb `W_UK` into the query projection, so scores are taken directly against the latent and
-  full K is never built. (b) is the usual practical form.
-- Exactness: only linear layers, the owned RoPE tables and attention, so no new FP rules. The
-  contract must fix the order of operations (the reconstructed or the absorbed form; they differ
-  numerically, so a model is defined by one of them). GPU == CPU bit for bit on the same latent
-  cache.
+Shipped in Wave 5 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`; see `Wave 5` above). Absorbed `W_uk`/`W_uv` attention operates directly on the compressed single-head latent KV cache (`[B, 1, cap, d_c + d_r]`, 576 scalars/tok/layer vs 2048 for GQA-8 or 32768 for MHA-128), with `0-ULP` `GPU == CPU` under `--exact` (`Prim::MlaAttention`) and T1 `simdgroup_matrix` FlashMLA prefill + single-pass `vec4` Split-K decode under `ExecMode::Fast`.
 
 ## Later / optional: parallelism
 

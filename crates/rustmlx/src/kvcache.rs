@@ -33,6 +33,8 @@ pub use checkpoint::checkpoints_taken;
 pub(crate) use checkpoint::{KvPrefixSnapshot, KvSharedPrefix};
 mod estimate;
 mod ops;
+pub mod pool;
+pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, SeqBlocks};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok};

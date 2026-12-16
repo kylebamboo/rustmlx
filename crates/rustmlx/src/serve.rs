@@ -28,13 +28,14 @@ use chat::{
     ChatMessage, ChatRenderConfig, ThoughtProtocol, json_quote, parse_messages, thinking_disabled,
 };
 use engine::{GenerationJob, JobEvent, SharedScheduler, run_engine_loop};
+use watcher::ConnQueue;
 use http::{
     HttpRequest, begin_sse, read_request, write_cors_preflight, write_error, write_json,
     write_sse_data,
 };
 use params::parse_gen_opts;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -164,7 +165,8 @@ pub fn serve_with_listener(
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
 
     let max_conns = (cfg.slots.saturating_mul(64)).max(1024);
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let http_workers = cfg.slots.saturating_mul(4).clamp(8, 32);
+    let conn_q = ConnQueue::new(max_conns);
     let prefill_chunk = cfg.prefill_chunk;
     let mut kv_cfg = cfg.kv_config;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
@@ -174,31 +176,41 @@ pub fn serve_with_listener(
             let sched_watch = Arc::clone(&sched);
             scope.spawn(move || watcher.run_loop(|| sched_watch.is_shutdown()));
         }
-        let sched_accept = Arc::clone(&sched);
-        let active_accept = Arc::clone(&active_conns);
-        scope.spawn(move || {
-            for incoming in listener.incoming() {
-                if sched_accept.is_shutdown() {
-                    break;
-                }
-                let Ok(mut stream) = incoming else {
-                    continue;
-                };
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-                let cur = active_accept.fetch_add(1, Ordering::AcqRel);
-                if cur >= max_conns {
-                    active_accept.fetch_sub(1, Ordering::AcqRel);
-                    let _ = write_error(&mut stream, 503, "server_busy", "too many concurrent HTTP connections");
-                    continue;
-                }
-                let st_sched = Arc::clone(&sched_accept);
-                let st_conns = Arc::clone(&active_accept);
-                scope.spawn(move || {
+        for _ in 0..http_workers {
+            let q = Arc::clone(&conn_q);
+            let st_sched = Arc::clone(&sched);
+            scope.spawn(move || {
+                while let Some(mut stream) = q.pop() {
                     handle_connection(&mut stream, &st_sched, tok);
-                    st_conns.fetch_sub(1, Ordering::AcqRel);
-                });
+                }
+            });
+        }
+        let sched_accept = Arc::clone(&sched);
+        let q_accept = Arc::clone(&conn_q);
+        let _ = listener.set_nonblocking(true);
+        scope.spawn(move || {
+            while !sched_accept.is_shutdown() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+                        if let Err(mut full_stream) = q_accept.try_push(stream)
+                            && !sched_accept.is_shutdown()
+                        {
+                            let _ = full_stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+                            let _ = write_error(&mut full_stream, 503, "server_busy", "too many concurrent HTTP connections");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
             }
+            q_accept.close();
         });
 
         if let Some(tx) = on_ready {
@@ -210,6 +222,7 @@ pub fn serve_with_listener(
             .unwrap_or(crate::qwen4::QWEN4_MTP_DEFAULT_K);
         let res = run_engine_loop(model, tok, &sched, kv_cfg, prefill_chunk, mtp_k);
         sched.signal_shutdown();
+        conn_q.close();
         let _ = TcpStream::connect(addr);
         res
     });
