@@ -211,7 +211,12 @@ pub(crate) fn encode_gpu(
     let (hkv, tk) = (ks[1], ks[2]);
     let is_q8 = k.dtype() == crate::Dtype::U32;
 
-    if super::params::use_t1_flash_decode(tq, tk, is_q8)
+    let br = if d == 512 { 16 } else { 32 };
+    let prefill_tgs = tq.div_ceil(br).saturating_mul(b).saturating_mul(h);
+    let small_tq_decode = (1..=T1_FLASH_MIN_TQ).contains(&tq)
+        && (is_q8 || tk >= super::params::T1_DECODE_SPLITK_MIN_TK)
+        && prefill_tgs < 64;
+    if (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
         && matches!(d, 64 | 128 | 256 | 512)
         && (is_q8 || ctx.caps.simdgroup_f16_f32)
     {

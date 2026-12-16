@@ -3,7 +3,7 @@
 // intermediate global-memory dequantization buffer:
 //   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64
 //   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32
-//   - `mm16`:  64 threads (2 simdgroups, 2x1 layout), BM = 16, BN = 8,  BK = 128
+//   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64
 //   - Each thread dequantizes one 16-element GGUF sub-segment directly into `Bs[BN][BK+8]` (`half`)
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
 //   - Hardware transpose on `Bs` via `simdgroup_load(..., true)`.
@@ -217,7 +217,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm16_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 16, 8, 128, 2>(                                               \
+    [[kernel]] void t1_gguf_mm<T, F, 16, 32, 64, 4>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);
 

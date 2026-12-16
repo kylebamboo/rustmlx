@@ -116,7 +116,7 @@ pub(crate) fn try_encode_gpu(
         return Ok(true);
     }
     let (bm, bn, tg_threads, variant) = if p.m <= 16 {
-        (16usize, 8usize, 64usize, "mm16")
+        (16usize, 32usize, 128usize, "mm16")
     } else if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 64usize, 128usize, "mm32")
     } else {
