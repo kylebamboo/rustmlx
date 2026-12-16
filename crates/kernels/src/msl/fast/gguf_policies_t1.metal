@@ -106,13 +106,27 @@ struct T1GgufQ6K {
     static constant constexpr uint PER = 8;
     typedef T1GgufAH Meta;
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * (21u * (K / 256u)) + 21u * (k / 256u);
-        const uint s = (k % 256u) / 16u;
+        const ulong h = ulong(col) * (21u * (K >> 8)) + 21u * (k >> 8);
+        const uint s = (k & 255u) >> 4;
         const float d = t1_gg_half(M[h]);
-        const float sc = float(as_type<char>(uchar((M[h + 1u + s / 4u] >> (8u * (s % 4u))) & 0xffu)));
+        const float sc = float(as_type<char>(uchar((M[h + 1u + (s >> 2)] >> (8u * (s & 3u))) & 0xffu)));
         return Meta{d * sc, M[h + 5u + s]};
     }
-    T1_GG_SB_DEFAULT
+    struct SB {
+        float d;
+        uint sc0, sc1, sc2, sc3;
+        ulong h;
+    };
+    static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
+        const ulong h = ulong(col) * (21u * (K >> 8)) + 21u * (k >> 8);
+        return SB{t1_gg_half(M[h]), M[h + 1u], M[h + 2u], M[h + 3u], M[h + 4u], h};
+    }
+    static inline Meta seg_sb(device const uint* M, ulong, uint k, uint, SB sb) {
+        const uint s = (k & 255u) >> 4;
+        const uint sw = (s < 4u) ? sb.sc0 : ((s < 8u) ? sb.sc1 : ((s < 12u) ? sb.sc2 : sb.sc3));
+        const float sc = float(as_type<char>(uchar((sw >> (8u * (s & 3u))) & 0xffu)));
+        return Meta{sb.d * sc, M[sb.h + 5u + s]};
+    }
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (16u * j)}; }
     static inline float deq(uint w, uint e, Meta m) {
         const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);

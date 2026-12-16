@@ -65,8 +65,7 @@ impl T1GgufParams {
 }
 
 /// Try to encode `Prim::FastGgufMatmul(fmt)` with the fused T1 `simdgroup_matrix` kernel.
-/// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the bandwidth-bound `qmatvec`
-/// (for `M < 8`) or T2 path (for exotic `IQ2`/`IQ3` formats or pre-Apple7 hardware).
+/// Returns `Ok(dispatches)` (`> 0`) if encoded, or `Ok(0)` to fall back to the T2 path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_encode_gpu(
     ctx: &kernels::Context,
@@ -77,9 +76,10 @@ pub(crate) fn try_encode_gpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
-) -> Result<bool> {
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
     if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || p.m == 0 || p.k == 0 {
-        return Ok(false);
+        return Ok(0);
     }
     let gp = T1GgufParams {
         m: p.m,
@@ -93,7 +93,7 @@ pub(crate) fn try_encode_gpu(
     };
     if p.m < T1_GGUF_MIN_M {
         if !p.k.is_multiple_of(32) {
-            return Ok(false);
+            return Ok(0);
         }
         let mtag = if p.m == 1 {
             "m1"
@@ -113,7 +113,57 @@ pub(crate) fn try_encode_gpu(
         enc.set_bytes(4, &gp.to_bytes());
         let grid = MTLSize::new((p.n as usize).div_ceil(8), 1, p.batch as usize);
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
-        return Ok(true);
+        return Ok(1);
+    }
+    if p.m <= 16 && p.k >= 1024 && p.k.is_multiple_of(256) {
+        let base_tgs = (p.n as usize).div_ceil(32) * (p.batch as usize);
+        let n_sb = (p.k as usize) / 256;
+        let out_elems = (p.batch as usize) * (p.m as usize) * (p.n as usize);
+        if base_tgs < 128 && out_elems > 0 && out_elems <= u32::MAX as usize {
+            let want = 256usize.div_ceil(base_tgs.max(1));
+            let mut split_shift = 0u32;
+            while (1usize << (split_shift + 1)) <= want
+                && (1usize << (split_shift + 1)) <= 16
+                && (1usize << (split_shift + 1)) <= n_sb
+                && (1usize << (split_shift + 1))
+                    .saturating_mul(out_elems)
+                    .saturating_mul(4)
+                    <= 4 * 1024 * 1024
+            {
+                split_shift += 1;
+            }
+            if split_shift >= 1 {
+                let splits = 1usize << split_shift;
+                let partials = Arc::new(Storage::alloc(splits * out_elems * 4)?);
+                let kname = format!("t1_gguf_mm16_sk_{}_{}", fmt.name(), node.dtype().name());
+                let pso = ctx.pipeline(&kname)?;
+                enc.set_pipeline(&pso);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                for j in 1..3 {
+                    enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+                }
+                enc.set_buffer(3, partials.buffer(), 0);
+                enc.set_bytes(4, &gp.to_bytes());
+                enc.set_value(5, split_shift);
+                let grid = MTLSize::new(
+                    (p.n as usize).div_ceil(32),
+                    1,
+                    (p.batch as usize) * splits,
+                );
+                enc.dispatch_threadgroups(grid, MTLSize::x(128));
+
+                let rname = format!("t1_gguf_sk_reduce_{}", node.dtype().name());
+                let rpso = ctx.pipeline(&rname)?;
+                enc.set_pipeline(&rpso);
+                enc.set_buffer(0, partials.buffer(), 0);
+                enc.set_buffer(1, out.buffer(), 0);
+                enc.set_value(2, out_elems as u32);
+                enc.set_value(3, splits as u32);
+                enc.dispatch_threads(MTLSize::x(out_elems), MTLSize::x(256));
+                scratch.push(partials);
+                return Ok(2);
+            }
+        }
     }
     let (bm, bn, tg_threads, variant) = if p.m <= 16 {
         (16usize, 32usize, 128usize, "mm16")
@@ -137,7 +187,7 @@ pub(crate) fn try_encode_gpu(
         p.batch as usize,
     );
     enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
-    Ok(true)
+    Ok(1)
 }
 
 /// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[rows, K] @ [2*N, K]^T` + SwiGLU|GeGLU,

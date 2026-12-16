@@ -670,3 +670,48 @@ fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
         6e-2, 3e-2, "T1 bucket_qmv shared moe_bucket gate_up+down rows=32 F16",
     );
 }
+
+#[test]
+fn t1_gguf_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
+    use rustmlx::gguf::GgmlType;
+    use rustmlx::{GgufFormat, GgufWeight};
+
+    // Narrow N=260 (Qwen4 HcMixer shape) with K=2048 (n_sb=8, divides splits=8) and K=1536
+    // (n_sb=6, non-dividing splits=4 where split 3 executes 0 K-tiles); exercises partial M=9,
+    // full M=16, non-collapsible batch=2 (`a_bs != m * a_rs`), and F32/BF16/F16 dtypes.
+    let n = 260usize;
+    for k in [2048usize, 1536usize] {
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.013).sin() * 0.4).collect();
+        for (ty, fmt) in [
+            (GgmlType::Q6_K, GgufFormat::Q6K),
+            (GgmlType::Q4_K, GgufFormat::Q4K),
+            (GgmlType::Q8_0, GgufFormat::Q8_0),
+        ] {
+            let raw = rustmlx::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
+            let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+            for (m, dt) in [(16usize, Dtype::F32), (9, Dtype::BF16), (16, Dtype::F16)] {
+                let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.019).cos() * 0.3).collect();
+                let x = Array::from_slice(&x_vals, &[1, m, k], Device::Gpu)
+                    .unwrap()
+                    .try_astype(dt)
+                    .unwrap();
+                let fast = x.try_fast_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let exact = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let tol = if dt == Dtype::F32 { 2e-2 } else { 5e-2 };
+                check_close(&fast, &exact, tol, tol, &format!("T1 MM16 SplitK {fmt:?} K={k} M={m} {dt:?}"));
+            }
+            // Non-collapsible batch=2 view (slice axis 1 of [2, 20, K] -> [2, 10, K]) so
+            // `collapse_contiguous_batch` preserves `batch=2, m=10` and exercises `tg.z = b*splits + s`.
+            let xb_vals: Vec<f32> = (0..2 * 20 * k).map(|i| ((i as f32) * 0.023).sin() * 0.3).collect();
+            let xb = Array::from_slice(&xb_vals, &[2, 20, k], Device::Gpu)
+                .unwrap()
+                .try_astype(Dtype::F16)
+                .unwrap()
+                .try_slice(1, 3, 13)
+                .unwrap();
+            let fast_b = xb.try_fast_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact_b = xb.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            check_close(&fast_b, &exact_b, 5e-2, 5e-2, &format!("T1 MM16 SplitK {fmt:?} K={k} B=2 M=10 F16"));
+        }
+    }
+}

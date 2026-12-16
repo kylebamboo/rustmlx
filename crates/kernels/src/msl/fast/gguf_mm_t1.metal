@@ -347,6 +347,164 @@ template <typename T, typename F>
     }
 }
 
+// Split-K `mm16` (`BM=16, BN=32, BK=64, NSG=4`) for narrow-N / large-K projections (e.g., Qwen4
+// HcMixer `[16, 8192] @ [260, 8192]^T` and `out_proj [16, 4096] @ [2048, 4096]^T`). Splits `K` on
+// 256-element GGUF super-block boundaries into `1 << split_shift` partial `float` outputs reduced
+// by `t1_gguf_sk_reduce_<dt>`.
+template <typename T, typename F>
+[[kernel]] void t1_gguf_mm16_sk(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device float*            P  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    constant uint&           split_shift [[buffer(5)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     tid [[thread_index_in_threadgroup]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+    constexpr uint NSG = 4u;
+    constexpr uint NT = NSG * 32u;
+    constexpr uint STRIDE = BK + 8u;
+    constexpr uint TN = 2u;
+    constexpr uint BK4 = BK >> 2;
+
+    const uint splits = 1u << split_shift;
+    const uint b = tg.z >> split_shift;
+    const uint s = tg.z & (splits - 1u);
+    const uint n0 = tg.x * BN;
+    const uint m0 = tg.y * BM;
+    if (m0 >= p.m || n0 >= p.n || b >= p.batch) return;
+
+    const uint n_sb = p.k >> 8;
+    const uint sb_per_split = (n_sb + splits - 1u) >> split_shift;
+    const uint sb_start = s * sb_per_split;
+    const uint sb_end = min(sb_start + sb_per_split, n_sb);
+    const uint k_start = sb_start << 8u;
+    const uint k_end = sb_end << 8u;
+
+    const long a_base = p.a_off + long(b) * p.a_bs;
+    const ulong p_base = (ulong(s) * p.batch + b) * p.m * p.n;
+    const bool a_contig = (p.a_cs == 1);
+    const bool full_m = (m0 + BM <= p.m);
+    const bool a_vec4 = a_contig && ((a_base & 3l) == 0l) && ((p.a_rs & 3l) == 0l);
+
+    alignas(16) threadgroup half As[BM][STRIDE];
+    alignas(16) threadgroup half Bs[BN][STRIDE];
+    threadgroup float Cs[NSG][64];
+
+    const uint sg_m = (sg_id >> 1) * 8u;
+    const uint sg_n = (sg_id & 1u) * (TN * 8u);
+
+    simdgroup_float8x8 acc[TN];
+    _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+        acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const uint b_n  = tid >> 2;
+    const uint b_sh = tid & 3u;
+    const uint col  = n0 + b_n;
+    const ulong qs_row = ulong(col) * (p.k / F::PER);
+
+    typename F::SB sb;
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        if (full_m && a_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
+                const uint r = vidx >> 4;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
+                *(threadgroup half4*)(&As[r][c4]) = half4(float4(av));
+            }
+        } else {
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
+                const uint r = idx >> 6;
+                const uint c = idx & (BK - 1u);
+                const uint gm = m0 + r;
+                const uint gk = k0 + c;
+                half v = half(0.0h);
+                if (gm < p.m) {
+                    const long idx_a = a_contig
+                        ? (a_base + long(gm) * p.a_rs + long(gk))
+                        : (a_base + long(gm) * p.a_rs + long(gk) * p.a_cs);
+                    v = half(t1_to_f32(A[idx_a]));
+                }
+                As[r][c] = v;
+            }
+        }
+
+        const uint k_seg = k0 + (b_sh << 4u);
+        if (col < p.n) {
+            if ((k0 & 255u) == 0u) {
+                sb = F::load_sb(MT, col, k_seg, p.k);
+            }
+            const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
+            const ulong wi = qs_row + k_seg / F::PER;
+            _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
+                const uint w = QS[wi + jj];
+                const typename F::Meta mw = F::word(seg_m, jj);
+                const uint dst = (b_sh << 4u) + jj * F::PER;
+                _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
+                    Bs[b_n][dst + e] = half(F::deq(w, e, mw));
+                }
+            }
+        } else {
+            const uint dst = b_sh << 4u;
+            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
+                Bs[b_n][dst + i] = half(0.0h);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
+            simdgroup_half8x8 ma;
+            simdgroup_load(ma, &As[sg_m][ks], STRIDE);
+            _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+                simdgroup_half8x8 mb;
+                simdgroup_load(mb, &Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[j], ma, mb, acc[j]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint tile_m = m0 + sg_m;
+    if (tile_m >= p.m) return;
+    _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+        const uint tile_n = n0 + sg_n + j * 8;
+        if (tile_n >= p.n) break;
+        t1_gguf_store_tile<float>(acc[j], P, p_base, tile_m, tile_n, p.m, p.n, &Cs[sg_id][0], lane);
+    }
+}
+
+template <typename T>
+[[kernel]] void t1_gguf_sk_reduce(
+    device const float* P      [[buffer(0)]],
+    device T*           C      [[buffer(1)]],
+    constant uint&      total  [[buffer(2)]],
+    constant uint&      splits [[buffer(3)]],
+    uint                gid    [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    float acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s) {
+        acc += P[ulong(s) * total + gid];
+    }
+    C[gid] = t1_from_f32<T>(acc);
+}
+
+template [[host_name("t1_gguf_sk_reduce_f32")]]
+[[kernel]] void t1_gguf_sk_reduce<float>(device const float*, device float*, constant uint&, constant uint&, uint);
+template [[host_name("t1_gguf_sk_reduce_f16")]]
+[[kernel]] void t1_gguf_sk_reduce<half>(device const float*, device half*, constant uint&, constant uint&, uint);
+template [[host_name("t1_gguf_sk_reduce_bf16")]]
+[[kernel]] void t1_gguf_sk_reduce<bfloat>(device const float*, device bfloat*, constant uint&, constant uint&, uint);
+
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
     [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
@@ -360,6 +518,10 @@ template <typename T, typename F>
     [[kernel]] void t1_gguf_mm<T, F, 16, 32, 64, 4>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
+    template [[host_name("t1_gguf_mm16_sk_" #NAME "_" #DTAG)]]                                     \
+    [[kernel]] void t1_gguf_mm16_sk<T, F>(                                                         \
+        device const T*, device const uint*, device const uint*, device float*,                    \
+        constant T1GgufParams&, constant uint&, uint3, uint, uint, uint);                          \
     template [[host_name("t1_gguf_mm16_act_" #NAME "_" #DTAG)]]                                    \
     [[kernel]] void t1_gguf_mm16_act<T, F>(                                                        \
         device const T*, device const uint*, device const uint*, device T*,                        \

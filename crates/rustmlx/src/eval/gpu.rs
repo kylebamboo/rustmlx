@@ -360,7 +360,7 @@ pub(super) fn encode_gpu(
         | Prim::GgufMatmul(_)
         | Prim::FastGgufMatmul(_)
         | Prim::GgufMatmulT(_) => {
-            dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out, dequant_scratch)?;
+            dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out, dequant_scratch, scratch)?;
         }
         Prim::Matmul => {
             let p = matmul_params(&inputs[0], &inputs[1])?;

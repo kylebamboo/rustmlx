@@ -281,6 +281,7 @@ fn qmatmul_t_params(g: &Array, n_rows: usize, k_cols: usize) -> Result<MatmulPar
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &NodeEncoder),
     prim: Prim,
@@ -289,6 +290,7 @@ pub(super) fn encode_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
     dequant_scratch: Option<&Storage>,
+    scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let n = node.size();
     let shape = node.shape();
@@ -361,10 +363,12 @@ pub(super) fn encode_gpu(
         Prim::GgufMatmul(fmt) | Prim::FastGgufMatmul(fmt) => {
             let mut p = qmatmul_params(&inputs[0], &inputs[1])?;
             collapse_contiguous_batch(&mut p);
-            if matches!(prim, Prim::FastGgufMatmul(_))
-                && super::fast_quant::try_encode_gpu(ctx, enc, fmt, &p, node, inputs, ins, out)?
-            {
-                return Ok(1);
+            if matches!(prim, Prim::FastGgufMatmul(_)) {
+                let dispatches =
+                    super::fast_quant::try_encode_gpu(ctx, enc, fmt, &p, node, inputs, ins, out, scratch)?;
+                if dispatches > 0 {
+                    return Ok(dispatches);
+                }
             }
             if let Some(deq) = dequant_scratch {
                 let n_segs = (p.n as usize) * (p.k as usize / 16);
