@@ -36,14 +36,14 @@ pub const MAX_EXPERTS: usize = 4096;
 /// Rows (`T * slots`) up to which T2 gathered matmuls use the decode matrix-vector schedule.
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
-/// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use `moe_bucket`
-/// and `t1_moe_*`. Keep `<= 32` (`M = 1..4` decode & MTP verify with `k = 8`) on the fused
-/// coalesced `t1_moe_gguf_qmv_act` and `t1_moe_gguf_qmv` kernels (2 dispatches/layer, zero empty TGs).
-pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 33;
+/// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use indirect-dispatched
+/// `moe_bucket` + `t1_moe_*` (`0` empty TGs, deduplicating expert weight reads across `B >= 4`).
+/// Keep `< 32` (`M = 1..3` with `k = 8`) on unbucketed `t1_moe_gguf_qmv_act` and `t1_moe_gguf_qmv`.
+pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 32;
 
-/// Maximum average rows per expert at which bucketed T1 GGUF MoE (`rows >= 33`) uses the coalesced
+/// Maximum average rows per expert at which bucketed T1 GGUF MoE (`rows >= 32`) uses the coalesced
 /// bucketed QMV kernels (`t1_moe_gguf_bucket_qmv{_act}`, `BN = 8`, fused `gate+up+SwiGLU|GeGLU`,
-/// reading each active expert's weights once across up to 4 tokens per chunk) instead of `mm32`.
+/// reading each active expert's weights once across 2 rows per chunk) instead of `mm32`.
 pub(crate) const FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT: usize = 4;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
@@ -59,20 +59,41 @@ pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 96;
 /// two-projection SwiGLU decode kernels bind the second projection's planes in slots 7..=9).
 pub const GATHER_BUFFER_SLOTS: usize = 8;
 
-/// Pre-allocated or reused expert-bucketing scratch passed into [`encode_gpu`] by `eval`.
+/// Pre-allocated or reused expert-bucketing scratch (plus indirect-dispatch table metadata) passed
+/// into [`encode_gpu`] by `eval`.
 #[derive(Copy, Clone)]
 pub(crate) enum MoeBucket<'a> {
     None,
-    Build(&'a Storage),
-    Reuse(&'a Storage),
+    Build { sc: &'a Storage, ind_off: usize, gx: [u32; 4] },
+    Reuse { sc: &'a Storage, ind_off: usize, gx: [u32; 4] },
 }
 
-/// `(rows, experts, bm, scratch_bytes)` when `prim` runs the bucketed MoE prefill schedule.
+/// Serialize 4 indirect `grid.x` entries as Metal `uint4` (16 little-endian bytes).
+pub(super) fn gx_bytes(gx: [u32; 4]) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    for (i, v) in gx.into_iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// Bucket scratch layout + 4 indirect-dispatch `grid.x` slots written at `ind_off` bytes.
+pub(crate) struct MoeBucketSpec {
+    pub rows: usize,
+    pub e: usize,
+    pub bm: usize,
+    pub bytes: usize,
+    pub ind_off: usize,
+    pub gx: [u32; 4],
+}
+
+/// Bucket scratch specification when `prim` runs the bucketed MoE schedule.
 pub(crate) fn bucket_spec(
     prim: Prim,
+    node: &Array,
     inputs: &[Array],
     has_simdgroup_f16: bool,
-) -> Result<Option<(usize, usize, usize, usize)>> {
+) -> Result<Option<MoeBucketSpec>> {
     let is_gather = matches!(
         prim,
         Prim::GatherMatmul
@@ -131,8 +152,22 @@ pub(crate) fn bucket_spec(
     if max_items > 65535 {
         return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
     }
-    let words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
-    Ok(Some((rows, e, bm, words * 4)))
+    let base_words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
+    let n = if matches!(prim, Prim::GatherMatmulDw { .. }) { 0 } else { node.shape()[2] };
+    let gx = [
+        u32::try_from(n.div_ceil(8)).unwrap_or(0),
+        u32::try_from(k.div_ceil(8)).unwrap_or(0),
+        u32::try_from(n.div_ceil(64)).unwrap_or(0),
+        u32::try_from(k.div_ceil(64)).unwrap_or(0),
+    ];
+    Ok(Some(MoeBucketSpec {
+        rows,
+        e,
+        bm,
+        bytes: (base_words + 12) * 4,
+        ind_off: base_words * 4,
+        gx,
+    }))
 }
 
 impl Array {
@@ -291,9 +326,9 @@ impl Array {
         Array::op(Prim::FastGatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
     }
 
-    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`<= 32`) use
-    /// unbucketed `t1_moe_gguf_qmv_act`; sparse batches (`33..=E*4`, e.g. `B=4` MTP `M_tot=16`)
-    /// stay fused on bucketed `t1_moe_gguf_bucket_qmv_act` (sharing `moe_bucket` with `down`).
+    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`< 32`) use
+    /// unbucketed `t1_moe_gguf_qmv_act`; sparse batches (`32..=E*4`, e.g. `B=4` decode/MTP)
+    /// stay fused on indirect-dispatched `t1_moe_gguf_bucket_qmv_act` (sharing `moe_bucket` with `down`).
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;

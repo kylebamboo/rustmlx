@@ -251,6 +251,7 @@ static inline void rx_bucket_step(uint b, uint lane, thread uint& before, thread
                            device uint*       sc  [[buffer(1)]],
                            constant RxGatherParams& P [[buffer(2)]],
                            constant uint&     BM  [[buffer(3)]],
+                           constant uint4&    gx  [[buffer(4)]],
                            uint tid  [[thread_position_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint sg   [[simdgroup_index_in_threadgroup]]) {
@@ -259,6 +260,7 @@ static inline void rx_bucket_step(uint b, uint lane, thread uint& before, thread
     device uint* order = items + 3u * P.max_items;
     device uint* cnt = order + R;
     device uint* hist = cnt + NB + sg * NB; // this simdgroup's counts, then its running starts
+    device uint* ind = cnt + NB * (1u + NSG); // 4 x MTLDispatchThreadgroupsIndirectArguments
     const uint span = (R + NSG - 1u) / NSG, lo = min(sg * span, R), hi = min(lo + span, R);
     for (uint b = lane; b < NB; b += RX_SIMD) hist[b] = 0;
     simdgroup_barrier(mem_flags::mem_device);
@@ -295,6 +297,11 @@ static inline void rx_bucket_step(uint b, uint lane, thread uint& before, thread
             off += c;
         }
         sc[0] = n;
+        for (uint j = 0; j < 4u; ++j) {
+            ind[3u * j + 0u] = gx[j];
+            ind[3u * j + 1u] = n;
+            ind[3u * j + 2u] = 1u;
+        }
     }
     threadgroup_barrier(mem_flags::mem_device);
     for (uint r0 = lo; r0 < hi; r0 += RX_SIMD) {

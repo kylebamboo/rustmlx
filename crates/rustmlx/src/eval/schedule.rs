@@ -150,6 +150,17 @@ impl<'a> NodeEncoder<'a> {
         self.enc.dispatch_threadgroups(groups, threads_per_group);
     }
 
+    pub(crate) fn dispatch_threadgroups_indirect(
+        &self,
+        indirect: &kernels::metal::Buffer,
+        indirect_offset: usize,
+        threads_per_group: MTLSize,
+    ) {
+        self.bound.borrow_mut().push(buffer_addr(indirect));
+        self.before_dispatch();
+        self.enc.dispatch_threadgroups_indirect(indirect, indirect_offset, threads_per_group);
+    }
+
     pub(crate) fn dispatch_threads(&self, threads: MTLSize, threads_per_group: MTLSize) {
         self.before_dispatch();
         self.enc.dispatch_threads(threads, threads_per_group);
@@ -268,7 +279,7 @@ pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::a
 
 /// Key + strong `idx` storage handle for a cached `moe_bucket` buffer within one `eval`: holding
 /// `Arc<Storage>` for `idx` prevents the pool from recycling `idx`'s address across mid-eval flushes.
-pub(super) type MoeBucketCacheEntry = ((Arc<Storage>, usize, usize, usize, usize), Arc<Storage>);
+pub(super) type MoeBucketCacheEntry = ((Arc<Storage>, usize, usize, usize, usize), (Arc<Storage>, usize, [u32; 4]));
 
 /// The GPU work since the last flush: the open command buffer and the committed ones not yet
 /// waited for. Owns everything the encoded work touches until it completes.

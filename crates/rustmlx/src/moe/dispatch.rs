@@ -171,16 +171,17 @@ pub(crate) fn encode_gpu(
             (p.w_es, p.w_ns, p.w_ks, p.w_off) = (gs[0] as i64, gs[1] as i64, gs[2] as i64, g.offset() as i64);
             p.max_items = max_items as u32;
             let (sc, built) = match bucket {
-                MoeBucket::Build(sc) => {
+                MoeBucket::Build { sc, gx, .. } => {
                     enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
                     enc.set_buffer(0, ins[1].buffer(), 0);
                     enc.set_buffer(1, sc.buffer(), 0);
                     enc.set_bytes(2, &p.to_bytes());
                     enc.set_value(3, bm as u32);
+                    enc.set_bytes(4, &super::gx_bytes(gx));
                     enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
                     (sc, 1usize)
                 }
-                MoeBucket::Reuse(sc) => (sc, 0usize),
+                MoeBucket::Reuse { sc, .. } => (sc, 0usize),
                 MoeBucket::None => return Err(Error::Internal("gather_matmul_dw without moe_bucket scratch".into())),
             };
             enc.set_pipeline(&*ctx.pipeline(&format!("gather_matmul_dw_{}", dt.name()))?);
@@ -325,21 +326,22 @@ pub(crate) fn encode_gpu(
                 return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
             }
             p.max_items = max_items as u32;
-            let (sc, built) = match bucket {
-                MoeBucket::Build(sc) => {
+            let (sc, ind_off, gx, built) = match bucket {
+                MoeBucket::Build { sc, ind_off, gx } => {
                     enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
                     enc.set_buffer(0, ins[1].buffer(), 0);
                     enc.set_buffer(1, sc.buffer(), 0);
                     enc.set_bytes(2, &p.to_bytes());
                     enc.set_value(3, bm as u32);
+                    enc.set_bytes(4, &super::gx_bytes(gx));
                     enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
-                    (sc, 1usize)
+                    (sc, ind_off, gx, 1usize)
                 }
-                MoeBucket::Reuse(sc) => (sc, 0usize),
+                MoeBucket::Reuse { sc, ind_off, gx } => (sc, ind_off, gx, 0usize),
                 MoeBucket::None => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
             };
             if super::fast_dispatch::try_encode_bucketed(
-                ctx, enc, prim, node, inputs, ins, out, sc, &mut p, n, max_items, small,
+                ctx, enc, prim, node, inputs, ins, out, sc, ind_off, gx, &mut p, n, max_items, small,
             )? {
                 return Ok(built + 1);
             }

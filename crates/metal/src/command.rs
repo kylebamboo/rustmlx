@@ -151,6 +151,27 @@ impl ComputeEncoder {
         };
     }
 
+    /// Indirect grid dispatch: reads `{grid.x, grid.y, grid.z}` (`3 x u32`) from `indirect` at
+    /// `indirect_offset` bytes (`dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`).
+    pub fn dispatch_threadgroups_indirect(
+        &self,
+        indirect: &Buffer,
+        indirect_offset: usize,
+        threads_per_group: MTLSize,
+    ) {
+        assert!(
+            indirect_offset.is_multiple_of(4) && indirect_offset.checked_add(12).is_some_and(|end| end <= indirect.len()),
+            "indirect dispatch offset {indirect_offset} out of bounds or unaligned for buffer len {}",
+            indirect.len()
+        );
+        // SAFETY: live encoder, live Metal buffer, 4-byte-aligned in-bounds offset, MTLSize by value.
+        unsafe {
+            msg!((); self.as_ptr(),
+                "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                indirect.as_ptr() => id, indirect_offset => NSUInteger, threads_per_group => MTLSize)
+        };
+    }
+
     /// Every buffer write of the dispatches encoded before this call is visible to the
     /// dispatches encoded after it, which start only once those finish
     /// (`memoryBarrierWithScope:MTLBarrierScopeBuffers`; for concurrent encoders).

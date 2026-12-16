@@ -10,6 +10,25 @@ use kernels::metal::MTLSize;
 use kernels::{GatherParams, MatmulParams, THREADGROUP};
 use std::sync::Arc;
 
+/// Dispatch a bucketed T1 MoE kernel using GPU indirect args `{want_gx, n_active_items, 1}` when
+/// `want_gx` matches one of the 4 slots written by `moe_bucket` (zero empty TGs, zero CPU sync),
+/// falling back to a host-sized `max_items` grid otherwise.
+fn dispatch_bucketed(
+    enc: &crate::eval::NodeEncoder<'_>,
+    sc: &Storage,
+    ind_off: usize,
+    gx: [u32; 4],
+    want_gx: usize,
+    max_items: usize,
+    tg_threads: usize,
+) {
+    if let Some(slot) = gx.iter().position(|&g| g as usize == want_gx && g > 0) {
+        enc.dispatch_threadgroups_indirect(sc.buffer(), ind_off + slot * 12, MTLSize::x(tg_threads));
+    } else {
+        enc.dispatch_threadgroups(MTLSize::new(want_gx, max_items, 1), MTLSize::x(tg_threads));
+    }
+}
+
 /// Try to encode a bucketed T1 MoE matmul (`Prim::FastGatherMatmul` or `Prim::FastGatherGgufMatmul`)
 /// using hardware `simdgroup_matrix` (`256` threads `64x64x64` or `128` threads `32x64x32`).
 /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the T2 bucketed kernel.
@@ -23,6 +42,8 @@ pub(super) fn try_encode_bucketed(
     ins: &[Arc<Storage>],
     out: &Storage,
     sc: &Storage,
+    ind_off: usize,
+    gx: [u32; 4],
     p: &mut GatherParams,
     n: usize,
     max_items: usize,
@@ -47,7 +68,7 @@ pub(super) fn try_encode_bucketed(
                 enc.set_buffer(4, out.buffer(), 0);
                 enc.set_bytes(5, &p.to_bytes());
                 enc.set_buffer(7, sc.buffer(), 0);
-                enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), max_items, 1), MTLSize::x(128));
+                dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
                 return Ok(true);
             }
             let kname = format!("t1_moe_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
@@ -59,7 +80,7 @@ pub(super) fn try_encode_bucketed(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(tg_threads));
+            dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(64), max_items, tg_threads);
             Ok(true)
         }
         Prim::FastGatherMatmul => {
@@ -74,7 +95,7 @@ pub(super) fn try_encode_bucketed(
             enc.set_buffer(4, out.buffer(), 0);
             enc.set_bytes(5, &p.to_bytes());
             enc.set_buffer(7, sc.buffer(), 0);
-            enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(64), max_items, 1), MTLSize::x(tg_threads));
+            dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(64), max_items, tg_threads);
             Ok(true)
         }
         _ => Ok(false),
@@ -113,8 +134,8 @@ pub(super) fn try_encode_qmv(
     Ok(true)
 }
 
-/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` using either the sparse-batch bucketed
-/// `t1_moe_gguf_bucket_qmv_act` (`rows >= 33`) or unbucketed `t1_moe_gguf_qmv_act` (`rows <= 32`).
+/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` using either indirect-dispatched bucketed
+/// `t1_moe_gguf_bucket_qmv_act` (`rows >= 32`) or unbucketed `t1_moe_gguf_qmv_act` (`rows < 32`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_act(
     ctx: &kernels::Context,
@@ -146,17 +167,18 @@ pub(super) fn try_encode_act(
             )));
         }
         p.max_items = max_items as u32;
-        let (sc, built) = match bucket {
-            super::MoeBucket::Build(sc) => {
+        let (sc, ind_off, gx, built) = match bucket {
+            super::MoeBucket::Build { sc, ind_off, gx } => {
                 enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
                 enc.set_buffer(0, ins[1].buffer(), 0);
                 enc.set_buffer(1, sc.buffer(), 0);
                 enc.set_bytes(2, &p.to_bytes());
                 enc.set_value(3, bm as u32);
+                enc.set_bytes(4, &super::gx_bytes(gx));
                 enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(THREADGROUP));
-                (sc, 1usize)
+                (sc, ind_off, gx, 1usize)
             }
-            super::MoeBucket::Reuse(sc) => (sc, 0usize),
+            super::MoeBucket::Reuse { sc, ind_off, gx } => (sc, ind_off, gx, 0usize),
             super::MoeBucket::None => {
                 return Err(Error::Internal("bucketed FastGatherGgufAct without moe_bucket scratch".into()));
             }
@@ -170,7 +192,7 @@ pub(super) fn try_encode_act(
         enc.set_buffer(5, out.buffer(), 0);
         enc.set_bytes(6, &p.to_bytes());
         enc.set_buffer(7, sc.buffer(), 0);
-        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), max_items, 1), MTLSize::x(128));
+        dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
         return Ok(Some(built + 1));
     }
     let kname = format!("t1_moe_gguf_qmv_act_{}_{}", fmt.name(), dt.name());

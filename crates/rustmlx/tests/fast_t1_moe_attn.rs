@@ -599,4 +599,50 @@ fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
             check_close(&sf, &se, abs_tol, rel_tol, &format!("T1 bucket_qmv_act swiglu {fmt:?} {dt:?}"));
         }
     }
+
+    // Also test the `rows == 32` (`T=4, kk=8`) boundary with odd `n = 37`, `F16`, GeGLU, and
+    // shared `moe_bucket` indirect dispatch (`gate+up` slot 0 + `down` slot 1 with swapped `(n, k)`).
+    let (e2, t2, kk2, n2, k2) = (32usize, 4usize, 8usize, 37usize, 128usize);
+    let x2_f32: Vec<f32> = (0..t2 * kk2 * k2).map(|i| ((i as f32) * 0.041).sin() * 0.25).collect();
+    // Mix bucket lengths 1, 2, 3 across experts.
+    let idx2_u32: Vec<u32> = (0..t2 * kk2).map(|i| ((i * 5 + (i / 7)) % e2) as u32).collect();
+    let idx2 = Array::from_indices(&idx2_u32, &[t2, kk2], Device::Gpu).unwrap();
+    let wg2_f32: Vec<f32> = (0..e2 * n2 * k2).map(|i| ((i as f32) * 0.113).cos() * 0.25).collect();
+    let wu2_f32: Vec<f32> = (0..e2 * n2 * k2).map(|i| ((i as f32) * 0.077).sin() * 0.25).collect();
+    let wd2_f32: Vec<f32> = (0..e2 * k2 * 64).map(|i| ((i as f32) * 0.063).cos() * 0.25).collect();
+    let wg2 = GgufWeight::from_blocks(
+        &rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &wg2_f32, k2, 1, None).unwrap(),
+        GgufFormat::Q8_0, &[e2, n2, k2], Device::Gpu,
+    ).unwrap();
+    let wu2 = GgufWeight::from_blocks(
+        &rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &wu2_f32, k2, 1, None).unwrap(),
+        GgufFormat::Q8_0, &[e2, n2, k2], Device::Gpu,
+    ).unwrap();
+    let wd2 = GgufWeight::from_blocks(
+        &rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &wd2_f32, 64, 1, None).unwrap(),
+        GgufFormat::Q8_0, &[e2, k2, 64], Device::Gpu,
+    ).unwrap();
+    let x2 = Array::from_slice(&x2_f32, &[t2, kk2, k2], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+    let g_fast = x2.try_gather_gguf_geglu(&idx2, &wg2, &wu2, rustmlx::MatmulImpl::Fast).unwrap();
+    let g_exact = x2.try_gather_gguf_geglu(&idx2, &wg2, &wu2, rustmlx::MatmulImpl::Exact).unwrap();
+    check_close(
+        &g_fast.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+        &g_exact.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+        6e-2, 3e-2, "T1 bucket_qmv_act geglu rows=32 odd-n F16",
+    );
+    // Shared moe_bucket across `gate+up` (N=64, K=128) and `down` (N=128, K=64) in one eval.
+    let w64_f32: Vec<f32> = (0..e2 * 64 * k2).map(|i| ((i as f32) * 0.089).sin() * 0.25).collect();
+    let w64 = GgufWeight::from_blocks(
+        &rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &w64_f32, k2, 1, None).unwrap(),
+        GgufFormat::Q8_0, &[e2, 64, k2], Device::Gpu,
+    ).unwrap();
+    let h_fast = x2.try_fast_gather_gguf_swiglu(&idx2, &w64, &w64).unwrap();
+    let d_fast = h_fast.try_fast_gather_gguf_matmul(&idx2, &wd2).unwrap();
+    let h_exact = x2.try_gather_gguf_swiglu(&idx2, &w64, &w64).unwrap();
+    let d_exact = h_exact.try_gather_gguf_matmul(&idx2, &wd2).unwrap();
+    check_close(
+        &d_fast.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+        &d_exact.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+        6e-2, 3e-2, "T1 bucket_qmv shared moe_bucket gate_up+down rows=32 F16",
+    );
 }
