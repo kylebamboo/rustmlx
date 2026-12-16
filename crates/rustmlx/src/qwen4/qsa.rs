@@ -96,6 +96,7 @@ impl QsaIndexer {
     fn pool_keys_range(
         &self,
         k_raw: &Array,
+        k_base: usize,
         b0: usize,
         n_pool: usize,
         rotary_dim: usize,
@@ -104,10 +105,17 @@ impl QsaIndexer {
         rope_end: u64,
     ) -> Result<Array> {
         let (b, r, dev) = (k_raw.shape()[0], self.kpool, k_raw.device());
-        let delta = n_pool - b0;
-        let kc = k_raw
-            .try_slice(1, b0 * r, n_pool * r)?
-            .try_reshape(&[b, delta, r, self.head_dim])?;
+        let (delta, start, stop) = (n_pool - b0, b0 * r - k_base, n_pool * r - k_base);
+        // Keep `kc` at `offset == 0` so `k_sum` (`Role::Elementwise`) never hashes a varying
+        // `b0 * r` offset into the structural plan cache (`eval/plan.rs`).
+        let kc_flat = if start > 0 && b == 1 && delta <= 8 && stop <= k_raw.shape()[1] {
+            let idx_u32: Vec<u32> = (start..stop).map(|i| i as u32).collect();
+            let idx = Array::from_indices(&idx_u32, &[stop - start], dev)?;
+            k_raw.try_reshape(&[k_raw.shape()[1], self.head_dim])?.try_take_rows(&idx)?
+        } else {
+            k_raw.try_slice(1, start, stop)?
+        };
+        let kc = kc_flat.try_reshape(&[b, delta, r, self.head_dim])?;
         let mut k_sum = kc.try_slice(2, 0, 1)?.try_reshape(&[b, delta, self.head_dim])?;
         for m in 1..r {
             let km = kc.try_slice(2, m, m + 1)?.try_reshape(&[b, delta, self.head_dim])?;
@@ -158,7 +166,7 @@ impl QsaIndexer {
                 let buf = append_rows_3d(prev_k_buf, &k_new, offset, cfg.rows_at(t_k))?;
                 (buf.clone(), Some(buf))
             }
-            None => (k_new, None),
+            None => (k_new.clone(), None),
         };
         let can_cache_pool =
             cache_cfg.is_some() && !matches!(rope_scaling, crate::rope::Scaling::Dynamic { .. });
@@ -172,8 +180,14 @@ impl QsaIndexer {
                 .map_or(0, |p| (offset / r).min(p.shape()[2]));
             let pool_cap = cfg.rows_at(t_k).div_ceil(r);
             let pool_buf = if n_pool > prev_pool_n {
+                let (k_src, k_base) = if prev_pool_n * r >= offset {
+                    (&k_new, offset)
+                } else {
+                    (&k_store, 0)
+                };
                 let delta_blocks = self.pool_keys_range(
-                    &k_store,
+                    k_src,
+                    k_base,
                     prev_pool_n,
                     n_pool,
                     rotary_dim,
@@ -181,37 +195,22 @@ impl QsaIndexer {
                     rope_scaling,
                     rope_end,
                 )?;
-                // `append_kv_4d` zero-fills unused capacity slots `n_pool..pool_cap` whenever a
-                // fresh bucketed buffer is allocated (`prev_pool_buf` absent or grown). Slicing to
-                // 64-block (`256`-token) granularity during decode trims wasted padding rows while
-                // hitting the plan cache on 255 of every 256 tokens (`0-ULP`).
                 append_kv_4d(prev_pool_buf, &delta_blocks, prev_pool_n, pool_cap)?
             } else {
                 prev_pool_buf
                     .cloned()
                     .ok_or_else(|| Error::Internal("missing cached QSA pool buffer".into()))?
             };
-            let view = if t_q == 1 {
-                let aligned = n_pool.next_multiple_of(64).min(pool_cap);
-                if aligned < pool_cap {
-                    pool_buf.try_slice(2, 0, aligned)?
-                } else {
-                    pool_buf.clone()
-                }
+            let cur_cap = pool_buf.shape()[2];
+            let view = if t_q <= 8 {
+                let aligned = n_pool.next_multiple_of(64).min(cur_cap);
+                if aligned < cur_cap { pool_buf.try_slice(2, 0, aligned)? } else { pool_buf.clone() }
             } else {
                 pool_buf.try_slice(2, 0, n_pool)?
             };
             return Ok((Some(view), next_k_buf, Some(pool_buf)));
         } else {
-            self.pool_keys_range(
-                &k_store,
-                0,
-                n_pool,
-                rotary_dim,
-                rope_theta,
-                rope_scaling,
-                rope_end,
-            )?
+            self.pool_keys_range(&k_store, 0, 0, n_pool, rotary_dim, rope_theta, rope_scaling, rope_end)?
         };
         Ok((Some(k_pool_slice), next_k_buf, None))
     }

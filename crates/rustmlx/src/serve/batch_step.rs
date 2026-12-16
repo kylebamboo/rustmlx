@@ -15,8 +15,9 @@ use crate::grammar::{GrammarDraftProbe, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::{KvCache, LlamaModel};
 use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
+use crate::random::{Key, SamplingParams};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Error, Result};
+use crate::{Array, Device, Error, Result};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
@@ -153,20 +154,71 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
     }
 }
 
+fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
+    let mut out = vec![None; slots.len()];
+    let mut pending: Vec<(usize, Array)> = Vec::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(act) = slot.active.as_ref() else { continue };
+        if act.prefill_pos < act.job.prompt_tokens.len()
+            || act.pending_token.is_some()
+            || act.grammar_session.is_some()
+            || !act.job.params.is_basic()
+            || act.job.params.validate().is_err()
+        {
+            continue;
+        }
+        let Some(logits) = act.next_logits.as_ref() else { continue };
+        let ok_shape = matches!(logits.shape(), [v] | [1, v] if *v > 0 && *v <= kernels::MAX_ROW);
+        if !ok_shape || !logits.dtype().is_float() || logits.device() != Device::Gpu {
+            continue;
+        }
+        let Ok(s32) = u32::try_from(act.completion_tokens) else { continue };
+        let sp = SamplingParams {
+            temperature: act.job.params.temperature,
+            top_k: act.job.params.top_k,
+            top_p: act.job.params.top_p,
+        };
+        let key = Key::new(act.job.seed).fold_in(s32);
+        if let Ok(arr) = crate::random::sample(logits, &sp, key) {
+            pending.push((idx, arr));
+        }
+    }
+    if pending.len() < 2 {
+        return out;
+    }
+    let refs: Vec<&Array> = pending.iter().map(|(_, a)| a).collect();
+    if crate::eval(&refs).is_err() {
+        return out;
+    }
+    for (idx, arr) in pending {
+        if let Ok(bits) = arr.to_bits()
+            && let Some(&tok) = bits.first()
+        {
+            out[idx] = Some(tok);
+        }
+    }
+    out
+}
+
 fn sample_for_slot(
     tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
-    slot: &EngineSlot, act: &mut ActiveJob,
+    slot: &EngineSlot, act: &mut ActiveJob, pre_sampled: Option<u32>,
 ) -> Result<Option<u32>> {
     if let Some(t) = act.pending_token.take() {
         return Ok(Some(t));
     }
-    let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-    if let Some(gs) = act.grammar_session.as_mut() {
-        gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-    }
-    let step_idx = act.completion_tokens;
-    let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-    let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
+    let s = if let Some(s) = pre_sampled {
+        act.next_logits = None;
+        s
+    } else {
+        let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
+        if let Some(gs) = act.grammar_session.as_mut() {
+            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
+        }
+        let step_idx = act.completion_tokens;
+        let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
+        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?
+    };
     if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
         flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
         return Ok(None);
@@ -508,6 +560,8 @@ pub(super) fn step_ready_decode_batch(
     }
 
     // 2. Pre-forward sample & partition pass across remaining active slots.
+    //    Batch basic GPU sampling across all eligible slots into ONE `crate::eval` round-trip.
+    let pre_sampled = pre_batch_gpu_sample(slots);
     let mut fallback_slots = Vec::new();
     let mut ready_decode: Vec<ReadySlot> = Vec::new();
     for (idx, slot) in slots.iter_mut().enumerate() {
@@ -517,7 +571,7 @@ pub(super) fn step_ready_decode_batch(
             fallback_slots.push(idx);
             continue;
         }
-        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, slot, &mut act) {
+        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, slot, &mut act, pre_sampled[idx]) {
             Ok(None) => {
                 complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
                 continue;

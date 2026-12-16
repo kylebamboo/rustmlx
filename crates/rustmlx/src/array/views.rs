@@ -45,10 +45,17 @@ impl Array {
         or_panic(self.try_broadcast_to(shape))
     }
 
-    /// Reshape (a view when row-major, otherwise copies first).
+    /// Reshape (a zero-copy view when strides are compatible, otherwise copies first).
     pub fn try_reshape(&self, shape: &[usize]) -> Result<Array> {
-        if validate_shape(shape)? != self.size() {
+        let total = validate_shape(shape)?;
+        if total != self.size() {
             return Err(invalid(format!("cannot reshape {:?} to {shape:?}", self.shape())));
+        }
+        if total == 0 {
+            return self.view(shape.to_vec(), row_major_strides(shape), self.0.offset, self.device(), ViewKind::Reshape);
+        }
+        if let Some(strides) = reshape_strides(self.shape(), self.strides(), shape) {
+            return self.view(shape.to_vec(), strides, self.0.offset, self.device(), ViewKind::Reshape);
         }
         let src = self.try_contiguous()?;
         src.view(shape.to_vec(), row_major_strides(shape), src.0.offset, src.device(), ViewKind::Reshape)
@@ -172,5 +179,78 @@ impl Array {
             return Err(Error::Unsupported(format!("astype to {dtype:?}")));
         }
         Array::op(Prim::Cast, dtype, self.shape().to_vec(), self.device(), vec![self.clone()])
+    }
+}
+
+/// Compute zero-copy strides for reshaping `(old_shape, old_strides)` to `new_shape` (same
+/// non-zero element count), or `None` when a contiguous copy is required.
+fn reshape_strides(old_shape: &[usize], old_strides: &[isize], new_shape: &[usize]) -> Option<Vec<isize>> {
+    // Collapse size-1 dimensions and merge adjacent contiguous dimensions into `(size, stride)`.
+    let mut chunks: Vec<(usize, isize)> = Vec::with_capacity(old_shape.len());
+    for (&d, &s) in old_shape.iter().zip(old_strides) {
+        if d == 1 {
+            continue;
+        }
+        if let Some(prev) = chunks.last_mut()
+            && prev.1 == s.checked_mul(d as isize)?
+        {
+            prev.0 = prev.0.checked_mul(d)?;
+            prev.1 = s;
+        } else {
+            chunks.push((d, s));
+        }
+    }
+    let mut out = vec![0isize; new_shape.len()];
+    let mut ci = chunks.len();
+    let mut rem_size = 1usize;
+    let mut rem_stride = 1isize;
+    let mut last_extent_stride = 1isize;
+    for (idx, &d) in new_shape.iter().enumerate().rev() {
+        if d == 1 {
+            out[idx] = last_extent_stride;
+            continue;
+        }
+        if rem_size == 1 {
+            ci = ci.checked_sub(1)?;
+            let (cs, st) = chunks[ci];
+            rem_size = cs;
+            rem_stride = st;
+        }
+        if !rem_size.is_multiple_of(d) {
+            return None;
+        }
+        out[idx] = rem_stride;
+        rem_size /= d;
+        rem_stride = rem_stride.checked_mul(d as isize)?;
+        last_extent_stride = rem_stride;
+    }
+    (rem_size == 1 && ci == 0).then_some(out)
+}
+
+#[cfg(test)]
+mod reshape_tests {
+    use super::reshape_strides;
+
+    #[test]
+    fn zero_copy_strided_reshape_cases() {
+        // Split trailing contiguous dim on a strided slice `[1, 4, 1024]` of `[1, 4, 2048]`.
+        assert_eq!(reshape_strides(&[1, 4, 1024], &[8192, 2048, 1], &[1, 4, 8, 128]), Some(vec![8192, 2048, 128, 1]));
+        // Squeeze size-1 dim on strided slice (`HcMixer` pattern).
+        assert_eq!(reshape_strides(&[1, 4, 1, 2048], &[32768, 8192, 2048, 1], &[1, 4, 2048]), Some(vec![32768, 8192, 1]));
+        // Cannot merge across non-contiguous boundary -> None (falls back to copy).
+        assert_eq!(reshape_strides(&[4, 2048], &[8192, 1], &[8, 1024]), None);
+        assert_eq!(reshape_strides(&[4, 8], &[16, 1], &[2, 16]), None);
+        // Broadcast scalar reshape stays zero-copy with stride 0.
+        assert_eq!(reshape_strides(&[2, 3], &[0, 0], &[6]), Some(vec![0]));
+        // Broadcast split stays zero-copy; non-mergeable broadcast falls back to copy.
+        assert_eq!(reshape_strides(&[4, 2], &[0, 1], &[2, 2, 2]), Some(vec![0, 0, 1]));
+        assert_eq!(reshape_strides(&[2, 3], &[0, 1], &[6]), None);
+        assert_eq!(reshape_strides(&[2, 3], &[1, 0], &[6]), None);
+        // Negative stride split and 0-D scalar <-> [1, 1].
+        assert_eq!(reshape_strides(&[4, 2], &[-2, 1], &[2, 2, 2]), Some(vec![-4, -2, 1]));
+        assert_eq!(reshape_strides(&[], &[], &[1, 1]), Some(vec![1, 1]));
+        assert_eq!(reshape_strides(&[1, 1], &[1, 1], &[]), Some(vec![]));
+        // All-ones reshape.
+        assert_eq!(reshape_strides(&[1, 1], &[1, 1], &[1]), Some(vec![1]));
     }
 }
