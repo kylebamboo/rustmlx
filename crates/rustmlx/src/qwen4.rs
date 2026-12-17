@@ -17,7 +17,7 @@ mod ple;
 mod qsa;
 mod qsa_attn;
 mod qsa_select;
-pub(crate) use batch_decode::forward_batch_tokens;
+pub(crate) use batch_decode::{forward_batch_tokens, forward_batch_tokens_selected};
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use mtp_draft::{DraftPolicy, DraftSampling, MtpRequestStats};
 pub use ple::*;

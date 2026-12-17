@@ -176,20 +176,46 @@ impl Qwen4MtpHead {
 
     /// Batched 1-token-per-slot `forward_step` across `B` slots for greedy chained drafting.
     ///
-    /// Reads all `blk.N` weights **once** across all `B` slots; returns `(res_mtp_per_slot, logits)`
-    /// where `logits` has shape `[B, vocab_size]` when `compute_logits` is true.
+    /// Reads all `blk.N` weights **once** across all `B` slots; computes `hc_head` + `lm_head`
+    /// only for the subset `logit_rows` (`0..B`) that need logits (skipping grammar-`Forced` rows),
+    /// and only commits updated KV/QSA state to `states[j]` when `commit_state[j]` is true.
+    #[allow(clippy::too_many_arguments)]
     fn forward_step_batch_1tok(
         &self,
         model: &LlamaModel,
         res_hc_slices: &[&Array],
         tokens: &[u32],
         states: &mut [&mut Qwen4MtpState],
-        compute_logits: bool,
+        logit_rows: &[usize],
+        commit_state: &[bool],
     ) -> Result<(Vec<Array>, Option<Array>)> {
         let b = res_hc_slices.len();
         if b == 1 {
-            let (rh, lg) =
-                self.forward_step(model, res_hc_slices[0], tokens, Some(states[0]), compute_logits)?;
+            let mut st_opt = if commit_state[0] {
+                Some(&mut *states[0])
+            } else {
+                None
+            };
+            let (rh, lg) = if st_opt.is_some() {
+                self.forward_step(
+                    model,
+                    res_hc_slices[0],
+                    tokens,
+                    st_opt.take(),
+                    !logit_rows.is_empty(),
+                )?
+            } else {
+                // Read-only final draft step: run against existing `states[0]` without retaining
+                // discarded KV/QSA WriteSlices on `states[0]`.
+                let mut scratch_st = states[0].clone();
+                self.forward_step(
+                    model,
+                    res_hc_slices[0],
+                    tokens,
+                    Some(&mut scratch_st),
+                    !logit_rows.is_empty(),
+                )?
+            };
             return Ok((vec![rh], lg));
         }
         let c = &model.config;
@@ -349,21 +375,41 @@ impl Qwen4MtpHead {
         let y_ffn = self.ffn.forward_with(&h_ffn, mm)?;
         res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
-        let logits = if compute_logits {
+        let logits = if logit_rows.is_empty() {
+            None
+        } else if logit_rows.len() == b {
             let (head_out, _) = self.hc_head.forward_with_unit(&res_hc, mm, unit_d)?;
             Some(model.logits_from_hidden(&head_out.try_reshape(&[b, d])?)?)
         } else {
-            None
+            let mut need_hcs = Vec::with_capacity(logit_rows.len());
+            for &r in logit_rows {
+                need_hcs.push(res_hc.try_slice(1, r, r + 1)?);
+            }
+            let need_refs: Vec<&Array> = need_hcs.iter().collect();
+            let sub_hc = if need_refs.len() == 1 {
+                need_hcs.swap_remove(0)
+            } else {
+                Array::try_concatenate(&need_refs, 1)?
+            };
+            let (head_out, _) = self.hc_head.forward_with_unit(&sub_hc, mm, unit_d)?;
+            Some(model.logits_from_hidden(&head_out.try_reshape(&[logit_rows.len(), d])?)?)
         };
         let mut out_hcs = Vec::with_capacity(b);
         for s in 0..b {
             out_hcs.push(res_hc.try_slice(1, s, s + 1)?);
         }
-        for ((st, (kb, vb, need)), (nk, np)) in states.iter_mut().zip(new_kvs).zip(next_ks.into_iter().zip(next_pools)) {
-            st.kv = Some((kb, vb));
-            st.idx_k = nk;
-            st.idx_pool = np;
-            st.len = need;
+        for (((st, &commit), (kb, vb, need)), (nk, np)) in states
+            .iter_mut()
+            .zip(commit_state)
+            .zip(new_kvs)
+            .zip(next_ks.into_iter().zip(next_pools))
+        {
+            if commit {
+                st.kv = Some((kb, vb));
+                st.idx_k = nk;
+                st.idx_pool = np;
+                st.len = need;
+            }
         }
         Ok((out_hcs, logits))
     }
@@ -416,7 +462,8 @@ impl Qwen4MtpHead {
                 let mut step_slots = Vec::new();
                 let mut plans = Vec::new();
                 let mut dead_end_flags = Vec::new();
-                let mut any_needs_logits = false;
+                let mut logit_rows = Vec::new();
+                let mut commit_state = Vec::new();
                 for s in 0..b {
                     if !active[s] || step >= k_per_slot[s] {
                         continue;
@@ -436,9 +483,26 @@ impl Qwen4MtpHead {
                         },
                         None => (DraftMaskPlan::Dormant, false),
                     };
-                    if matches!(plan, DraftMaskPlan::Dormant | DraftMaskPlan::Multiple) {
-                        any_needs_logits = true;
+                    let will_continue = !dead_end && step + 1 < k_per_slot[s];
+                    // On the final draft step (`step > 0 && !will_continue`), a grammar-`Forced(t)`
+                    // slot needs no logits, no `next_hc`, and no state update — emit `t` directly
+                    // without running `blk.N` for it at all!
+                    if step > 0 && !will_continue && let DraftMaskPlan::Forced(t) = plan {
+                        if stop_ids.contains(&t) {
+                            active[s] = false;
+                        } else if let Some((probe, trie)) = probes[s].as_mut()
+                            && probe.accept_token(trie, t).is_err()
+                        {
+                            active[s] = false;
+                        } else {
+                            drafts[s].push(t);
+                        }
+                        continue;
                     }
+                    if matches!(plan, DraftMaskPlan::Dormant | DraftMaskPlan::Multiple) {
+                        logit_rows.push(step_slots.len());
+                    }
+                    commit_state.push(step == 0 || will_continue);
                     step_slots.push(s);
                     plans.push(plan);
                     dead_end_flags.push(dead_end);
@@ -454,16 +518,17 @@ impl Qwen4MtpHead {
                     &hc_refs,
                     &step_toks,
                     &mut step_states,
-                    any_needs_logits,
+                    &logit_rows,
+                    &commit_state,
                 )?;
 
-                // Evaluate all needed argmax / logits rows + updated state arrays in ONE `crate::eval`.
+                // Evaluate all needed argmax / logits rows + committed state arrays in ONE `crate::eval`.
                 let mut gpu_argmax_rows: Vec<Option<Array>> = vec![None; step_slots.len()];
                 let mut full_logit_rows: Vec<Option<Array>> = vec![None; step_slots.len()];
                 if let Some(ref lg) = logits_opt {
-                    for (j, plan) in plans.iter().enumerate() {
-                        let row = lg.try_slice(0, j, j + 1)?;
-                        match plan {
+                    for (lg_i, &j) in logit_rows.iter().enumerate() {
+                        let row = lg.try_slice(0, lg_i, lg_i + 1)?;
+                        match plans[j] {
                             DraftMaskPlan::Dormant => gpu_argmax_rows[j] = Some(row.try_argmax(-1)?),
                             DraftMaskPlan::Multiple => full_logit_rows[j] = Some(row),
                             DraftMaskPlan::Forced(_) => {}
@@ -473,7 +538,9 @@ impl Qwen4MtpHead {
                 {
                     let mut roots: Vec<&Array> = Vec::new();
                     for (j, &s) in step_slots.iter().enumerate() {
-                        roots.extend(states[s].arrays());
+                        if commit_state[j] {
+                            roots.extend(states[s].arrays());
+                        }
                         if !dead_end_flags[j] && step + 1 < k_per_slot[s] {
                             roots.push(&next_hcs[j]);
                         }

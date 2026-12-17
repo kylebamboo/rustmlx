@@ -251,4 +251,56 @@ impl LlamaModel {
         }
         Ok(logits)
     }
+
+    /// Like [`Self::forward_batch_tokens`], but when `all_rows_per_slot[s]` is `false` only emits
+    /// the last token's logits row for slot `s` (skipping unused `head_hc` + `lm_head` work on
+    /// grammar forced-run tokens in Qwen4).
+    pub(crate) fn forward_batch_tokens_selected(
+        &self,
+        slot_tokens: &[&[u32]],
+        caches: &mut [&mut KvCache],
+        capture_spec_steps: bool,
+        all_rows_per_slot: &[bool],
+    ) -> Result<Array> {
+        let b = slot_tokens.len();
+        if b == 0 || b != caches.len() || b != all_rows_per_slot.len() {
+            return Err(Error::InvalidArgument(format!(
+                "forward_batch_tokens_selected: mismatched lengths ({b}, {}, {})",
+                caches.len(),
+                all_rows_per_slot.len()
+            )));
+        }
+        if b > 1
+            && let Some(q4) = &self.qwen4
+            && self.adapter.is_none()
+            && self.steer.is_none()
+            && self.attn_impl != crate::AttnImpl::Flash
+        {
+            return crate::qwen4::forward_batch_tokens_selected(
+                self,
+                q4,
+                slot_tokens,
+                caches,
+                capture_spec_steps,
+                Some(all_rows_per_slot),
+            );
+        }
+        let all = self.forward_batch_tokens(slot_tokens, caches, capture_spec_steps)?;
+        if all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1) {
+            return Ok(all);
+        }
+        let mut rows = Vec::with_capacity(b);
+        let mut cur = 0usize;
+        for (&keep_all, toks) in all_rows_per_slot.iter().zip(slot_tokens) {
+            let m = toks.len();
+            if keep_all || m == 1 {
+                rows.push(all.try_slice(0, cur, cur + m)?);
+            } else {
+                rows.push(all.try_slice(0, cur + m - 1, cur + m)?);
+            }
+            cur += m;
+        }
+        let refs: Vec<&Array> = rows.iter().collect();
+        Array::try_concatenate(&refs, 0)
+    }
 }

@@ -38,13 +38,13 @@ pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usiz
 }
 
 /// Chunk-aware adaptive MTP depth for `B >= 2`:
-/// - Open-ended prose (`grammar_session.is_none()`): `K = 0` (`98.6 tok/s`, beats `80.4` at `K=3`).
+/// - Open-ended prose (`grammar_session.is_none()`): `K = 0` (`101.9 tok/s`).
 /// - Strict-grammar workloads where all slots in the chunk have an active grammar session and
-///   rolling acceptance stays `>= 0.70` (after 4 warmup draft steps): enables `K = configured_k.min(3)`
-///   to capture the `~3.5 tok/slot/step` strict-JSON multiplier on top of ragged MT batched GDN.
+///   rolling acceptance stays `>= 0.50` (after 4 warmup draft steps; break-even is ~0.40 with
+///   Split-K `tq=16` at 46 ms): enables `K = configured_k.min(3)`.
 #[inline]
 fn slot_qualifies_for_batch_mtp(has_grammar: bool, draft_steps: usize, accept_rate: Option<f32>) -> bool {
-    has_grammar && (draft_steps < 4 || accept_rate.is_some_and(|r| r >= 0.70))
+    has_grammar && (draft_steps < 4 || accept_rate.is_some_and(|r| r >= 0.50))
 }
 
 fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
@@ -379,14 +379,15 @@ fn run_decode_chunk(
         }
     }
 
-    // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens`) + ONE `eval`
-    //    across all slots (forced-run, MTP-drafted, and 1-token decode together).
+    // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens_selected`) +
+    //    ONE `eval` across all slots, skipping unused `head_hc`/`lm_head` rows for forced-run slots.
     let any_spec = plans.iter().any(|p| p.draft_len > 0);
     let plan_indices: Vec<usize> = plans.iter().map(|p| p.idx).collect();
     let token_slices: Vec<&[u32]> = plans.iter().map(|p| p.tokens.as_slice()).collect();
+    let all_rows_per_slot: Vec<bool> = plans.iter().map(|p| p.draft_len > 0).collect();
     let all_logits = {
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
-        model.forward_batch_tokens(&token_slices, &mut chunk_caches, any_spec)?
+        model.forward_batch_tokens_selected(&token_slices, &mut chunk_caches, any_spec, &all_rows_per_slot)?
     };
     let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());
     for p in &plans {
@@ -411,14 +412,14 @@ fn run_decode_chunk(
     let mut sync_slot_indices: Vec<usize> = Vec::new();
     let mut sync_hcs: Vec<Array> = Vec::new();
     let mut sync_tokens: Vec<Vec<u32>> = Vec::new();
-    let mut truncated_indices: Vec<usize> = Vec::new();
     let mut completed_indices: Vec<usize> = Vec::new();
     let mut row_cursor = 0usize;
     *clock += 1;
 
     for (p, hc_opt) in plans.iter().zip(batch_hcs) {
         let m = p.tokens.len();
-        let (lo, hi) = (row_cursor, row_cursor + m);
+        let n_logit_rows = if p.draft_len > 0 { m } else { 1 };
+        let (lo, hi) = (row_cursor, row_cursor + n_logit_rows);
         row_cursor = hi;
         let slot = &mut slots[p.idx];
 
@@ -491,9 +492,6 @@ fn run_decode_chunk(
                 let keep = p.base_len + 1 + i;
                 slot.cache.truncate_speculative_no_eval(keep)?;
                 slot.cached_tokens.truncate(keep);
-                if !done {
-                    truncated_indices.push(p.idx);
-                }
                 if i > 0 {
                     sync_slot_indices.push(p.idx);
                     sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
@@ -531,9 +529,9 @@ fn run_decode_chunk(
     }
 
     // 5. Sync `blk.N` KV/QSA state across all slots in ONE batched `populate_state_only_batch` call.
-    //    Keep non-completed slots' MTP sync lazy (matching `radix.rs:637-640`) so it fuses into the
-    //    next tick's `propose_draft_batch` step 0 `eval` (4 GPU drains/tick instead of 5); only
-    //    drain synchronously for slots that just completed this tick.
+    //    Keep BOTH non-completed slots' MTP sync AND lazy GDN rollback unevaluated here so they fuse
+    //    into the next tick's `propose_draft_batch` / `forward_batch_tokens` command buffer (0 extra
+    //    GPU drains on rejected ticks); only drain synchronously for slots completing this tick.
     if let Some(mtp) = q4_mtp
         && !sync_slot_indices.is_empty()
     {
@@ -544,11 +542,8 @@ fn run_decode_chunk(
             mtp.populate_state_only_batch(model, &hc_refs, &tok_refs, &mut mtp_states)?;
         }
     }
-    if !completed_indices.is_empty() || !truncated_indices.is_empty() {
+    if !completed_indices.is_empty() {
         let mut roots: Vec<&Array> = Vec::new();
-        for &idx in &truncated_indices {
-            roots.extend(slots[idx].cache.arrays());
-        }
         for &idx in &completed_indices {
             roots.extend(slots[idx].cache.arrays());
             if let Some(ms) = slots[idx].mtp_state.as_ref() {
@@ -708,9 +703,9 @@ mod tests {
         assert!(!slot_qualifies_for_batch_mtp(false, 10, Some(0.95)));
         assert!(slot_qualifies_for_batch_mtp(true, 0, None));
         assert!(slot_qualifies_for_batch_mtp(true, 3, Some(0.50)));
-        assert!(slot_qualifies_for_batch_mtp(true, 4, Some(0.70)));
+        assert!(slot_qualifies_for_batch_mtp(true, 4, Some(0.50)));
         assert!(slot_qualifies_for_batch_mtp(true, 10, Some(0.88)));
-        assert!(!slot_qualifies_for_batch_mtp(true, 4, Some(0.69)));
+        assert!(!slot_qualifies_for_batch_mtp(true, 4, Some(0.49)));
         assert!(!slot_qualifies_for_batch_mtp(true, 4, None));
     }
 }

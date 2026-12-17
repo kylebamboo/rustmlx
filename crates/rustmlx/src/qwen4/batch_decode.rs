@@ -223,6 +223,17 @@ pub(crate) fn forward_batch_tokens(
     caches: &mut [&mut KvCache],
     capture_spec_steps: bool,
 ) -> Result<Array> {
+    forward_batch_tokens_selected(model, q4, slot_tokens, caches, capture_spec_steps, None)
+}
+
+pub(crate) fn forward_batch_tokens_selected(
+    model: &LlamaModel,
+    q4: &Qwen4Extra,
+    slot_tokens: &[&[u32]],
+    caches: &mut [&mut KvCache],
+    capture_spec_steps: bool,
+    all_rows_per_slot: Option<&[bool]>,
+) -> Result<Array> {
     let b = slot_tokens.len();
     if b == 0 || b != caches.len() {
         return Err(Error::InvalidArgument(format!(
@@ -454,8 +465,38 @@ pub(crate) fn forward_batch_tokens(
     }
 
     // Build head_hc, logits, and captured res_hc slices BEFORE committing any cache (atomic error).
-    let (head_out, _) = q4.head_hc.forward_with_unit(&res_hc, mm, Some(&q4.unit_d))?;
-    let logits = model.logits_from_hidden(&head_out.try_reshape(&[m_tot, c.hidden_size])?)?;
+    // When `all_rows_per_slot` is provided, skip unused non-last hidden rows for non-speculative
+    // forced-run slots so `head_hc` and `lm_head` only run on rows whose logits are actually read.
+    let (head_in, logits_rows) = match all_rows_per_slot {
+        Some(flags) => {
+            if flags.len() != b {
+                return Err(Error::InvalidArgument(format!(
+                    "Qwen4 forward_batch_tokens_selected: flags len {} != b ({b})",
+                    flags.len()
+                )));
+            }
+            if flags.iter().zip(&slots).any(|(&all, sl)| !all && sl.m > 1) {
+                let mut slices = Vec::with_capacity(b);
+                let mut n_rows = 0usize;
+                for (&all, sl) in flags.iter().zip(&slots) {
+                    if all || sl.m == 1 {
+                        slices.push(res_hc.try_slice(1, sl.lo, sl.hi)?);
+                        n_rows += sl.m;
+                    } else {
+                        slices.push(res_hc.try_slice(1, sl.hi - 1, sl.hi)?);
+                        n_rows += 1;
+                    }
+                }
+                let refs: Vec<&Array> = slices.iter().collect();
+                (Array::try_concatenate(&refs, 1)?, n_rows)
+            } else {
+                (res_hc.clone(), m_tot)
+            }
+        }
+        None => (res_hc.clone(), m_tot),
+    };
+    let (head_out, _) = q4.head_hc.forward_with_unit(&head_in, mm, Some(&q4.unit_d))?;
+    let logits = model.logits_from_hidden(&head_out.try_reshape(&[logits_rows, c.hidden_size])?)?;
     let captured_hc: Vec<Option<Array>> = caches
         .iter()
         .zip(&slots)
