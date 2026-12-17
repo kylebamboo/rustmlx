@@ -117,9 +117,11 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                 const uint k0 = seg << 4;
                 const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
                 const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
+                uint ws[W_PER_SEG];
+                t1_load_seg_words_shared<W_PER_SEG>(QS, qbase, ws);
                 float wv[16];
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint w = QS[qbase + j];
+                    const uint w = ws[j];
                     const typename F::Meta mw = F::word(ms, j);
                     _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
                         wv[j * F::PER + q] = F::deq(w, q, mw);
@@ -225,18 +227,12 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col_global, k_seg, P.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
-            _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-                const uint w = QS[wi + jj];
+            constexpr uint W_PER_SEG = 16u / F::PER;
+            uint ws[W_PER_SEG];
+            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
-                const uint dst = (b_sh << 4u) + jj * F::PER;
-                _Pragma("unroll") for (uint q = 0; q < F::PER; q += 4u) {
-                    *(threadgroup half4*)(&smem.ab.Bs[b_n][dst + q]) = half4(
-                        half(F::deq(w, q,      mw)),
-                        half(F::deq(w, q + 1u, mw)),
-                        half(F::deq(w, q + 2u, mw)),
-                        half(F::deq(w, q + 3u, mw))
-                    );
-                }
+                F::deq_word_half4(ws[jj], mw, &smem.ab.Bs[b_n][(b_sh << 4u) + jj * F::PER]);
             }
         } else {
             const uint dst = b_sh << 4u;

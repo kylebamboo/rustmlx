@@ -10,6 +10,11 @@ static inline float t1_gg_half(uint w) {
     return float(as_type<half>(ushort(w & 0xffffu)));
 }
 
+constant half T1_IQ4NL_H[16] = {
+    -127.0h, -104.0h, -83.0h, -65.0h, -49.0h, -35.0h, -22.0h, -10.0h,
+       1.0h,   13.0h,  25.0h,  38.0h,  53.0h,  69.0h,  89.0h, 113.0h
+};
+
 constant float T1_IQ4NL[16] = {
     -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
        1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
@@ -169,20 +174,20 @@ struct T1GgufQ6K {
         return fma(raw(w, e, m), m.a, -32.0f * m.a);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const float a = m.a, nb = -32.0f * a;
+        const half ha = half(m.a);
         const uint h = m.h;
-        const float4 lo = float4(
-            float((w & 0xfu) | ((h & 3u) << 4)),
-            float(((w >> 4u) & 0xfu) | (((h >> 2u) & 3u) << 4)),
-            float(((w >> 8u) & 0xfu) | (((h >> 4u) & 3u) << 4)),
-            float(((w >> 12u) & 0xfu) | (((h >> 6u) & 3u) << 4)));
-        const float4 hi = float4(
-            float(((w >> 16u) & 0xfu) | (((h >> 8u) & 3u) << 4)),
-            float(((w >> 20u) & 0xfu) | (((h >> 10u) & 3u) << 4)),
-            float(((w >> 24u) & 0xfu) | (((h >> 12u) & 3u) << 4)),
-            float(((w >> 28u) & 0xfu) | (((h >> 14u) & 3u) << 4)));
-        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
-        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+        const half4 lo = half4(
+            half((w & 0xfu) | ((h & 3u) << 4)),
+            half(((w >> 4u) & 0xfu) | (((h >> 2u) & 3u) << 4)),
+            half(((w >> 8u) & 0xfu) | (((h >> 4u) & 3u) << 4)),
+            half(((w >> 12u) & 0xfu) | (((h >> 6u) & 3u) << 4)));
+        const half4 hi = half4(
+            half(((w >> 16u) & 0xfu) | (((h >> 8u) & 3u) << 4)),
+            half(((w >> 20u) & 0xfu) | (((h >> 10u) & 3u) << 4)),
+            half(((w >> 24u) & 0xfu) | (((h >> 12u) & 3u) << 4)),
+            half(((w >> 28u) & 0xfu) | (((h >> 14u) & 3u) << 4)));
+        *(threadgroup half4*)(dst)      = (lo - 32.0h) * ha;
+        *(threadgroup half4*)(dst + 4u) = (hi - 32.0h) * ha;
     }
 };
 
@@ -204,11 +209,11 @@ struct T1GgufQ4_0 {
         return fma(raw(w, e, m), m.a, -8.0f * m.a);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const float a = m.a, nb = -8.0f * a;
-        const float4 lo = float4(float(w & 0xfu), float((w >> 4u) & 0xfu), float((w >> 8u) & 0xfu), float((w >> 12u) & 0xfu));
-        const float4 hi = float4(float((w >> 16u) & 0xfu), float((w >> 20u) & 0xfu), float((w >> 24u) & 0xfu), float((w >> 28u) & 0xfu));
-        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
-        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+        const half ha = half(m.a);
+        const half4 lo = half4(half(w & 0xfu), half((w >> 4u) & 0xfu), half((w >> 8u) & 0xfu), half((w >> 12u) & 0xfu));
+        const half4 hi = half4(half((w >> 16u) & 0xfu), half((w >> 20u) & 0xfu), half((w >> 24u) & 0xfu), half((w >> 28u) & 0xfu));
+        *(threadgroup half4*)(dst)      = (lo - 8.0h) * ha;
+        *(threadgroup half4*)(dst + 4u) = (hi - 8.0h) * ha;
     }
 };
 
@@ -228,11 +233,11 @@ struct T1GgufIQ4NL {
         return m.a * raw(w, e, m);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const float a = m.a;
-        const float4 lo = float4(T1_IQ4NL[w & 0xfu], T1_IQ4NL[(w >> 4u) & 0xfu], T1_IQ4NL[(w >> 8u) & 0xfu], T1_IQ4NL[(w >> 12u) & 0xfu]);
-        const float4 hi = float4(T1_IQ4NL[(w >> 16u) & 0xfu], T1_IQ4NL[(w >> 20u) & 0xfu], T1_IQ4NL[(w >> 24u) & 0xfu], T1_IQ4NL[(w >> 28u) & 0xfu]);
-        *(threadgroup half4*)(dst)      = half4(lo * a);
-        *(threadgroup half4*)(dst + 4u) = half4(hi * a);
+        const half ha = half(m.a);
+        const half4 lo = half4(T1_IQ4NL_H[w & 0xfu], T1_IQ4NL_H[(w >> 4u) & 0xfu], T1_IQ4NL_H[(w >> 8u) & 0xfu], T1_IQ4NL_H[(w >> 12u) & 0xfu]);
+        const half4 hi = half4(T1_IQ4NL_H[(w >> 16u) & 0xfu], T1_IQ4NL_H[(w >> 20u) & 0xfu], T1_IQ4NL_H[(w >> 24u) & 0xfu], T1_IQ4NL_H[(w >> 28u) & 0xfu]);
+        *(threadgroup half4*)(dst)      = lo * ha;
+        *(threadgroup half4*)(dst + 4u) = hi * ha;
     }
 };
 
@@ -396,11 +401,11 @@ struct T1GgufIQ4XS {
         return m.a * raw(w, e, m);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const float a = m.a;
-        const float4 lo = float4(T1_IQ4NL[w & 0xfu], T1_IQ4NL[(w >> 4u) & 0xfu], T1_IQ4NL[(w >> 8u) & 0xfu], T1_IQ4NL[(w >> 12u) & 0xfu]);
-        const float4 hi = float4(T1_IQ4NL[(w >> 16u) & 0xfu], T1_IQ4NL[(w >> 20u) & 0xfu], T1_IQ4NL[(w >> 24u) & 0xfu], T1_IQ4NL[(w >> 28u) & 0xfu]);
-        *(threadgroup half4*)(dst)      = half4(lo * a);
-        *(threadgroup half4*)(dst + 4u) = half4(hi * a);
+        const half ha = half(m.a);
+        const half4 lo = half4(T1_IQ4NL_H[w & 0xfu], T1_IQ4NL_H[(w >> 4u) & 0xfu], T1_IQ4NL_H[(w >> 8u) & 0xfu], T1_IQ4NL_H[(w >> 12u) & 0xfu]);
+        const half4 hi = half4(T1_IQ4NL_H[(w >> 16u) & 0xfu], T1_IQ4NL_H[(w >> 20u) & 0xfu], T1_IQ4NL_H[(w >> 24u) & 0xfu], T1_IQ4NL_H[(w >> 28u) & 0xfu]);
+        *(threadgroup half4*)(dst)      = lo * ha;
+        *(threadgroup half4*)(dst + 4u) = hi * ha;
     }
 };
 

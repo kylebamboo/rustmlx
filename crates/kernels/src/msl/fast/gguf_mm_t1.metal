@@ -174,18 +174,12 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
-            _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-                const uint w = QS[wi + jj];
+            constexpr uint W_PER_SEG = 16u / F::PER;
+            uint ws[W_PER_SEG];
+            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
-                const uint dst = (b_sh << 4u) + jj * F::PER;
-                _Pragma("unroll") for (uint e = 0; e < F::PER; e += 4u) {
-                    *(threadgroup half4*)(&smem.ab.Bs[b_n][dst + e]) = half4(
-                        half(F::deq(w, e,      mw)),
-                        half(F::deq(w, e + 1u, mw)),
-                        half(F::deq(w, e + 2u, mw)),
-                        half(F::deq(w, e + 3u, mw))
-                    );
-                }
+                F::deq_word_half4(ws[jj], mw, &smem.ab.Bs[b_n][(b_sh << 4u) + jj * F::PER]);
             }
         } else {
             const uint dst = b_sh << 4u;
