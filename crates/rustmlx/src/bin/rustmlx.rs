@@ -3,6 +3,8 @@
 //! Build once with `cargo build --release` (`./target/release/rustmlx <subcommand> ...`) or install
 //! onto `PATH` with `cargo install --path crates/rustmlx`.
 
+#[path = "../../examples/abliterate.rs"]
+mod abliterate;
 #[path = "../../examples/bench_decode.rs"]
 mod bench_decode;
 #[path = "../../examples/bench_long.rs"]
@@ -54,6 +56,7 @@ subcommands:
   eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (llama-perplexity method)
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
+  abliterate                     Contrastive refusal-direction probing & directional residual steering
   device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
@@ -77,6 +80,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "eval-ppl" | "eval_ppl" | "ppl" | "perplexity" => eval_ppl::run_cli(rest),
         "long-context" | "long_context" => long_context::run_cli(rest),
         "steer" | "steer-poc" | "steer_poc" => steer_poc::run_cli(rest),
+        "abliterate" => abliterate::run_cli(rest),
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
         "bench-decode" | "bench_decode" => bench_decode::run_cli(rest),
         "bench-prefill" | "bench_prefill" => bench_prefill::run_cli(rest),

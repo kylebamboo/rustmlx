@@ -42,6 +42,12 @@ pub enum SteerOp {
     Transform { map: ProcrustesMap },
     /// Mode B: blend matched residual toward `target`: `x + alpha * (target - x)`.
     BlendTarget { target: Array, alpha: f32 },
+    /// Directional ablation: `x - alpha * <x, dir> * dir` (`dir` is `F32` `[D]`, unit-normalized).
+    ProjectOut { dir: Array, alpha: f32 },
+    /// Activation addition: `x + alpha * dir` (`dir` is `F32` `[D]`).
+    AddDirection { dir: Array, alpha: f32 },
+    /// Multi-layer composition of flat (non-nested) [`ResidualSteer`] hooks applied in slice order.
+    Multi(Vec<ResidualSteer>),
 }
 
 /// Residual-stream steering hook attached to [`crate::nn::LlamaModel::steer`].
@@ -60,16 +66,51 @@ impl ResidualSteer {
         Ok(s)
     }
 
-    /// Validate position bounds, finiteness, and basic target metadata.
+    /// Construct a [`SteerOp::ProjectOut`] hook and verify on host that `dir` is finite and
+    /// unit-normalized within [`reference::abliterate::unit_tol_f32`].
+    pub fn project_out(layer: usize, position: PositionTarget, dir: Array, alpha: f32) -> Result<Self> {
+        validate_dir_host(&dir, true)?;
+        Self::new(layer, position, SteerOp::ProjectOut { dir, alpha })
+    }
+
+    /// Construct a [`SteerOp::AddDirection`] hook and verify on host that `dir` is finite.
+    pub fn add_direction(layer: usize, position: PositionTarget, dir: Array, alpha: f32) -> Result<Self> {
+        validate_dir_host(&dir, false)?;
+        Self::new(layer, position, SteerOp::AddDirection { dir, alpha })
+    }
+
+    /// Compose multiple per-layer [`ResidualSteer`] hooks into one [`LlamaModel::steer`] attachment.
+    pub fn multi(hooks: Vec<ResidualSteer>) -> Result<Self> {
+        Self::new(0, PositionTarget::All, SteerOp::Multi(hooks))
+    }
+
+    /// Validate position bounds, finiteness, and basic target metadata (no GPU sync).
     pub fn validate(&self) -> Result<()> {
         if let PositionTarget::Range(a, b) = self.position && a >= b {
             return Err(inv(format!("PositionTarget::Range requires start < end, got {a}..{b}")));
         }
-        if let SteerOp::BlendTarget { target, alpha } = &self.op {
-            if !alpha.is_finite() { return Err(inv(format!("ResidualSteer alpha must be finite, got {alpha}"))); }
-            if !target.dtype().is_float() { return Err(inv(format!("BlendTarget target must be float, got {:?}", target.dtype()))); }
-            if !(1..=3).contains(&target.ndim()) || target.shape().contains(&0) || (target.ndim() == 3 && target.shape()[0] != 1) {
-                return Err(inv(format!("BlendTarget target shape {:?} invalid", target.shape())));
+        match &self.op {
+            SteerOp::Transform { .. } => {}
+            SteerOp::BlendTarget { target, alpha } => {
+                if !alpha.is_finite() { return Err(inv(format!("ResidualSteer alpha must be finite, got {alpha}"))); }
+                if !target.dtype().is_float() { return Err(inv(format!("BlendTarget target must be float, got {:?}", target.dtype()))); }
+                if !(1..=3).contains(&target.ndim()) || target.shape().contains(&0) || (target.ndim() == 3 && target.shape()[0] != 1) {
+                    return Err(inv(format!("BlendTarget target shape {:?} invalid", target.shape())));
+                }
+            }
+            SteerOp::ProjectOut { dir, alpha } | SteerOp::AddDirection { dir, alpha } => {
+                if !alpha.is_finite() { return Err(inv(format!("ResidualSteer alpha must be finite, got {alpha}"))); }
+                if dir.dtype() != Dtype::F32 || dir.ndim() != 1 || dir.shape()[0] == 0 {
+                    return Err(inv(format!("direction must be 1-D non-empty F32, got {:?} {:?}", dir.dtype(), dir.shape())));
+                }
+            }
+            SteerOp::Multi(hooks) => {
+                for h in hooks {
+                    if matches!(h.op, SteerOp::Multi(_)) {
+                        return Err(inv("nested SteerOp::Multi is not supported"));
+                    }
+                    h.validate()?;
+                }
             }
         }
         Ok(())
@@ -90,6 +131,15 @@ impl ResidualSteer {
         let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         if b != 1 { return Err(Error::Unsupported("residual steering requires batch size 1".into())); }
         if !x.dtype().is_float() { return Err(inv(format!("ResidualSteer expects float x, got {:?}", x.dtype()))); }
+        if let SteerOp::Multi(hooks) = &self.op {
+            let mut cur = x.clone();
+            for h in hooks {
+                if h.layer == layer {
+                    cur = h.apply_to_block_in_call(layer, &cur, offset, abs_end)?;
+                }
+            }
+            return Ok(cur);
+        }
         if layer != self.layer { return Ok(x.clone()); }
         let span = match matched_local_range(self.position, offset, t, abs_end) {
             Some((lo, hi)) => Some((lo, hi, offset.checked_add(lo).ok_or_else(|| inv("offset overflow"))?, hi - lo)),
@@ -112,6 +162,21 @@ impl ResidualSteer {
                 if lo == 0 && hi == t { return inject(x, &tgt, *alpha); }
                 Array::try_write_slice(x, &inject(&x.try_slice(1, lo, hi)?, &tgt, *alpha)?, 1, lo)
             }
+            SteerOp::ProjectOut { dir, alpha } => {
+                check_dir(dir, d, x.device())?;
+                if *alpha == 0.0 { return Ok(x.clone()); }
+                let Some((lo, hi, _, _)) = span else { return Ok(x.clone()); };
+                if lo == 0 && hi == t { return project_out(x, dir, *alpha); }
+                Array::try_write_slice(x, &project_out(&x.try_slice(1, lo, hi)?, dir, *alpha)?, 1, lo)
+            }
+            SteerOp::AddDirection { dir, alpha } => {
+                check_dir(dir, d, x.device())?;
+                if *alpha == 0.0 { return Ok(x.clone()); }
+                let Some((lo, hi, _, _)) = span else { return Ok(x.clone()); };
+                if lo == 0 && hi == t { return add_direction(x, dir, *alpha); }
+                Array::try_write_slice(x, &add_direction(&x.try_slice(1, lo, hi)?, dir, *alpha)?, 1, lo)
+            }
+            SteerOp::Multi(_) => unreachable!("handled above"),
         }
     }
 }
@@ -135,14 +200,64 @@ pub fn inject(x: &Array, target: &Array, alpha: f32) -> Result<Array> {
     if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
 }
 
+/// Contract directional ablation `R_dt(sub(f32(x), mul(mul(matmul(f32(x), dir^T), alpha), dir)))`
+/// (pure no-op when `alpha == 0.0`).
+pub fn project_out(x: &Array, dir: &Array, alpha: f32) -> Result<Array> {
+    if !alpha.is_finite() { return Err(inv(format!("project_out alpha must be finite, got {alpha}"))); }
+    let Some(&d) = x.shape().last() else {
+        return Err(inv(format!("project_out expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    };
+    if !x.dtype().is_float() {
+        return Err(inv(format!("project_out expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    }
+    check_dir(dir, d, x.device())?;
+    if alpha == 0.0 { return Ok(x.clone()); }
+    let dt = x.dtype();
+    let x32 = if dt == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
+    let dot = x32.try_matmul(&dir.try_reshape(&[d, 1])?)?;
+    let coeff = if alpha == 1.0 { dot } else { dot.try_binary(&Array::scalar(alpha, x.device())?, BinaryOp::Mul)? };
+    let proj = coeff.try_binary(dir, BinaryOp::Mul)?;
+    let out32 = x32.try_binary(&proj, BinaryOp::Sub)?;
+    if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
+}
+
+/// Contract activation addition `R_dt(add(f32(x), mul(dir, alpha)))` (pure no-op when `alpha == 0.0`).
+pub fn add_direction(x: &Array, dir: &Array, alpha: f32) -> Result<Array> {
+    if !alpha.is_finite() { return Err(inv(format!("add_direction alpha must be finite, got {alpha}"))); }
+    let Some(&d) = x.shape().last() else {
+        return Err(inv(format!("add_direction expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    };
+    if !x.dtype().is_float() {
+        return Err(inv(format!("add_direction expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    }
+    check_dir(dir, d, x.device())?;
+    if alpha == 0.0 { return Ok(x.clone()); }
+    let dt = x.dtype();
+    let x32 = if dt == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
+    let delta = if alpha == 1.0 { dir.clone() } else { dir.try_binary(&Array::scalar(alpha, x.device())?, BinaryOp::Mul)? };
+    let out32 = x32.try_binary(&delta, BinaryOp::Add)?;
+    if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
+}
+
 /// Upfront steering check run before block 0 in [`crate::nn::LlamaModel::hidden`] and `hidden_tapped`.
 #[inline]
 pub(crate) fn check(steer: &Option<ResidualSteer>, num_layers: usize, batch: usize) -> Result<()> {
     if let Some(st) = steer {
         st.validate()?;
         if batch != 1 { return Err(Error::Unsupported("residual steering requires batch size 1".into())); }
-        if st.layer >= num_layers {
-            return Err(inv(format!("steer layer {} out of range for model with {num_layers} layers", st.layer)));
+        match &st.op {
+            SteerOp::Multi(hooks) => {
+                for h in hooks {
+                    if h.layer >= num_layers {
+                        return Err(inv(format!("steer layer {} out of range for model with {num_layers} layers", h.layer)));
+                    }
+                }
+            }
+            _ => {
+                if st.layer >= num_layers {
+                    return Err(inv(format!("steer layer {} out of range for model with {num_layers} layers", st.layer)));
+                }
+            }
         }
     }
     Ok(())
@@ -163,6 +278,36 @@ fn matched_local_range(pos: PositionTarget, offset: usize, t: usize, abs_end: us
         PositionTarget::Range(a, b) => { let (lo, hi) = (a.max(offset), b.min(end)); (lo < hi).then(|| (lo - offset, hi - offset)) }
         PositionTarget::LastInCall => { let p = abs_end.checked_sub(1)?; (p >= offset && p < end).then(|| (p - offset, p - offset + 1)) }
     }
+}
+
+fn check_dir(dir: &Array, d: usize, device: Device) -> Result<()> {
+    if dir.dtype() != Dtype::F32 || dir.device() != device || dir.shape() != [d] {
+        return Err(inv(format!(
+            "direction must be F32 [{d}] on {device:?}, got {:?} {:?} on {:?}",
+            dir.dtype(), dir.shape(), dir.device()
+        )));
+    }
+    Ok(())
+}
+
+/// Host-side finiteness (and optional unit-norm) validation for direction vectors.
+pub fn validate_dir_host(dir: &Array, require_unit: bool) -> Result<()> {
+    if dir.dtype() != Dtype::F32 || dir.ndim() != 1 || dir.shape()[0] == 0 {
+        return Err(inv(format!("direction must be 1-D non-empty F32, got {:?} {:?}", dir.dtype(), dir.shape())));
+    }
+    let vals = dir.to_vec()?;
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(inv("direction contains non-finite values"));
+    }
+    if require_unit {
+        let f64s: Vec<f64> = vals.iter().map(|&v| v as f64).collect();
+        let norm = reference::abliterate::norm_f64(&f64s);
+        let tol = reference::abliterate::unit_tol_f32(f64s.len());
+        if (norm - 1.0).abs() > tol {
+            return Err(inv(format!("ProjectOut direction must be unit-normalized (||d||_2 = {norm:.6}, tol = {tol:.2e})")));
+        }
+    }
+    Ok(())
 }
 
 fn check_target(target: &Array, d: usize, device: Device, span: Option<(usize, usize)>) -> Result<()> {

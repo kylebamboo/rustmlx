@@ -13,6 +13,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod abliterate;
 pub mod alloc;
 mod array;
 pub mod bert;
