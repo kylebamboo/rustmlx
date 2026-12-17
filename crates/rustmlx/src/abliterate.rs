@@ -12,12 +12,18 @@
 //!   ([`SteerOp::AddDirection`]) across single or multiple layers via [`ResidualSteer::multi`].
 
 mod lora_export;
+mod moe;
 mod project;
 
 pub use lora_export::{Rank1LoraConfig, to_rank1_lora};
+pub use moe::{
+    ExpertScore, ExpertSelection, probe_moe_routing, project_experts_left, score_moe_experts,
+    select_experts,
+};
 pub use project::{
-    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export, excise_model,
-    project_bias, project_weight_left, project_weight_right,
+    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export,
+    excise_and_export_with_routing, excise_model, excise_model_with_routing, project_bias,
+    project_weight_left, project_weight_right,
 };
 pub use reference::abliterate::{
     DirectionConfig, DirectionFit, DirectionMethod, extract_direction, norm_f64, unit_tol_f32,

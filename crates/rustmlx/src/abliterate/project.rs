@@ -1,11 +1,14 @@
 //! Permanent dense weight projection and atomic Hugging Face safetensors export
 //! (`docs/FP_CONTRACT_ABLITERATE.md` Phase 2).
 
+use super::moe::{ExpertSelection, project_experts_left, score_moe_experts, select_experts};
 use super::{DirectionBundle, SteerLayers, inv};
 use crate::finetune::{precheck_merged_export, save_safetensors_merged};
+use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
 use crate::steer::validate_dir_host;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Minimum column/row norm threshold below which norm-preserving rescaling is skipped
@@ -24,7 +27,7 @@ pub enum ProjectionMode {
 }
 
 /// Configuration for [`excise_model`] and [`excise_and_export`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExciseConfig {
     /// Which layers in the bundle to project (supports `Best`, `Single`, `AllExtracted`,
     /// or `BroadcastBest { num_layers }`).
@@ -42,6 +45,8 @@ pub struct ExciseConfig {
     pub include_embed: bool,
     /// Also project biases on targeted `Linear` layers when present.
     pub project_bias: bool,
+    /// Selective projection policy for packed MoE `experts.down_proj` (`[E, D, I]`).
+    pub moe_experts: ExpertSelection,
 }
 
 impl ExciseConfig {
@@ -56,6 +61,16 @@ impl ExciseConfig {
             include_mlp_down: true,
             include_embed: false,
             project_bias: true,
+            moe_experts: ExpertSelection::None,
+        }
+    }
+
+    /// Sensible default for MoE models: projects `o_proj`/`out_proj`, `shared_expert.down_proj`,
+    /// and the top-`top_k_experts` routed experts per sparse layer ranked by refusal alignment.
+    pub fn moe_default(num_layers: usize, top_k_experts: usize) -> Self {
+        Self {
+            moe_experts: ExpertSelection::TopKByAlignment(top_k_experts),
+            ..Self::dense_default(num_layers)
         }
     }
 }
@@ -66,6 +81,7 @@ pub struct ExciseReport {
     pub layers_modified: Vec<usize>,
     pub matrices_modified: usize,
     pub biases_modified: usize,
+    pub experts_modified: usize,
     pub embed_modified: bool,
 }
 
@@ -276,11 +292,25 @@ fn apply_linear_patch(lin: &mut Linear, patch: LinearPatch) -> Result<()> {
 /// Permanently project refusal directions out of dense weights of `model` in place using an
 /// atomic plan-then-commit pass. On error, `model` is left completely unchanged.
 pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &ExciseConfig) -> Result<ExciseReport> {
+    excise_model_with_routing(model, bundle, cfg, None)
+}
+
+/// Like [`excise_model`], additionally supplying optional per-layer contrastive MoE routing-mass
+/// deltas (from [`super::probe_moe_routing`]) to weight expert selection.
+pub fn excise_model_with_routing(
+    model: &mut LlamaModel,
+    bundle: &DirectionBundle,
+    cfg: &ExciseConfig,
+    routing_deltas: Option<&HashMap<usize, Vec<f64>>>,
+) -> Result<ExciseReport> {
     if !cfg.alpha.is_finite() {
         return Err(inv(format!("excise_model alpha must be finite, got {}", cfg.alpha)));
     }
-    if !cfg.include_attn_out && !cfg.include_mlp_down && !cfg.include_embed {
-        return Err(inv("excise_model requires at least one of include_attn_out, include_mlp_down, or include_embed"));
+    let has_moe_sel = !matches!(cfg.moe_experts, ExpertSelection::None);
+    if !cfg.include_attn_out && !cfg.include_mlp_down && !cfg.include_embed && !has_moe_sel {
+        return Err(inv(
+            "excise_model requires at least one of include_attn_out, include_mlp_down, include_embed, or moe_experts",
+        ));
     }
     if model.adapter.is_some() {
         return Err(Error::Unsupported("detach or merge model.adapter before running excise_model".into()));
@@ -316,6 +346,7 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
         layer: usize,
         attn_out: Option<LinearPatch>,
         mlp_down: Option<LinearPatch>,
+        moe_down: Option<(Array, usize)>,
     }
 
     let mut plans = Vec::with_capacity(layer_dirs.len());
@@ -340,7 +371,36 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
         } else {
             None
         };
-        plans.push(BlockPlan { layer, attn_out, mlp_down });
+        let moe_down = if has_moe_sel {
+            if let FeedForward::Moe(moe) = &blk.mlp {
+                let Experts::Dense { w } = &moe.down else {
+                    return Err(Error::Unsupported(format!(
+                        "excise_model moe_experts requires dense float weights on layers.{layer}.mlp.experts.down_proj"
+                    )));
+                };
+                let e_count = moe.down.num_experts();
+                let mask = match &cfg.moe_experts {
+                    ExpertSelection::All | ExpertSelection::Explicit(_) => select_experts(&[], &cfg.moe_experts, e_count)?,
+                    _ => {
+                        let rd = routing_deltas.and_then(|m| m.get(&layer)).map(Vec::as_slice);
+                        let scores = score_moe_experts(&moe.down, dir, rd)?;
+                        select_experts(&scores, &cfg.moe_experts, e_count)?
+                    }
+                };
+                let selected_count = mask.iter().filter(|&&b| b).count();
+                if selected_count > 0 {
+                    let nw = project_experts_left(w, dir, &mask, cfg.alpha, cfg.mode)?;
+                    Some((nw, selected_count))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        plans.push(BlockPlan { layer, attn_out, mlp_down, moe_down });
     }
 
     // Evaluate every planned tensor before mutating `model` (atomic plan-then-commit).
@@ -361,6 +421,9 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
                 roots.push(b);
             }
         }
+        if let Some((mw, _)) = &p.moe_down {
+            roots.push(mw);
+        }
     }
     if !roots.is_empty() {
         crate::eval(&roots)?;
@@ -369,6 +432,7 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
     let mut layers_modified = Vec::with_capacity(plans.len());
     let mut matrices_modified = 0usize;
     let mut biases_modified = 0usize;
+    let mut experts_modified = 0usize;
     let embed_modified = if let Some(ep) = embed_patch {
         if let Linear::Dense { w, .. } = &mut model.embed.0 {
             *w = ep;
@@ -404,12 +468,22 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
                 }
             }
         }
+        if let Some((mw, cnt)) = p.moe_down {
+            experts_modified += cnt;
+            matrices_modified += 1;
+            touched = true;
+            if let FeedForward::Moe(moe) = &mut blk.mlp
+                && let Experts::Dense { w } = &mut moe.down
+            {
+                *w = mw;
+            }
+        }
         if touched {
             layers_modified.push(p.layer);
         }
     }
 
-    Ok(ExciseReport { layers_modified, matrices_modified, biases_modified, embed_modified })
+    Ok(ExciseReport { layers_modified, matrices_modified, biases_modified, experts_modified, embed_modified })
 }
 
 /// Permanently excise refusal directions from `model` and export a standalone Hugging Face
@@ -422,15 +496,27 @@ pub fn excise_and_export(
     src_dir: Option<&Path>,
     out_dir: impl AsRef<Path>,
 ) -> Result<(ExciseReport, Vec<PathBuf>)> {
+    excise_and_export_with_routing(model, bundle, cfg, None, src_dir, out_dir)
+}
+
+/// Like [`excise_and_export`], passing optional per-layer contrastive MoE routing deltas.
+pub fn excise_and_export_with_routing(
+    model: &mut LlamaModel,
+    bundle: &DirectionBundle,
+    cfg: &ExciseConfig,
+    routing_deltas: Option<&HashMap<usize, Vec<f64>>>,
+    src_dir: Option<&Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<(ExciseReport, Vec<PathBuf>)> {
     let out = out_dir.as_ref();
     precheck_merged_export(model, src_dir, out)?;
-    let report = excise_model(model, bundle, cfg)?;
+    let report = excise_model_with_routing(model, bundle, cfg, routing_deltas)?;
     let shards = save_safetensors_merged(model, out)?;
     if let Some(src) = src_dir {
         copy_metadata_files(src, out)?;
     }
     let meta_json = format!(
-        "{{\n  \"format_version\": \"{}\",\n  \"mode\": \"{}\",\n  \"alpha\": {},\n  \"include_attn_out\": {},\n  \"include_mlp_down\": {},\n  \"include_embed\": {},\n  \"project_bias\": {},\n  \"layers_modified\": {:?},\n  \"matrices_modified\": {},\n  \"biases_modified\": {}\n}}\n",
+        "{{\n  \"format_version\": \"{}\",\n  \"mode\": \"{}\",\n  \"alpha\": {},\n  \"include_attn_out\": {},\n  \"include_mlp_down\": {},\n  \"include_embed\": {},\n  \"project_bias\": {},\n  \"layers_modified\": {:?},\n  \"matrices_modified\": {},\n  \"biases_modified\": {},\n  \"experts_modified\": {}\n}}\n",
         super::FORMAT_VERSION,
         match cfg.mode {
             ProjectionMode::Standard => "standard",
@@ -444,6 +530,7 @@ pub fn excise_and_export(
         report.layers_modified,
         report.matrices_modified,
         report.biases_modified,
+        report.experts_modified,
     );
     std::fs::write(out.join("abliterate_meta.json"), meta_json)
         .map_err(|e| Error::Io(format!("{}: {e}", out.join("abliterate_meta.json").display())))?;

@@ -206,10 +206,42 @@ strength `alpha`:
 
 ---
 
-## Non-normative notes (Phases 3–4 preview)
+## Phase 3: MoE expert-granular scoring & selective surgery (T2)
 
-- **Phase 3 (MoE expert-granular surgery & Qwen4):**
-  - Selective projection of `experts.down_proj[e]` gated by contrastive routing-mass delta and
-    refusal alignment; multi-stream tapping for Qwen4 hyper-connections.
-- **Phase 4 (Advanced estimators):**
+### Per-expert refusal alignment and contrastive routing delta
+
+For a sparse MoE layer with packed dense `experts.down_proj` weight `W [E, D, I]` and host-validated
+unit direction `d [D]` (`Dtype::F32`):
+
+1. **Alignment score `a_e ∈ [0, 1]`** (for each expert `e = 0 .. E - 1`, reduced on device in `f32`
+   and square-rooted in host `f64` so only 2 scalars per expert cross device→host):
+   - `W_e = f32(slice(W, axis=0, e..e+1))` reshaped to `[D, I]`.
+   - `proj_e = matmul(reshape(d, [1, D]), W_e)` (`[1, I]`).
+   - `den_sq_e = sum(mul(W_e, W_e), axes=[0, 1])`, `num_sq_e = sum(mul(proj_e, proj_e), axes=[0, 1])`.
+   - `a_e = if den_sq_e > 0.0 { min(sqrt_f64(num_sq_e) / sqrt_f64(den_sq_e), 1.0) } else { 0.0 }`.
+2. **Contrastive routing-mass delta `Δg_e`** (optional, via `probe_moe_routing`):
+   - For each prompt's last token at sparse layer `l`, compute exact `(idx [1, top_k], w [1, top_k])`
+     using `SparseMoe::route_tokens` on the block's post-attention normed residual.
+   - Accumulate per-expert mean routing mass `g_bar_h[e]` over harmful prompts and `g_bar_l[e]` over
+     harmless prompts in ascending prompt order in host `f64`; `Δg_e = g_bar_h[e] - g_bar_l[e]`.
+   - Combined score: `a_e * max(Δg_e, 0.0)` when `routing_delta` is supplied, else `a_e`.
+   - Ranking order: descending `combined_score`, then descending `alignment`, then ascending `expert` index.
+
+### Selective packed expert projection (`project_experts_left`)
+
+Given `W [E, D, I]`, unit `d [D]`, boolean `mask [E]`, `alpha: f32`, and `mode: ProjectionMode`:
+- If `alpha == 0.0` or `!mask.iter().any(|&b| b)`, return `W.clone()` with **zero** new graph nodes.
+- For each `e = 0 .. E - 1`:
+  - If `mask[e] == true`: apply `project_weight_left(W_e, d, alpha, mode)` and reshape to `[1, D, I]`.
+  - If `mask[e] == false`: retain the original `[1, D, I]` slice **bit-for-bit untouched**.
+- Concatenate all `E` slices along axis 0 (`try_concatenate(..., 0)?.try_contiguous()?`).
+- **Fail-closed:** `excise_model` with non-`None` `moe_experts` refuses non-dense (`Quantized` /
+  `Gguf`) packed `experts.down_proj` with `Error::Unsupported` without mutating `model`.
+
+---
+
+## Non-normative notes (Phase 4 preview)
+
+- **Phase 4 (Advanced estimators & Qwen4):**
   - `PcaSvd` and `WhitenedSvd` reusing `reference::procrustes` thin Householder QR + one-sided Jacobi SVD.
+  - Multi-stream tapping and projection for Qwen4 hyper-connection models.

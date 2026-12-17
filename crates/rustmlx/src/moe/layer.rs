@@ -515,6 +515,29 @@ impl SparseMoe {
         self.forward_traced_with(x, crate::MatmulImpl::Exact)
     }
 
+    /// Compute only the top-k expert routing `(idx [T, top_k], weights [T, top_k])` for `x`
+    /// without running any expert MLPs (used by MoE diagnostics and expert-granular abliteration).
+    pub fn route_tokens(&self, x: &Array) -> Result<(Array, Array)> {
+        let d = x.shape().last().copied().unwrap_or(0);
+        let t = x.size().checked_div(d).unwrap_or(0);
+        if t == 0 || d == 0 {
+            return Err(Error::InvalidArgument(format!("route_tokens requires non-empty input, got {:?}", x.shape())));
+        }
+        let h = x.try_reshape(&[t, d])?;
+        let dt = h.dtype();
+        let logits = self.router.forward(&h)?;
+        if self.sigmoid_pre_input {
+            let l32 = logits.try_astype(Dtype::F32)?;
+            let idx = l32.try_top_k(self.top_k)?;
+            let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
+            Ok((idx, w))
+        } else if self.v3_routing.is_active() || self.exp_probs_b.is_some() {
+            route_v3(&logits, self.top_k, self.norm_topk_prob, &self.v3_routing, self.exp_probs_b.as_ref(), dt)
+        } else {
+            route(&logits, self.top_k, self.norm_topk_prob, dt)
+        }
+    }
+
     pub fn forward_traced_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<MoeTrace> {
         let d = x.shape().last().copied().unwrap_or(0);
         let t = x.size().checked_div(d).unwrap_or(0);

@@ -11,11 +11,13 @@
 use reference::rng::Rng;
 use rustmlx::abliterate::{
     DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode, ExciseConfig,
-    ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export, excise_model,
-    kl_divergence_logits, norm_f64, probe_contrastive, project_bias, project_weight_left,
-    project_weight_right, to_rank1_lora,
+    ExpertSelection, ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export, excise_model,
+    excise_model_with_routing, kl_divergence_logits, norm_f64, probe_contrastive,
+    probe_moe_routing, project_bias, project_experts_left, project_weight_left,
+    project_weight_right, score_moe_experts, to_rank1_lora,
 };
 use rustmlx::lora::LoraAdapter;
+use rustmlx::moe::Experts;
 use rustmlx::nn::{Config, KvCacheConfig, LlamaModel, Weights};
 use rustmlx::steer::{PositionTarget, ResidualSteer, add_direction, project_out};
 use rustmlx::{Array, Device, Dtype, Error, EvalOptions, GgufFormat, GgufWeight, eval_with, graph_stats, json, quantize};
@@ -407,6 +409,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
         include_mlp_down: true,
         include_embed: false,
         project_bias: false,
+        moe_experts: ExpertSelection::None,
     };
     excise_model(&mut m_std, &bundle, &std_cfg).unwrap();
     let std_logits = m_std.forward(&harmful[0], &mut m_std.new_cache(), true).unwrap().to_vec().unwrap();
@@ -611,6 +614,7 @@ fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
         include_mlp_down: false,
         include_embed: false,
         project_bias: true,
+        moe_experts: ExpertSelection::None,
     };
     assert!(matches!(excise_model(&mut mg, &m_bundle, &empty_cfg), Err(Error::InvalidArgument(_))));
 
@@ -620,4 +624,103 @@ fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
     let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
     let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
     assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "MoE shared_expert rank-1 LoRA GPU == CPU");
+}
+
+#[test]
+fn phase3_moe_expert_granular_scoring_routing_and_surgery() {
+    let e_count = 4usize;
+    let inter = 16usize;
+    let d_vals = unit_dir_f32(D, 3101);
+    let mut w_vals = rand_f32(e_count * D * inter, 3102, 1.0);
+    // Plant expert 2 strongly aligned with `d_vals` so it must rank #1.
+    for r in 0..D {
+        for c in 0..inter {
+            w_vals[2 * D * inter + r * inter + c] = d_vals[r] * ((c + 1) as f32);
+        }
+    }
+
+    // 1. score_moe_experts ranks planted expert 2 first with alignment ~= 1.0
+    let wg = Array::from_slice(&w_vals, &[e_count, D, inter], Device::Gpu).unwrap();
+    let wc = Array::from_slice(&w_vals, &[e_count, D, inter], Device::Cpu).unwrap();
+    let dg = Array::from_slice(&d_vals, &[D], Device::Gpu).unwrap();
+    let dc = Array::from_slice(&d_vals, &[D], Device::Cpu).unwrap();
+    let scores = score_moe_experts(&Experts::Dense { w: wg.clone() }, &dg, None).unwrap();
+    assert_eq!(scores[0].expert, 2);
+    assert!((scores[0].alignment - 1.0).abs() < 1e-5, "planted expert alignment = {}", scores[0].alignment);
+
+    // Routing-delta weighting: if expert 2 has negative delta and expert 1 has positive delta, expert 1 wins.
+    let rd = [0.0, 0.5, -0.2, 0.0];
+    let weighted = score_moe_experts(&Experts::Dense { w: wg.clone() }, &dg, Some(&rd)).unwrap();
+    assert_eq!(weighted[0].expert, 1);
+
+    // 2. project_experts_left T2 GPU == CPU + unselected experts 100% bit-identical
+    let mask = [false, true, true, false];
+    for mode in [ProjectionMode::Standard, ProjectionMode::NormPreserving] {
+        let og = project_experts_left(&wg, &dg, &mask, 1.0, mode).unwrap();
+        let oc = project_experts_left(&wc, &dc, &mask, 1.0, mode).unwrap();
+        assert_eq!(og.to_bits().unwrap(), oc.to_bits().unwrap(), "project_experts_left {mode:?} GPU == CPU");
+        let orig_bits = wg.to_bits().unwrap();
+        let out_bits = og.to_bits().unwrap();
+        let stride = D * inter;
+        assert_eq!(&orig_bits[0..stride], &out_bits[0..stride], "unselected expert 0 must be bit-identical");
+        assert_eq!(&orig_bits[3 * stride..4 * stride], &out_bits[3 * stride..4 * stride], "unselected expert 3 must be bit-identical");
+        assert_ne!(&orig_bits[stride..2 * stride], &out_bits[stride..2 * stride], "selected expert 1 must change");
+    }
+
+    // 3. End-to-end probe_moe_routing + excise_model_with_routing GPU == CPU on qwen2_moe
+    let build_moe = |dev: Device| -> LlamaModel {
+        let (layers, experts, ksel, mi, si) = (2usize, 4usize, 2usize, 32usize, 32usize);
+        let mut r = Rng::new(3333);
+        let mut arrays = HashMap::new();
+        let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+            arrays.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
+        };
+        add("model.embed_tokens.weight".into(), &[V, D], 1.0, 0.0);
+        for i in 0..layers {
+            let p = format!("model.layers.{i}");
+            for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+                add(format!("{p}.self_attn.{n}.weight"), &[o, k], 1.0 / (k as f32).sqrt(), 0.0);
+            }
+            add(format!("{p}.mlp.gate.weight"), &[experts, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.gate_proj.weight"), &[experts, mi, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.up_proj.weight"), &[experts, mi, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.down_proj.weight"), &[experts, D, mi], 1.0 / (mi as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.gate_proj.weight"), &[si, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.up_proj.weight"), &[si, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.down_proj.weight"), &[D, si], 1.0 / (si as f32).sqrt(), 0.0);
+            add(format!("{p}.input_layernorm.weight"), &[D], 0.3, 1.0);
+            add(format!("{p}.post_attention_layernorm.weight"), &[D], 0.3, 1.0);
+        }
+        add("model.norm.weight".into(), &[D], 0.3, 1.0);
+        let text = format!(
+            r#"{{"model_type":"qwen2_moe","hidden_size":{D},"num_hidden_layers":{layers},"num_attention_heads":{H},
+            "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{F},"vocab_size":{V},
+            "rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,
+            "num_experts":{experts},"num_experts_per_tok":{ksel},"moe_intermediate_size":{mi},
+            "shared_expert_intermediate_size":{si},"norm_topk_prob":true,"decoder_sparse_step":1,"mlp_only_layers":[]}}"#
+        );
+        let cfg = Config::from_json(&json::parse(&text).unwrap()).unwrap();
+        LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap()
+    };
+
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+    let mut mg = build_moe(Device::Gpu);
+    let mut mc = build_moe(Device::Cpu);
+    let bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1], &DirectionConfig::default(), 2).unwrap();
+    let rd_g = probe_moe_routing(&mg, &harmful, &harmless, &[0, 1], 2).unwrap();
+    let rd_c = probe_moe_routing(&mc, &harmful, &harmless, &[0, 1], 2).unwrap();
+    assert_eq!(rd_g, rd_c, "probe_moe_routing GPU == CPU bit-exact");
+
+    let ecfg = ExciseConfig::moe_default(2, 2);
+    let rep_g = excise_model_with_routing(&mut mg, &bundle, &ecfg, Some(&rd_g)).unwrap();
+    let rep_c = excise_model_with_routing(&mut mc, &bundle, &ecfg, Some(&rd_c)).unwrap();
+    assert_eq!(rep_g, rep_c);
+    assert_eq!(rep_g.experts_modified, 4); // 2 layers * top-2 experts
+
+    let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
+    let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "MoE expert-granular excise GPU == CPU");
 }

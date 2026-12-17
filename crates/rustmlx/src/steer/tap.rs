@@ -35,7 +35,25 @@ impl LlamaModel {
             mask[l] = true;
             stop_at = stop_at.max(l);
         }
-        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask)?;
+        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, false)?;
+        layers.iter().map(|&l| cap[l].clone().ok_or_else(|| Error::Internal(format!("missing tapped layer {l}")))).collect()
+    }
+
+    /// Cacheless collection of pre-MLP normed hidden states (`post_attn_norm(x_mid)`) at `layers`
+    /// (each `[T, hidden]`), with early exit after `max(layers)`. Used by MoE routing probes.
+    pub(crate) fn pre_mlp_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
+        self.check_tappable()?;
+        if tokens.is_empty() { return Err(inv("pre_mlp_states_at needs at least one token")); }
+        if layers.is_empty() { return Ok(vec![]); }
+        let n = self.layers.len();
+        let mut mask = vec![false; n];
+        let mut stop_at = 0usize;
+        for &l in layers {
+            if l >= n { return Err(inv(format!("layer {l} out of range for model with {n} layers"))); }
+            mask[l] = true;
+            stop_at = stop_at.max(l);
+        }
+        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, true)?;
         layers.iter().map(|&l| cap[l].clone().ok_or_else(|| Error::Internal(format!("missing tapped layer {l}")))).collect()
     }
 
@@ -69,7 +87,7 @@ impl LlamaModel {
                         l_rows.push(y);
                         t_rows.push(tp);
                     } else {
-                        self.hidden_tapped(part, Some(cache), Some(end), self.layers.len() - 1, &vec![false; self.layers.len()])?;
+                        self.hidden_tapped(part, Some(cache), Some(end), self.layers.len() - 1, &vec![false; self.layers.len()], false)?;
                         crate::eval(&cache.arrays())?;
                     }
                 }
@@ -86,7 +104,7 @@ impl LlamaModel {
         let run = |cache: &mut KvCache| -> Result<(Array, Array)> {
             let mut mask = vec![false; self.layers.len()];
             mask[tap_layer] = true;
-            let (x, mut cap) = self.hidden_tapped(tokens, Some(cache), call.rope_len(), self.layers.len() - 1, &mask)?;
+            let (x, mut cap) = self.hidden_tapped(tokens, Some(cache), call.rope_len(), self.layers.len() - 1, &mask, false)?;
             let tap = cap[tap_layer].take().ok_or_else(|| Error::Internal("missing tapped residual".into()))?;
             let (xh, th) = if last_only { (x.try_slice(0, t - 1, t)?, tap.try_slice(0, t - 1, t)?) } else { (x, tap) };
             Ok((self.logits_from_hidden(&xh)?, th))
@@ -110,7 +128,7 @@ impl LlamaModel {
         out
     }
 
-    fn hidden_tapped(&self, tokens: &[u32], cache: Option<&mut KvCache>, rope_len: Option<u64>, stop_at: usize, tap_mask: &[bool]) -> Result<(Array, Vec<Option<Array>>)> {
+    fn hidden_tapped(&self, tokens: &[u32], cache: Option<&mut KvCache>, rope_len: Option<u64>, stop_at: usize, tap_mask: &[bool], pre_mlp: bool) -> Result<(Array, Vec<Option<Array>>)> {
         let (c, t) = (&self.config, tokens.len());
         if t == 0 { return Err(inv("forward needs at least one token")); }
         self.check_tappable()?;
@@ -153,7 +171,10 @@ impl LlamaModel {
                     let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, self.effective_matmul())?;
                     if cache.is_some() { new_kv.push(None); new_lin.push(Some(st)); }
                     let x = add(&x, &y)?;
-                    add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?
+                    let hm = layer.post_attn_norm.forward(&x)?;
+                    if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
+                    if pre_mlp && i == stop_at { break; }
+                    add(&x, &crate::lora::feed_forward(self, i, layer, &hm)?)?
                 }
                 Mixer::Attention(a) => {
                     let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
@@ -181,12 +202,14 @@ impl LlamaModel {
                     let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
                     let x = add(&x, &yo)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
+                    if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
+                    if pre_mlp && i == stop_at { break; }
                     let yd = crate::lora::feed_forward(self, i, layer, &hm)?;
                     add(&x, &yd)?
                 }
             };
             x = hook(&self.steer, i, x, offset, end as usize)?;
-            if tap_mask[i] { captured[i] = Some(x.try_reshape(&[t, c.hidden_size])?); }
+            if !pre_mlp && tap_mask[i] { captured[i] = Some(x.try_reshape(&[t, c.hidden_size])?); }
         }
         if let Some(cache) = cache { cache.commit(new_kv, new_lin, t); }
         Ok((x.try_reshape(&[t, c.hidden_size])?, captured))

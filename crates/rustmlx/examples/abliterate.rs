@@ -5,8 +5,9 @@
 
 use rustmlx::abliterate::{
     DEFAULT_MAX_LAYERS_PER_PASS, DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode,
-    ExciseConfig, ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export,
-    kl_divergence_logits, probe_contrastive, to_rank1_lora,
+    ExciseConfig, ExpertSelection, ProjectionMode, Rank1LoraConfig, SteerLayers,
+    excise_and_export_with_routing, kl_divergence_logits, probe_contrastive, probe_moe_routing,
+    to_rank1_lora,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::steer::PositionTarget;
@@ -49,6 +50,7 @@ struct Args {
     load_dirs: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     proj_mode: ProjectionMode,
+    moe_experts: ExpertSelection,
     include_embed: bool,
     project_bias: bool,
     dev: Device,
@@ -83,6 +85,7 @@ Extraction, steering & weight edit:
   --op project-out|add                 Steer op: ProjectOut (ablate) or AddDirection (default: project-out)
   --alpha FLOAT                        Steering / projection strength (default 1.0; 0.0 is exact no-op)
   --norm-preserving | --standard       Weight projection formula for excise (default --norm-preserving)
+  --moe-experts none|all|top-k:K|thresh:T  MoE routed expert surgery policy (default: none)
   --include-embed                      Also right-project embed_tokens in --mode excise
   --no-project-bias                    Leave linear biases untouched in --mode excise
   --max-new-tokens N                   Greedy preview tokens per eval prompt (default 24)
@@ -128,6 +131,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     let mut biproject = true;
     let mut add_special = false;
     let mut proj_mode = ProjectionMode::NormPreserving;
+    let mut moe_experts = ExpertSelection::None;
     let mut include_embed = false;
     let mut project_bias = true;
     let mut max_layers_per_pass = DEFAULT_MAX_LAYERS_PER_PASS;
@@ -189,6 +193,20 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
             "--out" => out_dir = Some(PathBuf::from(need(&mut it, "--out")?)),
             "--norm-preserving" => proj_mode = ProjectionMode::NormPreserving,
             "--standard" => proj_mode = ProjectionMode::Standard,
+            "--moe-experts" => {
+                let v = need(&mut it, "--moe-experts")?;
+                moe_experts = if v == "none" {
+                    ExpertSelection::None
+                } else if v == "all" {
+                    ExpertSelection::All
+                } else if let Some(k) = v.strip_prefix("top-k:") {
+                    ExpertSelection::TopKByAlignment(k.parse().map_err(|_| format!("invalid --moe-experts {v:?}"))?)
+                } else if let Some(t) = v.strip_prefix("thresh:") {
+                    ExpertSelection::AlignmentThreshold(t.parse().map_err(|_| format!("invalid --moe-experts {v:?}"))?)
+                } else {
+                    return Err(format!("invalid --moe-experts {v:?} (expected none, all, top-k:K, or thresh:T)"));
+                };
+            }
             "--include-embed" => include_embed = true,
             "--no-project-bias" => project_bias = false,
             "--cpu" => dev = Device::Cpu,
@@ -213,7 +231,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     Ok(Args {
         mode, model, harmful, harmless, eval_prompts, layers, target, op, alpha,
         biproject, add_special, max_layers_per_pass, max_new_tokens,
-        save_dirs, load_dirs, out_dir, proj_mode, include_embed, project_bias,
+        save_dirs, load_dirs, out_dir, proj_mode, moe_experts, include_embed, project_bias,
         dev, attn, verify_cpu,
     })
 }
@@ -376,13 +394,31 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             include_mlp_down: true,
             include_embed: args.include_embed,
             project_bias: args.project_bias,
+            moe_experts: args.moe_experts.clone(),
+        };
+        let routing_deltas = if !matches!(args.moe_experts, ExpertSelection::None | ExpertSelection::All | ExpertSelection::Explicit(_))
+            && let (Some(hp), Some(lp)) = (args.harmful.as_deref(), args.harmless.as_deref())
+        {
+            let h_toks = encode_all(&tok, &load_lines(hp)?, args.add_special)?;
+            let l_toks = encode_all(&tok, &load_lines(lp)?, args.add_special)?;
+            let target_layers: Vec<usize> = match steer_layers {
+                SteerLayers::Best => bundle.best_layer().map(|ld| vec![ld.layer]).unwrap_or_default(),
+                SteerLayers::Single(l) => vec![l],
+                SteerLayers::AllExtracted => bundle.layers.iter().map(|ld| ld.layer).collect(),
+                SteerLayers::BroadcastBest { num_layers } => (0..num_layers).collect(),
+            };
+            let rd = probe_moe_routing(&model, &h_toks, &l_toks, &target_layers, args.max_layers_per_pass)?;
+            if rd.is_empty() { None } else { Some(rd) }
+        } else {
+            None
         };
         let src_dir = args.model.is_dir().then_some(args.model.as_path());
-        let (report, shards) = excise_and_export(&mut model, &bundle, &ecfg, src_dir, out_dir)?;
+        let (report, shards) = excise_and_export_with_routing(&mut model, &bundle, &ecfg, routing_deltas.as_ref(), src_dir, out_dir)?;
         println!(
-            "excised {} layer(s), {} matrix/matrices, {} bias(es) (embed={}) -> {} ({} shard(s))",
+            "excised {} layer(s), {} matrix/matrices, {} expert(s), {} bias(es) (embed={}) -> {} ({} shard(s))",
             report.layers_modified.len(),
             report.matrices_modified,
+            report.experts_modified,
             report.biases_modified,
             report.embed_modified,
             out_dir.display(),
