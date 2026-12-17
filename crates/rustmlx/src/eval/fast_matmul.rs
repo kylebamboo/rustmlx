@@ -83,8 +83,9 @@ pub(crate) fn encode_gpu(
         b_off: p.b_off,
     };
 
-    if p.m <= 16 && p.k >= 512 {
-        let base_tgs = (p.n as usize).div_ceil(8) * (p.batch as usize);
+    if p.m <= 32 && p.k >= 512 {
+        let m_tiles = (p.m as usize).div_ceil(16);
+        let base_tgs = (p.n as usize).div_ceil(8) * m_tiles * (p.batch as usize);
         let n_k32 = (p.k as usize).div_ceil(32);
         let out_elems = (p.batch as usize) * (p.m as usize) * (p.n as usize);
         if base_tgs < 128 && out_elems > 0 && out_elems <= u32::MAX as usize {
@@ -115,7 +116,7 @@ pub(crate) fn encode_gpu(
                 enc.set_value(4, split_shift);
                 let grid = MTLSize::new(
                     (p.n as usize).div_ceil(8),
-                    1,
+                    m_tiles,
                     (p.batch as usize) * splits,
                 );
                 enc.dispatch_threadgroups(grid, MTLSize::x(64));

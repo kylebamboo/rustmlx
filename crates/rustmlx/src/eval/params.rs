@@ -30,8 +30,8 @@ pub(crate) const T1_GEMM_MM64_MIN_M: u32 = 32;
 /// prefill chunks from re-reading `conv_w` `T` times across half-occupied threadgroups (`-13%` regression).
 pub(crate) const GDN_FUSED_MAX_T: usize = 8;
 
-/// Maximum rows for fused T1 `FastGgufAct` (`t1_gguf_qmv_act` for `1..=4`, `t1_gguf_mm16_act` for `5..=16`).
-pub(crate) const T1_GGUF_ACT_MAX_ROWS: usize = 16;
+/// Maximum rows for fused T1 `FastGgufAct` (`t1_gguf_qmv_act` for `1..=4`, `t1_gguf_mm16_act` for `5..=32`).
+pub(crate) const T1_GGUF_ACT_MAX_ROWS: usize = 32;
 
 /// Keys from which attention with more than ATTN_DECODE_MAX_TQ query rows uses the chunked
 /// three-stage prefill schedule (tiled matmuls for scores and P @ V) instead of one

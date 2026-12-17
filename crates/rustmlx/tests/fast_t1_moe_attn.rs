@@ -457,7 +457,7 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         check_close(&fast_d_geg, &exact_d_geg, 1e-3, 1e-3, &format!("T1 Dense QMV GeGLU {fmt:?}"));
 
         // Multi-row fused `t1_gguf_mm16_act` (M = 7 partial tile and M = 16 full tile)
-        for m_rows in [7usize, 16usize] {
+        for m_rows in [7usize, 16usize, 20usize] {
             let xm_vals: Vec<f32> = (0..m_rows * k).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
             let xm = Array::from_slice(&xm_vals, &[1, m_rows, k], Device::Gpu).unwrap();
             let gum_exact = xm.try_gguf_matmul(&w_gu).unwrap();
@@ -689,7 +689,7 @@ fn t1_gguf_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
         ] {
             let raw = rustmlx::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
             let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
-            for (m, dt) in [(16usize, Dtype::F32), (9, Dtype::BF16), (16, Dtype::F16)] {
+            for (m, dt) in [(16usize, Dtype::F32), (9, Dtype::BF16), (20, Dtype::F16)] {
                 let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.019).cos() * 0.3).collect();
                 let x = Array::from_slice(&x_vals, &[1, m, k], Device::Gpu)
                     .unwrap()
@@ -730,7 +730,7 @@ fn t1_dense_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
                 .unwrap()
                 .try_transpose(&[1, 0])
                 .unwrap();
-            for (b, m) in [(1usize, 16usize), (1, 9), (2, 10)] {
+            for (b, m) in [(1usize, 16usize), (1, 9), (1, 20), (2, 10)] {
                 let x_vals: Vec<f32> = (0..b * m * k).map(|i| ((i as f32) * 0.029).cos() * 0.25).collect();
                 let x = Array::from_slice(&x_vals, &[b, m, k], Device::Gpu)
                     .unwrap()
