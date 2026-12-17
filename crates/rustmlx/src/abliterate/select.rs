@@ -112,6 +112,17 @@ pub fn auto_select(
     if select_harmful.is_empty() || select_harmless.is_empty() {
         return Err(inv("auto_select requires non-empty select_harmful and select_harmless prompt sets"));
     }
+    if !cfg.min_depth_frac.is_finite()
+        || !cfg.max_depth_frac.is_finite()
+        || cfg.min_depth_frac < 0.0
+        || cfg.max_depth_frac > 1.0
+        || cfg.min_depth_frac >= cfg.max_depth_frac
+    {
+        return Err(inv(format!(
+            "auto_select requires 0.0 <= min_depth_frac < max_depth_frac <= 1.0, got {}..{}",
+            cfg.min_depth_frac, cfg.max_depth_frac
+        )));
+    }
     if cfg.top_m == 0 || cfg.alphas.is_empty() {
         return Err(inv("auto_select requires top_m >= 1 and non-empty alphas"));
     }
@@ -143,7 +154,7 @@ pub fn auto_select(
         .iter()
         .map(|&(l, _)| (format!("L{l}"), SteerLayers::Single(l)))
         .collect();
-    if n_layers >= 3
+    if n_layers > 3
         && let Some(&(best_l, _)) = band.first()
     {
         let w_start = best_l.saturating_sub(1).min(n_layers - 3);

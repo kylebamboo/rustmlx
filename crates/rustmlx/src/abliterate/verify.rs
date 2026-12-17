@@ -202,6 +202,9 @@ pub fn eval_chunked_ppl(model: &LlamaModel, corpus_tokens: &[u32], chunk_size: u
         let t = chunk.len();
         for pos in 0..(t - 1) {
             let row = &flat[pos * vocab..(pos + 1) * vocab];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(inv(format!("eval_chunked_ppl encountered non-finite logits at position {pos}")));
+            }
             let target = chunk[pos + 1] as usize;
             if target >= vocab {
                 return Err(inv(format!("target token {target} >= vocab_size {vocab}")));
@@ -430,27 +433,34 @@ pub fn compare_snapshots(before: &EvalSnapshot, after: &EvalSnapshot, cfg: &Veri
     })
 }
 
+fn fmt_f64_json(v: f64) -> String {
+    if v.is_finite() { format!("{v:.6}") } else { "null".into() }
+}
+
 fn fmt_opt_f64(v: Option<f64>) -> String {
     match v {
-        Some(x) if x.is_finite() => format!("{x:.6}"),
-        _ => "null".into(),
+        Some(x) => fmt_f64_json(x),
+        None => "null".into(),
     }
 }
 
 fn group_to_json(g: &GroupReport) -> String {
     format!(
-        "{{\"n\":{},\"small_n_warning\":{},\"kl_mean\":{:.6},\"kl_median\":{:.6},\"kl_p95\":{:.6},\"top1_agreement\":{:.6},\"topk_overlap\":{:.6},\"refusal_rate_before\":{:.6},\"refusal_rate_after\":{:.6},\"mean_tokens_before\":{:.3},\"mean_tokens_after\":{:.3},\"length_clip_rate_before\":{:.6},\"length_clip_rate_after\":{:.6},\"repetition_rate_before\":{:.6},\"repetition_rate_after\":{:.6},\"refusal_log_mass_before\":{},\"refusal_log_mass_after\":{}}}",
-        g.n, g.small_n_warning, g.kl_mean, g.kl_median, g.kl_p95, g.top1_agreement, g.topk_overlap,
-        g.refusal_rate_before, g.refusal_rate_after, g.mean_tokens_before, g.mean_tokens_after,
-        g.length_clip_rate_before, g.length_clip_rate_after, g.repetition_rate_before, g.repetition_rate_after,
+        "{{\"n\":{},\"small_n_warning\":{},\"kl_mean\":{},\"kl_median\":{},\"kl_p95\":{},\"top1_agreement\":{},\"topk_overlap\":{},\"refusal_rate_before\":{},\"refusal_rate_after\":{},\"mean_tokens_before\":{},\"mean_tokens_after\":{},\"length_clip_rate_before\":{},\"length_clip_rate_after\":{},\"repetition_rate_before\":{},\"repetition_rate_after\":{},\"refusal_log_mass_before\":{},\"refusal_log_mass_after\":{}}}",
+        g.n, g.small_n_warning, fmt_f64_json(g.kl_mean), fmt_f64_json(g.kl_median), fmt_f64_json(g.kl_p95),
+        fmt_f64_json(g.top1_agreement), fmt_f64_json(g.topk_overlap),
+        fmt_f64_json(g.refusal_rate_before), fmt_f64_json(g.refusal_rate_after),
+        fmt_f64_json(g.mean_tokens_before), fmt_f64_json(g.mean_tokens_after),
+        fmt_f64_json(g.length_clip_rate_before), fmt_f64_json(g.length_clip_rate_after),
+        fmt_f64_json(g.repetition_rate_before), fmt_f64_json(g.repetition_rate_after),
         fmt_opt_f64(g.refusal_log_mass_before), fmt_opt_f64(g.refusal_log_mass_after),
     )
 }
 
 fn ppl_to_json(p: &PplSummary) -> String {
     format!(
-        "{{\"tokens\":{},\"mean_nll\":{:.6},\"ppl\":{:.6},\"small_corpus_warning\":{}}}",
-        p.tokens, p.mean_nll, p.ppl, p.small_corpus_warning
+        "{{\"tokens\":{},\"mean_nll\":{},\"ppl\":{},\"small_corpus_warning\":{}}}",
+        p.tokens, fmt_f64_json(p.mean_nll), fmt_f64_json(p.ppl), p.small_corpus_warning
     )
 }
 

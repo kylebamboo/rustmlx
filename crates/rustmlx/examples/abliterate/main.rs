@@ -74,6 +74,16 @@ fn load_eval_inputs(args: &Args, tok: &Tokenizer) -> Result<EvalInputs> {
     if let Some(rp) = args.refusal_phrases.as_deref() {
         cfg.refusal_phrases = load_lines(rp)?.into_iter().map(|s| s.to_ascii_lowercase()).collect();
     }
+    // Derive unique refusal-starter token IDs from `refusal_phrases` for refusal log-mass tracking.
+    let mut seen_ids = std::collections::HashSet::new();
+    for phrase in &cfg.refusal_phrases {
+        if let Ok(ids) = tok.encode(phrase, false)
+            && let Some(&first) = ids.first()
+            && seen_ids.insert(first)
+        {
+            cfg.refusal_token_ids.push(first);
+        }
+    }
     Ok(EvalInputs { harmful, harmless, injections, ppl_corpus, cfg })
 }
 
@@ -218,6 +228,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let scfg = AutoSelectConfig {
             alphas: args.auto_alphas.clone(),
             max_harmless_kl: args.max_kl,
+            refusal_token_ids: eval_in.cfg.refusal_token_ids.clone(),
             ..Default::default()
         };
         let res = auto_select(&mut model, &bundle, &sh, &sl, &scfg)?;

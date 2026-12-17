@@ -339,6 +339,9 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
     if rank > 1 && method != DirectionMethod::SubspaceSvd {
         return Err("--rank > 1 requires --method subspace-svd".into());
     }
+    if auto_select && matches!(mode, Mode::Probe | Mode::Verify) {
+        return Err("--auto-select is only supported in --mode steer, lora, or excise".into());
+    }
     if auto_select && (select_harmful.is_none() || select_harmless.is_none()) {
         return Err("--auto-select requires both --select-harmful FILE and --select-harmless FILE".into());
     }

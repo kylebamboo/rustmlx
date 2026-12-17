@@ -624,6 +624,10 @@ fn phase5c_auto_select_window_and_leakage_guard() {
     let mut mc = build_dense(Device::Cpu, Dtype::BF16);
     let bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1, 2, 3], &DirectionConfig::default(), 4).unwrap();
 
+    // Invalid depth bounds rejected fail-closed
+    let bad_depth = AutoSelectConfig { min_depth_frac: 0.8, max_depth_frac: 0.2, ..Default::default() };
+    assert!(auto_select(&mut mg, &bundle, &sel_h, &sel_l, &bad_depth).is_err());
+
     // auto_select produces bit-identical candidate metrics and winner on GPU == CPU, and clears model.steer
     let scfg = AutoSelectConfig {
         top_m: 2,
