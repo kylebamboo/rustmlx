@@ -85,6 +85,7 @@ pub(crate) fn forward_batch_tokens(
         let m = toks.len();
         let off = ca.len();
         let off32 = u32::try_from(off).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+        let _ = u32::try_from(off + m).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let end = (off + m) as u64;
         if has_swa {
             let (c_s, s_s) = crate::rope::scaled_tables(
@@ -182,17 +183,53 @@ pub(crate) fn forward_batch_tokens(
             .try_transpose(&[0, 2, 1, 3])?;
 
         let window = if is_swa { swa_w } else { 0 };
-        let mut slot_outs = Vec::with_capacity(b);
-        for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {
-            let q_s = q_all.try_slice(2, sl.lo, sl.hi)?;
-            let k_s = k_all.try_slice(2, sl.lo, sl.hi)?;
-            let v_s = v_all.try_slice(2, sl.lo, sl.hi)?;
-            let (o_s, kv_s) = ca.attend_window_mode(i, &q_s, &k_s, &v_s, 1.0, window, model.attn_impl, fast)?;
-            new_kv[s].push(Some(kv_s));
-            slot_outs.push(o_s.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, sl.m, c.num_heads * hd])?);
-        }
-        let o_refs: Vec<&Array> = slot_outs.iter().collect();
-        let o = Array::try_concatenate(&o_refs, 1)?;
+        let first_store_dt = caches[0].config().store_dtype;
+        let use_batched_decode = fast
+            && dev == crate::Device::Gpu
+            && (2..=crate::eval::fast_attn_batch::MAX_FLASH_DECODE_BATCH).contains(&b)
+            && matches!(hd, 64 | 128 | 256 | 512)
+            && caches.iter().all(|ca| {
+                ca.config().window.is_none()
+                    && ca.config().quant.is_none()
+                    && ca.config().store_dtype == first_store_dt
+            })
+            && slots.iter().all(|sl| sl.m <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ);
+        let o = if use_batched_decode {
+            crate::alloc::clear_prefill_scratch();
+            let mut ks = Vec::with_capacity(b);
+            let mut vs = Vec::with_capacity(b);
+            let mut meta_u32 = Vec::with_capacity(m_tot * 4);
+            let mut max_vis = 0u32;
+            for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {
+                let k_s = k_all.try_slice(2, sl.lo, sl.hi)?;
+                let v_s = v_all.try_slice(2, sl.lo, sl.hi)?;
+                let (kb, vb) = ca.append_kv_raw(i, &k_s, &v_s)?;
+                let off = ca.len();
+                for q_i in 0..sl.m {
+                    let k_end = (off + q_i + 1) as u32;
+                    let k_start = if window > 0 && k_end > window { k_end - window } else { 0 };
+                    max_vis = max_vis.max(k_end - k_start);
+                    meta_u32.extend_from_slice(&[s as u32, 0, k_start, k_end]);
+                }
+                new_kv[s].push(Some((kb.clone(), vb.clone())));
+                ks.push(kb);
+                vs.push(vb);
+            }
+            let meta = Array::from_indices(&meta_u32, &[m_tot, 4], dev)?;
+            Array::try_fast_flash_decode_batch(&q_all, &meta, &ks, &vs, 1.0, max_vis)?
+        } else {
+            let mut slot_outs = Vec::with_capacity(b);
+            for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {
+                let q_s = q_all.try_slice(2, sl.lo, sl.hi)?;
+                let k_s = k_all.try_slice(2, sl.lo, sl.hi)?;
+                let v_s = v_all.try_slice(2, sl.lo, sl.hi)?;
+                let (o_s, kv_s) = ca.attend_window_mode(i, &q_s, &k_s, &v_s, 1.0, window, model.attn_impl, fast)?;
+                new_kv[s].push(Some(kv_s));
+                slot_outs.push(o_s.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, sl.m, c.num_heads * hd])?);
+            }
+            let o_refs: Vec<&Array> = slot_outs.iter().collect();
+            Array::try_concatenate(&o_refs, 1)?
+        };
         let yo = a.o.forward_with(&o, mm)?;
         let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
 

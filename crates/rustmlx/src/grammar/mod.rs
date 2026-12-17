@@ -390,6 +390,16 @@ impl GrammarDraftProbe<'_> {
         Ok(&mut self.masked_buf[..vocab])
     }
 
+    /// True if `tok` is permitted by the last `DraftMaskPlan::Multiple` prepared by
+    /// `prepare_draft_mask` (`O(1)` for dense masks; tiny linear scan for sparse masks).
+    pub(crate) fn is_token_allowed(&self, tok: u32) -> bool {
+        if self.last_sparse {
+            self.sparse_ids.contains(&tok)
+        } else {
+            self.keep_buf.get(tok as usize).is_some_and(|&k| k != 0)
+        }
+    }
+
     /// Compute `argmax(where(keep_buf, f32(logits), -inf))` (`0 ULP` identical to GPU `try_where`
     /// and `try_argmax(-1)`) directly on already-evaluated `logits` in unified memory, using the
     /// O(`K`) sparse reader when `prepare_draft_mask` produced a sparse allowed set.

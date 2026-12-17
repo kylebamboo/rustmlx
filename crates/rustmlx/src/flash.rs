@@ -198,6 +198,75 @@ impl Array {
         )
     }
 
+    /// Pointer-array batched Split-K FlashDecoding across `B <= MAX_FLASH_DECODE_BATCH` slots.
+    /// `q` is `[1, H, M_tot, D]` contiguous; `meta` is `[M_tot, 4]` U32 `(slot_idx, 0, k_start, k_end)`;
+    /// `ks` and `vs` are per-slot head-strided `[1, Hkv, cap_s, D]` KV caches. Returns `[1, M_tot, H * D]`.
+    pub(crate) fn try_fast_flash_decode_batch(
+        q: &Array,
+        meta: &Array,
+        ks: &[Array],
+        vs: &[Array],
+        scale: f32,
+        max_vis: u32,
+    ) -> Result<Array> {
+        let b = ks.len();
+        if b == 0 || b > crate::eval::fast_attn_batch::MAX_FLASH_DECODE_BATCH || b != vs.len() {
+            return Err(invalid(format!("fast flash decode batch invalid slot count {b}")));
+        }
+        let &[1, h, m_tot, d] = q.shape() else {
+            return Err(invalid(format!("fast flash decode batch expects Q [1, H, M_tot, D], got {:?}", q.shape())));
+        };
+        if m_tot == 0 || h == 0 || !matches!(d, 64 | 128 | 256 | 512) || !q.dtype().is_float() || q.device() != crate::Device::Gpu {
+            return Err(invalid("fast flash decode batch requires non-empty GPU float Q with D in {64, 128, 256, 512}".into()));
+        }
+        if meta.shape() != [m_tot, 4] || meta.dtype() != Dtype::U32 || meta.device() != crate::Device::Gpu {
+            return Err(invalid(format!("fast flash decode batch expects GPU U32 meta [{m_tot}, 4], got {:?} {:?}", meta.dtype(), meta.shape())));
+        }
+        let kv_dt = ks[0].dtype();
+        let hkv = ks[0].shape().get(1).copied().unwrap_or(0);
+        if !kv_dt.is_float() || hkv == 0 || !h.is_multiple_of(hkv) {
+            return Err(invalid("fast flash decode batch requires float KV with H % Hkv == 0".into()));
+        }
+        let meta_c = meta.try_contiguous()?;
+        let meta_aligned = if (meta_c.offset() & 3) == 0 { meta_c } else { meta_c.try_copy()? };
+        let mut inputs = Vec::with_capacity(2 + 2 * b);
+        inputs.push(q.try_contiguous()?);
+        inputs.push(meta_aligned);
+        let mut k_arrs = Vec::with_capacity(b);
+        let mut v_arrs = Vec::with_capacity(b);
+        for (ka, va) in ks.iter().zip(vs) {
+            if ka.device() != crate::Device::Gpu || va.device() != crate::Device::Gpu {
+                return Err(invalid("fast flash decode batch requires GPU KV caches".into()));
+            }
+            if ka.dtype() != kv_dt || va.dtype() != kv_dt {
+                return Err(invalid("fast flash decode batch requires uniform KV dtype across all slots".into()));
+            }
+            let (&[1, kh, _, kd], &[1, vh, _, vd]) = (ka.shape(), va.shape()) else {
+                return Err(invalid("fast flash decode batch expects 4-D [1, Hkv, cap, D] KV caches".into()));
+            };
+            if kh != hkv || vh != hkv || kd != d || vd != d {
+                return Err(invalid("fast flash decode batch KV shape mismatch across slots".into()));
+            }
+            let (k_hs, v_hs) = (kv_head_stride(ka.shape(), ka.strides()), kv_head_stride(va.shape(), va.strides()));
+            if k_hs.is_some() && k_hs == v_hs {
+                k_arrs.push(ka.clone());
+                v_arrs.push(va.clone());
+            } else {
+                k_arrs.push(ka.try_contiguous()?);
+                v_arrs.push(va.try_contiguous()?);
+            }
+        }
+        inputs.extend(k_arrs);
+        inputs.extend(v_arrs);
+        Array::op(
+            Prim::FastFlashDecodeBatch { scale_bits: scale.to_bits(), num_slots: b as u16, max_vis },
+            q.dtype(),
+            vec![1, m_tot, h * d],
+            q.device(),
+            inputs,
+        )
+    }
+
     /// # Panics
     /// As [`Array::try_flash_attention`].
     pub fn flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Array {

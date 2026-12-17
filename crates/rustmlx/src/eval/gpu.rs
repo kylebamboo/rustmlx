@@ -494,6 +494,11 @@ pub(super) fn encode_gpu(
         Prim::FastFlashAttention { scale_bits, mask } => {
             dispatches = super::fast_attn::encode_gpu(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch)?;
         }
+        Prim::FastFlashDecodeBatch { scale_bits, num_slots, max_vis } => {
+            dispatches = super::fast_attn_batch::encode_flash_decode_batch_gpu(
+                ctx, enc, scale_bits, num_slots, max_vis, node, inputs, ins, out, scratch,
+            )?;
+        }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }

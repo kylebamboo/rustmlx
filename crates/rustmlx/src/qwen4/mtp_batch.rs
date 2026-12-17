@@ -232,6 +232,7 @@ impl Qwen4MtpHead {
             )));
         };
         let mut spans = Vec::with_capacity(b);
+        let (mut cos_v, mut sin_v) = (Vec::with_capacity(b), Vec::with_capacity(b));
         for (s, st) in states.iter().enumerate() {
             let off = st.len();
             let off32 = u32::try_from(off)
@@ -239,8 +240,14 @@ impl Qwen4MtpHead {
             let end = (off + 1) as u64;
             let (cos, sin) =
                 crate::rope::scaled_tables(off32, 1, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
+            cos_v.push(cos.clone());
+            sin_v.push(sin.clone());
             spans.push(MtpSlotSpan { lo: s, hi: s + 1, m: 1, off, off32, end, cos, sin });
         }
+        let cos_refs: Vec<&Array> = cos_v.iter().collect();
+        let sin_refs: Vec<&Array> = sin_v.iter().collect();
+        let cos_all = Array::try_concatenate(&cos_refs, 0)?;
+        let sin_all = Array::try_concatenate(&sin_refs, 0)?;
 
         let res_hc_all = Array::try_concatenate(res_hc_slices, 1)?;
         let unit_d = model.qwen4.as_deref().map(|q4| &q4.unit_d);
@@ -337,16 +344,20 @@ impl Qwen4MtpHead {
                 None => Ok(y),
             }
         };
-        let q_normed = norm_h(&yq, c.num_heads, &self.attn.q_norm)?;
-        let k_normed = norm_h(yk, c.num_kv_heads, &self.attn.k_norm)?;
-        let v_heads = yv.try_reshape(&[1, b, c.num_kv_heads, c.head_dim])?;
+        let q_roped = norm_h(&yq, c.num_heads, &self.attn.q_norm)?
+            .try_transpose(&[0, 2, 1, 3])?
+            .try_rope(&cos_all, &sin_all, false)?;
+        let k_roped = norm_h(yk, c.num_kv_heads, &self.attn.k_norm)?
+            .try_transpose(&[0, 2, 1, 3])?
+            .try_rope(&cos_all, &sin_all, false)?;
+        let v_heads = yv.try_reshape(&[1, b, c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
 
         let mut slot_outs = Vec::with_capacity(b);
         let mut new_kvs = Vec::with_capacity(b);
         for (s, (st, sl)) in states.iter().zip(&spans).enumerate() {
-            let q_s = q_normed.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(&sl.cos, &sl.sin, false)?;
-            let k_s = k_normed.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(&sl.cos, &sl.sin, false)?;
-            let v_s = v_heads.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?;
+            let q_s = q_roped.try_slice(2, sl.lo, sl.hi)?;
+            let k_s = k_roped.try_slice(2, sl.lo, sl.hi)?;
+            let v_s = v_heads.try_slice(2, sl.lo, sl.hi)?;
             let need = sl.off + 1;
             let target = st.config.rows_at(need);
             let (kn, vn) = (st.store_rows(&k_s)?, st.store_rows(&v_s)?);
@@ -562,7 +573,10 @@ impl Qwen4MtpHead {
                         let row = lg.try_slice(0, lg_i, lg_i + 1)?;
                         match plans[j] {
                             DraftMaskPlan::Dormant => gpu_argmax_rows[j] = Some(row.try_argmax(-1)?),
-                            DraftMaskPlan::Multiple => full_logit_rows[j] = Some(row),
+                            DraftMaskPlan::Multiple => {
+                                gpu_argmax_rows[j] = Some(row.try_argmax(-1)?);
+                                full_logit_rows[j] = Some(row);
+                            }
                             DraftMaskPlan::Forced(_) => {}
                         }
                     }
@@ -588,7 +602,8 @@ impl Qwen4MtpHead {
                     }
                 }
 
-                // Parallelize CPU masked_argmax_evaluated across >= 2 grammar-Multiple slots.
+                // Fast-path: accept GPU top-1 directly when grammar-legal (0 CPU logit scan);
+                // only scan CPU logits (in parallel when >= 2 slots miss) if top-1 is illegal.
                 let mut masked_toks: Vec<Option<Result<u32>>> = (0..b).map(|_| None).collect();
                 let mut slot_row_map: Vec<Option<&Array>> = vec![None; b];
                 let mut multi_count = 0usize;
@@ -597,6 +612,15 @@ impl Qwen4MtpHead {
                         && matches!(plans[j], DraftMaskPlan::Multiple)
                         && let Some(ref row) = full_logit_rows[j]
                     {
+                        if let Some(ref am) = gpu_argmax_rows[j]
+                            && let Ok(bits) = am.to_bits()
+                            && let Some(&top1) = bits.first()
+                            && let Some((probe, _)) = probes[s].as_ref()
+                            && probe.is_token_allowed(top1)
+                        {
+                            masked_toks[s] = Some(Ok(top1));
+                            continue;
+                        }
                         slot_row_map[s] = Some(row);
                         multi_count += 1;
                     }

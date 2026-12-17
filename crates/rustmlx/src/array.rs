@@ -137,6 +137,8 @@ pub(crate) enum Prim {
     FastGatherGgufMatmul(reference::gguf::GgufFormat),
     /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16`).
     FastFlashAttention { scale_bits: u32, mask: reference::attention::Mask },
+    /// Tier T1 pointer-array batched Split-K FlashDecoding across `B` slots (`[1, M_tot, H * D]`).
+    FastFlashDecodeBatch { scale_bits: u32, num_slots: u16, max_vis: u32 },
     /// g [T, s, N] @ gguf_dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, qs, meta].
     GatherGgufMatmulT(reference::gguf::GgufFormat),
     /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);

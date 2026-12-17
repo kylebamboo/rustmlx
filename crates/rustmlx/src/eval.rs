@@ -33,6 +33,7 @@ use std::sync::Arc;
 mod argmax;
 mod argsort;
 mod attention;
+pub(crate) mod fast_attn_batch;
 mod cpu;
 #[cfg(test)]
 mod dispatch_tests;

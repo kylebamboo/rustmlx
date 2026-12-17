@@ -349,6 +349,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FlashAttention { scale_bits, mask } | Prim::FastFlashAttention { scale_bits, mask } => {
             crate::flash::run_cpu(&attn_params(&inputs[0], &inputs[1], odt, scale_bits, mask)?, mask, node, inputs, ins)?
         }
+        Prim::FastFlashDecodeBatch { .. } => {
+            return Err(Error::Unsupported("FastFlashDecodeBatch is GPU-only (use per-slot fallback on CPU)".into()));
+        }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
         Prim::QsaSelect(params) => crate::qwen4::run_qsa_select_cpu(&params, inputs, ins)?,
         Prim::QsaAttention { scale_bits } | Prim::FastQsaAttention { scale_bits } => {

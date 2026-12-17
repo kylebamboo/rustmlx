@@ -558,6 +558,62 @@ impl KvCache {
         self.attend_window_mode(i, q, k, v, scale, layer_window, attn, false)
     }
 
+    /// Append new K/V rows (`[1, Hkv, T, D]`) into layer `i`'s cache storage without running attention.
+    pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
+        let cfg = &self.config;
+        let (offset, t) = (self.len, k.shape()[2]);
+        let (need, hkv) = (offset + t, k.shape()[1]);
+        let layout = cfg.layout();
+        let (kn, vn) = match cfg.quant {
+            Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
+            None => (self.store_rows(k)?, self.store_rows(v)?),
+        };
+        let target = cfg.rows_at(need);
+        let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
+            let mut store = match buf {
+                Some(b) if b.shape()[2] >= target && (layout.ring > 0 || b.shape()[2] == target || !b.is_shared_storage()) => b.clone(),
+                _ => {
+                    let w = new.shape()[3];
+                    let zero = if new.dtype() == Dtype::U32 {
+                        Array::from_indices(&[0], &[1, 1, 1, 1], new.device())?
+                    } else {
+                        Array::scalar(0.0, new.device())?.try_astype(new.dtype())?
+                    };
+                    let (s, r) = (layout.sinks as usize, layout.ring as usize);
+                    let old = buf.map_or(0, |b| offset.min(b.shape()[2]));
+                    if old == offset && (r == 0 || need <= s + r) {
+                        let mut parts = vec![];
+                        if let Some(b) = buf.filter(|_| old > 0) {
+                            parts.push(b.try_slice(2, 0, old)?);
+                        }
+                        parts.push(new.clone());
+                        if target > need {
+                            parts.push(zero.try_broadcast_to(&[1, hkv, target - need, w])?);
+                        }
+                        let refs: Vec<&Array> = parts.iter().collect();
+                        return Array::try_concatenate(&refs, 2);
+                    }
+                    let zeros = zero.try_broadcast_to(&[1, hkv, target, w])?.try_contiguous()?;
+                    match buf {
+                        Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset.min(b.shape()[2]))?, 2, 0)?,
+                        _ => zeros,
+                    }
+                }
+            };
+            let mut src = 0;
+            for (row, n) in row_runs(layout, offset, need) {
+                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
+                src += n;
+            }
+            Ok(store)
+        };
+        let (pk, pv) = match &self.layers[i] {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+        Ok((append(pk, &kn)?, append(pv, &vn)?))
+    }
+
     /// As [`KvCache::attend`], with an optional intrinsic per-layer sliding-window width `layer_window`
     /// (`0`: full causal history; `> 0`: `AttnMask::Causal { offset, window: layer_window }` when the
     /// cache itself is in full unquantised mode) and `fast_attn` for T1 `simdgroup_matrix` prefill.
@@ -577,65 +633,14 @@ impl KvCache {
         if t <= 4 {
             crate::alloc::clear_prefill_scratch();
         }
-        let need = offset + t;
-        let (hkv, d) = (k.shape()[1], k.shape()[3]);
+        let (need, hkv, d, layout) = (offset + t, k.shape()[1], k.shape()[3], cfg.layout());
         if let Some(c) = cfg.chunk()
             && cfg.window.is_some()
             && t > c
         {
             return Err(Error::Internal(format!("window-mode forward of {t} tokens exceeds the chunk of {c}")));
         }
-        let layout = cfg.layout();
-        let (kn, vn) = match cfg.quant {
-            Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
-            None => (self.store_rows(k)?, self.store_rows(v)?),
-        };
-        let target = cfg.rows_at(need);
-        let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
-            let mut store = match buf {
-                Some(b) if b.shape()[2] >= target && (layout.ring > 0 || b.shape()[2] == target || !b.is_shared_storage()) => b.clone(),
-                _ => {
-                    // (re)allocate: zeros of the new capacity, then the old rows (identity map
-                    // region: below S + R every position is at its own row)
-                    let w = new.shape()[3];
-                    let zero = if new.dtype() == Dtype::U32 { Array::from_indices(&[0], &[1, 1, 1, 1], new.device())? } else { Array::scalar(0.0, new.device())?.try_astype(new.dtype())? };
-                    let (s, r) = (layout.sinks as usize, layout.ring as usize);
-                    let old = buf.map_or(0, |b| offset.min(b.shape()[2]));
-                    if old == offset && (r == 0 || need <= s + r) {
-                        // the new rows land at their own rows too: one buffer, written once (old
-                        // rows, new rows, zeros), instead of zeros plus chained copies (each
-                        // write_slice on a store pending in the same evaluation copies it)
-                        let mut parts = vec![];
-                        if let Some(b) = buf.filter(|_| old > 0) {
-                            parts.push(b.try_slice(2, 0, old)?);
-                        }
-                        parts.push(new.clone());
-                        if target > need {
-                            parts.push(zero.try_broadcast_to(&[1, hkv, target - need, w])?);
-                        }
-                        let refs: Vec<&Array> = parts.iter().collect();
-                        return Array::try_concatenate(&refs, 2);
-                    }
-                    let zeros = zero.try_broadcast_to(&[1, hkv, target, w])?.try_contiguous()?;
-                    match buf {
-                        Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset.min(b.shape()[2]))?, 2, 0)?,
-                        _ => zeros,
-                    }
-                }
-            };
-            // the new rows as contiguous storage runs
-            let mut src = 0;
-            for (row, n) in row_runs(layout, offset, need) {
-                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
-                src += n;
-            }
-            Ok(store)
-        };
-        let (pk, pv) = match &self.layers[i] {
-            Some((a, b)) => (Some(a), Some(b)),
-            None => (None, None),
-        };
-        let (kb, vb) = (append(pk, &kn)?, append(pv, &vn)?);
+        let (kb, vb) = self.append_kv_raw(i, k, v)?;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
             (None, None) => {

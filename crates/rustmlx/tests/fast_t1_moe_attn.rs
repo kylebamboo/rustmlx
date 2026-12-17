@@ -589,6 +589,18 @@ fn t1_flash_decode_dense_and_q8_kv_match_exact() {
             check_close(&fast_q8, &exact_q8, abs_tol, rel_tol, &format!("T1 Q8 FlashDecode D={d} {dt:?}"));
         }
     }
+    // Split-K NaN propagation: a NaN key in a later split must not be skipped by flash_decode_reduce.
+    {
+        let (b, h, hkv, tk, d) = (1usize, 4usize, 1usize, 320usize, 128usize);
+        let q = Array::from_slice(&vec![0.25f32; b * h * d], &[b, h, 1, d], Device::Gpu).unwrap();
+        let mut kv = vec![0.1f32; b * hkv * tk * d];
+        kv[200 * d] = f32::NAN;
+        let k = Array::from_slice(&kv, &[b, hkv, tk, d], Device::Gpu).unwrap();
+        let v = Array::from_slice(&vec![0.2f32; b * hkv * tk * d], &[b, hkv, tk, d], Device::Gpu).unwrap();
+        let mask = AttnMask::Causal { offset: (tk - 1) as u32, window: 0 };
+        let out = Array::try_fast_flash_attention(&q, &k, &v, 0.125, mask).unwrap().to_vec().unwrap();
+        assert!(out.iter().all(|x| x.is_nan()), "Split-K FlashDecode must propagate NaN from any split");
+    }
 }
 
 /// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
