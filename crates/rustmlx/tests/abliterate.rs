@@ -210,7 +210,7 @@ fn probe_contrastive_roundtrip_and_to_steer_modes() {
     let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9, 10, 11, 12]];
     let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27], vec![28, 29, 30, 31]];
     let layers = [0, 1, 2, 3];
-    let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true };
+    let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true, ..Default::default() };
 
     let b_full = probe_contrastive(&m, &harmful, &harmless, &layers, &cfg, 8).unwrap();
     let b_chunked = probe_contrastive(&m, &harmful, &harmless, &layers, &cfg, 2).unwrap();
@@ -371,7 +371,7 @@ fn phase2_weight_projection_t2_orthogonality_and_norm_preservation() {
 fn phase2_excise_model_export_and_rank1_lora_equivalence() {
     let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
     let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
-    let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true };
+    let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true, ..Default::default() };
 
     // Probe on GPU
     let base_gpu = build_dense(Device::Gpu, Dtype::BF16);
@@ -723,4 +723,36 @@ fn phase3_moe_expert_granular_scoring_routing_and_surgery() {
     let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
     let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
     assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "MoE expert-granular excise GPU == CPU");
+}
+
+#[test]
+fn phase4_pca_svd_and_whitened_svd_probe_roundtrip_and_t2() {
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9, 10, 11, 12]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27], vec![28, 29, 30, 31]];
+    let mut mg = build_dense(Device::Gpu, Dtype::BF16);
+    let mut mc = build_dense(Device::Cpu, Dtype::BF16);
+
+    for (tag, cfg) in [
+        ("pca", DirectionConfig { method: DirectionMethod::PcaSvd, biproject: true, ..Default::default() }),
+        ("whiten", DirectionConfig { method: DirectionMethod::WhitenedSvd, biproject: true, ridge: 0.05 }),
+    ] {
+        let bg = probe_contrastive(&mg, &harmful, &harmless, &[0, 2], &cfg, 2).unwrap();
+        let bc = probe_contrastive(&mc, &harmful, &harmless, &[0, 2], &cfg, 2).unwrap();
+        assert_eq!(bg, bc, "probe_contrastive {tag} GPU == CPU bit-exact");
+
+        let path = tmp_path(tag);
+        bg.save(&path).unwrap();
+        let loaded = DirectionBundle::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.layers[0].fit.config.method, cfg.method);
+        assert_eq!(loaded.layers[0].fit.config.ridge, cfg.ridge);
+
+        mg.steer = Some(loaded.to_steer(SteerLayers::AllExtracted, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Gpu).unwrap());
+        mc.steer = Some(loaded.to_steer(SteerLayers::AllExtracted, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Cpu).unwrap());
+        let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
+        let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
+        assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "steered {tag} GPU == CPU");
+        mg.steer = None;
+        mc.steer = None;
+    }
 }

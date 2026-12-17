@@ -341,10 +341,10 @@ fn validate_fit_inputs(x: &[f64], y: &[f64], n: usize, d_in: usize, d_out: usize
     Ok(())
 }
 
-struct SvdResult { u: Vec<f64>, v: Vec<f64>, sigmas: Vec<f64>, rank: usize, non_null: usize, sweeps: usize, converged: bool }
+pub(crate) struct SvdResult { pub(crate) u: Vec<f64>, pub(crate) v: Vec<f64>, pub(crate) sigmas: Vec<f64>, pub(crate) rank: usize, pub(crate) non_null: usize, pub(crate) sweeps: usize, pub(crate) converged: bool }
 
 /// Pin 3: one-sided column Jacobi requires `m >= n`; transpose and swap `(U, V)` when `m < n`.
-fn jacobi_svd(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> Result<SvdResult, String> {
+pub(crate) fn jacobi_svd(mat: &[f64], m: usize, n: usize, cfg: &ProcrustesConfig, complete_nulls: bool, max_rank: Option<usize>) -> Result<SvdResult, String> {
     if m < n {
         let res = jacobi_svd_tall(&transpose(mat, m, n), n, m, cfg, complete_nulls, max_rank)?;
         Ok(SvdResult { u: res.v, v: res.u, ..res })
@@ -468,7 +468,7 @@ fn complete_orthonormal_columns(u: &mut [f64], m: usize, k: usize, mut filled: u
 
 /// Pin 6: thin Householder QR factorization of `a [rows, cols]` (`r = min(rows, cols)`).
 /// Returns `(Q [rows, r], R [r, cols])` with `Q^T Q = I_r` and `Q R = A`.
-fn thin_qr(a: &[f64], rows: usize, cols: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn thin_qr(a: &[f64], rows: usize, cols: usize) -> (Vec<f64>, Vec<f64>) {
     let r = rows.min(cols);
     let mut work = a.to_vec();
     let mut vs: Vec<Vec<f64>> = Vec::with_capacity(r);
@@ -586,7 +586,7 @@ fn verify_fit_finite(res: &ProcrustesFit) -> Result<(), String> {
 
 fn sum_sq(v: &[f64]) -> f64 { let mut acc = 0.0; for &x in v { acc += x * x; } acc }
 
-fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+pub(crate) fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
     for i in 0..rows { for j in 0..cols { out[j * rows + i] = a[i * cols + j]; } }
     out

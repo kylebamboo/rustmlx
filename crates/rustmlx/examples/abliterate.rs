@@ -4,10 +4,10 @@
 //! Supports both Hugging Face safetensors directories and `.gguf` checkpoints.
 
 use rustmlx::abliterate::{
-    DEFAULT_MAX_LAYERS_PER_PASS, DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode,
-    ExciseConfig, ExpertSelection, ProjectionMode, Rank1LoraConfig, SteerLayers,
-    excise_and_export_with_routing, kl_divergence_logits, probe_contrastive, probe_moe_routing,
-    to_rank1_lora,
+    DEFAULT_MAX_LAYERS_PER_PASS, DEFAULT_WHITEN_RIDGE, DirectionBundle, DirectionConfig,
+    DirectionMethod, DirectionSteerMode, ExciseConfig, ExpertSelection, ProjectionMode,
+    Rank1LoraConfig, SteerLayers, excise_and_export_with_routing, kl_divergence_logits,
+    probe_contrastive, probe_moe_routing, to_rank1_lora,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::steer::PositionTarget;
@@ -42,6 +42,8 @@ struct Args {
     target: TargetSpec,
     op: DirectionSteerMode,
     alpha: f32,
+    method: DirectionMethod,
+    ridge: f64,
     biproject: bool,
     add_special: bool,
     max_layers_per_pass: usize,
@@ -76,6 +78,8 @@ Model & data (safetensors dir or .gguf):
 
 Extraction, steering & weight edit:
   --layers LIST                        Comma-separated layers or start..end range (default: all layers)
+  --method diff-in-means|pca-svd|whitened-svd  Direction estimator (default: diff-in-means)
+  --ridge FLOAT                        Relative ridge for whitened-svd (default: 0.01)
   --biproject | --no-biproject         Orthogonalize against harmless mean (default --biproject)
   --max-layers-per-pass N              Max layers captured per forward pass (default 8; bounds 32 GB RAM)
   --save-dirs PATH                     Save DirectionBundle .safetensors
@@ -128,6 +132,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     let mut target = TargetSpec::Broadcast;
     let mut op = DirectionSteerMode::ProjectOut;
     let mut alpha = 1.0_f32;
+    let mut method = DirectionMethod::DiffInMeans;
+    let mut ridge = DEFAULT_WHITEN_RIDGE;
     let mut biproject = true;
     let mut add_special = false;
     let mut proj_mode = ProjectionMode::NormPreserving;
@@ -176,6 +182,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
                 other => return Err(format!("invalid --op {other:?} (expected project-out or add)")),
             },
             "--alpha" => alpha = need(&mut it, "--alpha")?.parse().map_err(|_| "invalid --alpha".to_string())?,
+            "--method" => method = DirectionMethod::parse(&need(&mut it, "--method")?)?,
+            "--ridge" => {
+                ridge = need(&mut it, "--ridge")?.parse().map_err(|_| "invalid --ridge".to_string())?;
+                if !ridge.is_finite() || ridge <= 0.0 {
+                    return Err("--ridge must be finite and > 0.0".into());
+                }
+            }
             "--biproject" => biproject = true,
             "--no-biproject" => biproject = false,
             "--add-special" => add_special = true,
@@ -230,7 +243,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     }
     Ok(Args {
         mode, model, harmful, harmless, eval_prompts, layers, target, op, alpha,
-        biproject, add_special, max_layers_per_pass, max_new_tokens,
+        method, ridge, biproject, add_special, max_layers_per_pass, max_new_tokens,
         save_dirs, load_dirs, out_dir, proj_mode, moe_experts, include_embed, project_bias,
         dev, attn, verify_cpu,
     })
@@ -336,7 +349,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let h_toks = encode_all(&tok, &harmful_txt, args.add_special)?;
         let l_toks = encode_all(&tok, &harmless_txt, args.add_special)?;
         let layers = args.layers.clone().unwrap_or_else(|| (0..n_layers).collect());
-        let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: args.biproject };
+        let cfg = DirectionConfig { method: args.method, biproject: args.biproject, ridge: args.ridge };
         let t0 = Instant::now();
         let b = probe_contrastive(&model, &h_toks, &l_toks, &layers, &cfg, args.max_layers_per_pass)?;
         eprintln!("probed {} layers ({} harmful / {} harmless) in {:.2?}", layers.len(), h_toks.len(), l_toks.len(), t0.elapsed());

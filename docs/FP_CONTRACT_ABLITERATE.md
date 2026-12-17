@@ -240,8 +240,44 @@ Given `W [E, D, I]`, unit `d [D]`, boolean `mask [E]`, `alpha: f32`, and `mode: 
 
 ---
 
-## Non-normative notes (Phase 4 preview)
+## Phase 4: Advanced T0 direction estimators (`PcaSvd` & `WhitenedSvd`)
 
-- **Phase 4 (Advanced estimators & Qwen4):**
-  - `PcaSvd` and `WhitenedSvd` reusing `reference::procrustes` thin Householder QR + one-sided Jacobi SVD.
-  - Multi-stream tapping and projection for Qwen4 hyper-connection models.
+Both estimators reuse `reference::procrustes`'s pinned thin Householder QR (Pin 6) and one-sided
+Jacobi SVD (Pins 1–4, `tol = 1e-14`, `rank_tol = 1e-12`) in pure-Rust `f64` for T0 cross-machine
+bit-identity.
+
+### Pin 4: Contrastive PCA-SVD (`DirectionMethod::PcaSvd`)
+
+1. Form the shifted harmful cloud `Z ∈ R^{n_h × d}` with `Z[i, j] = harmful[i, j] - mu_l[j]`.
+2. Scale by `s_z = max_{i,j} |Z[i, j]|` (`Z_s = Z / s_z`; error if `s_z == 0.0`).
+3. Compute the leading right singular vector `v_0 ∈ R^d` of `Z_s`:
+   - If `n_h < d`: thin QR on `Z_s^⊤ ∈ R^{d × n_h} → (Q [d, n_h], R [n_h, n_h])`, Jacobi SVD on
+     `R → (U_core, Σ, V_core)` (error if rank 0), and lift `v_0[j] = Σ_{k=0}^{n_h-1} Q[j, k] * U_core[k, 0]`.
+   - Else (`n_h ≥ d`): Jacobi SVD directly on `Z_s → (U, Σ, V)` (error if rank 0), take column 0 of `V`.
+4. **Canonical sign alignment:** compute `align = Σ_{j=0}^{d-1} v_0[j] * raw[j]` (where
+   `raw = mu_h - mu_l`). If `align < 0.0`, negate `v_0` so `v_0` always points harmless → harmful.
+5. Pass `v_0` into Pin 2 (optional harmless-mean biprojection + unit normalization) and Pin 3 (`cohens_d`).
+
+### Pin 5: Whitened SVD (`DirectionMethod::WhitenedSvd`, scale-invariant ridge `ridge > 0.0`)
+
+Computes the exact ridge-whitened Fisher direction `w ∝ (Σ_l + λ I)^{-1} (mu_h - mu_l)` without
+forming a `d × d` matrix, where `Σ_l = (1 / n_l) L_c^⊤ L_c` is the centered harmless covariance:
+
+1. Validate `ridge.is_finite() && ridge > 0.0` (default `ridge = 1e-2`).
+2. Center `L_c[i, j] = harmless[i, j] - mu_l[j]`. Compute `s_l = max_{i,j} |L_c[i, j]|`.
+3. If `s_l == 0.0` or `n_l == 1`, `Σ_l = 0` so `w = raw` (reduces cleanly to `DiffInMeans`).
+4. Otherwise scale `L_s = L_c / s_l`, extract orthonormal principal directions `U_l ∈ R^{d × r_eff}`
+   and singular values `σ_s[0..r_eff]` of `L_s^⊤` (via thin QR + Jacobi SVD when `n_l < d`, else
+   direct Jacobi SVD on `L_s`, keeping non-null triplets `σ_s[k] > σ_s[0] * rank_tol`).
+5. With `λ_s = ridge * (σ_s[0] * σ_s[0])` (scale-invariant relative ridge), apply the exact
+   Woodbury whitening formula in ascending `k = 0 .. r_eff - 1`:
+   - `proj_k = Σ_{j=0}^{d-1} U_l[j, k] * raw[j]`
+   - `shrink_k = (σ_s[k] * σ_s[k]) / (σ_s[k] * σ_s[k] + λ_s)`
+   - `w[j] = raw[j] - Σ_k (shrink_k * proj_k) * U_l[j, k]`
+6. Pass `w` into Pin 2 (optional harmless-mean biprojection + unit normalization) and Pin 3 (`cohens_d`).
+
+---
+
+## Non-normative notes (Future work)
+
+- Multi-stream tapping and projection for Qwen4 hyper-connection models.

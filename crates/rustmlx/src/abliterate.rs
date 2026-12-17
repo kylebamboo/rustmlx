@@ -26,7 +26,8 @@ pub use project::{
     project_weight_left, project_weight_right,
 };
 pub use reference::abliterate::{
-    DirectionConfig, DirectionFit, DirectionMethod, extract_direction, norm_f64, unit_tol_f32,
+    DEFAULT_WHITEN_RIDGE, DirectionConfig, DirectionFit, DirectionMethod, extract_direction,
+    norm_f64, unit_tol_f32,
 };
 
 use crate::nn::LlamaModel;
@@ -188,8 +189,9 @@ impl DirectionBundle {
             let l = ld.layer;
             owned_names.push(format!("dir.L{l}"));
             owned_arrays.push(Self::direction_array(&ld.fit, Device::Cpu)?);
-            meta_pairs.push((format!("L{l}.method"), "diff_in_means".into()));
+            meta_pairs.push((format!("L{l}.method"), ld.fit.config.method.as_str().into()));
             meta_pairs.push((format!("L{l}.biproject"), ld.fit.config.biproject.to_string()));
+            meta_pairs.push((format!("L{l}.ridge"), ld.fit.config.ridge.to_string()));
             meta_pairs.push((format!("L{l}.n_harmful"), ld.fit.n_harmful.to_string()));
             meta_pairs.push((format!("L{l}.n_harmless"), ld.fit.n_harmless.to_string()));
             meta_pairs.push((format!("L{l}.raw_norm"), ld.fit.raw_norm.to_string()));
@@ -244,10 +246,8 @@ impl DirectionBundle {
             }
             crate::steer::validate_dir_host(&arr, true)?;
             let dir: Vec<f64> = arr.to_vec()?.into_iter().map(f64::from).collect();
-            let method = match req(&format!("L{l}.method"))? {
-                "diff_in_means" => DirectionMethod::DiffInMeans,
-                other => return Err(fmt_err(format!("unsupported direction method {other:?} for layer {l}"))),
-            };
+            let method = DirectionMethod::parse(req(&format!("L{l}.method"))?)
+                .map_err(|m| fmt_err(format!("L{l}: {m}")))?;
             let pf = |suffix: &str| -> Result<f64> {
                 let key = format!("L{l}.{suffix}");
                 let v: f64 = req(&key)?.parse().map_err(|_| fmt_err(format!("invalid f64 {key:?}")))?;
@@ -272,6 +272,16 @@ impl DirectionBundle {
             if raw_norm <= 0.0 {
                 return Err(fmt_err(format!("L{l}: raw_norm must be > 0, got {raw_norm}")));
             }
+            let ridge = match meta.get(format!("L{l}.ridge").as_str()) {
+                Some(&s) => {
+                    let v: f64 = s.parse().map_err(|_| fmt_err(format!("invalid f64 L{l}.ridge")))?;
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err(fmt_err(format!("L{l}: ridge must be finite > 0, got {v}")));
+                    }
+                    v
+                }
+                None => DEFAULT_WHITEN_RIDGE,
+            };
             let fit = DirectionFit {
                 d: hidden_size,
                 n_harmful,
@@ -279,6 +289,7 @@ impl DirectionBundle {
                 config: DirectionConfig {
                     method,
                     biproject: pb("biproject")?,
+                    ridge,
                 },
                 dir,
                 raw_norm,
