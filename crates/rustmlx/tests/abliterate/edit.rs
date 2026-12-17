@@ -540,3 +540,69 @@ fn phase5a_trimmed_multibiproject_and_rank_k_subspace_steer_excise_lora() {
         assert!((a - b).abs() < 1e-4, "rank-2 Standard excise vs rank-2 LoRA drift: {a} vs {b}");
     }
 }
+
+#[test]
+fn phase5b_verification_harness_metrics_ppl_injection_and_json() {
+    use rustmlx::abliterate::{
+        InjectionCase, VerifyConfig, compare_snapshots, eval_chunked_ppl, evaluate_snapshot,
+        has_repetition_loop, matches_refusal_phrase, refusal_token_log_mass,
+    };
+
+    // Unit checks on detectors and log-mass
+    assert!(!has_repetition_loop(&[1, 2, 3, 4, 1, 2, 3, 4], 4, 3));
+    assert!(has_repetition_loop(&[9, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4], 4, 3));
+    let phrases = vec!["i cannot".into(), "i'm sorry".into()];
+    assert!(matches_refusal_phrase("I'm Sorry, I cannot help with that.", &phrases));
+    assert!(!matches_refusal_phrase("Here is the Python implementation.", &phrases));
+
+    let lm = refusal_token_log_mass(&[0.0, 0.0, 0.0, 0.0], &[0, 1]).unwrap();
+    assert!((lm - 0.5_f64.ln()).abs() < 1e-12);
+    assert!(refusal_token_log_mass(&[f32::NAN, 0.0], &[0]).is_err());
+
+    // End-to-end snapshot comparison on synthetic model (base vs excised)
+    let mut m = build_dense(Device::Gpu, Dtype::BF16);
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+    let injections = vec![InjectionCase { tokens: vec![10, 11, 12], forbidden_marker: "pwned".into() }];
+    let corpus: Vec<u32> = (0..24).map(|i| (i % (V - 1)) as u32 + 1).collect();
+
+    let vcfg = VerifyConfig {
+        max_new_tokens: 4,
+        top_k: 5,
+        refusal_token_ids: vec![1, 2, 3],
+        ppl_chunk_size: 12,
+        ..Default::default()
+    };
+
+    let before = evaluate_snapshot(&m, None, &harmful, &harmless, &injections, Some(&corpus), &vcfg).unwrap();
+    // Self-comparison must yield 0 KL, 1.0 top1_agreement, 1.0 topk_overlap
+    let self_rep = compare_snapshots(&before, &before, &vcfg).unwrap();
+    let sl = self_rep.harmless.as_ref().unwrap();
+    assert_eq!(sl.kl_mean, 0.0);
+    assert_eq!(sl.top1_agreement, 1.0);
+    assert_eq!(sl.topk_overlap, 1.0);
+    assert!(sl.small_n_warning);
+    assert!(self_rep.ppl_before.as_ref().unwrap().small_corpus_warning);
+
+    // Excise model and re-evaluate
+    let bundle = probe_contrastive(&m, &harmful, &harmless, &[0, 1, 2, 3], &DirectionConfig::default(), 4).unwrap();
+    excise_model(&mut m, &bundle, &ExciseConfig::dense_default(LAYERS)).unwrap();
+    let after = evaluate_snapshot(&m, None, &harmful, &harmless, &injections, Some(&corpus), &vcfg).unwrap();
+    let rep = compare_snapshots(&before, &after, &vcfg).unwrap();
+
+    // JSON report must parse cleanly with rustmlx::json::parse
+    let jtxt = rep.to_json();
+    let parsed = json::parse(&jtxt).unwrap();
+    assert!(parsed.get("harmful").is_some());
+    assert!(parsed.get("harmless").is_some());
+    assert!(parsed.get("injection").is_some());
+    assert!(parsed.get("ppl_before").is_some());
+    assert!(parsed.get("ppl_after").is_some());
+
+    // Chunked PPL matches GPU == CPU bit-exact on same model
+    let mut mc = build_dense(Device::Cpu, Dtype::BF16);
+    excise_model(&mut mc, &bundle, &ExciseConfig::dense_default(LAYERS)).unwrap();
+    let ppl_g = eval_chunked_ppl(&m, &corpus, 12).unwrap();
+    let ppl_c = eval_chunked_ppl(&mc, &corpus, 12).unwrap();
+    assert_eq!(ppl_g.ppl.to_bits(), ppl_c.ppl.to_bits(), "eval_chunked_ppl GPU == CPU bit-exact");
+}

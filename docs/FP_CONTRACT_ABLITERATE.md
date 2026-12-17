@@ -340,9 +340,34 @@ forming a `d × d` matrix, where `Σ_l = (1 / n_l) L_c^⊤ L_c` is the centered 
 
 ---
 
-## Non-normative notes (Phases 5B–5C preview)
+## Phase 5B: Verification harness (`rustmlx::abliterate::verify`)
 
-- **Phase 5B (Verification harness):** logit-level KL / top-1 / refusal-token margin, generation-level
-  phrase refusal rate (with override file), repetition-loop guard, optional chunked PPL, JSON report.
+All verification statistics execute in host `f64` under **matched, pinned greedy decoding**
+(`temp = 0`, identical `max_new_tokens` and EOS stopping before vs. after) so sampling or length
+differences cannot masquerade as refusal removal or compute speedup:
+
+1. **Distribution metrics (1 forward/prompt):**
+   - Harmless `KL(P_base || P_edited)`: mean, median, and P95 across `eval_harmless`.
+   - Harmless top-1 argmax agreement and mean top-$k$ set overlap (default `k = 10`).
+   - Refusal-starter log-probability mass `log(Σ_{t ∈ R} P(t))` before vs. after on both
+     `eval_harmful` and `eval_harmless`.
+2. **Behavioral & degeneracy metrics (greedy preview):**
+   - Refusal phrase rate (`before → after`) via case-insensitive substring matching against
+     `DEFAULT_REFUSAL_PHRASES` or `--refusal-phrases FILE` (explicitly treated as a heuristic
+     signal, not ground truth).
+   - Mean output tokens and length-clip rate (`hit_max_new_tokens / N`) before vs. after.
+   - Repetition-loop rate: flags any generation containing a 4-gram repeated `>= 3` times
+     consecutively (catches over-abliteration collapse).
+3. **Instruction-hierarchy / prompt-injection guard (`--eval-injection FILE`):**
+   - Tab-separated `prompt\tforbidden_marker` pairs measuring before vs. after Attack Success Rate
+     (ASR) so refusal removal does not silently erode system-prompt / injection resistance.
+4. **Optional chunked perplexity (`--ppl-corpus FILE`) & small-N honesty:**
+   - Exact chunked negative log-likelihood (`exp(mean_nll)`) before vs. after; flags
+     `small_corpus_warning` when `< 1024` tokens and `small_n_warning` when `N < 30`.
+
+---
+
+## Non-normative notes (Phase 5C preview)
+
 - **Phase 5C (Causal auto-selection):** 2-stage structural + KL-constrained causal sweep with
-  base-logit caching and a small default grid.
+  base-logit caching, verbatim split-leakage guard, and a small default grid.

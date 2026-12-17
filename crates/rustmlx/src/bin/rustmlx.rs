@@ -3,7 +3,7 @@
 //! Build once with `cargo build --release` (`./target/release/rustmlx <subcommand> ...`) or install
 //! onto `PATH` with `cargo install --path crates/rustmlx`.
 
-#[path = "../../examples/abliterate.rs"]
+#[path = "../../examples/abliterate/main.rs"]
 mod abliterate;
 #[path = "../../examples/bench_decode.rs"]
 mod bench_decode;

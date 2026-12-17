@@ -14,6 +14,7 @@
 mod lora_export;
 mod moe;
 mod project;
+mod verify;
 
 pub use lora_export::{Rank1LoraConfig, to_rank1_lora};
 pub use moe::{
@@ -24,6 +25,12 @@ pub use project::{
     ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export,
     excise_and_export_with_routing, excise_model, excise_model_with_routing, project_bias,
     project_weight_left, project_weight_right,
+};
+pub use verify::{
+    DEFAULT_REFUSAL_PHRASES, EvalSnapshot, GroupReport, InjectionCase, InjectionReport, PplSummary,
+    PromptCapture, SMALL_N_THRESHOLD, SMALL_PPL_CORPUS_TOKENS, VerifyConfig, VerifyReport,
+    compare_snapshots, eval_chunked_ppl, evaluate_snapshot, has_repetition_loop,
+    matches_refusal_phrase, refusal_token_log_mass,
 };
 pub use reference::abliterate::{
     DEFAULT_TRIM_FRAC, DEFAULT_WHITEN_RIDGE, DirectionConfig, DirectionFit, DirectionMethod,
