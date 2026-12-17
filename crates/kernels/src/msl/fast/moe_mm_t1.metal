@@ -157,9 +157,13 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
         return;
     }
 
-    alignas(16) threadgroup half As[BM][STRIDE];
-    alignas(16) threadgroup half Bs[BN][STRIDE];
-    threadgroup float Cs[NSG][64];
+    threadgroup union {
+        struct {
+            alignas(16) half As[BM][STRIDE];
+            alignas(16) half Bs[BN][STRIDE];
+        } ab;
+        alignas(16) float Cs[BM][BN];
+    } smem;
     threadgroup long row_base[BM];
 
     // Precompute A row base offsets once (avoids rid/kk div/mod inside the K-loop)
@@ -167,7 +171,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
         const uint rid = rows[tid];
         row_base[tid] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup); // row_base ready
 
     const uint sg_m = (sg_id >> 1) * (TM * 8u);
     const uint sg_n = (sg_id & 1u) * (TN * 8u);
@@ -199,7 +203,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                                    half(t1_to_f32(ap[2])), half(t1_to_f32(ap[3])));
                     }
                 }
-                *(threadgroup half4*)(&As[r][c4]) = hv;
+                *(threadgroup half4*)(&smem.ab.As[r][c4]) = hv;
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -210,7 +214,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                 if (r < len && gk < P.k) {
                     v = half(t1_to_f32(A[row_base[r] + long(gk) * P.x_cs]));
                 }
-                As[r][c] = v;
+                smem.ab.As[r][c] = v;
             }
         }
 
@@ -225,27 +229,32 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                 const uint w = QS[wi + jj];
                 const typename F::Meta mw = F::word(seg_m, jj);
                 const uint dst = (b_sh << 4u) + jj * F::PER;
-                _Pragma("unroll") for (uint q = 0; q < F::PER; ++q) {
-                    Bs[b_n][dst + q] = half(F::deq(w, q, mw));
+                _Pragma("unroll") for (uint q = 0; q < F::PER; q += 4u) {
+                    *(threadgroup half4*)(&smem.ab.Bs[b_n][dst + q]) = half4(
+                        half(F::deq(w, q,      mw)),
+                        half(F::deq(w, q + 1u, mw)),
+                        half(F::deq(w, q + 2u, mw)),
+                        half(F::deq(w, q + 3u, mw))
+                    );
                 }
             }
         } else {
             const uint dst = b_sh << 4u;
-            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                Bs[b_n][dst + i] = half(0.0h);
+            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
+                *(threadgroup half4*)(&smem.ab.Bs[b_n][dst + i]) = half4(0.0h);
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup); // As & Bs ready
 
         _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
             simdgroup_half8x8 ma[TM];
             simdgroup_half8x8 mb[TN];
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-                simdgroup_load(ma[i], &As[sg_m + i * 8][ks], STRIDE);
+                simdgroup_load(ma[i], &smem.ab.As[sg_m + i * 8][ks], STRIDE);
             }
             _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-                simdgroup_load(mb[j], &Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
+                simdgroup_load(mb[j], &smem.ab.Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
             }
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
                 _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
@@ -254,27 +263,33 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs
     }
 
+    // Single-barrier coalesced vec4 epilogue via aliased smem.Cs[BM][BN]
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-        const uint tile_r = sg_m + i * 8;
-        if (tile_r >= len) break;
         _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            const uint tile_n = n0 + sg_n + j * 8;
-            if (tile_n >= P.n) break;
-            simdgroup_store(acc[i][j], &Cs[sg_id][0], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                const uint lr = idx >> 3;
-                const uint lc = idx & 7u;
-                const uint r = tile_r + lr;
-                const uint gn = tile_n + lc;
-                if (r < len && gn < P.n) {
-                    Y[ulong(rows[r]) * P.n + gn] = t1_from_f32<T>(Cs[sg_id][idx]);
-                }
+            simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][sg_n + j * 8], BN);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup); // Cs visible to all threads
+    if ((n0 + BN <= P.n) && ((P.n & 3u) == 0u)) {
+        constexpr uint BN4 = BN >> 2; // 16
+        _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
+            const uint r = vidx >> 4;
+            const uint c = (vidx & 15u) << 2;
+            if (r < len) {
+                const float4 fv = *(threadgroup const float4*)(&smem.Cs[r][c]);
+                *(device vec<T, 4>*)(Y + ulong(rows[r]) * P.n + n0 + c) = vec<T, 4>(fv);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        _Pragma("unroll") for (uint idx = tid; idx < BM * BN; idx += NT) {
+            const uint r = idx >> 6;
+            const uint c = idx & 63u;
+            if (r < len && (n0 + c) < P.n) {
+                Y[ulong(rows[r]) * P.n + n0 + c] = t1_from_f32<T>(smem.Cs[r][c]);
+            }
         }
     }
 }

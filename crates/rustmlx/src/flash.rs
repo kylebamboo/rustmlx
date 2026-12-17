@@ -125,12 +125,13 @@ impl Array {
                 v.shape()
             )));
         }
-        let (qs, ks) = (q.shape(), k.shape());
+        let (qs, ks, vs) = (q.shape(), k.shape(), v.shape());
         let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
-        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d == 0 || d > 512 || !scale.is_finite() {
+        let dv = vs[3];
+        let asym_ok = d == 192 && dv == 128 && vs[0] == b && vs[1] == hkv && vs[2] == ks[2];
+        if ks[0] != b || ks[3] != d || (vs != ks && !asym_ok) || hkv == 0 || h % hkv != 0 || d == 0 || d > 512 || !scale.is_finite() {
             return Err(invalid(format!(
-                "fast flash attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 512, finite scale",
-                v.shape()
+                "fast flash attention shapes q {qs:?}, k {ks:?}, v {vs:?}: need k == v == [B, Hkv, Tk, D] (or Dk=192, Dv=128), H % Hkv == 0, D <= 512, finite scale"
             )));
         }
         kernels::row_len(ks[2])?;
@@ -140,16 +141,25 @@ impl Array {
             return Err(invalid(format!("fast flash attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
         }
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
-        let (k, v) = match (hs(k), hs(v)) {
-            (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
-            _ => (k.try_contiguous()?, v.try_contiguous()?),
+        let align4 = |a: &Array| -> Result<Array> {
+            let c = a.try_contiguous()?;
+            if (c.offset() & 3) == 0 { Ok(c) } else { Array::try_concatenate(&[&c], 0) }
+        };
+        let (q_in, k, v) = if dv != d {
+            (align4(q)?, align4(k)?, align4(v)?)
+        } else {
+            let (k, v) = match (hs(k), hs(v)) {
+                (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
+                _ => (k.try_contiguous()?, v.try_contiguous()?),
+            };
+            (q.try_contiguous()?, k, v)
         };
         Array::op(
             Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask },
             q.dtype(),
-            qs.to_vec(),
+            vec![b, h, tq, dv],
             q.device(),
-            vec![q.try_contiguous()?, k, v],
+            vec![q_in, k, v],
         )
     }
 
@@ -387,6 +397,57 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
     };
     let (q, k, v) = (load(0)?, load(1)?, load(2)?);
     let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);
+    let dv = inputs[2].shape()[3];
+    if dv != d {
+        let mut y = Vec::with_capacity(node.size());
+        for row in 0..(p.b as usize) * h * tq {
+            let (i, hh, bb) = (row % tq, (row / tq) % h, row / (tq * h));
+            let kvh = bb * hkv + hh / (h / hkv);
+            let qr = &q[row * d..(row + 1) * d];
+            let kb = &k[kvh * tk * d..(kvh + 1) * tk * d];
+            let vb = &v[kvh * tk * dv..(kvh + 1) * tk * dv];
+            let mut scores = vec![f32::NEG_INFINITY; tk];
+            let mut m = f32::NEG_INFINITY;
+            for j in 0..tk {
+                let vis = match mask {
+                    AttnMask::None => true,
+                    AttnMask::Causal { offset, window } => {
+                        let qa = offset as usize + i;
+                        j <= qa && (window == 0 || j + window as usize > qa)
+                    }
+                };
+                if vis {
+                    let dot: f32 = qr.iter().zip(&kb[j * d..(j + 1) * d]).map(|(a, b)| a * b).sum();
+                    let s = dot * p.scale;
+                    scores[j] = s;
+                    if s > m {
+                        m = s;
+                    }
+                }
+            }
+            let mut l = 0.0f32;
+            for s in &mut scores {
+                if s.is_finite() {
+                    *s = (*s - m).exp();
+                    l += *s;
+                } else {
+                    *s = 0.0;
+                }
+            }
+            let mut o = vec![0.0f32; dv];
+            for j in 0..tk {
+                let w = scores[j];
+                if w > 0.0 {
+                    for c in 0..dv {
+                        o[c] += w * vb[j * dv + c];
+                    }
+                }
+            }
+            let inv = if l > 0.0 { 1.0 / l } else { f32::NAN };
+            y.extend(o.into_iter().map(|x| dt.store(x * inv)));
+        }
+        return Ok(y);
+    }
     let spec = reference::attention::AttnSpec { tk, d, scale_t: p.scale, mask, dt };
     let mut y = Vec::with_capacity(node.size());
     for row in 0..(p.b as usize) * h * tq {

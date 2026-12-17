@@ -47,12 +47,12 @@ pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 32;
 pub(crate) const FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT: usize = 4;
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
-/// (`RxMmSmall`) instead of 64-row ones (`RxMmBig`). Measured on M3 Ultra (`Qwen4-35B-A3B`
-/// `E = 256, k = 8` at `M = 2048` -> `64` avg rows/expert): `96` keeps 256-expert `M = 2048`
-/// chunks on `32 x 64` tiles (halving tail-tile padding waste and doubling active threadgroups)
-/// while `E = 3, M = 320` (`106.7` avg rows/expert) and dense-expert batches take `64 x 64`.
+/// (`RxMmSmall` / `t1_moe_gguf_mm32`, `8.25 KiB` SRAM = 3 TGs/CU) instead of 64-row ones
+/// (`RxMmBig` / `t1_moe_gguf_mm64`, `18.5 KiB` SRAM = 1 TG/CU). `256` keeps both 128-expert
+/// (`Gemma 4`, `128` avg rows/expert) and 64-expert (`GLM-4.7`, `128` avg rows/expert) `M = 2048`
+/// prefill chunks on the 3-TG/CU `32 x 64` tile while halving ragged tail-tile padding waste.
 /// Bit-identical either way.
-pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 96;
+pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
 
 /// Buffer slots a single-projection gathered-matmul dispatch binds (x, idx, weight planes,
 /// output, params, bucket scratch): a constant, whatever the number of experts (fused

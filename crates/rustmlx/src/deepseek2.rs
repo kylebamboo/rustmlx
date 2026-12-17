@@ -110,11 +110,28 @@ pub(crate) fn forward_hidden(
     let d_v = dc.v_head_dim;
     let mut new_mla: Vec<Option<Array>> = Vec::with_capacity(ds.layers.len());
 
+    let fast = model.exec_mode == crate::ExecMode::Fast;
+    let d_k = d_nope + d_r;
+    let t_kv = offset + t;
+    let t_eff = offset + t / 2;
+    let mha_supported = (d_k == d_v && matches!(d_k, 64 | 128 | 256)) || (d_k == 192 && d_v == 128);
+    let attn_saving = (2 * d_c + d_r).saturating_sub(d_k + d_v);
+    let crossover = if attn_saving > 0 {
+        d_c.saturating_mul(d_nope + d_v).div_ceil(attn_saving)
+    } else {
+        usize::MAX
+    };
+    let use_non_absorbed_prefill = fast
+        && dev == crate::Device::Gpu
+        && mha_supported
+        && attn_saving > 0
+        && t >= 128
+        && t.saturating_mul(t_eff) > crossover.saturating_mul(offset);
+
     for (i, layer) in ds.layers.iter().enumerate() {
         let h_in = layer.input_norm.forward(&x)?;
 
-        // 1. Query: split into q_nope [B, H, T, d_nope] and RoPE'd q_pe [B, H, T, d_r],
-        //    absorb W_uk into q_nope -> q_lat [B, H, T, d_c + d_r].
+        // 1. Query: split into q_nope [B, H, T, d_nope] and RoPE'd q_pe [B, H, T, d_r].
         let q_raw = layer
             .q_proj
             .forward_with(&h_in, mm)?
@@ -122,9 +139,6 @@ pub(crate) fn forward_hidden(
             .try_transpose(&[0, 2, 1, 3])?;
         let q_nope = q_raw.try_slice(3, 0, d_nope)?;
         let q_pe = q_raw.try_slice(3, d_nope, d_nope + d_r)?.try_rope(&cos, &sin, dc.rope_traditional)?;
-        let w_uk = layer.w_uk.try_reshape(&[1, h, d_nope, d_c])?;
-        let q_abs = mm.matmul(&q_nope, &w_uk)?;
-        let q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
 
         // 2. Latent KV: c_kv = RMSNorm(kv_raw[..., :d_c]), k_pe = RoPE(kv_raw[..., d_c:]),
         //    z_new = [c_kv || k_pe] [B, 1, T, d_c + d_r].
@@ -139,23 +153,75 @@ pub(crate) fn forward_hidden(
             .try_rope(&cos, &sin, dc.rope_traditional)?;
         let z_new = Array::try_concatenate(&[&c_kv, &k_pe], 3)?;
 
-        // 3. Latent attention over single-head compressed KV cache (`o_lat: [B, H, T, d_c]`).
-        // Under `ExecMode::Fast`, `Prim::FastMlaAttention` dispatches Q-tiled `simdgroup_matrix`
-        // FlashMLA for prefill (`t > 16`) and vectorized Split-K for decode (`t <= 16`).
-        let fast = model.exec_mode == crate::ExecMode::Fast;
-        let o_lat = match cache.as_deref() {
-            None if fast => q_lat.try_fast_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
-            None => q_lat.try_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
-            Some(ca) => {
-                let (o, st) = ca.mla_attend_mode(i, &q_lat, &z_new, d_c, dc.attn_scale, fast)?;
-                new_mla.push(Some(st));
-                o
+        // 3. Attention:
+        //    - T1 prefill (`use_non_absorbed_prefill`): keep `KvCache::mla_kv` compressed,
+        //      decompress `c_kv` via `W_uk`/`W_uv` into standard `DK=192, DV=128` MHA (~3x fewer
+        //      FLOPs, BR=32, 23.5 KiB SRAM).
+        //    - T1 decode / small chunks / T2 exact: weight-absorbed MLA (`DK=576, DV=512`).
+        let o_h = if use_non_absorbed_prefill {
+            let active = match cache.as_deref() {
+                None => z_new,
+                Some(ca) => {
+                    let (a, st) = ca.mla_append(i, &z_new)?;
+                    new_mla.push(Some(st));
+                    a
+                }
+            };
+            let act_dt = q_nope.dtype();
+            let mut c_kv_all = active.try_slice(3, 0, d_c)?;
+            let mut k_pe_all = active.try_slice(3, d_c, d_c + d_r)?;
+            if c_kv_all.dtype() != act_dt {
+                c_kv_all = c_kv_all.try_astype(act_dt)?;
+                k_pe_all = k_pe_all.try_astype(act_dt)?;
             }
+            let q_full = Array::try_concatenate(&[&q_nope, &q_pe], 3)?;
+            let mask = crate::array::AttnMask::Causal { offset: off32, window: 0 };
+            let per_head_bytes = b.saturating_mul(t_kv).saturating_mul(d_nope + d_r + d_v).saturating_mul(act_dt.size());
+            let h_chunk = (128 * 1024 * 1024 / per_head_bytes.max(1)).clamp(1, h);
+            let c_kv_2d = c_kv_all.try_reshape(&[b * t_kv, d_c])?;
+            let mut o_parts = Vec::with_capacity(h.div_ceil(h_chunk));
+            let mut h0 = 0;
+            while h0 < h {
+                let hc = (h - h0).min(h_chunk);
+                let q_sub = if hc == h { q_full.clone() } else { q_full.try_slice(1, h0, h0 + hc)? };
+                let w_uk_sub = if hc == h { layer.w_uk.clone() } else { layer.w_uk.try_slice(0, h0, h0 + hc)? };
+                let w_uv_sub = if hc == h { layer.w_uv.clone() } else { layer.w_uv.try_slice(0, h0, h0 + hc)? };
+                let w_uk_2d_t = w_uk_sub.try_reshape(&[hc * d_nope, d_c])?.try_transpose(&[1, 0])?;
+                let k_nope = mm
+                    .matmul(&c_kv_2d, &w_uk_2d_t)?
+                    .try_reshape(&[b, t_kv, hc, d_nope])?
+                    .try_transpose(&[0, 2, 1, 3])?;
+                let k_pe_bcast = k_pe_all.try_broadcast_to(&[b, hc, t_kv, d_r])?;
+                let k_full = Array::try_concatenate(&[&k_nope, &k_pe_bcast], 3)?;
+                let w_uv_4d = w_uv_sub.try_reshape(&[1, hc, d_c, d_v])?;
+                let v_full = mm.matmul(&c_kv_all, &w_uv_4d)?;
+                o_parts.push(Array::try_fast_flash_attention(&q_sub, &k_full, &v_full, dc.attn_scale, mask)?);
+                h0 += hc;
+            }
+            if o_parts.len() == 1 {
+                o_parts.swap_remove(0)
+            } else {
+                let refs: Vec<&Array> = o_parts.iter().collect();
+                Array::try_concatenate(&refs, 1)?
+            }
+        } else {
+            let w_uk = layer.w_uk.try_reshape(&[1, h, d_nope, d_c])?;
+            let q_abs = mm.matmul(&q_nope, &w_uk)?;
+            let q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
+            let o_lat = match cache.as_deref() {
+                None if fast => q_lat.try_fast_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
+                None => q_lat.try_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
+                Some(ca) => {
+                    let (o, st) = ca.mla_attend_mode(i, &q_lat, &z_new, d_c, dc.attn_scale, fast)?;
+                    new_mla.push(Some(st));
+                    o
+                }
+            };
+            let w_uv = layer.w_uv.try_reshape(&[1, h, d_c, d_v])?;
+            mm.matmul(&o_lat, &w_uv)?
         };
 
-        // 4. Value absorption (`o_lat @ W_uv` -> `[B, H, T, d_v]`) + output projection.
-        let w_uv = layer.w_uv.try_reshape(&[1, h, d_c, d_v])?;
-        let o_h = mm.matmul(&o_lat, &w_uv)?;
+        // 4. Output projection.
         let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
         let yo = layer.o_proj.forward_with(&o_flat, mm)?;
         x = add(&x, &yo)?;

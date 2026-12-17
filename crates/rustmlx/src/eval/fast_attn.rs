@@ -51,6 +51,46 @@ impl T1FlashAttnParams {
     }
 }
 
+struct T1FlashAttnAsymParams {
+    b: u32,
+    h: u32,
+    hkv: u32,
+    tq: u32,
+    tk: u32,
+    dk: u32,
+    dv: u32,
+    offset: u32,
+    causal: u32,
+    window: u32,
+    scale: f32,
+    k_hs: u64,
+    v_hs: u64,
+    k_off: u64,
+    v_off: u64,
+}
+
+impl T1FlashAttnAsymParams {
+    fn to_bytes(&self) -> [u8; 80] {
+        let mut out = [0u8; 80];
+        out[0..4].copy_from_slice(&self.b.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.h.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.tq.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.tk.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.dk.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.dv.to_ne_bytes());
+        out[28..32].copy_from_slice(&self.offset.to_ne_bytes());
+        out[32..36].copy_from_slice(&self.causal.to_ne_bytes());
+        out[36..40].copy_from_slice(&self.window.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
+        out[48..56].copy_from_slice(&self.k_hs.to_ne_bytes());
+        out[56..64].copy_from_slice(&self.v_hs.to_ne_bytes());
+        out[64..72].copy_from_slice(&self.k_off.to_ne_bytes());
+        out[72..80].copy_from_slice(&self.v_off.to_ne_bytes());
+        out
+    }
+}
+
 struct T1FlashDecodeParams {
     b: u32,
     h: u32,
@@ -207,12 +247,59 @@ pub(crate) fn encode_gpu(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
-    let (qs, ks) = (q.shape(), k.shape());
+    let (qs, ks, vs) = (q.shape(), k.shape(), v.shape());
     let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
-    let (hkv, tk) = (ks[1], ks[2]);
+    let (hkv, tk, dv) = (ks[1], ks[2], vs[3]);
     let is_q8 = k.dtype() == crate::Dtype::U32;
 
-    let br = if d == 512 { 16 } else { 32 };
+    if !is_q8 && dv != d {
+        if !ctx.caps.simdgroup_f16_f32 || d != 192 || dv != 128 {
+            return Err(Error::Unsupported(format!(
+                "asymmetric FastFlashAttention requires simdgroup_f16_f32 and DK=192, DV=128, got DK={d}, DV={dv}"
+            )));
+        }
+        let k_hs = kv_head_stride(ks, k.strides()).unwrap_or(tk * d) as u64;
+        let v_hs = kv_head_stride(vs, v.strides()).unwrap_or(tk * dv) as u64;
+        if ((q.offset() | k.offset() | v.offset() | k_hs as usize | v_hs as usize) & 3) != 0 {
+            return Err(Error::Unsupported(
+                "asymmetric FastFlashAttention requires 4-element aligned Q/K/V offsets and head strides".into(),
+            ));
+        }
+        let (causal, offset, window) = match mask {
+            AttnMask::None => (0u32, 0u32, 0u32),
+            AttnMask::Causal { offset, window } => (1u32, offset, window),
+        };
+        let params = T1FlashAttnAsymParams {
+            b: b as u32,
+            h: h as u32,
+            hkv: hkv as u32,
+            tq: tq as u32,
+            tk: tk as u32,
+            dk: d as u32,
+            dv: dv as u32,
+            offset,
+            causal,
+            window,
+            scale: f32::from_bits(scale_bits),
+            k_hs,
+            v_hs,
+            k_off: k.offset() as u64,
+            v_off: v.offset() as u64,
+        };
+        let dtag = crate::kvcache::kernel_dt(q.dtype(), k.dtype());
+        let kname = format!("t1_attn_flash_prefill_dk192_dv128_{dtag}");
+        let pso = ctx.pipeline(&kname)?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, ins[2].buffer(), 0);
+        enc.set_buffer(3, out.buffer(), 0);
+        enc.set_bytes(4, &params.to_bytes());
+        enc.dispatch_threadgroups(MTLSize::new(tq.div_ceil(32), b * h, 1), MTLSize::x(128));
+        return Ok(1);
+    }
+
+    let br = if d >= 256 { 16 } else { 32 };
     let prefill_tgs = tq.div_ceil(br).saturating_mul(b).saturating_mul(h);
     let small_tq_decode = (1..=T1_FLASH_MIN_TQ).contains(&tq)
         && (is_q8 || tk >= super::params::T1_DECODE_SPLITK_MIN_TK)
@@ -233,7 +320,11 @@ pub(crate) fn encode_gpu(
     }
 
     let kv_hs = match (kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())) {
-        (Some(ks), Some(vs)) if ks == vs => ks as u64,
+        (Some(ks), Some(vs))
+            if ks == vs && (d < 256 || ((q.offset() | k.offset() | v.offset() | ks) & 3) == 0) =>
+        {
+            ks as u64
+        }
         _ => {
             if d <= 256 {
                 let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
@@ -270,9 +361,10 @@ pub(crate) fn encode_gpu(
     enc.set_buffer(2, ins[2].buffer(), 0);
     enc.set_buffer(3, out.buffer(), 0);
     enc.set_bytes(4, &params.to_bytes());
-    let br = if d == 512 { 16 } else { 32 };
+    let br = if d >= 256 { 16 } else { 32 };
+    let tg_threads = if d == 512 { 256 } else { 128 };
     let grid = MTLSize::new(tq.div_ceil(br), b * h, 1);
-    enc.dispatch_threadgroups(grid, MTLSize::x(128));
+    enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
     Ok(1)
 }
 

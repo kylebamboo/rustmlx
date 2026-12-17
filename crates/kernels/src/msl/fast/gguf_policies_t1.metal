@@ -143,7 +143,7 @@ struct T1GgufQ4_0 {
     }
     T1_GG_SB_DEFAULT
     static inline float deq(uint w, uint e, Meta m) {
-        return float(int((w >> (4u * e)) & 0xfu) - 8) * m.a;
+        return fma(float((w >> (4u * e)) & 0xfu), m.a, -8.0f * m.a);
     }
 };
 

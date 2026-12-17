@@ -205,3 +205,60 @@ fn v3_moe_routing_gpu_cpu_0ulp_and_group_mask() -> Result<()> {
     assert_eq!(y_gpu.to_bits()?, y_cpu.to_bits()?, "SparseMoe V3 routing GPU != CPU");
     Ok(())
 }
+
+#[test]
+fn t1_flash_prefill_asym_dk192_dv128_and_wide_d256_d512_match_cpu() -> Result<()> {
+    use rustmlx::AttnMask;
+
+    // 1. Asymmetric DK=192, DV=128 (non-absorbed DeepSeek-V2/V3/R1 MLA prefill, global + SWA)
+    for window in [0u32, 32u32] {
+        for (dt, tol) in [(Dtype::F32, 2e-2f32), (Dtype::F16, 2e-2f32), (Dtype::BF16, 4e-2f32)] {
+            let (b, h, hkv, tq, tk, dk, dv, offset) = (1, 4, 2, 37, 69, 192, 128, 32u32);
+            let scale = 1.0f32 / (dk as f32).sqrt();
+            let qv = rand_vec(101 + u64::from(window), b * h * tq * dk, 0.4);
+            let kv = rand_vec(102 + u64::from(window), b * hkv * tk * dk, 0.4);
+            let vv = rand_vec(103 + u64::from(window), b * hkv * tk * dv, 0.4);
+            let mask = AttnMask::Causal { offset, window };
+
+            let qg = Array::from_slice(&qv, &[b, h, tq, dk], Device::Gpu)?.try_astype(dt)?;
+            let kg = Array::from_slice(&kv, &[b, hkv, tk, dk], Device::Gpu)?.try_astype(dt)?;
+            let vg = Array::from_slice(&vv, &[b, hkv, tk, dv], Device::Gpu)?.try_astype(dt)?;
+            let og = Array::try_fast_flash_attention(&qg, &kg, &vg, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
+
+            let qc = Array::from_slice(&qv, &[b, h, tq, dk], Device::Cpu)?.try_astype(dt)?;
+            let kc = Array::from_slice(&kv, &[b, hkv, tk, dk], Device::Cpu)?.try_astype(dt)?;
+            let vc = Array::from_slice(&vv, &[b, hkv, tk, dv], Device::Cpu)?.try_astype(dt)?;
+            let oc = Array::try_fast_flash_attention(&qc, &kc, &vc, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
+
+            assert_eq!(og.len(), oc.len());
+            let max_err = og.iter().zip(&oc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err.is_finite() && max_err < tol, "asym DK=192 DV=128 w={window} {dt:?}: max_err={max_err} >= {tol}");
+        }
+    }
+
+    // 2. Wide head dims D=256 (SWA window=32) and D=512 (global causal)
+    for (d, window) in [(256usize, 32u32), (512usize, 0u32)] {
+        for (dt, tol) in [(Dtype::F32, 2e-2f32), (Dtype::F16, 2e-2f32), (Dtype::BF16, 4e-2f32)] {
+            let (b, h, hkv, tq, tk, offset) = (1, 4, 2, 37, 69, 32u32);
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let qv = rand_vec(201 + d as u64, b * h * tq * d, 0.3);
+            let kv = rand_vec(202 + d as u64, b * hkv * tk * d, 0.3);
+            let vv = rand_vec(203 + d as u64, b * hkv * tk * d, 0.3);
+            let mask = AttnMask::Causal { offset, window };
+
+            let qg = Array::from_slice(&qv, &[b, h, tq, d], Device::Gpu)?.try_astype(dt)?;
+            let kg = Array::from_slice(&kv, &[b, hkv, tk, d], Device::Gpu)?.try_astype(dt)?;
+            let vg = Array::from_slice(&vv, &[b, hkv, tk, d], Device::Gpu)?.try_astype(dt)?;
+            let og = Array::try_fast_flash_attention(&qg, &kg, &vg, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
+
+            let qc = Array::from_slice(&qv, &[b, h, tq, d], Device::Cpu)?.try_astype(dt)?;
+            let kc = Array::from_slice(&kv, &[b, hkv, tk, d], Device::Cpu)?.try_astype(dt)?;
+            let vc = Array::from_slice(&vv, &[b, hkv, tk, d], Device::Cpu)?.try_astype(dt)?;
+            let oc = Array::try_fast_flash_attention(&qc, &kc, &vc, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
+
+            let max_err = og.iter().zip(&oc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err.is_finite() && max_err < tol, "wide D={d} w={window} {dt:?}: max_err={max_err} >= {tol}");
+        }
+    }
+    Ok(())
+}

@@ -36,8 +36,9 @@ fn t1_moe_gguf_simdgroup_matrix_matches_t2_exact() {
 
         for (t, dt, abs_tol, rel_tol) in [
             (8usize, Dtype::F32, 1e-2, 5e-3),   // rows = 16 (MTP verify hybrid len < 4 + len >= 4!)
-            (24usize, Dtype::F32, 1e-2, 5e-3),  // rows = 48 (small BM=32, > QMV_MAX_ROWS=32)
-            (96usize, Dtype::F32, 1e-2, 5e-3),  // rows = 192 (big BM=64, > 4*32=128)
+            (24usize, Dtype::F32, 1e-2, 5e-3),   // rows = 48 (small BM=32, > QMV_MAX_ROWS=32)
+            (96usize, Dtype::F32, 1e-2, 5e-3),   // rows = 192 (small BM=32, <= 4*256)
+            (544usize, Dtype::F32, 1e-2, 5e-3),  // rows = 1088 (big BM=64, > 4*256=1024)
             (24usize, Dtype::F16, 1e-2, 5e-3),
             (24usize, Dtype::BF16, 3e-2, 2.5e-2),
         ] {
