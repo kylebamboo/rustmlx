@@ -30,6 +30,9 @@ pub(super) enum Pattern {
     /// GPT-4o / Llama 4 (`LLAMA_VOCAB_PRE_TYPE_GPT4O`): camelCase-aware `[\p{L}\p{M}]` runs,
     /// attached contractions, 1..=3 digits, and `[\r\n/]*` punctuation tails.
     Gpt4o,
+    /// Mistral Tekken (`LLAMA_VOCAB_PRE_TYPE_TEKKEN`): camelCase-aware `\p{L}` runs (no English
+    /// contractions), single digits `\p{N}`, and `[\r\n/]*` punctuation tails.
+    Tekken,
     /// GPT-2 (ByteLevel `use_regex`).
     Gpt2,
 }
@@ -194,16 +197,16 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 }
                 if r == n || r - i < 2 { r } else { r - 1 }
             })(),
-            Pattern::Gpt4o => (|| {
-                // Matches llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`llama-vocab.cpp`, used for
-                // `tokenizer.ggml.pre = "llama4"`): `((?=[\p{L}\p{M}])([^a-z]))` for `U` and
-                // `((?=[\p{L}\p{M}])([^A-Z]))` for `L`, where non-ASCII letters/marks belong to
-                // both `U` and `L` and only ASCII `a-z` / `A-Z` exclude `U` / `L`.
-                let is_lm4 = |ch: char| cl.l(ch) || cl.m(ch);
+            Pattern::Gpt4o | Pattern::Tekken => (|| {
+                // Matches llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`llama4`) and
+                // `LLAMA_VOCAB_PRE_TYPE_TEKKEN` (`tekken`, Mistral3): Tekken drops contractions,
+                // matches single `\p{N}` digits, and uses `\p{L}` (without `\p{M}`).
+                let is_tekken = matches!(pattern, Pattern::Tekken);
+                let is_lm4 = |ch: char| if is_tekken { cl.l(ch) } else { cl.l(ch) || cl.m(ch) };
                 let is_up = |ch: char| is_lm4(ch) && !ch.is_ascii_lowercase();
                 let is_lo = |ch: char| is_lm4(ch) && !ch.is_ascii_uppercase();
                 let has_pref = !is_crlf(c) && !is_l(c) && !is_n(c);
-                // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
+                // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ (contraction? for Gpt4o)
                 for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
                     let s = i + p;
                     if s >= n {
@@ -213,11 +216,11 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                     for u_end in (s..=u_max).rev() {
                         let l_end = run(u_end, &is_lo);
                         if l_end > u_end {
-                            return contraction(l_end, true).unwrap_or(l_end);
+                            return if is_tekken { l_end } else { contraction(l_end, true).unwrap_or(l_end) };
                         }
                     }
                 }
-                // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
+                // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* (contraction? for Gpt4o)
                 for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
                     let s = i + p;
                     if s >= n {
@@ -226,11 +229,14 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                     let u_max = run(s, &is_up);
                     if u_max > s {
                         let l_end = run(u_max, &is_lo);
-                        return contraction(l_end, true).unwrap_or(l_end);
+                        return if is_tekken { l_end } else { contraction(l_end, true).unwrap_or(l_end) };
                     }
                 }
-                // Branch 3: \p{N}{1,3}
+                // Branch 3: \p{N} (Tekken) or \p{N}{1,3} (Gpt4o)
                 if is_n(c) {
+                    if is_tekken {
+                        return i + 1;
+                    }
                     let mut j = i + 1;
                     while j < n && j - i < 3 && is_n(at(j)) {
                         j += 1;

@@ -485,6 +485,7 @@ impl Gguf {
                 layers: extra_layers,
             })),
             deepseek2: None,
+            glm5: None,
             f32_residual: opts.f32_residual,
         })
     }

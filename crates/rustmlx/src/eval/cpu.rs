@@ -362,6 +362,11 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::FastMlaAttention { dv, scale_bits, offset, causal } => {
             crate::mla::run_mla_cpu((dv, scale_bits, offset, causal), inputs, ins)?
         }
+        Prim::FastMhcPreMix => crate::glm5::mhc_t1::run_mhc_pre_cpu(node, inputs, ins)?,
+        Prim::FastMhcSinkhornPost { iters } => {
+            crate::glm5::mhc_t1::run_mhc_sinkhorn_post_cpu(iters, node, inputs, ins)?
+        }
+        Prim::FastKda => crate::linear::run_cpu(Prim::GatedDeltaRule, inputs, ins)?,
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

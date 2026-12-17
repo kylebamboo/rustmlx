@@ -518,6 +518,15 @@ pub(super) fn encode_gpu(
         Prim::FastMlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_fast_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
         }
+        Prim::FastMhcPreMix => {
+            dispatches = crate::glm5::mhc_t1::encode_mhc_pre_gpu((ctx, enc), node, inputs, ins, out)?;
+        }
+        Prim::FastMhcSinkhornPost { iters } => {
+            dispatches = crate::glm5::mhc_t1::encode_mhc_sinkhorn_post_gpu((ctx, enc), iters, node, inputs, ins, out)?;
+        }
+        Prim::FastKda => {
+            dispatches = crate::glm5::mhc_t1::encode_fast_kda_gpu((ctx, enc), inputs, ins, out)?;
+        }
         Prim::View => return Err(Error::Internal("views are not dispatched".into())),
     }
     Ok(dispatches)

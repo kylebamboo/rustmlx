@@ -49,7 +49,7 @@ pub enum MlaQueryProj {
 }
 
 impl MlaQueryProj {
-    fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+    pub(crate) fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
             MlaQueryProj::Direct(q) => q.forward_with(x, mm),
             MlaQueryProj::LowRank { q_a, q_a_norm, q_b } => {

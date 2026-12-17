@@ -213,7 +213,7 @@ pub fn resolve_preset(name: &str) -> Option<&'static str> {
         "deepseek" | "deepseek3" | "deepseek-v3" | "deepseek-r1" => Some(PRESET_DEEPSEEK_R1),
         "inkling2" | "inkling-2" => Some(PRESET_INKLING2),
         "muse" | "muse-glimmer" | "atem" => Some(PRESET_MUSE),
-        "mistral" | "mistral-v3" | "mistral-v3-tekken" => Some(PRESET_MISTRAL_V3),
+        "mistral" | "mistral-v3" | "mistral-v3-tekken" | "mistral-v7-tekken" | "mistral3" | "ministral3" => Some(PRESET_MISTRAL_V3),
         "phi3" | "phi-3" => Some(PRESET_PHI3),
         "phi4" | "phi-4" => Some(PRESET_PHI4),
         "zephyr" => Some(PRESET_ZEPHYR),

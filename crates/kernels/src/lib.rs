@@ -40,6 +40,8 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("rel_sink_attn_t1.metal", include_str!("msl/fast/rel_sink_attn_t1.metal")),
     ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
     ("mla_prefill_t1.metal", include_str!("msl/fast/mla_prefill_t1.metal")),
+    ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
+    ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
 ];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
@@ -651,6 +653,7 @@ mod tests {
             (Domain::FastMoe, "t1_moe_gguf_mm64_q8_0_f32"),
             (Domain::FastAttn, "t1_attn_flash_prefill_d64_f32"),
             (Domain::MlaAttn, "mla_scores_f32"),
+            (Domain::FastGlm5, "t1_mhc_pre_mix_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();

@@ -26,15 +26,16 @@ pub(crate) enum Domain {
     FastMoe = 13,
     FastAttn = 14,
     MlaAttn = 15,
+    FastGlm5 = 16,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 16;
+pub(crate) const NUM_DOMAINS: usize = 17;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
         matches!(
             self,
-            Domain::FastDense | Domain::FastGguf | Domain::FastMoe | Domain::FastAttn
+            Domain::FastDense | Domain::FastGguf | Domain::FastMoe | Domain::FastAttn | Domain::FastGlm5
         )
     }
 
@@ -56,6 +57,7 @@ impl Domain {
             Domain::FastMoe => "t1_moe",
             Domain::FastAttn => "t1_attn",
             Domain::MlaAttn => "mla",
+            Domain::FastGlm5 => "t1_glm5",
         }
     }
 
@@ -68,6 +70,8 @@ impl Domain {
             return Domain::FastMoe;
         } else if name.starts_with("t1_attn_") {
             return Domain::FastAttn;
+        } else if name.starts_with("t1_mhc_") || name.starts_with("t1_kda_") {
+            return Domain::FastGlm5;
         }
         let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s"]
             .iter()
@@ -208,6 +212,7 @@ impl Domain {
                 &["dtype.metal", "math.metal", "reduce.metal"],
                 &["mla_attention.metal"],
             ),
+            Domain::FastGlm5 => (&[], &["mhc_t1.metal", "kda_t1.metal"]),
         }
     }
 

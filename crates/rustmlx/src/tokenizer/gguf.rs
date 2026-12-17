@@ -137,7 +137,7 @@ impl Tokenizer {
                 _ if model == "llama" => true,
                 Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p) || p == "glm4") => false,
                 Some(p) if model == "gemma4" && GEMMA4_PRES.contains(&p) => false,
-                Some(p) if model == "gpt2" && LLAMA3_PRES.contains(&p) => true,
+                Some(p) if model == "gpt2" && (LLAMA3_PRES.contains(&p) || p == "tekken") => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and llama.cpp's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
             },
         };
@@ -204,8 +204,9 @@ impl Tokenizer {
                 "glm4" if !is_gemma4 => (Some(Pattern::Llama3), false, false),
                 _ if !is_gemma4 && LLAMA4_PRES.contains(&pre) => (Some(Pattern::Gpt4o), false, false),
                 _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
+                "tekken" if !is_gemma4 => (Some(Pattern::Tekken), true, false),
                 _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
-                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, glm4, llama4, inkling2, gemma4)"))),
+                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, glm4, llama4, inkling2, tekken, gemma4)"))),
             }
         };
         // llama.cpp sets lstrip/rstrip on some tokens by model name or architecture
@@ -323,7 +324,11 @@ impl Tokenizer {
             let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
             (HashMap::new(), Some(super::spm_bpe::SpmBpe::from_gguf(tokens, &types, &vocab, merge_list)?))
         } else {
-            let merge_list = get("tokenizer.ggml.merges").and_then(Value::as_array).and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?;
+            let merge_list: &[String] = match get("tokenizer.ggml.merges") {
+                None if ignore_merges => &[],
+                Some(v) => v.as_array().and_then(|a| a.as_strings()).ok_or_else(|| ferr("tokenizer.ggml.merges must be an array of strings"))?,
+                None => return Err(ferr("tokenizer.ggml.merges must be an array of strings")),
+            };
             let mut merges = HashMap::with_capacity(merge_list.len());
             for (rank, m) in merge_list.iter().enumerate() {
                 let pos = m.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|p| p + 1).ok_or_else(|| ferr(format!("merge {m:?} has no space")))?;

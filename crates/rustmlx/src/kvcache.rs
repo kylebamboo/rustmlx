@@ -234,7 +234,7 @@ pub struct KvCache {
     layers: Vec<Option<(Array, Array)>>,
     /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
     /// and before the first token). Constant size, whatever the mode or context.
-    linear: NewLinear,
+    pub(crate) linear: NewLinear,
     /// Qwen4 QSA raw indexer keys per layer (`[1, cap, idx_dim]` f32 on QSA layers).
     pub(crate) qwen4_idx_k: Vec<Option<Array>>,
     /// Qwen4 QSA finalized normed + RoPE-rotated block pool keys (`[1, 1, pool_cap, idx_dim]` f32).

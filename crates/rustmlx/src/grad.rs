@@ -328,7 +328,10 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastFlashAttention { .. }
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. }
-        | Prim::FastMlaAttention { .. } => {
+        | Prim::FastMlaAttention { .. }
+        | Prim::FastMhcPreMix
+        | Prim::FastMhcSinkhornPost { .. }
+        | Prim::FastKda => {
             return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
         }
         Prim::Cumsum | Prim::MlaAttention { .. } => {

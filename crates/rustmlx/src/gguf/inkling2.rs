@@ -462,6 +462,7 @@ impl Gguf {
             muse: None,
             gemma4: None,
             deepseek2: None,
+            glm5: None,
             f32_residual: opts.f32_residual,
         };
         let mut held = crate::lora::base_arrays(&model);

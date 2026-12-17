@@ -1,9 +1,23 @@
-//! GLM-5 / GLM-5.3 / GLM-5.3-Flash building blocks (`0-ULP` GPU == CPU):
+//! GLM-5 / GLM-5.3 / GLM-5.3-Flash (`Glm5Next` / `GlmMoeDsa`) architecture & building blocks:
 //! - **mHC** (Manifold-Constrained Hyper-Connections): Sinkhorn-Knopp projection onto the
-//!   `n x n` Birkhoff polytope (`sinkhorn_knopp`) + `n`-stream residual pre/post mixing.
-//! - **DSA + IndexShare** (Dynamic Sparse Latent Attention): Lightning Indexer top-k selection
-//!   over compressed latent keys (`dsa_select_topk`), cross-layer `IndexShare` reuse
-//!   (`DsaIndexShareCache`), and sparse latent attention (`dsa_sparse_mla`).
+//!   `n x n` Birkhoff polytope (`sinkhorn_knopp`) + `n`-stream residual pre/post mixing (both
+//!   `0-ULP` T2 exact and fused T1 Metal kernels).
+//! - **DSA + KPool + IndexShare** (Dynamic Sparse Latent Attention): `index_kpool=4` compressed
+//!   Lightning Indexer (`index_kpool_compress`, `dsa_select_topk_kpool`), cross-layer & MTP
+//!   `IndexShare` reuse (`DsaIndexShareCache`), and sparse latent attention (`dsa_sparse_mla`).
+//! - **End-to-end `Glm5Next` hybrid model**: 3:1 KDA + DSA layers + 4-stream mHC with hybrid
+//!   recurrent + latent KV cache checkpointing.
+
+pub mod kpool;
+pub mod mhc_t1;
+pub mod model;
+pub use kpool::{
+    DSA_INVALID_IDX, GLM5_DEFAULT_INDEX_KPOOL, dsa_select_topk_kpool, index_kpool_compress,
+};
+pub use mhc_t1::{
+    T1_MHC_MAX_STREAMS, kda_recurrence_mode, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode,
+};
+pub use model::{Glm5Config, Glm5Extra, Glm5LayerKind};
 
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 
@@ -77,12 +91,15 @@ pub fn mhc_post_mix(
     res_mix.try_binary(&sub_exp, BinaryOp::Add)
 }
 
-/// Cross-layer `IndexShare` cache (GLM-5.2 / GLM-5.3): maps an indexer share-group id to the
-/// selected top-k key indices (`[B, T_q, K_sel]` `U32`) so subsequent layers in the same group
-/// skip redundant Lightning Indexer scoring.
+/// Cross-layer & MTP-iteration `IndexShare` cache (GLM-5.2 / GLM-5.3 / `Glm5Next`): maps an
+/// indexer `(share_group_id, mtp_iter)` to the selected top-k key indices (`[B, T_q, K_sel]` `U32`)
+/// so subsequent layers in the same group — and, when `share_for_mtp` is enabled
+/// (`index_share_for_mtp_iteration`), subsequent MTP draft/verify iterations — skip redundant
+/// Lightning Indexer scoring.
 #[derive(Default)]
 pub struct DsaIndexShareCache {
-    groups: std::collections::HashMap<usize, Array>,
+    groups: std::collections::HashMap<(usize, usize), Array>,
+    share_for_mtp: bool,
 }
 
 impl DsaIndexShareCache {
@@ -90,12 +107,41 @@ impl DsaIndexShareCache {
         Self::default()
     }
 
+    /// Create an `IndexShare` cache with explicit `index_share_for_mtp_iteration` policy.
+    pub fn with_mtp_sharing(share_for_mtp: bool) -> Self {
+        Self { groups: std::collections::HashMap::new(), share_for_mtp }
+    }
+
+    pub fn set_share_for_mtp(&mut self, share_for_mtp: bool) {
+        self.share_for_mtp = share_for_mtp;
+    }
+
+    pub fn share_for_mtp(&self) -> bool {
+        self.share_for_mtp
+    }
+
     pub fn get(&self, group_id: usize) -> Option<&Array> {
-        self.groups.get(&group_id)
+        self.get_for_mtp(group_id, 0)
+    }
+
+    /// Look up cached top-k indices for `(group_id, mtp_iter)`. When `share_for_mtp` is enabled
+    /// and `mtp_iter > 0`, falls back to the base step's (`mtp_iter == 0`) indices for `group_id`.
+    pub fn get_for_mtp(&self, group_id: usize, mtp_iter: usize) -> Option<&Array> {
+        self.groups.get(&(group_id, mtp_iter)).or_else(|| {
+            if self.share_for_mtp && mtp_iter > 0 {
+                self.groups.get(&(group_id, 0))
+            } else {
+                None
+            }
+        })
     }
 
     pub fn insert(&mut self, group_id: usize, indices: Array) {
-        self.groups.insert(group_id, indices);
+        self.insert_for_mtp(group_id, 0, indices);
+    }
+
+    pub fn insert_for_mtp(&mut self, group_id: usize, mtp_iter: usize, indices: Array) {
+        self.groups.insert((group_id, mtp_iter), indices);
     }
 
     pub fn clear(&mut self) {
@@ -200,21 +246,20 @@ pub fn dsa_sparse_mla(
     } else {
         None
     };
-    let k_pos_tbl = if causal {
-        let k_vec: Vec<f32> = (0..tk).map(|j| j as f32).collect();
-        Some(Array::from_slice(&k_vec, &[tk, 1], dev)?)
-    } else {
-        None
-    };
-    let neg_inf = if causal {
-        Some(Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[h, tq, 1, k_sel])?)
-    } else {
-        None
-    };
+    // Table of key positions [0..tk] with row `tk` = +inf so padded/invalid tail indices (`== tk`)
+    // are safely gathered and masked to `-inf` without U32 arithmetic.
+    let mut k_vec: Vec<f32> = (0..tk).map(|j| j as f32).collect();
+    k_vec.push(f32::INFINITY);
+    let k_pos_tbl = Array::from_slice(&k_vec, &[tk + 1, 1], dev)?;
+    let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
+    let tk_f32 = Array::from_slice(&[tk as f32], &[1], dev)?;
+    let zero_v = Array::from_slice(&[0.0f32], &[1], dev)?.try_broadcast_to(&[h, tq, k_sel, dv])?;
+    let pad_row = Array::from_slice(&vec![0.0f32; dk], &[1, dk], dev)?;
     for bi_i in 0..b {
         let kv_b = kv_lat.try_slice(0, bi_i, bi_i + 1)?.try_reshape(&[tk, dk])?.try_astype(Dtype::F32)?;
+        let kv_pad = Array::try_concatenate(&[&kv_b, &pad_row], 0)?; // [tk + 1, dk]
         let idx_b_flat = topk_idx.try_slice(0, bi_i, bi_i + 1)?.try_reshape(&[tq * k_sel])?;
-        let gathered = kv_b.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, k_sel, dk])?; // [1, Tq, K_sel, Dk]
+        let gathered = kv_pad.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, k_sel, dk])?; // [1, Tq, K_sel, Dk]
         let q_b = q_lat
             .try_slice(0, bi_i, bi_i + 1)?
             .try_reshape(&[h, tq, 1, dk])?
@@ -223,13 +268,20 @@ pub fn dsa_sparse_mla(
         let mut scores = q_b
             .try_matmul(&g_b.try_transpose(&[0, 1, 3, 2])?)? // [H, Tq, 1, K_sel]
             .try_binary(&scale_a, BinaryOp::Mul)?;
-        if let (Some(qp), Some(kt), Some(ni)) = (&q_pos, &k_pos_tbl, &neg_inf) {
-            let idx_f = kt.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, 1, k_sel])?;
-            let future = idx_f.try_compare(qp, CompareOp::Gt)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
-            scores = Array::try_where(&future, ni, &scores)?;
+        // `idx_f < tk` is false for both `idx == tk` (+inf) and `idx > tk` (NaN, e.g. DSA_INVALID_IDX).
+        let idx_f = k_pos_tbl.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, 1, k_sel])?;
+        let valid_s = idx_f.try_compare(&tk_f32, CompareOp::Lt)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
+        scores = Array::try_where(&valid_s, &scores, &neg_inf)?;
+        if let Some(qp) = &q_pos {
+            let ok_causal = idx_f.try_compare(qp, CompareOp::Le)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
+            scores = Array::try_where(&ok_causal, &scores, &neg_inf)?;
         }
         let probs = scores.try_softmax(-1)?;
-        let v_b = g_b.try_slice(3, 0, dv)?; // [H, Tq, K_sel, Dv]
+        let valid_v = idx_f
+            .try_compare(&tk_f32, CompareOp::Lt)?
+            .try_reshape(&[1, tq, k_sel, 1])?
+            .try_broadcast_to(&[h, tq, k_sel, dv])?;
+        let v_b = Array::try_where(&valid_v, &g_b.try_slice(3, 0, dv)?, &zero_v)?; // [H, Tq, K_sel, Dv]
         let o_b = probs.try_matmul(&v_b)?.try_reshape(&[1, h, tq, dv])?.try_astype(dt)?;
         batch_outs.push(o_b);
     }

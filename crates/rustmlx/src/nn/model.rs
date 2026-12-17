@@ -46,6 +46,8 @@ pub struct LlamaModel {
     pub gemma4: Option<Box<crate::gemma4::Gemma4Extra>>,
     /// DeepSeek-V2 / V3 / R1 & Kimi K2 (`deepseek2` / `kimi_k2`) native MLA decoder.
     pub deepseek2: Option<Box<crate::deepseek2::DeepSeek2Extra>>,
+    /// GLM-5.3 / `Glm5Next` (`glm5next` / `glm5-next`) hybrid 3:1 KDA + DSA + 4-stream mHC decoder.
+    pub glm5: Option<Box<crate::glm5::Glm5Extra>>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
 }
@@ -192,6 +194,7 @@ impl LlamaModel {
             muse: None,
             gemma4: None,
             deepseek2: None,
+            glm5: None,
             f32_residual: false,
         })
     }
@@ -262,6 +265,8 @@ impl LlamaModel {
             ink.config.cache_slots()
         } else if let Some(ds) = &self.deepseek2 {
             ds.layers.len()
+        } else if let Some(g5) = &self.glm5 {
+            g5.layers.len()
         } else {
             self.layers.len()
         }
@@ -339,7 +344,7 @@ impl LlamaModel {
             }
             return out;
         }
-        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some()) && matches!(call, Call::Own);
+        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some() || self.glm5.is_some()) && matches!(call, Call::Own);
         if atomic {
             return crate::linear::atomic_call(cache, Some(t), |cache| {
                 let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
@@ -463,6 +468,9 @@ impl LlamaModel {
         }
         if let Some(ds) = &self.deepseek2 {
             return crate::deepseek2::forward_hidden(self, ds, tokens, b, cache, rope_len);
+        }
+        if let Some(g5) = &self.glm5 {
+            return crate::glm5::model::forward_hidden(self, g5, tokens, b, cache, rope_len);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

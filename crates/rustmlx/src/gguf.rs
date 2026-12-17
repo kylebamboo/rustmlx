@@ -38,10 +38,12 @@ use std::path::Path;
 
 mod deepseek2;
 mod gemma4;
+mod glm5;
 mod hybrid;
 mod inkling2;
 mod model;
 mod moe;
+mod names;
 mod muse;
 mod parse;
 mod qwen4;

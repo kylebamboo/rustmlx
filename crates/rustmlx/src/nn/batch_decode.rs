@@ -30,6 +30,7 @@ impl LlamaModel {
             && self.inkling2.is_none()
             && self.muse.is_none()
             && self.deepseek2.is_none()
+            && self.glm5.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
     }
 
@@ -86,6 +87,7 @@ impl LlamaModel {
             && self.muse.is_none()
             && self.gemma4.is_none()
             && self.deepseek2.is_none()
+            && self.glm5.is_none()
             && self.adapter.is_none()
             && self.steer.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)));

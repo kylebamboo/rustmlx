@@ -52,6 +52,10 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("kimi_k2", 1.0),
     ("glm_moe_dsa", 1.0),
     ("glm4_moe_lite", 1.0),
+    ("glm5next", 1.0),
+    ("glm5-next", 1.0),
+    ("mistral3", 1.0),
+    ("ministral3", 1.0),
 ];
 
 /// The table's factor for `model_type`, if it has one ([`DEFAULT_PARTIAL_FACTORS`]).

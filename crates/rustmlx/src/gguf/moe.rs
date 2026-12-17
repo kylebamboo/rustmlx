@@ -40,12 +40,12 @@ impl Gguf {
             Some(1) if arch != Arch::Llama4 && !arch.is_inkling2() => (false, false),
             Some(2) if arch == Arch::Llama4 => (true, false),
             Some(2) if arch.is_inkling2() => (false, false),
-            Some(2) if arch == Arch::DeepSeek2 => (false, true),
+            Some(2) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) => (false, true),
             Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, or sigmoid=2 on llama4/inkling2/deepseek2)"))),
             None => (arch == Arch::Llama4, false),
         };
         let routed_scaling_factor = match self.f64_key(&k("expert_weights_scale"))? {
-            Some(s) if arch == Arch::DeepSeek2 && s > 0.0 => s as f32,
+            Some(s) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) && s > 0.0 => s as f32,
             Some(s) if !arch.is_inkling2() && s != 0.0 && s != 1.0 => {
                 return Err(Error::Unsupported(format!("GGUF expert_weights_scale {s}")));
             }
@@ -53,7 +53,7 @@ impl Gguf {
         };
         let n_group = self.usize_key(&k("expert_group_count"))?.unwrap_or(1).max(1);
         let topk_group = self.usize_key(&k("expert_group_used_count"))?.unwrap_or(1).max(1);
-        if n_group > 1 && arch != Arch::DeepSeek2 {
+        if n_group > 1 && !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) {
             return Err(Error::Unsupported("GGUF grouped expert selection (expert_group_count > 1)".into()));
         }
         let width_val = if arch.is_inkling2() {

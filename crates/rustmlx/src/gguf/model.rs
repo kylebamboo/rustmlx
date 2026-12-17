@@ -1,6 +1,8 @@
 //! Model configuration and loading: `Arch`, `RopeScaling`, `ModelConfig`, `Gguf::model_config`
 //! and `Gguf::load_model`, and the Hugging Face names and Q/K row unpermutation.
 
+use super::names::{layer_part, unpermute_raw_rows};
+pub use super::names::{hf_name, hf_name_for, unpermute_rows};
 use super::{Gguf, SUPPORTED_QUANT, Value};
 use crate::nn::{Config, LlamaModel, Weights};
 use crate::{Array, Dtype, Error, Result};
@@ -26,12 +28,15 @@ pub enum Arch {
     Gemma4,
     Phi3,
     DeepSeek2,
+    Glm5Next,
 }
 
 /// llama.cpp's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 18] = [
+const ARCH_NAMES: [(&str, Arch); 22] = [
     ("llama", Arch::Llama),
+    ("mistral3", Arch::Llama),
+    ("ministral3", Arch::Llama),
     ("qwen2", Arch::Qwen2),
     ("qwen3", Arch::Qwen3),
     ("qwen3moe", Arch::Qwen3Moe),
@@ -49,6 +54,8 @@ const ARCH_NAMES: [(&str, Arch); 18] = [
     ("kimi_k2", Arch::DeepSeek2),
     ("glm_moe_dsa", Arch::DeepSeek2),
     ("glm4_moe_lite", Arch::DeepSeek2),
+    ("glm5next", Arch::Glm5Next),
+    ("glm5-next", Arch::Glm5Next),
 ];
 
 impl Arch {
@@ -70,7 +77,7 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2 | Arch::Glm5Next)
     }
 
     /// Whether the architecture is `inkling2` or `inkling2_loop`.
@@ -93,6 +100,9 @@ pub struct RopeScaling {
     pub factor: Option<f64>,
     pub original_context_length: Option<u64>,
     pub attn_factor: Option<f64>,
+    pub yarn_beta_fast: Option<f64>,
+    pub yarn_beta_slow: Option<f64>,
+    pub yarn_log_mul: Option<f64>,
     pub finetuned: Option<bool>,
     pub scale_linear: Option<f64>,
     /// A `rope_freqs.weight` tensor exists.
@@ -136,6 +146,8 @@ pub struct ModelConfig {
     pub gemma4: Option<crate::gemma4::Gemma4Config>,
     /// DeepSeek-V2 / V3 / R1 & Kimi K2 (`deepseek2` / `kimi_k2`) native MLA config.
     pub deepseek2: Option<crate::deepseek2::DeepSeek2Config>,
+    /// GLM-5.3 / `Glm5Next` (`glm5next` / `glm5-next`) hybrid 3:1 KDA + DSA + 4-stream mHC config.
+    pub glm5: Option<crate::glm5::Glm5Config>,
 }
 
 /// Opt-in loading mode for [`Gguf::load_model_with`] (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -219,14 +231,14 @@ impl Gguf {
             None if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
             None => return Err(md_err(format!("no attention.key_length and embedding_length {hidden_size} is not a multiple of head_count {num_heads}"))),
         };
-        if arch != Arch::DeepSeek2
+        if !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next)
             && let Some(vl) = self.usize_key(&k("attention.value_length"))?
             && vl != head_dim
         {
             return Err(Error::Unsupported(format!("value head size {vl} != key head size {head_dim}")));
         }
         let rotary = self.usize_key(&k("rope.dimension_count"))?;
-        if arch != Arch::DeepSeek2
+        if !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next)
             && let Some(rd) = rotary
             && rd != head_dim
             && !arch.is_hybrid()
@@ -238,7 +250,7 @@ impl Gguf {
             return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
         let ff = self.usize_key(&k("feed_forward_length"))?;
-        let moe = if matches!(arch, Arch::Llama | Arch::Qwen4Exp) {
+        let moe = if matches!(arch, Arch::Llama | Arch::Qwen4Exp | Arch::Glm5Next) {
             if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
                 Some(self.moe_config(arch, name, num_layers, ff)?)
             } else {
@@ -303,6 +315,9 @@ impl Gguf {
             factor: self.f64_key(&k("rope.scaling.factor"))?,
             original_context_length: self.usize_key(&k("rope.scaling.original_context_length"))?.map(|x| x as u64),
             attn_factor: self.f64_key(&k("rope.scaling.attn_factor"))?,
+            yarn_beta_fast: self.f64_key(&k("rope.scaling.yarn_beta_fast"))?,
+            yarn_beta_slow: self.f64_key(&k("rope.scaling.yarn_beta_slow"))?,
+            yarn_log_mul: self.f64_key(&k("rope.scaling.yarn_log_multiplier"))?,
             finetuned: self.get(&k("rope.scaling.finetuned")).and_then(Value::as_bool),
             scale_linear: self.f64_key(&k("rope.scale_linear"))?,
             freq_factors: self.info("rope_freqs.weight").is_some()
@@ -319,6 +334,41 @@ impl Gguf {
         } else {
             None
         };
+        let glm5 = if arch == Arch::Glm5Next {
+            Some(self.glm5_config(name, num_layers, num_heads, head_dim, &rope_scaling)?)
+        } else {
+            None
+        };
+        let resolved_rope_scaling = if rope_scaling.kind.as_deref() == Some("yarn")
+            && let Some(factor) = rope_scaling.factor.filter(|&f| f.is_finite() && f > 1.0)
+        {
+            let orig = rope_scaling.original_context_length.filter(|&n| n > 0).unwrap_or(4096) as f64;
+            let beta_fast = rope_scaling.yarn_beta_fast.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(32.0);
+            let beta_slow = rope_scaling.yarn_beta_slow.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(1.0);
+            let attention_factor = if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) {
+                // DeepSeek2/Glm5Next fold YaRN mscale^2 into `attn_scale` in `deepseek2_config`.
+                1.0
+            } else {
+                match (
+                    rope_scaling.attn_factor.filter(|&v| v.is_finite() && v > 0.0),
+                    rope_scaling.yarn_log_mul.filter(|&v| v.is_finite() && v > 0.0),
+                ) {
+                    (Some(af), _) => af,
+                    (None, Some(lm)) => 1.0 + lm * factor.ln(),
+                    (None, None) => reference::rope::yarn_mscale(factor, 1.0),
+                }
+            };
+            crate::rope::Scaling::Yarn {
+                factor,
+                original_max_position_embeddings: orig,
+                beta_fast,
+                beta_slow,
+                truncate: true,
+                attention_factor,
+            }
+        } else {
+            crate::rope::Scaling::default()
+        };
         let config = Config {
             hidden_size,
             num_layers,
@@ -333,7 +383,7 @@ impl Gguf {
             vocab_size,
             rms_norm_eps: eps as f32,
             rope_theta,
-            rope_scaling: Default::default(),
+            rope_scaling: resolved_rope_scaling,
             tie_word_embeddings: Some(self.info("output.weight").is_none()),
             quantization: None,
             moe,
@@ -363,7 +413,7 @@ impl Gguf {
                 "GGUF {name}.attention.sliding_window = {sw} (< context_length {context_length:?})"
             )));
         }
-        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2 })
+        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2, glm5 })
     }
 
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
@@ -388,8 +438,15 @@ impl Gguf {
         let mc = self.model_config()?;
         let rs_check = if matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
             RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
-        } else if mc.arch == Arch::DeepSeek2 && mc.rope_scaling.kind.as_deref() == Some("yarn") {
-            RopeScaling::default()
+        } else if matches!(mc.arch, Arch::Llama | Arch::DeepSeek2 | Arch::Glm5Next)
+            && mc.rope_scaling.kind.as_deref() == Some("yarn")
+        {
+            // Keep `scale_linear` and `freq_factors` intact so unsupported combined scaling is still rejected.
+            RopeScaling {
+                scale_linear: mc.rope_scaling.scale_linear,
+                freq_factors: mc.rope_scaling.freq_factors,
+                ..RopeScaling::default()
+            }
         } else {
             mc.rope_scaling.clone()
         };
@@ -404,6 +461,9 @@ impl Gguf {
         }
         if mc.arch == Arch::DeepSeek2 {
             return self.load_deepseek2_model(&mc, opts);
+        }
+        if mc.arch == Arch::Glm5Next {
+            return self.load_glm5_model(&mc, opts);
         }
         let c = &mc.config;
         let embd = self.need("token_embd.weight")?;
@@ -591,110 +651,4 @@ impl Gguf {
         }
         Ok(m)
     }
-}
-
-/// (layer, part) of a tensor name: `blk.3.attn_q.weight` -> (Some(3), "attn_q"); top-level
-/// tensors -> (None, "").
-fn layer_part(name: &str) -> (Option<usize>, &str) {
-    match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
-        Some((l, rest)) => (l.parse().ok(), rest.split('.').next().unwrap_or("")),
-        None => (None, ""),
-    }
-}
-
-/// [`unpermute_rows`] on raw rows of `row_bytes` bytes each (quantised blocks): whole rows
-/// move, so it is exact for any block format.
-fn unpermute_raw_rows(raw: &[u8], row_bytes: usize, heads: usize, head_dim: usize) -> Result<Vec<u8>> {
-    let rows = heads.checked_mul(head_dim).ok_or_else(|| Error::Format("GGUF Q/K rows overflow".into()))?;
-    if !head_dim.is_multiple_of(2) || row_bytes == 0 || rows.checked_mul(row_bytes) != Some(raw.len()) {
-        return Err(Error::Format(format!("cannot un-permute {} bytes as {heads} heads of {head_dim} rows of {row_bytes} bytes", raw.len())));
-    }
-    let half = head_dim / 2;
-    let mut out = vec![0u8; raw.len()];
-    for h in 0..heads {
-        for i in 0..half {
-            for j in 0..2 {
-                // stored row h*hd + 2i + j is Hugging Face row h*hd + j*hd/2 + i
-                let (src, dst) = (h * head_dim + 2 * i + j, h * head_dim + j * half + i);
-                out[dst * row_bytes..(dst + 1) * row_bytes].copy_from_slice(&raw[src * row_bytes..(src + 1) * row_bytes]);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The Hugging Face name of a tensor of a file of architecture `arch`: [`hf_name`], plus the
-/// MoE tensors (`gguf::moe`) and the Qwen3.5 linear-attention ones (`gguf::hybrid`).
-pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
-    let layer = gguf.strip_prefix("blk.").and_then(|r| r.split_once('.'));
-    let Some((i, p)) = layer.and_then(|(l, p)| l.parse::<usize>().ok().filter(|&i| i < layers && l == i.to_string()).map(|i| (i, p))) else {
-        return hf_name(gguf, layers);
-    };
-    let (base, suffix) = p.split_once('.').map_or((p, None), |(b, s)| (b, Some(s)));
-    let moe_mod = || super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight"));
-    let module = match arch {
-        Arch::Llama | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 => moe_mod(),
-        Arch::Qwen35 => super::hybrid::hf_module(base, suffix),
-        Arch::Qwen35Moe | Arch::Qwen4Exp => moe_mod().or_else(|| super::hybrid::hf_module(base, suffix)),
-        Arch::Phi3 => super::moe::phi3_hf_module(base, suffix),
-        _ => None,
-    };
-    match module {
-        Some(m) => Some(format!("model.layers.{i}.{m}")),
-        // qwen35 / qwen35moe name post_attention_layernorm `post_attention_norm`, never `ffn_norm`;
-        // phi3 fuses gate+up in `ffn_up` and never carries a separate `ffn_gate`.
-        None if (arch.is_hybrid() && base == "ffn_norm") || (arch == Arch::Phi3 && base == "ffn_gate") => None,
-        None => hf_name(gguf, layers),
-    }
-}
-
-/// The Hugging Face name of a llama.cpp tensor name, for layers `0..layers`.
-pub fn hf_name(gguf: &str, layers: usize) -> Option<String> {
-    let (base, suffix) = gguf.rsplit_once('.')?;
-    if suffix != "weight" && suffix != "bias" {
-        return None;
-    }
-    let top = match base {
-        "token_embd" => Some("model.embed_tokens"),
-        "output_norm" => Some("model.norm"),
-        "output" => Some("lm_head"),
-        _ => None,
-    };
-    if let Some(t) = top {
-        return Some(format!("{t}.{suffix}"));
-    }
-    let rest = base.strip_prefix("blk.")?;
-    let (layer, part) = rest.split_once('.')?;
-    let i = layer.parse::<usize>().ok().filter(|&i| i < layers && layer == i.to_string())?;
-    let module = match part {
-        "attn_norm" => "input_layernorm",
-        "attn_q" => "self_attn.q_proj",
-        "attn_k" => "self_attn.k_proj",
-        "attn_v" => "self_attn.v_proj",
-        "attn_output" => "self_attn.o_proj",
-        "attn_q_norm" => "self_attn.q_norm",
-        "attn_k_norm" => "self_attn.k_norm",
-        "ffn_norm" => "post_attention_layernorm",
-        "ffn_gate" => "mlp.gate_proj",
-        "ffn_up" => "mlp.up_proj",
-        "ffn_down" => "mlp.down_proj",
-        _ => return None,
-    };
-    Some(format!("model.layers.{i}.{module}.{suffix}"))
-}
-
-/// Undo llama.cpp's Q/K permutation for `heads` heads of `head_dim` rows: stored row
-/// `h*hd + 2i + j` is Hugging Face row `h*hd + j*hd/2 + i`. `a` is [heads*hd, ...] (a
-/// weight) or [heads*hd] (a bias). A pure reordering, so exact.
-pub fn unpermute_rows(a: &Array, heads: usize, head_dim: usize) -> Result<Array> {
-    let rows = a.shape().first().copied().unwrap_or(0);
-    if !head_dim.is_multiple_of(2) || heads.checked_mul(head_dim) != Some(rows) {
-        return Err(Error::Format(format!("cannot un-permute {:?} as {heads} heads of {head_dim}", a.shape())));
-    }
-    let rest = &a.shape()[1..];
-    let mut split = vec![heads, head_dim / 2, 2];
-    split.extend_from_slice(rest);
-    let mut perm = vec![0, 2, 1];
-    perm.extend(3..split.len());
-    a.try_reshape(&split)?.try_transpose(&perm)?.try_reshape(a.shape())
 }

@@ -318,19 +318,7 @@ impl Gguf {
             });
         }
 
-        let mut cfg = c.clone();
-        if mc.rope_scaling.kind.as_deref() == Some("yarn")
-            && let Some(factor) = mc.rope_scaling.factor.filter(|&f| f > 1.0)
-        {
-            cfg.rope_scaling = crate::rope::Scaling::Yarn {
-                factor,
-                original_max_position_embeddings: mc.rope_scaling.original_context_length.unwrap_or(4096) as f64,
-                beta_fast: 32.0,
-                beta_slow: 1.0,
-                truncate: true,
-                attention_factor: 1.0,
-            };
-        }
+        let cfg = c.clone();
 
         Ok(LlamaModel {
             config: cfg,
@@ -352,6 +340,7 @@ impl Gguf {
             muse: None,
             gemma4: None,
             deepseek2: Some(Box::new(DeepSeek2Extra { config: ds_cfg, layers })),
+            glm5: None,
             f32_residual: opts.f32_residual,
         })
     }

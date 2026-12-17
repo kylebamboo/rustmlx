@@ -209,6 +209,12 @@ pub(crate) enum Prim {
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
     /// Tier T1 fast Split-K register-resident MLA (`ExecMode::Fast`).
     FastMlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
+    /// Tier T1 fused mHC pre-sublayer `n`-stream aggregation (`ExecMode::Fast`).
+    FastMhcPreMix,
+    /// Tier T1 fused 20-iter Sinkhorn-Knopp + post-sublayer mHC stream update (`ExecMode::Fast`).
+    FastMhcSinkhornPost { iters: u32 },
+    /// Tier T1 fused `float4` coalesced KDA channel-wise diagonal decay recurrence (`ExecMode::Fast`).
+    FastKda,
     /// Same storage as the single input, different shape/strides/offset/device.
     View,
 }
