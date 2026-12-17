@@ -102,7 +102,9 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
     let mut outs = outs.into_iter();
     for (j, m) in members.iter().enumerate() {
         let st = if write[j] {
-            batch.bytes += m.size() * m.dtype().size();
+            let nb = m.size() * m.dtype().size();
+            batch.bytes += nb;
+            batch.open_bytes += nb;
             outs.next()
         } else {
             share[j].and_then(|src| storage[src].clone())

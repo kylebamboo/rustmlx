@@ -15,6 +15,19 @@ constant float T1_IQ4NL[16] = {
        1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
 };
 
+template <uint W_PER_SEG>
+static inline void t1_load_seg_words_shared(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
+    if (W_PER_SEG == 4u) {
+        const uint4 v = *reinterpret_cast<device const uint4*>(QS + qbase);
+        out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    } else if (W_PER_SEG == 2u) {
+        const uint2 v = *reinterpret_cast<device const uint2*>(QS + qbase);
+        out[0] = v.x; out[1] = v.y;
+    } else {
+        out[0] = QS[qbase];
+    }
+}
+
 struct T1GgufAB {
     float a, b;
 };
@@ -39,6 +52,15 @@ struct T1GgufABH {
         return seg(M, col, k, K);                                                                  \
     }
 
+#define T1_GG_DEQ_HALF4_DEFAULT                                                                    \
+    static inline void deq_word_half4(uint w, Meta mw, threadgroup half* dst) {                    \
+        _Pragma("unroll") for (uint e = 0u; e < PER; e += 4u) {                                    \
+            *(threadgroup half4*)(dst + e) = half4(                                                \
+                half(deq(w, e,      mw)), half(deq(w, e + 1u, mw)),                                \
+                half(deq(w, e + 2u, mw)), half(deq(w, e + 3u, mw)));                               \
+        }                                                                                          \
+    }
+
 struct T1GgufQ8_0 {
     static constant constexpr uint PER = 4;
     typedef T1GgufAB Meta;
@@ -54,6 +76,9 @@ struct T1GgufQ8_0 {
     static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
         return m.a * raw(w, e, m);
+    }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        *(threadgroup half4*)(dst) = half4(float4(as_type<char4>(w)) * m.a);
     }
 };
 
@@ -99,6 +124,13 @@ struct T1GgufQ4K {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(m.a, raw(w, e, m), -m.b);
     }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float a = m.a, nb = -m.b;
+        const float4 lo = float4(float(w & 0xfu), float((w >> 4u) & 0xfu), float((w >> 8u) & 0xfu), float((w >> 12u) & 0xfu));
+        const float4 hi = float4(float((w >> 16u) & 0xfu), float((w >> 20u) & 0xfu), float((w >> 24u) & 0xfu), float((w >> 28u) & 0xfu));
+        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
+        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+    }
 };
 
 struct T1GgufQ6K {
@@ -136,6 +168,22 @@ struct T1GgufQ6K {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(raw(w, e, m), m.a, -32.0f * m.a);
     }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float a = m.a, nb = -32.0f * a;
+        const uint h = m.h;
+        const float4 lo = float4(
+            float((w & 0xfu) | ((h & 3u) << 4)),
+            float(((w >> 4u) & 0xfu) | (((h >> 2u) & 3u) << 4)),
+            float(((w >> 8u) & 0xfu) | (((h >> 4u) & 3u) << 4)),
+            float(((w >> 12u) & 0xfu) | (((h >> 6u) & 3u) << 4)));
+        const float4 hi = float4(
+            float(((w >> 16u) & 0xfu) | (((h >> 8u) & 3u) << 4)),
+            float(((w >> 20u) & 0xfu) | (((h >> 10u) & 3u) << 4)),
+            float(((w >> 24u) & 0xfu) | (((h >> 12u) & 3u) << 4)),
+            float(((w >> 28u) & 0xfu) | (((h >> 14u) & 3u) << 4)));
+        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
+        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+    }
 };
 
 struct T1GgufQ4_0 {
@@ -155,6 +203,13 @@ struct T1GgufQ4_0 {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(raw(w, e, m), m.a, -8.0f * m.a);
     }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float a = m.a, nb = -8.0f * a;
+        const float4 lo = float4(float(w & 0xfu), float((w >> 4u) & 0xfu), float((w >> 8u) & 0xfu), float((w >> 12u) & 0xfu));
+        const float4 hi = float4(float((w >> 16u) & 0xfu), float((w >> 20u) & 0xfu), float((w >> 24u) & 0xfu), float((w >> 28u) & 0xfu));
+        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
+        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+    }
 };
 
 struct T1GgufIQ4NL {
@@ -171,6 +226,13 @@ struct T1GgufIQ4NL {
     static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
         return m.a * raw(w, e, m);
+    }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float a = m.a;
+        const float4 lo = float4(T1_IQ4NL[w & 0xfu], T1_IQ4NL[(w >> 4u) & 0xfu], T1_IQ4NL[(w >> 8u) & 0xfu], T1_IQ4NL[(w >> 12u) & 0xfu]);
+        const float4 hi = float4(T1_IQ4NL[(w >> 16u) & 0xfu], T1_IQ4NL[(w >> 20u) & 0xfu], T1_IQ4NL[(w >> 24u) & 0xfu], T1_IQ4NL[(w >> 28u) & 0xfu]);
+        *(threadgroup half4*)(dst)      = half4(lo * a);
+        *(threadgroup half4*)(dst + 4u) = half4(hi * a);
     }
 };
 
@@ -192,6 +254,7 @@ struct T1GgufQ4_1 {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(raw(w, e, m), m.a, m.b);
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 template <bool MIN>
@@ -215,6 +278,7 @@ struct T1GgufQ5L {
         const float q = raw(w, e, m);
         return MIN ? fma(q, m.a, m.b) : fma(q, m.a, -16.0f * m.a);
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 struct T1GgufQ2K {
@@ -238,6 +302,7 @@ struct T1GgufQ2K {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(m.a, raw(w, e, m), -m.b);
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 struct T1GgufQ3K {
@@ -264,6 +329,7 @@ struct T1GgufQ3K {
     static inline float deq(uint w, uint e, Meta m) {
         return m.a * raw(w, e, m);
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 struct T1GgufQ5K {
@@ -298,6 +364,7 @@ struct T1GgufQ5K {
     static inline float deq(uint w, uint e, Meta m) {
         return fma(m.a, raw(w, e, m), -m.b);
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 struct T1GgufIQ4XS {
@@ -327,6 +394,13 @@ struct T1GgufIQ4XS {
     static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
         return m.a * raw(w, e, m);
+    }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const float a = m.a;
+        const float4 lo = float4(T1_IQ4NL[w & 0xfu], T1_IQ4NL[(w >> 4u) & 0xfu], T1_IQ4NL[(w >> 8u) & 0xfu], T1_IQ4NL[(w >> 12u) & 0xfu]);
+        const float4 hi = float4(T1_IQ4NL[(w >> 16u) & 0xfu], T1_IQ4NL[(w >> 20u) & 0xfu], T1_IQ4NL[(w >> 24u) & 0xfu], T1_IQ4NL[(w >> 28u) & 0xfu]);
+        *(threadgroup half4*)(dst)      = half4(lo * a);
+        *(threadgroup half4*)(dst + 4u) = half4(hi * a);
     }
 };
 

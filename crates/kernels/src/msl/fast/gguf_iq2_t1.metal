@@ -236,6 +236,7 @@ struct T1GgufIQ2XXS {
         const float sign = ((signs8 >> (e & 7u)) & 1u) ? -1.0f : 1.0f;
         return (m.a * float(g)) * sign;
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 struct T1GgufIQ2XS {
@@ -267,6 +268,7 @@ struct T1GgufIQ2XS {
         const float sign = ((signs8 >> (e & 7u)) & 1u) ? -1.0f : 1.0f;
         return (m.a * float(g)) * sign;
     }
+    T1_GG_DEQ_HALF4_DEFAULT
 };
 
 #endif // RX_T1_GGUF_IQ2_H

@@ -216,7 +216,7 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                     profile_flush(&label, detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
-                    flush(&mut batch, &mut resolved)?;
+                    flush_oldest(&mut batch, &mut resolved)?;
                 }
                 batch.maybe_submit();
             }
@@ -378,7 +378,9 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                 // buffer), plus any non-resident scratch the encoder allocated
                 let scratch: usize = batch.keep_alive[held..].iter().map(|s| s.buffer().len()).sum();
                 let mb_new = moe_bucket.as_ref().map_or(0, |(sc, _, _, built)| if *built { sc.buffer().len() } else { 0 });
-                batch.bytes += if donate { 0 } else { out_bytes } + scratch + mb_new;
+                let nb = if donate { 0 } else { out_bytes } + scratch + mb_new;
+                batch.bytes += nb;
+                batch.open_bytes += nb;
                 if let Some((sc, bd)) = resident {
                     batch.keep_alive.push(sc);
                     batch.keep_alive.push(bd);
@@ -398,7 +400,7 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                     profile_flush(&label, detail, &mut batch, &mut resolved)?;
                 }
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
-                    flush(&mut batch, &mut resolved)?;
+                    flush_oldest(&mut batch, &mut resolved)?;
                 }
                 batch.maybe_submit();
             }
@@ -424,6 +426,35 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
     if matches!(*state, State::Pending { .. }) {
         // Replacing the state drops the node's inputs: their buffers can now be reused.
         *state = State::Ready(s);
+    }
+    Ok(())
+}
+
+/// Pipelined backpressure flush: waits ONLY on the oldest committed command buffer so its
+/// intermediate buffers return to the pool while newer inflight CBs stay running on the GPU.
+fn flush_oldest(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+    while batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
+        if batch.inflight.is_empty() {
+            batch.submit();
+            if batch.inflight.is_empty() {
+                break;
+            }
+        }
+        let mut f = batch.inflight.remove(0);
+        batch.bytes = batch.bytes.saturating_sub(f.bytes);
+        batch.dispatches = batch.dispatches.saturating_sub(f.dispatches);
+        f.wait()?;
+        for n in std::mem::take(&mut f.nodes) {
+            commit(&n, resolved)?;
+        }
+    }
+    if batch.inflight.is_empty() && batch.open.is_none() {
+        for n in std::mem::take(&mut batch.nodes) {
+            commit(&n, resolved)?;
+        }
+        batch.bytes = 0;
+        batch.dispatches = 0;
+        batch.keep_alive.clear();
     }
     Ok(())
 }

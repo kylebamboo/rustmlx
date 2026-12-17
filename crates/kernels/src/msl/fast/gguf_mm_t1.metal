@@ -129,13 +129,25 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     typename F::SB sb;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
         const bool full_k = (k0 + BK <= p.k);
-        // Stage A tile [BM, BK] into half SRAM (vectorized vec4 on aligned interior tiles)
+        // Stage A tile [BM, BK] into half SRAM (branchless vec4 on interior tiles; per-row vec4 on tail tiles)
         if (full_m && full_k && a_vec4) {
             _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
                 const uint r = vidx >> BK4_SHIFT;
                 const uint c4 = (vidx & (BK4 - 1u)) << 2;
                 const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
                 *(threadgroup half4*)(&smem.ab.As[r][c4]) = half4(float4(av));
+            }
+        } else if (full_k && a_vec4) {
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
+                const uint r = vidx >> BK4_SHIFT;
+                const uint c4 = (vidx & (BK4 - 1u)) << 2;
+                const uint gm = m0 + r;
+                half4 hv = half4(0.0h);
+                if (gm < p.m) {
+                    const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(gm) * p.a_rs + long(k0 + c4));
+                    hv = half4(float4(av));
+                }
+                *(threadgroup half4*)(&smem.ab.As[r][c4]) = hv;
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -318,18 +330,18 @@ template <typename T, typename F>
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col_w, k_seg, p.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
-            _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-                const uint w = QS[wi + jj];
+            constexpr uint W_PER_SEG = 16u / F::PER;
+            uint ws[W_PER_SEG];
+            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
                 const uint dst = (b_sh << 4u) + jj * F::PER;
-                _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                    Bs[b_row][dst + e] = half(F::deq(w, e, mw));
-                }
+                F::deq_word_half4(ws[jj], mw, &Bs[b_row][dst]);
             }
         } else {
             const uint dst = b_sh << 4u;
-            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                Bs[b_row][dst + i] = half(0.0h);
+            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
+                *(threadgroup half4*)(&Bs[b_row][dst + i]) = half4(0.0h);
             }
         }
 
@@ -439,12 +451,17 @@ template <typename T, typename F>
 
     typename F::SB sb;
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
-        if (full_m && a_vec4) {
+        if (a_vec4) {
             _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
                 const uint r = vidx >> 4;
                 const uint c4 = (vidx & (BK4 - 1u)) << 2;
-                const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
-                *(threadgroup half4*)(&As[r][c4]) = half4(float4(av));
+                const uint gm = m0 + r;
+                half4 hv = half4(0.0h);
+                if (full_m || gm < p.m) {
+                    const vec<T, 4> av = *(device const vec<T, 4>*)(A + a_base + long(gm) * p.a_rs + long(k0 + c4));
+                    hv = half4(float4(av));
+                }
+                *(threadgroup half4*)(&As[r][c4]) = hv;
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -470,18 +487,18 @@ template <typename T, typename F>
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
             const ulong wi = qs_row + k_seg / F::PER;
-            _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-                const uint w = QS[wi + jj];
+            constexpr uint W_PER_SEG = 16u / F::PER;
+            uint ws[W_PER_SEG];
+            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
                 const uint dst = (b_sh << 4u) + jj * F::PER;
-                _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
-                    Bs[b_n][dst + e] = half(F::deq(w, e, mw));
-                }
+                F::deq_word_half4(ws[jj], mw, &Bs[b_n][dst]);
             }
         } else {
             const uint dst = b_sh << 4u;
-            _Pragma("unroll") for (uint i = 0; i < 16u; ++i) {
-                Bs[b_n][dst + i] = half(0.0h);
+            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
+                *(threadgroup half4*)(&Bs[b_n][dst + i]) = half4(0.0h);
             }
         }
 

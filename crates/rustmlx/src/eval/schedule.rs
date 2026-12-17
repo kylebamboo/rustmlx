@@ -224,6 +224,8 @@ pub(super) struct InFlight {
     cb: Option<CommandBuffer>,
     pub(super) nodes: Vec<Array>,
     keep_alive: Vec<Arc<Storage>>,
+    pub(super) bytes: usize,
+    pub(super) dispatches: usize,
     rec: Option<timeline::CbRecord>,
 }
 
@@ -315,8 +317,9 @@ pub(super) struct GpuBatch {
     /// so the pool can never recycle a buffer the GPU may still read, even if another thread
     /// commits the same node first and drops its inputs.
     pub(super) keep_alive: Vec<Arc<Storage>>,
-    /// Dispatches in the open command buffer.
+    /// Dispatches and output bytes in the open command buffer.
     pub(super) open_dispatches: usize,
+    pub(super) open_bytes: usize,
     /// Committed command buffers, in commit order.
     pub(super) inflight: Vec<InFlight>,
     /// Resident `(scores, bound)` buffers reused across exact-attention prefill nodes in this eval.
@@ -339,6 +342,7 @@ impl GpuBatch {
             nodes: vec![],
             keep_alive: vec![],
             open_dispatches: 0,
+            open_bytes: 0,
             inflight: vec![],
             prefill_scratch: None,
             dequant_scratch: None,
@@ -364,9 +368,18 @@ impl GpuBatch {
     pub(super) fn submit(&mut self) {
         if let Some(cb) = self.open.take().and_then(OpenBatch::submit) {
             let (nodes, keep_alive) = (std::mem::take(&mut self.nodes), std::mem::take(&mut self.keep_alive));
-            self.inflight.push(InFlight { cb: Some(cb), nodes, keep_alive, rec: timeline::committed(self.open_dispatches) });
+            let (bytes, dispatches) = (self.open_bytes, self.open_dispatches);
+            self.inflight.push(InFlight {
+                cb: Some(cb),
+                nodes,
+                keep_alive,
+                bytes,
+                dispatches,
+                rec: timeline::committed(dispatches),
+            });
         }
         self.open_dispatches = 0;
+        self.open_bytes = 0;
     }
 }
 
