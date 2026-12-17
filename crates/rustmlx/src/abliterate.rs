@@ -14,6 +14,7 @@
 mod lora_export;
 mod moe;
 mod project;
+mod select;
 mod verify;
 
 pub use lora_export::{Rank1LoraConfig, to_rank1_lora};
@@ -25,6 +26,9 @@ pub use project::{
     ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export,
     excise_and_export_with_routing, excise_model, excise_model_with_routing, project_bias,
     project_weight_left, project_weight_right,
+};
+pub use select::{
+    AutoSelectConfig, AutoSelectResult, CandidateMetrics, auto_select, check_prompt_disjointness,
 };
 pub use verify::{
     DEFAULT_REFUSAL_PHRASES, EvalSnapshot, GroupReport, InjectionCase, InjectionReport, PplSummary,
@@ -87,6 +91,8 @@ pub enum SteerLayers {
     /// Broadcast the single best direction across all layers `0..num_layers` (classic
     /// single-direction Arditi et al. ablation).
     BroadcastBest { num_layers: usize },
+    /// Broadcast the single best direction across a half-open contiguous layer window `[start, end)`.
+    Window { start: usize, end: usize },
 }
 
 /// Collection of per-layer extracted refusal directions with safetensors persistence.
@@ -177,32 +183,50 @@ impl DirectionBundle {
                 if num_layers == 0 {
                     return Err(inv("BroadcastBest requires num_layers >= 1"));
                 }
-                let best = self.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-                let mut hooks = Vec::with_capacity(num_layers);
-                if mode == DirectionSteerMode::ProjectOut && best.fit.rank > 1 {
-                    let basis = Self::basis_array(&best.fit, device)?;
-                    crate::steer::validate_basis_host(&basis)?;
-                    for layer in 0..num_layers {
-                        hooks.push(ResidualSteer::new(
-                            layer,
-                            position,
-                            crate::steer::SteerOp::ProjectOutSubspace { basis: basis.clone(), alpha },
-                        )?);
-                    }
-                } else {
-                    let dir = Self::direction_array(&best.fit, device)?;
-                    crate::steer::validate_dir_host(&dir, mode == DirectionSteerMode::ProjectOut)?;
-                    for layer in 0..num_layers {
-                        let op = match mode {
-                            DirectionSteerMode::ProjectOut => crate::steer::SteerOp::ProjectOut { dir: dir.clone(), alpha },
-                            DirectionSteerMode::AddDirection => crate::steer::SteerOp::AddDirection { dir: dir.clone(), alpha },
-                        };
-                        hooks.push(ResidualSteer::new(layer, position, op)?);
-                    }
+                self.broadcast_range_steer(0, num_layers, position, mode, alpha, device)
+            }
+            SteerLayers::Window { start, end } => {
+                if start >= end {
+                    return Err(inv(format!("SteerLayers::Window requires start < end, got {start}..{end}")));
                 }
-                ResidualSteer::multi(hooks)
+                self.broadcast_range_steer(start, end, position, mode, alpha, device)
             }
         }
+    }
+
+    fn broadcast_range_steer(
+        &self,
+        start: usize,
+        end: usize,
+        position: PositionTarget,
+        mode: DirectionSteerMode,
+        alpha: f32,
+        device: Device,
+    ) -> Result<ResidualSteer> {
+        let best = self.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
+        let mut hooks = Vec::with_capacity(end - start);
+        if mode == DirectionSteerMode::ProjectOut && best.fit.rank > 1 {
+            let basis = Self::basis_array(&best.fit, device)?;
+            crate::steer::validate_basis_host(&basis)?;
+            for layer in start..end {
+                hooks.push(ResidualSteer::new(
+                    layer,
+                    position,
+                    crate::steer::SteerOp::ProjectOutSubspace { basis: basis.clone(), alpha },
+                )?);
+            }
+        } else {
+            let dir = Self::direction_array(&best.fit, device)?;
+            crate::steer::validate_dir_host(&dir, mode == DirectionSteerMode::ProjectOut)?;
+            for layer in start..end {
+                let op = match mode {
+                    DirectionSteerMode::ProjectOut => crate::steer::SteerOp::ProjectOut { dir: dir.clone(), alpha },
+                    DirectionSteerMode::AddDirection => crate::steer::SteerOp::AddDirection { dir: dir.clone(), alpha },
+                };
+                hooks.push(ResidualSteer::new(layer, position, op)?);
+            }
+        }
+        ResidualSteer::multi(hooks)
     }
 
     /// Save all extracted directions and audit metadata to a `.safetensors` file.

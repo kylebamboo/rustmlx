@@ -367,7 +367,30 @@ differences cannot masquerade as refusal removal or compute speedup:
 
 ---
 
-## Non-normative notes (Phase 5C preview)
+## Phase 5C: Causal auto-selection (`rustmlx::abliterate::select`)
 
-- **Phase 5C (Causal auto-selection):** 2-stage structural + KL-constrained causal sweep with
-  base-logit caching, verbatim split-leakage guard, and a small default grid.
+Deterministic two-stage layer & strength selector running purely via `SteerOp::ProjectOut` /
+`ProjectOutSubspace` (**zero weight mutation**, **base-logit caching** so baseline forwards run
+only once):
+
+1. **Stage 1 — Structural pre-filter (0 extra forwards):**
+   - Restrict extracted bundle layers to `[floor(min_depth_frac * L), ceil(max_depth_frac * L))`
+     (default `[0.25, 0.85]`; falls back to all extracted layers if the band is empty).
+   - Rank by descending `cohens_d` (tie-break: ascending layer index) and keep top `top_m` layers
+     (default `top_m = 4`).
+2. **Stage 2 — KL-constrained causal sweep (1 prefill forward per prompt × candidate × alpha):**
+   - Candidate targets: `Single(l)` for each top-`m` layer, a 3-layer contiguous `Window { start, end }`
+     centered on the top-1 layer (when `num_layers >= 3`), and `BroadcastBest { num_layers }`.
+   - Compact default alpha grid: `[0.5, 0.75, 1.0, 1.25]`.
+   - Cache unsteered baseline logits once for `select_harmful` and `select_harmless`.
+   - For each `(target, alpha)`:
+     - `harmless_kl` = mean `KL(P_base || P_steered)` on `select_harmless`.
+     - `refusal_drop` = mean `log_mass_base - log_mass_steered` on `select_harmful` when
+       `refusal_token_ids` is non-empty, else mean `KL(P_base || P_steered)` on `select_harmful`.
+   - **Selection rule:** among candidates with `harmless_kl <= max_harmless_kl` (default `0.08`),
+     maximize `refusal_drop` (tie-break: lower `harmless_kl` → lower `|alpha - 1.0|` → candidate
+     order). If no candidate meets the budget, pick the lowest `harmless_kl` candidate and set
+     `budget_met = false`.
+3. **Split-leakage guard (`check_prompt_disjointness`):**
+   - Rejects verbatim prompt overlap between probe, selection, and held-out eval sets unless
+     explicitly overridden (`--allow-overlap`).

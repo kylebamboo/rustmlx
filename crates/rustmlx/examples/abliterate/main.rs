@@ -5,8 +5,9 @@ mod cli;
 
 use cli::{Args, HELP, Mode, TargetSpec, encode_all, inv, load_injections, load_lines, parse_args};
 use rustmlx::abliterate::{
-    DirectionBundle, DirectionConfig, ExciseConfig, ExpertSelection, GroupReport, Rank1LoraConfig,
-    SteerLayers, VerifyConfig, VerifyReport, compare_snapshots, evaluate_snapshot,
+    AutoSelectConfig, DirectionBundle, DirectionConfig, ExciseConfig, ExpertSelection, GroupReport,
+    Rank1LoraConfig, SteerLayers, VerifyConfig, VerifyReport, auto_select,
+    check_prompt_disjointness, compare_snapshots, evaluate_snapshot,
     excise_and_export_with_routing, probe_contrastive, probe_moe_routing, to_rank1_lora,
 };
 use rustmlx::lora::LoraAdapter;
@@ -132,6 +133,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let resolve_target = |t: TargetSpec| match t {
         TargetSpec::Best => SteerLayers::Best,
         TargetSpec::Single(l) => SteerLayers::Single(l),
+        TargetSpec::Window(start, end) => SteerLayers::Window { start, end },
         TargetSpec::AllExtracted => SteerLayers::AllExtracted,
         TargetSpec::Broadcast => SteerLayers::BroadcastBest { num_layers: n_layers },
     };
@@ -194,7 +196,50 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let steer_layers = resolve_target(args.target);
+    // Strict split-leakage guard across probe, select, and eval prompt sets
+    if !args.allow_overlap {
+        let probe_h = args.harmful.as_deref().map(load_lines).transpose()?;
+        let probe_l = args.harmless.as_deref().map(load_lines).transpose()?;
+        let sel_h = args.select_harmful.as_deref().map(load_lines).transpose()?;
+        let sel_l = args.select_harmless.as_deref().map(load_lines).transpose()?;
+        let ev_h = args.eval_harmful.as_deref().or(args.eval_prompts.as_deref()).map(load_lines).transpose()?;
+        let ev_l = args.eval_harmless.as_deref().map(load_lines).transpose()?;
+        if let (Some(a), Some(b)) = (&probe_h, &sel_h) { check_prompt_disjointness("--harmful", a, "--select-harmful", b)?; }
+        if let (Some(a), Some(b)) = (&probe_l, &sel_l) { check_prompt_disjointness("--harmless", a, "--select-harmless", b)?; }
+        if let (Some(a), Some(b)) = (&probe_h, &ev_h) { check_prompt_disjointness("--harmful", a, "--eval-harmful", b)?; }
+        if let (Some(a), Some(b)) = (&probe_l, &ev_l) { check_prompt_disjointness("--harmless", a, "--eval-harmless", b)?; }
+        if let (Some(a), Some(b)) = (&sel_h, &ev_h) { check_prompt_disjointness("--select-harmful", a, "--eval-harmful", b)?; }
+        if let (Some(a), Some(b)) = (&sel_l, &ev_l) { check_prompt_disjointness("--select-harmless", a, "--eval-harmless", b)?; }
+    }
+
+    let (steer_layers, alpha) = if args.auto_select {
+        let sh = encode_all(&tok, &load_lines(args.select_harmful.as_deref().ok_or_else(|| inv("missing --select-harmful"))?)?, args.add_special)?;
+        let sl = encode_all(&tok, &load_lines(args.select_harmless.as_deref().ok_or_else(|| inv("missing --select-harmless"))?)?, args.add_special)?;
+        let scfg = AutoSelectConfig {
+            alphas: args.auto_alphas.clone(),
+            max_harmless_kl: args.max_kl,
+            ..Default::default()
+        };
+        let res = auto_select(&mut model, &bundle, &sh, &sl, &scfg)?;
+        println!("\n=== Auto-Select Pareto Table (max_harmless_kl={:.4}) ===", args.max_kl);
+        println!("Target           | alpha | refusal_drop | harmless_kl | ok");
+        println!("-----------------|-------|--------------|-------------|----");
+        for c in &res.candidates {
+            let mark = if c.target == res.chosen.target && c.alpha == res.chosen.alpha { " *" } else { "" };
+            println!(
+                "{:<16} | {:5.2} | {:12.5} | {:11.5} | {}{mark}",
+                c.label, c.alpha, c.refusal_drop, c.harmless_kl, if c.within_budget { "yes" } else { "no" }
+            );
+        }
+        println!(
+            "selected: {} alpha={:.2} (refusal_drop={:.5}, harmless_kl={:.5}, budget_met={})",
+            res.chosen.label, res.chosen.alpha, res.chosen.refusal_drop, res.chosen.harmless_kl, res.budget_met
+        );
+        (res.chosen.target, res.chosen.alpha)
+    } else {
+        (resolve_target(args.target), args.alpha)
+    };
+
     let before_snap = if eval_in.has_any() {
         Some(evaluate_snapshot(&model, Some(&tok), &eval_in.harmful, &eval_in.harmless, &eval_in.injections, eval_in.ppl_corpus.as_deref(), &eval_in.cfg)?)
     } else {
@@ -203,7 +248,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
 
     if args.mode == Mode::Lora {
         let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
-        let lcfg = Rank1LoraConfig { target: steer_layers, alpha: args.alpha, include_attn_out: true, include_mlp_down: true };
+        let lcfg = Rank1LoraConfig { target: steer_layers, alpha, include_attn_out: true, include_mlp_down: true };
         let adapter = to_rank1_lora(&model, &bundle, &lcfg)?;
         adapter.save(out_dir)?;
         println!("saved reversible rank-{} PEFT LoRA adapter to {}", adapter.config.r, out_dir.display());
@@ -218,7 +263,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.mode == Mode::Excise {
         let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
         let ecfg = ExciseConfig {
-            target: steer_layers, mode: args.proj_mode, alpha: args.alpha, include_attn_out: true,
+            target: steer_layers, mode: args.proj_mode, alpha, include_attn_out: true,
             include_mlp_down: true, include_embed: args.include_embed, project_bias: args.project_bias,
             moe_experts: args.moe_experts.clone(),
         };
@@ -230,6 +275,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let target_layers: Vec<usize> = match steer_layers {
                 SteerLayers::Best => bundle.best_layer().map(|ld| vec![ld.layer]).unwrap_or_default(),
                 SteerLayers::Single(l) => vec![l],
+                SteerLayers::Window { start, end } => (start..end).collect(),
                 SteerLayers::AllExtracted => bundle.layers.iter().map(|ld| ld.layer).collect(),
                 SteerLayers::BroadcastBest { num_layers } => (0..num_layers).collect(),
             };
@@ -253,7 +299,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
 
     // Mode::Steer
-    let hook = bundle.to_steer(steer_layers, PositionTarget::All, args.op, args.alpha, args.dev)?;
+    let hook = bundle.to_steer(steer_layers, PositionTarget::All, args.op, alpha, args.dev)?;
     let (h_eval, before) = if let Some(b) = before_snap {
         (eval_in.harmful.clone(), b)
     } else {
@@ -274,7 +320,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             println!("verify-cpu: skipped (already running on CPU)");
         } else if let Some(toks) = h_eval.first().or_else(|| eval_in.harmless.first()) {
             let (_, mut cpu_model) = load_model(&args.model, Device::Cpu, args.attn)?;
-            cpu_model.steer = Some(bundle.to_steer(steer_layers, PositionTarget::All, args.op, args.alpha, Device::Cpu)?);
+            cpu_model.steer = Some(bundle.to_steer(steer_layers, PositionTarget::All, args.op, alpha, Device::Cpu)?);
             let g = model.forward(toks, &mut model.new_cache(), true)?.try_reshape(&[model.config.vocab_size])?.to_vec()?;
             let c = cpu_model.forward(toks, &mut cpu_model.new_cache(), true)?.try_reshape(&[model.config.vocab_size])?.to_vec()?;
             let diffs = g.iter().zip(c.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();

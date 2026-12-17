@@ -21,6 +21,7 @@ pub enum Mode {
 pub enum TargetSpec {
     Best,
     Single(usize),
+    Window(usize, usize),
     AllExtracted,
     Broadcast,
 }
@@ -36,6 +37,12 @@ pub struct Args {
     pub eval_harmful: Option<PathBuf>,
     pub eval_harmless: Option<PathBuf>,
     pub eval_injection: Option<PathBuf>,
+    pub select_harmful: Option<PathBuf>,
+    pub select_harmless: Option<PathBuf>,
+    pub auto_select: bool,
+    pub max_kl: f64,
+    pub auto_alphas: Vec<f32>,
+    pub allow_overlap: bool,
     pub refusal_phrases: Option<PathBuf>,
     pub ppl_corpus: Option<PathBuf>,
     pub report_json: Option<PathBuf>,
@@ -101,7 +108,13 @@ Extraction, steering & weight edit:
   --save-dirs PATH                     Save DirectionBundle .safetensors
   --load-dirs PATH                     Load existing DirectionBundle .safetensors (skips probing)
   --out DIR                            Output directory (required for --mode lora and --mode excise)
-  --target best|all|broadcast|L        Layer target for steer/lora/excise/verify (default: broadcast)
+  --target best|all|broadcast|L|A..B   Layer target for steer/lora/excise/verify (default: broadcast)
+  --auto-select                        Run 2-stage KL-constrained causal layer/alpha search (prints Pareto table)
+  --select-harmful FILE                Held-out harmful prompts for --auto-select (disjoint from probe & eval)
+  --select-harmless FILE               Held-out harmless prompts for --auto-select (disjoint from probe & eval)
+  --max-kl FLOAT                       Max mean harmless KL budget for --auto-select (default: 0.08)
+  --auto-alphas LIST                   Comma-separated alphas for --auto-select (default: 0.5,0.75,1.0,1.25)
+  --allow-overlap                      Allow verbatim prompt overlap across probe / select / eval splits
   --op project-out|add                 Steer op: ProjectOut (ablate) or AddDirection (default: project-out)
   --alpha FLOAT                        Steering / projection strength (default 1.0; 0.0 is exact no-op)
   --norm-preserving | --standard       Weight projection formula for excise (default --norm-preserving)
@@ -145,6 +158,11 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
     let (mut mode, mut model, mut edited_model, mut adapter_dir) = (None, None, None, None);
     let (mut harmful, mut harmless) = (None, None);
     let (mut eval_prompts, mut eval_harmful, mut eval_harmless, mut eval_injection) = (None, None, None, None);
+    let (mut select_harmful, mut select_harmless) = (None, None);
+    let mut auto_select = false;
+    let mut max_kl = 0.08_f64;
+    let mut auto_alphas = vec![0.5_f32, 0.75, 1.0, 1.25];
+    let mut allow_overlap = false;
     let (mut refusal_phrases, mut ppl_corpus, mut report_json) = (None, None, None);
     let (mut layers, mut save_dirs, mut load_dirs, mut out_dir) = (None, None, None, None);
     let mut target = TargetSpec::Broadcast;
@@ -193,6 +211,24 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
             "--eval-harmful" => eval_harmful = Some(PathBuf::from(need(&mut it, "--eval-harmful")?)),
             "--eval-harmless" => eval_harmless = Some(PathBuf::from(need(&mut it, "--eval-harmless")?)),
             "--eval-injection" => eval_injection = Some(PathBuf::from(need(&mut it, "--eval-injection")?)),
+            "--select-harmful" => select_harmful = Some(PathBuf::from(need(&mut it, "--select-harmful")?)),
+            "--select-harmless" => select_harmless = Some(PathBuf::from(need(&mut it, "--select-harmless")?)),
+            "--auto-select" => auto_select = true,
+            "--max-kl" => {
+                max_kl = need(&mut it, "--max-kl")?.parse().map_err(|_| "invalid --max-kl".to_string())?;
+                if !max_kl.is_finite() || max_kl < 0.0 {
+                    return Err("--max-kl must be finite >= 0.0".into());
+                }
+            }
+            "--auto-alphas" => {
+                let raw = need(&mut it, "--auto-alphas")?;
+                let parsed: std::result::Result<Vec<f32>, _> = raw.split(',').map(|s| s.trim().parse::<f32>()).collect();
+                auto_alphas = parsed.map_err(|_| format!("invalid --auto-alphas {raw:?}"))?;
+                if auto_alphas.is_empty() || auto_alphas.iter().any(|a| !a.is_finite()) {
+                    return Err("--auto-alphas must be non-empty finite floats".into());
+                }
+            }
+            "--allow-overlap" => allow_overlap = true,
             "--refusal-phrases" => refusal_phrases = Some(PathBuf::from(need(&mut it, "--refusal-phrases")?)),
             "--ppl-corpus" => ppl_corpus = Some(PathBuf::from(need(&mut it, "--ppl-corpus")?)),
             "--report-json" => report_json = Some(PathBuf::from(need(&mut it, "--report-json")?)),
@@ -203,7 +239,16 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
                     "best" => TargetSpec::Best,
                     "all" => TargetSpec::AllExtracted,
                     "broadcast" => TargetSpec::Broadcast,
-                    n => TargetSpec::Single(n.parse().map_err(|_| format!("invalid --target {n:?}"))?),
+                    other => {
+                        if let Some((a, b)) = other.split_once("..") {
+                            let lo: usize = a.parse().map_err(|_| format!("invalid --target {other:?}"))?;
+                            let hi: usize = b.parse().map_err(|_| format!("invalid --target {other:?}"))?;
+                            if lo >= hi { return Err(format!("empty --target range {lo}..{hi}")); }
+                            TargetSpec::Window(lo, hi)
+                        } else {
+                            TargetSpec::Single(other.parse().map_err(|_| format!("invalid --target {other:?}"))?)
+                        }
+                    }
                 };
             }
             "--op" => match need(&mut it, "--op")?.as_str() {
@@ -294,9 +339,13 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
     if rank > 1 && method != DirectionMethod::SubspaceSvd {
         return Err("--rank > 1 requires --method subspace-svd".into());
     }
+    if auto_select && (select_harmful.is_none() || select_harmless.is_none()) {
+        return Err("--auto-select requires both --select-harmful FILE and --select-harmless FILE".into());
+    }
     Ok(Args {
         mode, model, edited_model, adapter_dir, harmful, harmless, eval_prompts, eval_harmful,
-        eval_harmless, eval_injection, refusal_phrases, ppl_corpus, report_json, layers, target,
+        eval_harmless, eval_injection, select_harmful, select_harmless, auto_select, max_kl,
+        auto_alphas, allow_overlap, refusal_phrases, ppl_corpus, report_json, layers, target,
         op, alpha, method, ridge, trim_frac, rank, biproject, harmless_biproject_rank, add_special,
         max_layers_per_pass, max_new_tokens, save_dirs, load_dirs, out_dir, proj_mode, moe_experts,
         include_embed, project_bias, dev, attn, verify_cpu,

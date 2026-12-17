@@ -245,6 +245,14 @@ pub(crate) fn resolve_layer_dirs(
             let arr = upload(&best.fit)?;
             (0..n).map(|l| (l, arr.clone())).collect()
         }
+        SteerLayers::Window { start, end } => {
+            if start >= end || end > num_layers {
+                return Err(inv(format!("Window {start}..{end} invalid for model with {num_layers} layers")));
+            }
+            let best = bundle.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
+            let arr = upload(&best.fit)?;
+            (start..end).map(|l| (l, arr.clone())).collect()
+        }
     };
     for &(l, _) in &out {
         if l >= num_layers {

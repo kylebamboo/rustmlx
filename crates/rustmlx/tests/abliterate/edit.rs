@@ -606,3 +606,43 @@ fn phase5b_verification_harness_metrics_ppl_injection_and_json() {
     let ppl_c = eval_chunked_ppl(&mc, &corpus, 12).unwrap();
     assert_eq!(ppl_g.ppl.to_bits(), ppl_c.ppl.to_bits(), "eval_chunked_ppl GPU == CPU bit-exact");
 }
+
+#[test]
+fn phase5c_auto_select_window_and_leakage_guard() {
+    use rustmlx::abliterate::{AutoSelectConfig, auto_select, check_prompt_disjointness};
+
+    // Split-leakage guard rejects verbatim overlap, passes disjoint sets
+    assert!(check_prompt_disjointness("probe", &["hello".into()], "eval", &["hello ".into()]).is_err());
+    assert!(check_prompt_disjointness("probe", &["hello".into()], "eval", &["world".into()]).is_ok());
+
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+    let sel_h = vec![vec![9, 10, 11, 12], vec![13, 14, 15, 16]];
+    let sel_l = vec![vec![28, 29, 30, 31], vec![32, 33, 34, 35]];
+
+    let mut mg = build_dense(Device::Gpu, Dtype::BF16);
+    let mut mc = build_dense(Device::Cpu, Dtype::BF16);
+    let bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1, 2, 3], &DirectionConfig::default(), 4).unwrap();
+
+    // auto_select produces bit-identical candidate metrics and winner on GPU == CPU, and clears model.steer
+    let scfg = AutoSelectConfig {
+        top_m: 2,
+        alphas: vec![0.5, 1.0],
+        max_harmless_kl: 0.5,
+        ..Default::default()
+    };
+    let res_g = auto_select(&mut mg, &bundle, &sel_h, &sel_l, &scfg).unwrap();
+    let res_c = auto_select(&mut mc, &bundle, &sel_h, &sel_l, &scfg).unwrap();
+    assert!(mg.steer.is_none() && mc.steer.is_none(), "auto_select must restore model.steer = None");
+    assert_eq!(res_g, res_c, "auto_select GPU == CPU bit-exact");
+    // 2 Single + 1 Window + 1 BroadcastBest = 4 targets * 2 alphas = 8 candidates
+    assert_eq!(res_g.candidates.len(), 8);
+
+    // SteerLayers::Window works across steer, excise, and rank-1 LoRA
+    let win = SteerLayers::Window { start: 1, end: 3 };
+    mg.steer = Some(bundle.to_steer(win, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Gpu).unwrap());
+    mc.steer = Some(bundle.to_steer(win, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Cpu).unwrap());
+    let lg = mg.forward(&sel_h[0], &mut mg.new_cache(), true).unwrap();
+    let lc = mc.forward(&sel_h[0], &mut mc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "SteerLayers::Window GPU == CPU");
+}
