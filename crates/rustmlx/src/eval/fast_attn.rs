@@ -590,3 +590,67 @@ pub(crate) fn encode_rel_sink_gpu(
     enc.dispatch_threadgroups(grid, MTLSize::x(128));
     Ok(1)
 }
+
+#[repr(C)]
+struct T1ShortConvParams {
+    b: u32,
+    t: u32,
+    c: u32,
+    k: u32,
+    h_kv: u32,
+    has_dyn: u32,
+    scale: f32,
+    _pad: u32,
+}
+
+impl T1ShortConvParams {
+    fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let words = [self.b, self.t, self.c, self.k, self.h_kv, self.has_dyn, self.scale.to_bits(), self._pad];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        out
+    }
+}
+
+/// Encode `Prim::FastShortConv` on GPU via `t1_attn_shortconv_{f32,f16,bf16}`.
+pub(crate) fn encode_shortconv_gpu(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    (k, h_kv, scale_bits): (u32, u32, u32),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let &[b, t, c] = node.shape() else {
+        return Err(Error::Internal("FastShortConv output is not 3-D".into()));
+    };
+    let has_dyn = u32::from(inputs.len() >= 4);
+    let params = T1ShortConvParams {
+        b: b as u32,
+        t: t as u32,
+        c: c as u32,
+        k,
+        h_kv,
+        has_dyn,
+        scale: f32::from_bits(scale_bits),
+        _pad: 0,
+    };
+    let pso = ctx.pipeline(&format!("t1_attn_shortconv_{}", node.dtype().name()))?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), inputs[0].offset() * inputs[0].dtype().size());
+    enc.set_buffer(1, ins[1].buffer(), inputs[1].offset() * inputs[1].dtype().size());
+    enc.set_buffer(2, ins[2].buffer(), inputs[2].offset() * inputs[2].dtype().size());
+    let dyn_idx = if has_dyn != 0 { 3 } else { 0 };
+    enc.set_buffer(3, ins[dyn_idx].buffer(), inputs[dyn_idx].offset() * inputs[dyn_idx].dtype().size());
+    enc.set_buffer(4, out.buffer(), 0);
+    enc.set_bytes(5, &params.to_bytes());
+    let total = b * t * c;
+    if total == 0 {
+        return Ok(0);
+    }
+    enc.dispatch_threadgroups(MTLSize::x(total.div_ceil(256)), MTLSize::x(256));
+    Ok(1)
+}

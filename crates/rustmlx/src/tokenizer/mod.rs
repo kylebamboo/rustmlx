@@ -43,6 +43,12 @@ mod wordpiece_tables;
 use crate::{Error, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) fn next_tokenizer_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub use llama_cpp_tables::LLAMA_CPP_VERSION;
 pub use nfc::normalize_nfc;
@@ -79,6 +85,7 @@ pub struct ChatTemplateMeta {
 
 /// A loaded tokenizer. Immutable; `encode`/`decode` take `&self`.
 pub struct Tokenizer {
+    instance_id: u64,
     vocab: HashMap<String, u32>,
     /// id -> token string (model tokens in byte-level form; added tokens verbatim).
     id_to_token: Vec<Option<String>>,
@@ -134,6 +141,11 @@ fn unsupported(m: impl std::fmt::Display) -> Error {
 }
 
 impl Tokenizer {
+    /// Process-unique monotonic id for cache keying (avoids pointer-reuse ABA).
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     /// The BOS id that `encode(text, true)` prepends, for a GGUF tokenizer: llama.cpp's
     /// `llama_vocab_get_add_bos` (the `tokenizer.ggml.add_bos_token` key, else the
     /// pre-tokenizer's default: true for Llama 3, false for Qwen2) and its BOS id. `None` when
@@ -269,9 +281,23 @@ impl Tokenizer {
     /// non-overlapping) occurrence in the remaining text fragments is split out. Fragments
     /// in order: `Ok(id)` for a token, `Err(text)` for non-empty plain text.
     fn split_specials<'t>(&self, text: &'t str, order: &[usize]) -> Vec<std::result::Result<u32, &'t str>> {
-        let mut frags = if text.is_empty() { vec![] } else { vec![Err(text)] };
+        if text.is_empty() {
+            return vec![];
+        }
+        // 256-bit byte-presence pre-filter: skips special tokens whose first/last byte cannot
+        // appear in `text` without scanning the full prompt per token.
+        let mut present = [0u64; 4];
+        for &b in text.as_bytes() {
+            present[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        let has_byte = |b: u8| (present[(b >> 6) as usize] & (1u64 << (b & 63))) != 0;
+        let mut frags = vec![Err(text)];
         for &k in order {
             let t = &self.added[k];
+            let tb = t.content.as_bytes();
+            if tb.is_empty() || !has_byte(tb[0]) || !has_byte(tb[tb.len() - 1]) {
+                continue;
+            }
             if !frags.iter().any(|f| matches!(f, Err(s) if s.contains(t.content.as_str()))) {
                 continue;
             }

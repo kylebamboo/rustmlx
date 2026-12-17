@@ -636,6 +636,16 @@ impl Gguf {
         m.qwen4 = q4_extra;
         m.llama4 = l4_extra;
         m.muse = muse_extra;
+        // Fuse Muse-Glimmer `attn_gate` into each layer's `a.qkv` (`[Q, K, V, AttnGate]`) so
+        // pre-attention normed `h` is read once and Q/K/AttnGate share a single GEMM/GEMV.
+        if let Some(mu) = m.muse.as_mut() {
+            for (blk, ml) in m.layers.iter_mut().zip(&mut mu.layers) {
+                if let (crate::nn::Mixer::Attention(a), Some(ag)) = (&mut blk.mixer, ml.attn_gate.take()) {
+                    let prev = std::mem::replace(&mut a.qkv, crate::nn::Projections::Separate(Vec::new()));
+                    a.qkv = prev.append(ag)?;
+                }
+            }
+        }
         if let Some(l) = lin {
             for (i, b) in m.layers.iter_mut().enumerate() {
                 if let crate::nn::Mixer::Linear(g) = &mut b.mixer

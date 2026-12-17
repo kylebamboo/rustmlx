@@ -2,12 +2,116 @@
 //! `rustmlx serve`.
 
 use super::{
-    AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, ReusePlan, common_prefix_len,
+    ActiveJob, AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache, ReusePlan,
+    common_prefix_len,
 };
-use crate::kvcache::KvCacheConfig;
+use crate::kvcache::{KvCacheConfig, KvSharedPrefix};
 use crate::nn::LlamaModel;
-use crate::Result;
+use crate::qwen4::Qwen4MtpState;
 use crate::serve::engine::GenerationJob;
+use crate::{Array, Result};
+
+/// Import a `RadixPrefixCache` CoW prefix (and optional Qwen4 MTP state/hidden anchor) into `slot`.
+/// Restores full hybrid/recurrent state (GDN, N-gram PLE history, QSA KV, MTP) atomically.
+pub(in crate::serve) fn import_radix_hit_into_slot(
+    slot: &mut EngineSlot,
+    prompt_tokens: &[u32],
+    rn: usize,
+    shared_pfx: &KvSharedPrefix,
+    shared_mtp: Option<(Qwen4MtpState, Array)>,
+) -> Result<usize> {
+    slot.cache.import_shared_prefix(shared_pfx)?;
+    slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+    if slot.mtp_state.is_some() {
+        match shared_mtp {
+            Some((ms, lhc)) => {
+                slot.mtp_state = Some(ms);
+                slot.mtp_last_hc = Some(lhc);
+            }
+            None => {
+                if let Some(ms) = slot.mtp_state.as_mut() {
+                    ms.clear();
+                }
+                slot.mtp_last_hc = None;
+            }
+        }
+    }
+    slot.cached_tokens.clear();
+    slot.cached_tokens.extend_from_slice(&prompt_tokens[..rn]);
+    slot.system_anchor = None;
+    slot.shared_anchor = Some(PrefixAnchor {
+        tokens: prompt_tokens[..rn].to_vec(),
+        snap: shared_pfx.snapshot().clone(),
+        mtp_last_hc: slot.mtp_last_hc.clone(),
+    });
+    slot.body_anchor = None;
+    slot.prompt_anchor = None;
+    Ok(rn)
+}
+
+/// Late-bind a shared prefix published into `radix` by an earlier sibling slot (e.g. slot 0 in a
+/// concurrent cold `B > 1` wave) right before a cold slot runs its first prefill chunk.
+pub(in crate::serve) fn late_bind_radix_prefix(
+    radix: &mut RadixPrefixCache,
+    clock: u64,
+    slot: &mut EngineSlot,
+    act: &mut ActiveJob,
+    allow_prefix_reuse: bool,
+) -> Option<usize> {
+    let prompt_len = act.job.prompt_tokens.len();
+    if act.prefill_pos != 0
+        || act.reused_tokens != 0
+        || !allow_prefix_reuse
+        || !act.job.cache_prompt
+        || prompt_len <= 1
+    {
+        return None;
+    }
+    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, prompt_len - 1, clock)?;
+    if rn == 0 {
+        return None;
+    }
+    import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp).ok()?;
+    act.reused_tokens = rn;
+    act.prefill_pos = rn;
+    for anch in [
+        &mut act.sys_anchor_at,
+        &mut act.shared_anchor_at,
+        &mut act.body_anchor_at,
+        &mut act.prompt_anchor_at,
+    ] {
+        if anch.is_some_and(|n| n <= rn) {
+            *anch = None;
+        }
+    }
+    eprintln!(
+        "[slot {}] req #{}: late-bound radix prefix ({rn} tokens)",
+        slot.id, act.job.req_id
+    );
+    Some(rn)
+}
+
+/// Longest common prefix between `prompt` and any peer prompt (capped at `max_reuse`).
+pub(in crate::serve) fn peer_prefix_lcp(
+    prompt: &[u32],
+    max_reuse: usize,
+    peer_prompts: &[Vec<u32>],
+    self_idx: usize,
+    slots: &[EngineSlot],
+) -> usize {
+    let mut best = 0usize;
+    for (i, other) in peer_prompts.iter().enumerate() {
+        if i != self_idx {
+            best = best.max(common_prefix_len(prompt, other).min(max_reuse));
+        }
+    }
+    for s in slots {
+        if let Some(a) = s.active.as_ref() {
+            best = best.max(common_prefix_len(prompt, &a.job.prompt_tokens).min(max_reuse));
+        }
+    }
+    if best >= MIN_LEARNED_PREFIX_TOKENS { best } else { 0 }
+}
 
 pub(in crate::serve) fn plan_slot_reuse(
     slot: &EngineSlot,

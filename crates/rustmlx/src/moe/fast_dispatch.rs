@@ -157,9 +157,8 @@ pub(super) fn try_encode_act(
         return Ok(None);
     }
     p.aux = u32::from(is_geglu);
-    if rows >= super::FAST_GATHER_BUCKET_MIN_ROWS {
-        let small = rows <= e * super::GATHER_SMALL_ROWS_PER_EXPERT;
-        let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
+    if super::use_fast_bucketed_moe(rows, e) {
+        let bm = MatmulParams::SMALL_TILE_M;
         let max_items = rows.div_ceil(bm) + e + 1;
         if max_items > 65535 {
             return Err(Error::Unsupported(format!(

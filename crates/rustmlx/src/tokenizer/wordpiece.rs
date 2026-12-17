@@ -426,6 +426,7 @@ impl WordPiece {
         let bc = byte_chars();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Some(Tokenizer {
+            instance_id: super::next_tokenizer_id(),
             vocab,
             id_to_token,
             merges: HashMap::new(),
@@ -599,6 +600,7 @@ impl WordPiece {
         let bc = byte_chars();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Some(Tokenizer {
+            instance_id: super::next_tokenizer_id(),
             vocab,
             id_to_token: tokens.iter().map(|t| Some(t.clone())).collect(),
             merges: HashMap::new(),

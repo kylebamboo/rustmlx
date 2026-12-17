@@ -391,6 +391,7 @@ impl Tokenizer {
         let verbatim_ids: HashSet<u32> = added.iter().map(|t| t.id).collect();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
+            instance_id: super::next_tokenizer_id(),
             vocab,
             id_to_token: tokens.iter().map(|t| Some(t.clone())).collect(),
             merges,

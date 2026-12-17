@@ -355,8 +355,9 @@ pub fn run_engine_loop(
             (admit_jobs, embed_jobs, rerank_jobs)
         };
 
-        let mut admit_iter = admit_jobs.into_iter();
-        while let Some(job) = admit_iter.next() {
+        let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|j| j.prompt_tokens.clone()).collect();
+        let mut admit_iter = admit_jobs.into_iter().enumerate();
+        while let Some((admit_i, job)) = admit_iter.next() {
             if job.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
@@ -368,7 +369,7 @@ pub fn run_engine_loop(
             };
             let Some(slot_idx) = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse) else {
                 if let Ok(mut g) = sched.inner.lock() {
-                    let rest: Vec<GenerationJob> = admit_iter.collect();
+                    let rest: Vec<GenerationJob> = admit_iter.map(|(_, j)| j).collect();
                     for rem in rest.into_iter().rev() {
                         g.pending.push_front(rem);
                     }
@@ -377,6 +378,11 @@ pub fn run_engine_loop(
                 break;
             };
             clock += 1;
+            let peer_lcp = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
+                super::radix::peer_prefix_lcp(&job.prompt_tokens, max_reuse, &admit_prompts, admit_i, &slots)
+            } else {
+                0
+            };
             let slot = &mut slots[slot_idx];
             slot.last_used = clock;
             let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
@@ -389,7 +395,7 @@ pub fn run_engine_loop(
             } else {
                 0
             };
-            let prev_lcp = slot_lcp.max(radix_lcp);
+            let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
             let plan = plan_slot_reuse(slot, &job, allow_prefix_reuse);
             let radix_hit = if allow_prefix_reuse && job.cache_prompt {
                 radix.lookup(&job.prompt_tokens, max_reuse, clock)
@@ -397,45 +403,25 @@ pub fn run_engine_loop(
                 None
             };
             let reused = match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
-                Some((rn, shared_pfx, shared_mtp)) => match slot.cache.import_shared_prefix(&shared_pfx) {
-                    Ok(()) => {
-                        slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                        if slot.mtp_state.is_some() {
-                            match shared_mtp {
-                                Some((ms, lhc)) => {
-                                    slot.mtp_state = Some(ms);
-                                    slot.mtp_last_hc = Some(lhc);
-                                }
-                                None => {
-                                    if let Some(ms) = slot.mtp_state.as_mut() {
-                                        ms.clear();
-                                    }
-                                    slot.mtp_last_hc = None;
-                                }
-                            }
-                        }
-                        slot.cached_tokens.clear();
-                        slot.cached_tokens.extend_from_slice(&job.prompt_tokens[..rn]);
-                        slot.system_anchor = None;
-                        slot.shared_anchor = Some(super::radix::PrefixAnchor {
-                            tokens: job.prompt_tokens[..rn].to_vec(),
-                            snap: shared_pfx.snapshot().clone(),
-                            mtp_last_hc: slot.mtp_last_hc.clone(),
-                        });
-                        slot.body_anchor = None;
-                        slot.prompt_anchor = None;
-                        rn
-                    }
-                    Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                Some((rn, shared_pfx, shared_mtp)) => {
+                    match super::radix::import_radix_hit_into_slot(slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp) {
                         Ok(n) => n,
-                        Err(e) => {
-                            let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                            continue;
-                        }
-                    },
-                },
+                        Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                                continue;
+                            }
+                        },
+                    }
+                }
                 None => match apply_reuse_plan(model, kv_cfg, slot, plan) {
-                    Ok(n) => n,
+                    Ok(n) => {
+                        if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state() {
+                            radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], &slot.cache);
+                        }
+                        n
+                    }
                     Err(e) => {
                         let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
                         continue;

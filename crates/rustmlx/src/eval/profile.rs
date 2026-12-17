@@ -82,6 +82,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastFlashAttention { .. } => "t1_flash_attn".into(),
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),
         Prim::FastRelSinkAttention { .. } => "t1_rel_sink_attn".into(),
+        Prim::FastShortConv { .. } => "t1_shortconv".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::FastMhcPreMix => "t1_mhc_pre".into(),

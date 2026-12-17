@@ -367,6 +367,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             crate::glm5::mhc_t1::run_mhc_sinkhorn_post_cpu(iters, node, inputs, ins)?
         }
         Prim::FastKda => crate::linear::run_cpu(Prim::GatedDeltaRule, inputs, ins)?,
+        Prim::FastShortConv { .. } => {
+            return Err(Error::Unsupported("FastShortConv is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

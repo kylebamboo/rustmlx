@@ -379,7 +379,9 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     }
     if let Some(mu) = &model.muse {
         for ml in &mu.layers {
-            lin(&ml.attn_gate, &mut v);
+            if let Some(ag) = &ml.attn_gate {
+                lin(ag, &mut v);
+            }
             v.extend([ml.post_attn_norm.weight.clone(), ml.post_ffn_norm.weight.clone()]);
         }
     }
@@ -465,6 +467,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             }
             for sc in [&il.k_conv, &il.v_conv, &il.attn_post_conv, &il.ffn_post_conv] {
                 v.extend(sc.taps.iter().cloned());
+                v.push(sc.w_kc.clone());
             }
         }
         for ll in &ink.loop_layers {

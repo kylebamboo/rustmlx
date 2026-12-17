@@ -353,6 +353,50 @@ impl KvCache {
         self.capture_spec_steps = false;
     }
 
+    /// True when `self` and `shared` are the exact two sole holders (`Arc<Node>` strong count == 2
+    /// and underlying `Arc<Storage>` strong count == 1, i.e. no sibling view or slot) of every
+    /// KV/MLA store buffer, so dropping `shared` from `RadixPrefixCache` lets subsequent
+    /// `WriteSlice` ops donate buffers in-place (`0 B` CoW copy) without affecting any sibling slot.
+    pub(crate) fn shares_stateless_kv_exclusively_with(&self, shared: &KvSharedPrefix) -> bool {
+        if self.has_recurrent_state()
+            || shared.has_recurrent_state()
+            || self.layers.len() != shared.layers.len()
+            || self.mla_kv.len() != shared.mla_kv.len()
+        {
+            return false;
+        }
+        let mut any = false;
+        for (mine, theirs) in self.layers.iter().zip(&shared.layers) {
+            match (mine, theirs) {
+                (Some((mk, mv)), Some((sk, sv))) => {
+                    if mk.ptr_id() != sk.ptr_id()
+                        || mv.ptr_id() != sv.ptr_id()
+                        || !mk.donatable(2, 1)
+                        || !mv.donatable(2, 1)
+                    {
+                        return false;
+                    }
+                    any = true;
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        for (mine, theirs) in self.mla_kv.iter().zip(&shared.mla_kv) {
+            match (mine, theirs) {
+                (Some(mz), Some(sz)) => {
+                    if mz.ptr_id() != sz.ptr_id() || !mz.donatable(2, 1) {
+                        return false;
+                    }
+                    any = true;
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        any
+    }
+
     /// True when any layer holds non-positional recurrent/convolutional state (`GatedDeltaNet`,
     /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
     /// arbitrarily without a [`KvPrefixSnapshot`].

@@ -662,6 +662,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastMhcPreMix => [32, 0],
         Prim::FastMhcSinkhornPost { .. } => [33, 0],
         Prim::FastKda => [34, 0],
+        Prim::FastShortConv { .. } => [35, 0],
         _ => [0xfe, 0],
     }
 }

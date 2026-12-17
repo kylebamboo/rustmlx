@@ -31,8 +31,9 @@ pub struct MuseConfig {
 
 /// Per-layer Muse-Glimmer projections and post-branch norms beyond [`crate::nn::Block`].
 pub struct MuseLayerExtra {
-    /// `blk.{i}.attn_gate.weight` (`model.layers.{i}.self_attn.gate_proj`, `[H * head_dim, D]`).
-    pub attn_gate: Linear,
+    /// `blk.{i}.attn_gate.weight` (`model.layers.{i}.self_attn.gate_proj`, `[H * head_dim, D]`);
+    /// `None` once fused into `a.qkv` as the 4th output (`[Q, K, V, AttnGate]`).
+    pub attn_gate: Option<Linear>,
     /// `blk.{i}.post_attention_norm.weight` (`eps = 1e-8`).
     pub post_attn_norm: RmsNorm,
     /// `blk.{i}.post_ffw_norm.weight` (`eps = 1e-8`).
@@ -155,9 +156,24 @@ pub(crate) fn forward_hidden_tapped(
             return Err(Error::Internal("Muse-Glimmer layer has non-attention mixer".into()));
         };
         let h = layer.input_norm.forward(&x)?;
-        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, model.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-        let [yq, yk, yv] = qkv.as_slice() else {
-            return Err(Error::Internal("qkv yields three outputs".into()));
+        let qkv_raw = a.qkv.forward_with(&h, model.effective_matmul())?;
+        let (yq, yk, yv, fused_gate) = if qkv_raw.len() == 4 {
+            let mut qkv = crate::lora::adapt_all(
+                qkv_raw,
+                &h,
+                &[lora(M::Q), lora(M::K), lora(M::V), lora(M::AttnGate)],
+            )?;
+            let g_raw = qkv.pop().ok_or_else(|| Error::Internal("qkv_gate yields four outputs".into()))?;
+            let [yq, yk, yv]: [Array; 3] = qkv
+                .try_into()
+                .map_err(|_| Error::Internal("qkv_gate yields four outputs".into()))?;
+            (yq, yk, yv, Some(g_raw))
+        } else {
+            let qkv = crate::lora::adapt_all(qkv_raw, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let [yq, yk, yv]: [Array; 3] = qkv
+                .try_into()
+                .map_err(|_| Error::Internal("qkv yields three outputs".into()))?;
+            (yq, yk, yv, None)
         };
 
         let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
@@ -168,9 +184,9 @@ pub(crate) fn forward_hidden_tapped(
             };
             y.try_transpose(&[0, 2, 1, 3])
         };
-        let mut q = heads(yq, c.num_heads, &a.q_norm)?;
-        let mut k = heads(yk, c.num_kv_heads, &a.k_norm)?;
-        let v = heads(yv, c.num_kv_heads, &None)?;
+        let mut q = heads(&yq, c.num_heads, &a.q_norm)?;
+        let mut k = heads(&yk, c.num_kv_heads, &a.k_norm)?;
+        let v = heads(&yv, c.num_kv_heads, &None)?;
 
         let is_swa = mu.config.is_swa[i];
         let window = if is_swa { swa_w } else { 0 };
@@ -192,13 +208,20 @@ pub(crate) fn forward_hidden_tapped(
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
 
         // Pre-o_proj sigmoid attention gate from pre-attention normed `h` (§2.2 step 5)
-        let [g_raw] = crate::lora::adapt_all(
-            vec![ml.attn_gate.forward_with(&h, model.effective_matmul())?],
-            &h,
-            &[lora(M::AttnGate)],
-        )?
-        .try_into()
-        .map_err(|_| Error::Internal("attn_gate yields one output".into()))?;
+        let g_raw = match fused_gate {
+            Some(g) => g,
+            None => {
+                let ag = ml.attn_gate.as_ref().ok_or_else(|| Error::Internal("Muse attn_gate missing".into()))?;
+                let [g] = crate::lora::adapt_all(
+                    vec![ag.forward_with(&h, model.effective_matmul())?],
+                    &h,
+                    &[lora(M::AttnGate)],
+                )?
+                .try_into()
+                .map_err(|_| Error::Internal("attn_gate yields one output".into()))?;
+                g
+            }
+        };
         let gate = sigmoid_f32(&g_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
         let o_gated = o.try_binary(&gate, BinaryOp::Mul)?;
 

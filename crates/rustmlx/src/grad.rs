@@ -328,6 +328,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastFlashAttention { .. }
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. }
+        | Prim::FastShortConv { .. }
         | Prim::FastMlaAttention { .. }
         | Prim::FastMhcPreMix
         | Prim::FastMhcSinkhornPost { .. }

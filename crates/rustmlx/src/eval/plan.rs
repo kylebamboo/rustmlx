@@ -60,15 +60,16 @@ fn meta(key: &mut Vec<u64>, a: &Array) {
 
 /// Liveness, roles and the key (module docs). Each node's state is read once, under its lock,
 /// without cloning its inputs (so no temporary handle counts as a holder).
+/// `users` is left empty here and built lazily by [`Liveness::ensure_users`] only on a
+/// `PLAN_CACHE` miss (or debug verification), avoiding `N` heap `Vec` allocations per cache hit.
 pub(super) fn liveness(order: &[Array], pos: &super::order::Positions, roots: &HashSet<*const Node>) -> Liveness {
     let n = order.len();
-    let mut users: Vec<Vec<usize>> = vec![vec![]; n];
     let mut uses: Vec<usize> = vec![0; n];
     let mut roles: Vec<Role> = Vec::with_capacity(n);
     // an external's identity (by first appearance) and whether its metadata is in the key yet
     let mut ext_ids: HashMap<*const Node, (u64, bool), super::order::PtrHash> = HashMap::default();
     let mut key: Vec<u64> = Vec::with_capacity(n * 8);
-    for (i, a) in order.iter().enumerate() {
+    for a in order {
         let state = a.0.state();
         // a node evaluated concurrently: opaque, no inputs
         let (prim, inputs, role): (Prim, &[Array], Role) = match &*state {
@@ -84,9 +85,6 @@ pub(super) fn liveness(order: &[Array], pos: &super::order::Positions, roots: &H
         for inp in inputs {
             if let Some(&p) = pos.get(&inp.ptr_id()) {
                 uses[p] += 1;
-                if users[p].last() != Some(&i) {
-                    users[p].push(i);
-                }
                 key.push(p as u64);
                 // an opaque input of a non-opaque node: planning reads its metadata here
                 if open && roles[p] == Role::Opaque {
@@ -107,7 +105,29 @@ pub(super) fn liveness(order: &[Array], pos: &super::order::Positions, roots: &H
     }
     let keep: Vec<bool> = order.iter().enumerate().map(|(i, a)| roots.contains(&a.ptr_id()) || a.ref_count() > 1 + uses[i]).collect();
     key.extend(keep.iter().map(|&k| u64::from(k)));
-    Liveness { users, keep, roles, key }
+    Liveness { users: Vec::new(), keep, roles, key }
+}
+
+impl Liveness {
+    fn ensure_users(&mut self, order: &[Array], pos: &super::order::Positions) {
+        if !self.users.is_empty() || order.is_empty() {
+            return;
+        }
+        let mut users: Vec<Vec<usize>> = vec![vec![]; order.len()];
+        for (i, a) in order.iter().enumerate() {
+            let state = a.0.state();
+            if let State::Pending { inputs, .. } = &*state {
+                for inp in inputs {
+                    if let Some(&p) = pos.get(&inp.ptr_id())
+                        && users[p].last() != Some(&i)
+                    {
+                        users[p].push(i);
+                    }
+                }
+            }
+        }
+        self.users = users;
+    }
 }
 
 /// Bound regions: `region_of[i]` for each node, and each region ready to run (None: it runs
@@ -134,10 +154,14 @@ pub(super) fn regions(ctx: &kernels::Context, order: &[Array], pos: &super::orde
     let specs: Vec<Option<Arc<RegionSpec>>> = match &cached {
         Some(specs) => {
             #[cfg(debug_assertions)]
-            verify_hit(ctx, order, pos, &live, specs)?;
+            {
+                live.ensure_users(order, pos);
+                verify_hit(ctx, order, pos, &live, specs)?;
+            }
             specs.as_ref().clone()
         }
         None => {
+            live.ensure_users(order, pos);
             let (specs, transient) = plan_regions(ctx, order, pos, &live);
             // cache only a plan of the whole graph as it was keyed: no node evaluated
             // concurrently during planning (that would shrink or break regions just once); the

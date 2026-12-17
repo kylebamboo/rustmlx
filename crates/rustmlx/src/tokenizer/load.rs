@@ -173,6 +173,7 @@ impl Tokenizer {
         let (prefix, suffix) = post_processor(get("post_processor"), &mut templates)?;
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
+            instance_id: super::next_tokenizer_id(),
             vocab,
             id_to_token,
             merges,

@@ -144,7 +144,7 @@ impl Gguf {
             let (post_ffn_norm, pfn_w) = load_norm(&format!("blk.{i}.post_ffw_norm.weight"), c.hidden_size, mu.post_norm_eps)?;
             to_eval.push(pan_w);
             to_eval.push(pfn_w);
-            layers.push(MuseLayerExtra { attn_gate, post_attn_norm, post_ffn_norm });
+            layers.push(MuseLayerExtra { attn_gate: Some(attn_gate), post_attn_norm, post_ffn_norm });
         }
         if !to_eval.is_empty() {
             let refs: Vec<&Array> = to_eval.iter().collect();

@@ -57,7 +57,8 @@ pub(crate) fn encode_gpu(
 ) -> Result<usize> {
     let p = matmul_params(&inputs[0], &inputs[1])?;
     let tag = matmul::dtype_tag(inputs[0].dtype(), node.dtype());
-    if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_gemm(p.m) || p.k == 0 {
+    let allow_sk_m4 = p.m >= 4 && p.m <= 32 && p.k >= 512;
+    if !ctx.caps.simdgroup_f16_f32 || (!super::params::use_t1_gemm(p.m) && !allow_sk_m4) || p.k == 0 {
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -133,6 +134,17 @@ pub(crate) fn encode_gpu(
                 return Ok(2);
             }
         }
+    }
+
+    if !super::params::use_t1_gemm(p.m) {
+        let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, out.buffer(), 0);
+        enc.set_bytes(3, &p.to_bytes());
+        matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
+        return Ok(1);
     }
 
     let (bm, bn, tg_threads, kname) = if p.m <= 16 {

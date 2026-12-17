@@ -242,7 +242,14 @@ impl DoraBase {
             Module::AttnGate => {
                 let muse = model.muse.as_ref().ok_or_else(|| Error::Internal("AttnGate without MuseExtra".into()))?;
                 let ml = muse.layers.get(layer_idx).ok_or_else(|| Error::Internal("MuseExtra layer out of bounds".into()))?;
-                from_linear_slice(&ml.attn_gate, 0, ml.attn_gate.out_features(), None)
+                if let Some(ag) = &ml.attn_gate {
+                    from_linear_slice(ag, 0, ag.out_features(), None)
+                } else {
+                    let Mixer::Attention(a) = &block.mixer else {
+                        return Err(Error::Internal(format!("layer {layer_idx} has non-attention mixer for AttnGate")));
+                    };
+                    from_projections(&a.qkv, 3)
+                }
             }
             Module::InProjQkv | Module::InProjZ | Module::InProjB | Module::InProjA | Module::OutProj => {
                 let Mixer::Linear(la) = &block.mixer else {

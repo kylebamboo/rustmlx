@@ -10,7 +10,38 @@ use crate::serve::tools::{ToolChoice, ToolDef, ToolFamily, apply_tools_to_messag
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::jinja::{ChatTemplate, Value, presets};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+
+const RENDER_TOK_CACHE_CAP: usize = 32;
+type RenderTokKey = (u64, [u8; 32], usize);
+type RenderTokCache = Mutex<VecDeque<(RenderTokKey, Vec<u32>)>>;
+
+fn encode_rendered_cached(tok: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
+    static CACHE: OnceLock<RenderTokCache> = OnceLock::new();
+    let key: RenderTokKey = (
+        tok.instance_id(),
+        crate::sha256::sha256(rendered.as_bytes()),
+        rendered.len(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(RENDER_TOK_CACHE_CAP)));
+    if let Ok(mut g) = cache.lock()
+        && let Some(pos) = g.iter().position(|(k, _)| *k == key)
+        && let Some((k, toks)) = g.remove(pos)
+    {
+        let out = toks.clone();
+        g.push_back((k, toks));
+        return Ok(out);
+    }
+    let toks = tok.encode_rendered_chat(rendered)?;
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= RENDER_TOK_CACHE_CAP {
+            g.pop_front();
+        }
+        g.push_back((key, toks.clone()));
+    }
+    Ok(toks)
+}
 
 /// Pre-parsed server-level Jinja2 configuration shared across all HTTP worker threads.
 #[derive(Clone, Debug)]
@@ -249,7 +280,7 @@ impl ChatRenderConfig {
             rendered.push_str(" to=user<|message|>");
         }
 
-        let tokens = tok.encode_rendered_chat(&rendered)?;
+        let tokens = encode_rendered_cached(tok, &rendered)?;
         if tokens.is_empty() {
             return Err(Error::InvalidArgument(
                 "rendered Jinja chat prompt encoded to 0 tokens".into(),
@@ -271,14 +302,14 @@ impl ChatRenderConfig {
             if let Ok(sys_str) =
                 render_with_msgs(tmpl, &base_ctx, &canon_for_prefixes[..leading_sys], false)
                 && !sys_str.is_empty()
-                && let Ok(sys_toks) = tok.encode_rendered_chat(&sys_str)
+                && let Ok(sys_toks) = encode_rendered_cached(tok, &sys_str)
             {
                 system_prefix_len = token_lcp(&tokens, &sys_toks);
             }
         } else if leading_sys == 0
             && let Ok(empty_str) = render_with_msgs(tmpl, &base_ctx, &[], false)
             && !empty_str.is_empty()
-            && let Ok(empty_toks) = tok.encode_rendered_chat(&empty_str)
+            && let Ok(empty_toks) = encode_rendered_cached(tok, &empty_str)
         {
             system_prefix_len = token_lcp(&tokens, &empty_toks);
         }
@@ -301,7 +332,7 @@ impl ChatRenderConfig {
             }
             if let Ok(cc_str) = render_with_msgs(tmpl, &base_ctx, &sub, false)
                 && !cc_str.is_empty()
-                && let Ok(cc_toks) = tok.encode_rendered_chat(&cc_str)
+                && let Ok(cc_toks) = encode_rendered_cached(tok, &cc_str)
             {
                 let lcp = token_lcp(&tokens, &cc_toks);
                 if lcp > 0 && lcp < tokens.len() {

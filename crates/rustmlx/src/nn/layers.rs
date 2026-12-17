@@ -394,6 +394,43 @@ impl Projections {
         Ok(Projections::Separate(parts))
     }
 
+    /// Append one more projection `extra` sharing the same input, fusing it into an existing
+    /// compatible `Fused` or `Grouped` stack (e.g. Muse-Glimmer `[Q, K, V, AttnGate]`) without
+    /// duplicating weights.
+    pub(crate) fn append(self, extra: Linear) -> Result<Projections> {
+        let extra_out = extra.out_features();
+        match self {
+            Projections::Fused { layer, mut sizes } => {
+                if layer.can_fuse(&extra)
+                    && let Some(merged) = Linear::fuse(&[&layer, &extra])?
+                {
+                    sizes.push(extra_out);
+                    return Ok(Projections::Fused { layer: merged, sizes });
+                }
+                let n = sizes.len();
+                let meta: Vec<(usize, usize)> = sizes.into_iter().enumerate().collect();
+                Ok(Projections::Grouped { groups: vec![(layer, meta), (extra, vec![(n, extra_out)])], count: n + 1 })
+            }
+            Projections::Grouped { mut groups, count } => {
+                for (layer, meta) in &mut groups {
+                    if layer.can_fuse(&extra)
+                        && let Some(merged) = Linear::fuse(&[layer, &extra])?
+                    {
+                        *layer = merged;
+                        meta.push((count, extra_out));
+                        return Ok(Projections::Grouped { groups, count: count + 1 });
+                    }
+                }
+                groups.push((extra, vec![(count, extra_out)]));
+                Ok(Projections::Grouped { groups, count: count + 1 })
+            }
+            Projections::Separate(mut parts) => {
+                parts.push(extra);
+                Projections::new(parts)
+            }
+        }
+    }
+
     /// Each projection of `x`, in order.
     pub fn forward(&self, x: &Array) -> Result<Vec<Array>> {
         self.forward_with(x, crate::MatmulImpl::Exact)

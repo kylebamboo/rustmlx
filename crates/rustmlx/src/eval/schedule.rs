@@ -1,5 +1,6 @@
 //! GPU command-buffer batching, concurrent hazard barriers, and node dispatch encoding.
 
+use super::order::PtrHash;
 use super::timeline;
 use crate::alloc::Storage;
 use crate::array::Array;
@@ -49,15 +50,15 @@ pub(super) struct OpenBatch {
     enc: Option<ComputeEncoder>,
     cb: Option<CommandBuffer>,
     /// Storages read / written by the dispatches since the last barrier.
-    read: HashSet<usize>,
-    written: HashSet<usize>,
+    read: HashSet<usize, PtrHash>,
+    written: HashSet<usize, PtrHash>,
 }
 
 impl OpenBatch {
     pub(super) fn new(ctx: &kernels::Context) -> Result<OpenBatch> {
         let cb = ctx.queue.command_buffer()?;
         let enc = cb.compute_encoder_concurrent()?;
-        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), read: HashSet::new(), written: HashSet::new() })
+        Ok(OpenBatch { enc: Some(enc), cb: Some(cb), read: HashSet::default(), written: HashSet::default() })
     }
 
     fn encoder(&self) -> Result<&ComputeEncoder> {
@@ -113,13 +114,20 @@ pub(crate) struct NodeEncoder<'a> {
     /// barriers this encoder inserted (one before each dispatch after the first)
     barriers: std::cell::Cell<usize>,
     /// addresses of every buffer bound for this node, checked against the declared reads,
-    /// writes and scratch by `check_bindings`
+    /// writes and scratch by `check_bindings` in debug builds
+    #[cfg(debug_assertions)]
     bound: std::cell::RefCell<Vec<usize>>,
 }
 
 impl<'a> NodeEncoder<'a> {
     fn new(enc: &'a ComputeEncoder) -> NodeEncoder<'a> {
-        NodeEncoder { enc, dispatches: std::cell::Cell::new(0), barriers: std::cell::Cell::new(0), bound: std::cell::RefCell::new(vec![]) }
+        NodeEncoder {
+            enc,
+            dispatches: std::cell::Cell::new(0),
+            barriers: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            bound: std::cell::RefCell::new(vec![]),
+        }
     }
 
     pub(super) fn dispatch_count(&self) -> usize {
@@ -129,12 +137,19 @@ impl<'a> NodeEncoder<'a> {
     /// Every bound buffer must be one the node declared to `OpenBatch::order` (a read or a
     /// write) or scratch it allocated itself: an undeclared buffer would escape the hazard
     /// tracking and could overlap its producer under the concurrent scheduler.
+    #[cfg(debug_assertions)]
     pub(super) fn check_bindings(&self, declared: &[&Storage], scratch: &[Arc<Storage>]) -> Result<()> {
         let ok = |a: usize| declared.iter().any(|s| buffer_addr(s.buffer()) == a) || scratch.iter().any(|s| buffer_addr(s.buffer()) == a);
         match self.bound.borrow().iter().find(|&&a| !ok(a)) {
             Some(_) => Err(Error::Internal("a node bound a buffer it did not declare to the scheduler".into())),
             None => Ok(()),
         }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    pub(super) fn check_bindings(&self, _declared: &[&Storage], _scratch: &[Arc<Storage>]) -> Result<()> {
+        Ok(())
     }
 
     fn before_dispatch(&self) {
@@ -156,6 +171,7 @@ impl<'a> NodeEncoder<'a> {
         indirect_offset: usize,
         threads_per_group: MTLSize,
     ) {
+        #[cfg(debug_assertions)]
         self.bound.borrow_mut().push(buffer_addr(indirect));
         self.before_dispatch();
         self.enc.dispatch_threadgroups_indirect(indirect, indirect_offset, threads_per_group);
@@ -167,6 +183,7 @@ impl<'a> NodeEncoder<'a> {
     }
 }
 
+#[cfg(debug_assertions)]
 pub(super) fn buffer_addr(b: &kernels::metal::Buffer) -> usize {
     std::ptr::from_ref(b) as usize
 }
@@ -180,11 +197,13 @@ impl NodeEncoder<'_> {
     }
 
     pub(crate) fn set_buffer(&self, index: usize, buf: &kernels::metal::Buffer, offset: usize) {
+        #[cfg(debug_assertions)]
         self.bound.borrow_mut().push(buffer_addr(buf));
         self.enc.set_buffer(index, buf, offset);
     }
 
     pub(crate) fn use_resource(&self, buf: &kernels::metal::Buffer, write: bool) {
+        #[cfg(debug_assertions)]
         self.bound.borrow_mut().push(buffer_addr(buf));
         self.enc.use_resource(buf, write);
     }

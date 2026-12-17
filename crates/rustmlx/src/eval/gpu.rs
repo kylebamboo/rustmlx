@@ -512,6 +512,9 @@ pub(super) fn encode_gpu(
         Prim::FastRelSinkAttention { tk, offset, window, extent } => {
             dispatches = super::fast_attn::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
         }
+        Prim::FastShortConv { k, h_kv, scale_bits } => {
+            dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;
+        }
         Prim::MlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
         }

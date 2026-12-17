@@ -107,7 +107,7 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 mod reuse;
-pub(super) use reuse::{apply_reuse_plan, plan_slot_reuse, select_idle_slot};
+pub(super) use reuse::{apply_reuse_plan, import_radix_hit_into_slot, peer_prefix_lcp, plan_slot_reuse, select_idle_slot};
 
 fn next_prefill_end(
     pos: usize,
@@ -335,6 +335,7 @@ pub(super) fn step_slot(
         .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
+        reuse::late_bind_radix_prefix(radix, clock, slot, act, allow_prefix_reuse);
         let end = next_prefill_end(
             act.prefill_pos,
             prefill_chunk,
@@ -597,17 +598,17 @@ pub(super) fn step_slot(
             crate::eval(&roots)?;
         }
         slot.cached_tokens.push(sampled);
-        act.mtp_stats.draft_steps += 1;
-        act.mtp_stats.proposed += draft.len();
+        let mut step_accepted = 0usize;
         for (i, &d_tok) in draft.iter().enumerate() {
             let row = all_logits.try_slice(0, i, i + 1)?;
             let g_step = act.grammar_session.as_mut().zip(vocab_trie);
             let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens)?;
             let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
             if v_tok == d_tok {
-                act.mtp_stats.accepted += 1;
+                step_accepted += 1;
             }
             if done || v_tok != d_tok {
+                act.mtp_stats.record_step(draft.len(), step_accepted);
                 let keep = base_len + 1 + i;
                 slot.cache.truncate_speculative(keep)?;
                 slot.cached_tokens.truncate(keep);
@@ -632,6 +633,7 @@ pub(super) fn step_slot(
             }
             slot.cached_tokens.push(v_tok);
         }
+        act.mtp_stats.record_step(draft.len(), step_accepted);
         slot.cache.clear_speculative();
         let n_d = draft.len();
         let mtp_in = batch_hc.try_slice(1, 0, n_d)?;

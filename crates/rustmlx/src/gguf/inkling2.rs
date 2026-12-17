@@ -301,6 +301,7 @@ impl Gguf {
             for tap in &mut sw.taps {
                 *tap = detach(tap.clone())?;
             }
+            sw.w_kc = detach(sw.w_kc)?;
             Ok(sw)
         };
 

@@ -100,6 +100,7 @@ pub fn nope_temp_scale(pos: usize, floor_scale: usize, attn_scale: f32) -> f32 {
 /// `chunk`: each chunk `c` attends only to keys `[c * chunk .. min((c + 1) * chunk, need))` via
 /// fused `AttnImpl::Exact` (zero mask/score tensor explosion, bounded `<= chunk` widened K/V slice;
 /// docs/FP_CONTRACT_LLAMA4.md §1.2).
+#[allow(clippy::too_many_arguments)]
 fn attend_disjoint_chunks(
     q: &Array,
     k_store: &Array,
@@ -108,8 +109,10 @@ fn attend_disjoint_chunks(
     offset: usize,
     chunk: usize,
     dt: Dtype,
+    fast_attn: bool,
 ) -> Result<Array> {
     let t_q = q.shape()[2];
+    let d = q.shape()[3];
     let need = offset + t_q;
     let first_c = offset / chunk;
     let last_c = (need - 1) / chunk;
@@ -125,7 +128,17 @@ fn attend_disjoint_chunks(
         let vs = v_store.try_slice(2, c_start, c_end)?;
         let ku = if ks.dtype() == dt { ks } else { crate::kvcache::store::widened(&ks, dt)? };
         let vu = if vs.dtype() == dt { vs } else { crate::kvcache::store::widened(&vs, dt)? };
-        parts.push(AttnImpl::Exact.attend(&q_sub, &ku, &vu, scale, AttnMask::Causal { offset: local_off, window: 0 })?);
+        let mask = AttnMask::Causal { offset: local_off, window: 0 };
+        let use_t1 = fast_attn
+            && q_sub.device() == crate::Device::Gpu
+            && matches!(d, 64 | 128 | 256 | 512)
+            && (q_sub.shape()[2] >= 16 || (q_sub.shape()[2] <= 4 && ku.shape()[2] >= 256));
+        let part = if use_t1 {
+            Array::try_fast_flash_attention(&q_sub, &ku, &vu, scale, mask)?
+        } else {
+            AttnImpl::Exact.attend(&q_sub, &ku, &vu, scale, mask)?
+        };
+        parts.push(part);
     }
     if parts.len() == 1 {
         Ok(parts.swap_remove(0))
@@ -232,10 +245,11 @@ pub(crate) fn forward_hidden_tapped(
             q = q.try_binary(tp, BinaryOp::Mul)?;
         }
 
+        let fast_attn = model.exec_mode == crate::ExecMode::Fast;
         let chunk_sz = if use_rope { l4.config.attn_chunk_size } else { 0 };
         let o = if chunk_sz > 0 && need > chunk_sz {
             match cache.as_deref() {
-                None => attend_disjoint_chunks(&q, &k, &v, scale, offset, chunk_sz, dt)?,
+                None => attend_disjoint_chunks(&q, &k, &v, scale, offset, chunk_sz, dt, fast_attn)?,
                 Some(ca) => {
                     if ca.poisoned {
                         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
@@ -244,7 +258,7 @@ pub(crate) fn forward_hidden_tapped(
                     let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                     let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
-                    let o = attend_disjoint_chunks(&q, &kb, &vb, scale, offset, chunk_sz, dt)?;
+                    let o = attend_disjoint_chunks(&q, &kb, &vb, scale, offset, chunk_sz, dt, fast_attn)?;
                     new_kv.push(Some((kb, vb)));
                     o
                 }
@@ -253,7 +267,7 @@ pub(crate) fn forward_hidden_tapped(
             match cache.as_deref() {
                 None => AttnImpl::Exact.attend(&q, &k, &v, scale, causal_mask)?,
                 Some(ca) => {
-                    let (o, kv) = ca.attend(i, &q, &k, &v, scale, model.attn_impl)?;
+                    let (o, kv) = ca.attend_mode(i, &q, &k, &v, scale, model.attn_impl, fast_attn)?;
                     new_kv.push(Some(kv));
                     o
                 }

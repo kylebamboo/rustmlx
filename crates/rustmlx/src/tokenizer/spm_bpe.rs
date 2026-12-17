@@ -7,13 +7,40 @@
 use crate::{Error, Result};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const TYPE_BYTE: i32 = 6;
+const NO_ID: u32 = u32::MAX;
+
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {}
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FastU64Hasher>>;
+
+#[inline]
+fn pair_key(l: u32, r: u32) -> u64 {
+    (u64::from(l) << 32) | u64::from(r)
+}
 
 enum SpmRules {
     Gemma4 {
-        /// `"left right"` -> merge rank `0..n_merges`.
-        merges: HashMap<String, u32>,
+        /// Packed `(left_id, right_id) -> (rank, merged_id)` fast table when all merges are in vocab.
+        id_merges: Option<FastU64Map<(u32, u32)>>,
+        /// Fallback `"left right"` -> merge rank `0..n_merges` when a synthetic merge lacks a vocab id.
+        str_merges: HashMap<String, u32>,
     },
     Llama {
         /// Per-token merge scores (`tokenizer.ggml.scores`, normalized so `-0.0 -> +0.0`, no `NaN`).
@@ -117,19 +144,46 @@ impl SpmBpe {
         vocab: &HashMap<String, u32>,
         merge_list: &[String],
     ) -> Result<SpmBpe> {
-        let mut merges = HashMap::with_capacity(merge_list.len());
+        let mut seen = HashMap::with_capacity(merge_list.len());
+        let mut id_map: FastU64Map<(u32, u32)> = FastU64Map::with_capacity_and_hasher(
+            merge_list.len(),
+            BuildHasherDefault::default(),
+        );
+        let mut all_in_vocab = true;
+        let mut joined = String::new();
         for (rank, m) in merge_list.iter().enumerate() {
-            let has_sep = m.as_bytes().iter().skip(1).any(|&b| b == b' ');
-            if !has_sep {
+            let Some((l, r)) = m.split_once(' ') else {
+                return Err(Error::Format(format!("GGUF tokenizer: merge {m:?} has no space")));
+            };
+            if l.is_empty() {
                 return Err(Error::Format(format!("GGUF tokenizer: merge {m:?} has no space")));
             }
-            if merges.insert(m.clone(), rank as u32).is_some() {
+            if seen.insert(m.as_str(), rank as u32).is_some() {
                 return Err(Error::Format(format!("GGUF tokenizer: duplicate merge {m:?}")));
             }
+            if all_in_vocab {
+                joined.clear();
+                joined.push_str(l);
+                joined.push_str(r);
+                if let (Some(&lid), Some(&rid), Some(&mid)) = (vocab.get(l), vocab.get(r), vocab.get(joined.as_str())) {
+                    id_map.insert(pair_key(lid, rid), (rank as u32, mid));
+                } else {
+                    all_in_vocab = false;
+                }
+            }
         }
+        let (id_merges, str_merges) = if all_in_vocab {
+            (Some(id_map), HashMap::new())
+        } else {
+            let mut sm = HashMap::with_capacity(merge_list.len());
+            for (rank, m) in merge_list.iter().enumerate() {
+                sm.insert(m.clone(), rank as u32);
+            }
+            (None, sm)
+        };
         let (hex_byte_ids, id_to_raw_byte) = byte_tables(tokens, types, vocab, false)?;
         Ok(SpmBpe {
-            rules: SpmRules::Gemma4 { merges },
+            rules: SpmRules::Gemma4 { id_merges, str_merges },
             hex_byte_ids,
             id_to_raw_byte,
         })
@@ -183,7 +237,8 @@ impl SpmBpe {
             return Ok(());
         }
         match &self.rules {
-            SpmRules::Gemma4 { merges } => self.encode_gemma4(text, merges, vocab, ids),
+            SpmRules::Gemma4 { id_merges: Some(id_map), .. } => self.encode_gemma4_ids(text, id_map, vocab, ids),
+            SpmRules::Gemma4 { str_merges, .. } => self.encode_gemma4(text, str_merges, vocab, ids),
             SpmRules::Llama {
                 scores,
                 add_space_prefix,
@@ -272,6 +327,96 @@ impl SpmBpe {
                         ))
                     })?;
                     ids.push(bid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_gemma4_ids(
+        &self,
+        text: &str,
+        merges: &FastU64Map<(u32, u32)>,
+        vocab: &HashMap<String, u32>,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        let escaped = text.replace(' ', "\u{2581}");
+        let bytes = escaped.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let is_nl = bytes[pos] == b'\n';
+            let start = pos;
+            while pos < bytes.len() && (bytes[pos] == b'\n') == is_nl {
+                pos += 1;
+            }
+            let word = &escaped[start..pos];
+            if is_nl
+                && let Some(&id) = vocab.get(word)
+            {
+                ids.push(id);
+                continue;
+            }
+            let spans: Vec<(usize, usize)> = word.char_indices().map(|(i, ch)| (i, ch.len_utf8())).collect();
+            let n = spans.len();
+            if n == 0 {
+                continue;
+            }
+            let mut tok_ids: Vec<u32> = spans
+                .iter()
+                .map(|&(o, l)| vocab.get(&word[o..o + l]).copied().unwrap_or(NO_ID))
+                .collect();
+            let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+            let mut next: Vec<usize> = (1..=n).collect();
+            let mut alive = vec![true; n];
+            type Gemma4MergeItem = Reverse<(u32, usize, usize, u32, u32)>;
+            let mut heap: BinaryHeap<Gemma4MergeItem> = BinaryHeap::new();
+
+            let push = |heap: &mut BinaryHeap<Gemma4MergeItem>,
+                        tids: &[u32],
+                        l: usize,
+                        r: usize| {
+                let (lid, rid) = (tids[l], tids[r]);
+                if lid != NO_ID && rid != NO_ID && let Some(&(rank, _)) = merges.get(&pair_key(lid, rid)) {
+                    heap.push(Reverse((rank, l, r, lid, rid)));
+                }
+            };
+            for i in 0..n.saturating_sub(1) {
+                push(&mut heap, &tok_ids, i, i + 1);
+            }
+            while let Some(Reverse((_, l, r, lid, rid))) = heap.pop() {
+                if !alive[l] || !alive[r] || next[l] != r || tok_ids[l] != lid || tok_ids[r] != rid {
+                    continue;
+                }
+                if let Some(&(_, mid)) = merges.get(&pair_key(lid, rid)) {
+                    tok_ids[l] = mid;
+                    alive[r] = false;
+                    next[l] = next[r];
+                    if next[r] < n {
+                        prev[next[r]] = l;
+                    }
+                    if prev[l] != usize::MAX {
+                        push(&mut heap, &tok_ids, prev[l], l);
+                    }
+                    if next[l] < n {
+                        push(&mut heap, &tok_ids, l, next[l]);
+                    }
+                }
+            }
+            for i in 0..n {
+                if !alive[i] {
+                    continue;
+                }
+                let tid = tok_ids[i];
+                if tid != NO_ID {
+                    ids.push(tid);
+                } else {
+                    let (so, sl) = spans[i];
+                    for &b in &word.as_bytes()[so..so + sl] {
+                        let bid = self.hex_byte_ids[b as usize].ok_or_else(|| {
+                            Error::Unsupported(format!("Gemma 4 byte 0x{b:02X} has no <0x{b:02X}> fallback token"))
+                        })?;
+                        ids.push(bid);
+                    }
                 }
             }
         }

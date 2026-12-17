@@ -37,14 +37,34 @@ pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usiz
     }
 }
 
-/// Chunk-aware adaptive MTP depth for `B >= 2`:
-/// - Open-ended prose (`grammar_session.is_none()`): `K = 0` (`101.9 tok/s`).
-/// - Strict-grammar workloads where all slots in the chunk have an active grammar session and
-///   rolling acceptance stays `>= 0.50` (after 4 warmup draft steps; break-even is ~0.40 with
-///   Split-K `tq=16` at 46 ms): enables `K = configured_k.min(3)`.
+/// Chunk-aware adaptive MTP depth for `B >= 2` using slow EMA acceptance (`alpha = 0.10`):
+/// - Strict-grammar slots: warmup (`< 8` steps) at `K <= 3`, then `>= 0.65 => K <= 3`,
+///   `>= 0.35 => K <= 2`, else `0` (tolerant of short rejection bursts without clearing `mtp_state`).
+/// - Non-grammar slots: 4-step probe at `K <= 2`, then `>= 0.85 => K <= 3`,
+///   `>= 0.65 => K <= 2`, else `0` (disables MTP on low-acceptance creative prose).
 #[inline]
-fn slot_qualifies_for_batch_mtp(has_grammar: bool, draft_steps: usize, accept_rate: Option<f32>) -> bool {
-    has_grammar && (draft_steps < 4 || accept_rate.is_some_and(|r| r >= 0.50))
+fn slot_batch_mtp_k(has_grammar: bool, draft_steps: usize, accept_rate: Option<f32>, configured_k: usize) -> usize {
+    if configured_k == 0 {
+        return 0;
+    }
+    if has_grammar {
+        if draft_steps < 8 {
+            return configured_k.min(3);
+        }
+        match accept_rate {
+            Some(r) if r >= 0.65 => configured_k.min(3),
+            Some(r) if r >= 0.35 => configured_k.min(2),
+            _ => 0,
+        }
+    } else if draft_steps < 4 {
+        configured_k.min(2)
+    } else {
+        match accept_rate {
+            Some(r) if r >= 0.85 => configured_k.min(3),
+            Some(r) if r >= 0.65 => configured_k.min(2),
+            _ => 0,
+        }
+    }
 }
 
 fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
@@ -55,20 +75,20 @@ fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k
     if base > 0 {
         return base;
     }
-    let high_accept_grammar = chunk.iter().all(|item| {
-        slots[item.idx].active.as_ref().is_some_and(|act| {
-            slot_qualifies_for_batch_mtp(
-                act.grammar_session.is_some(),
-                act.mtp_stats.draft_steps,
-                act.mtp_stats.accept_rate(),
-            )
+    chunk
+        .iter()
+        .map(|item| {
+            slots[item.idx].active.as_ref().map_or(0, |act| {
+                slot_batch_mtp_k(
+                    act.grammar_session.is_some(),
+                    act.mtp_stats.draft_steps,
+                    act.mtp_stats.rolling_accept_rate(),
+                    configured_k,
+                )
+            })
         })
-    });
-    if high_accept_grammar {
-        configured_k.min(3)
-    } else {
-        0
-    }
+        .min()
+        .unwrap_or(0)
 }
 
 struct ReadySlot {
@@ -468,10 +488,7 @@ fn run_decode_chunk(
         }
         slot.cached_tokens.push(p.tokens[0]);
         let draft = &p.tokens[1..];
-        if let Some(act_ref) = slot.active.as_mut() {
-            act_ref.mtp_stats.draft_steps += 1;
-            act_ref.mtp_stats.proposed += draft.len();
-        }
+        let mut step_accepted = 0usize;
         let mut rejected_or_done = false;
         for (i, &d_tok) in draft.iter().enumerate() {
             let row = all_logits.try_slice(0, lo + i, lo + i + 1)?;
@@ -484,11 +501,14 @@ fn run_decode_chunk(
                 )?;
                 let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok)?;
                 if v_tok == d_tok {
-                    act_ref.mtp_stats.accepted += 1;
+                    step_accepted += 1;
                 }
                 (v_tok, done)
             };
             if done || v_tok != d_tok {
+                if let Some(act_ref) = slot.active.as_mut() {
+                    act_ref.mtp_stats.record_step(draft.len(), step_accepted);
+                }
                 let keep = p.base_len + 1 + i;
                 slot.cache.truncate_speculative_no_eval(keep)?;
                 slot.cached_tokens.truncate(keep);
@@ -512,6 +532,11 @@ fn run_decode_chunk(
                 break;
             }
             slot.cached_tokens.push(v_tok);
+        }
+        if !rejected_or_done
+            && let Some(act_ref) = slot.active.as_mut()
+        {
+            act_ref.mtp_stats.record_step(draft.len(), step_accepted);
         }
         if !rejected_or_done {
             slot.cache.clear_speculative();
@@ -683,7 +708,7 @@ pub(super) fn step_ready_decode_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_batch_mtp_k, slot_qualifies_for_batch_mtp};
+    use super::{effective_batch_mtp_k, slot_batch_mtp_k};
 
     #[test]
     fn effective_batch_mtp_k_caps_single_and_disables_batched() {
@@ -698,14 +723,24 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_batch_mtp_requires_grammar_and_high_acceptance_after_warmup() {
-        assert!(!slot_qualifies_for_batch_mtp(false, 0, None));
-        assert!(!slot_qualifies_for_batch_mtp(false, 10, Some(0.95)));
-        assert!(slot_qualifies_for_batch_mtp(true, 0, None));
-        assert!(slot_qualifies_for_batch_mtp(true, 3, Some(0.50)));
-        assert!(slot_qualifies_for_batch_mtp(true, 4, Some(0.50)));
-        assert!(slot_qualifies_for_batch_mtp(true, 10, Some(0.88)));
-        assert!(!slot_qualifies_for_batch_mtp(true, 4, Some(0.49)));
-        assert!(!slot_qualifies_for_batch_mtp(true, 4, None));
+    fn adaptive_batch_mtp_tiers_by_grammar_and_rolling_acceptance() {
+        assert_eq!(slot_batch_mtp_k(false, 0, None, 3), 2);
+        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.90), 3), 3);
+        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.70), 3), 2);
+        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.40), 3), 0);
+        assert_eq!(slot_batch_mtp_k(true, 0, None, 3), 3);
+        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.88), 3), 3);
+        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.50), 3), 2);
+        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.34), 3), 0);
+        assert_eq!(slot_batch_mtp_k(true, 8, None, 3), 0);
+        // Short burst of 3 consecutive 0/3 rejections after a 94% run must not kill MTP.
+        let mut st = crate::qwen4::MtpRequestStats::default();
+        for _ in 0..20 {
+            st.record_step(3, 3);
+        }
+        for _ in 0..3 {
+            st.record_step(3, 0);
+        }
+        assert!(slot_batch_mtp_k(true, st.draft_steps, st.rolling_accept_rate(), 3) >= 2);
     }
 }

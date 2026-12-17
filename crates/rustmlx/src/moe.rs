@@ -37,9 +37,18 @@ pub const MAX_EXPERTS: usize = 4096;
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
 /// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use indirect-dispatched
-/// `moe_bucket` + `t1_moe_*` (`0` empty TGs, deduplicating expert weight reads across `B >= 4`).
-/// Keep `< 32` (`M = 1..3` with `k = 8`) on unbucketed `t1_moe_gguf_qmv_act` and `t1_moe_gguf_qmv`.
+/// Minimum `rows` (`T * top_k`) at which T1 fast MoE may switch to `moe_bucket` + indirect
+/// dispatch. Sparse MoE layers with `rows <= 48 && rows * 4 < E` (e.g. `M = 4, k = 8, E = 256`
+/// MTP verify: `rows = 32`, ~4.6% expert collision rate) stay on direct unbucketed
+/// `t1_moe_gguf_qmv{_act}` to skip the bucket sort, full-GPU barrier, and indirect dispatch.
 pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 32;
+
+/// Whether bucketed T1 MoE (`moe_bucket` + indirect dispatch) is worthwhile over direct
+/// per-row `(tok, topk_slot)` QMV dispatch.
+#[inline]
+pub(crate) const fn use_fast_bucketed_moe(rows: usize, e: usize) -> bool {
+    rows >= FAST_GATHER_BUCKET_MIN_ROWS && (rows > 48 || rows.saturating_mul(4) >= e)
+}
 
 /// Maximum average rows per expert at which bucketed T1 GGUF MoE (`rows >= 32`) uses the coalesced
 /// bucketed QMV kernels (`t1_moe_gguf_bucket_qmv{_act}`, `BN = 8`, fused `gate+up+SwiGLU|GeGLU`,
@@ -112,20 +121,36 @@ pub(crate) fn bucket_spec(
     }
     let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
     let k = inputs[0].shape()[2];
+    let e = match prim {
+        Prim::GatherMatmulDw { e } => e as usize,
+        _ => inputs[2].shape()[0],
+    };
+    let fast_bucket = use_fast_bucketed_moe(rows, e);
     let is_fast_bucketed = has_simdgroup_f16
         && match prim {
-            Prim::FastGatherMatmul => rows >= FAST_GATHER_BUCKET_MIN_ROWS,
+            Prim::FastGatherMatmul => fast_bucket,
             Prim::FastGatherGgufMatmul(fmt) => {
-                rows >= FAST_GATHER_BUCKET_MIN_ROWS && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+                fast_bucket && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
             }
             Prim::FastGatherGgufAct { fmt, .. } => {
-                rows >= FAST_GATHER_BUCKET_MIN_ROWS
+                fast_bucket
                     && k.is_multiple_of(32)
                     && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
             }
             _ => false,
         };
     if !is_fast_bucketed && matches!(prim, Prim::FastGatherGgufAct { .. }) {
+        return Ok(None);
+    }
+    if !is_fast_bucketed
+        && matches!(
+            prim,
+            Prim::FastGatherGgufMatmul(fmt)
+                if has_simdgroup_f16
+                    && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+                    && k.is_multiple_of(32)
+        )
+    {
         return Ok(None);
     }
     if !is_fast_bucketed
@@ -142,11 +167,8 @@ pub(crate) fn bucket_spec(
     {
         return Ok(None);
     }
-    let e = match prim {
-        Prim::GatherMatmulDw { e } => e as usize,
-        _ => inputs[2].shape()[0],
-    };
-    let small = rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
+    let is_fast_act = matches!(prim, Prim::FastGatherGgufAct { .. });
+    let small = is_fast_act || rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
     let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
     let max_items = rows.div_ceil(bm) + e + 1;
     if max_items > 65535 {
@@ -326,9 +348,9 @@ impl Array {
         Array::op(Prim::FastGatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
     }
 
-    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: decode rows (`< 32`) use
-    /// unbucketed `t1_moe_gguf_qmv_act`; sparse batches (`32..=E*4`, e.g. `B=4` decode/MTP)
-    /// stay fused on indirect-dispatched `t1_moe_gguf_bucket_qmv_act` (sharing `moe_bucket` with `down`).
+    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: sparse decode uses direct
+    /// `t1_moe_gguf_qmv_act`, `rows <= E*4` uses `t1_moe_gguf_bucket_qmv_act`, and prefill
+    /// (`rows > E*4`) uses SG-split `t1_moe_gguf_mm32_act` (sharing `moe_bucket` with `down`).
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
@@ -337,8 +359,7 @@ impl Array {
         let k = self.shape()[2];
         let fused_t1 = crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
         let max_rows = if fused_t1 {
-            let bucket_max = if k.is_multiple_of(32) { e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) } else { 0 };
-            (FAST_GATHER_BUCKET_MIN_ROWS - 1).max(bucket_max)
+            if k.is_multiple_of(32) { e.saturating_mul(4) } else { 0 }
         } else {
             GATHER_QMV_MAX_ROWS
         };
@@ -390,8 +411,7 @@ impl Array {
         let e = gate.shape()[0];
         let k = self.shape()[2];
         let max_qmv = if use_fast {
-            let bucket_max = if k.is_multiple_of(32) { e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) } else { 0 };
-            (FAST_GATHER_BUCKET_MIN_ROWS - 1).max(bucket_max)
+            if k.is_multiple_of(32) { e.saturating_mul(4) } else { 0 }
         } else {
             GATHER_QMV_MAX_ROWS
         };

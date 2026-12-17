@@ -351,7 +351,10 @@ fn run_muse_scalar_reference(m: &LlamaModel, tokens: &[u32], mut_cfg: RefMutatio
         let attn_gated = if mut_cfg.skip_attn_gate {
             attn_out
         } else {
-            let (gw, _, _) = linear_rows_f32(&ml.attn_gate);
+            let gw = match &ml.attn_gate {
+                Some(ag) => linear_rows_f32(ag).0,
+                None => qkv_ws[3].0.clone(),
+            };
             let g_raw = matmul_lin_ref(&h_in, t, &gw, qd, d);
             reference::muse::attn_gate_row(&attn_out, &g_raw, reference::dtype::Dtype::F32)
         };

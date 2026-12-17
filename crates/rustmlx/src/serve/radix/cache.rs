@@ -99,6 +99,29 @@ impl RadixPrefixCache {
         }
     }
 
+    /// Release a stateless `RadixEntry` whose tokens match `exact_tokens` **only** when `cache`
+    /// and this entry are the sole two holders (`Arc::strong_count == 2`) of every KV buffer.
+    /// Avoids a full-KV CoW copy storm on 1-token warm retries (e.g. Gemma 4's 2.43 GiB KV)
+    /// while leaving shared system prefixes (`exact_tokens != sys_anchor`) and multi-slot shared
+    /// entries untouched; `publish_completed_anchors` re-inserts the entry when the request ends.
+    pub(in crate::serve) fn release_exclusive_stateless_entry(
+        &mut self,
+        exact_tokens: &[u32],
+        cache: &crate::nn::KvCache,
+    ) -> bool {
+        if exact_tokens.is_empty() || cache.has_recurrent_state() {
+            return false;
+        }
+        let Some(idx) = self.entries.iter().position(|e| {
+            e.tokens == exact_tokens && cache.shares_stateless_kv_exclusively_with(&e.prefix)
+        }) else {
+            return false;
+        };
+        self.entries.swap_remove(idx);
+        self.total_bytes = self.distinct_entry_bytes();
+        true
+    }
+
     /// Length of the longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`
     /// (read-only: does not update LRU timestamps).
     pub(in crate::serve) fn best_prefix_len(&self, prompt_tokens: &[u32], max_reuse: usize) -> usize {

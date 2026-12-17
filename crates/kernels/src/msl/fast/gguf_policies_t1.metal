@@ -10,8 +10,9 @@ static inline float t1_gg_half(uint w) {
     return float(as_type<half>(ushort(w & 0xffffu)));
 }
 
-constant char T1_IQ4NL[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+constant float T1_IQ4NL[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+       1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
 };
 
 struct T1GgufAB {
@@ -47,8 +48,12 @@ struct T1GgufQ8_0 {
         return Meta{float(as_type<half>(d[ulong(col) * (K / 32u) + k / 32u])), 0.0f};
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return float(as_type<char>(uchar((w >> (8u * e)) & 0xffu)));
+    }
+    static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float(as_type<char>(uchar((w >> (8u * e)) & 0xffu)));
+        return m.a * raw(w, e, m);
     }
 };
 
@@ -60,45 +65,39 @@ struct T1GgufQ4K {
         const uint w = i < 4u ? s0 : (i < 8u ? s1 : s2);
         return (w >> (8u * (i & 3u))) & 0xffu;
     }
-    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * (4u * (K / 256u)) + 4u * (k / 256u);
-        const uint h0 = M[h], s0 = M[h + 1], s1 = M[h + 2], s2 = M[h + 3];
-        const float d = t1_gg_half(h0);
-        const float dmin = t1_gg_half(h0 >> 16);
-        const uint j = (k % 256u) / 32u;
-        uint sc, mn;
-        if (j < 4u) {
-            sc = sbyte(s0, s1, s2, j) & 63u;
-            mn = sbyte(s0, s1, s2, j + 4u) & 63u;
-        } else {
-            sc = (sbyte(s0, s1, s2, j + 4u) & 0xfu) | ((sbyte(s0, s1, s2, j - 4u) >> 6) << 4);
-            mn = (sbyte(s0, s1, s2, j + 4u) >> 4) | ((sbyte(s0, s1, s2, j) >> 6) << 4);
-        }
-        return Meta{d * float(sc), dmin * float(mn)};
-    }
     struct SB {
-        float d, dmin;
-        uint s0, s1, s2;
+        half2 dd;
+        uint sc_lo, sc_hi, mn_lo, mn_hi;
     };
     static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * (4u * (K / 256u)) + 4u * (k / 256u);
-        const uint h0 = M[h];
-        return SB{t1_gg_half(h0), t1_gg_half(h0 >> 16), M[h + 1], M[h + 2], M[h + 3]};
+        const ulong h = ulong(col) * ((K >> 8) << 2) + ((k >> 8) << 2);
+        const uint4 v = *(device const uint4*)(M + h);
+        const half2 dd = as_type<half2>(v.x);
+        const uint s0 = v.y, s1 = v.z, s2 = v.w;
+        const uint sc_lo = s0 & 0x3f3f3f3fu;
+        const uint mn_lo = s1 & 0x3f3f3f3fu;
+        const uint sc_hi = (s2 & 0x0f0f0f0fu) | ((s0 & 0xc0c0c0c0u) >> 2u);
+        const uint mn_hi = ((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 & 0xc0c0c0c0u) >> 2u);
+        return SB{dd, sc_lo, sc_hi, mn_lo, mn_hi};
     }
     static inline Meta seg_sb(device const uint*, ulong, uint k, uint, SB sb) {
-        const uint j = (k % 256u) / 32u;
-        uint sc, mn;
-        if (j < 4u) {
-            sc = sbyte(sb.s0, sb.s1, sb.s2, j) & 63u;
-            mn = sbyte(sb.s0, sb.s1, sb.s2, j + 4u) & 63u;
-        } else {
-            sc = (sbyte(sb.s0, sb.s1, sb.s2, j + 4u) & 0xfu) | ((sbyte(sb.s0, sb.s1, sb.s2, j - 4u) >> 6) << 4);
-            mn = (sbyte(sb.s0, sb.s1, sb.s2, j + 4u) >> 4) | ((sbyte(sb.s0, sb.s1, sb.s2, j) >> 6) << 4);
-        }
-        return Meta{sb.d * float(sc), sb.dmin * float(mn)};
+        const uint j = (k & 255u) >> 5;
+        const uint shift = (j & 3u) << 3;
+        const uint sc = (((j < 4u) ? sb.sc_lo : sb.sc_hi) >> shift) & 0xffu;
+        const uint mn = (((j < 4u) ? sb.mn_lo : sb.mn_hi) >> shift) & 0xffu;
+        return Meta{float(sb.dd.x) * float(sc), float(sb.dd.y) * float(mn)};
+    }
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        return seg_sb(M, col, k, K, load_sb(M, col, k, K));
+    }
+    static inline float raw(uint w, uint e, Meta) {
+        return float((w >> (4u * e)) & 0xfu);
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return fma(m.a, qdot, -m.b * xsum);
     }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float((w >> (4u * e)) & 0xfu) - m.b;
+        return fma(m.a, raw(w, e, m), -m.b);
     }
 };
 
@@ -128,9 +127,14 @@ struct T1GgufQ6K {
         return Meta{sb.d * sc, M[sb.h + 5u + s]};
     }
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (16u * j)}; }
+    static inline float raw(uint w, uint e, Meta m) {
+        return float(((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4));
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return m.a * fma(-32.0f, xsum, qdot);
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
-        return m.a * float(int(q) - 32);
+        return fma(raw(w, e, m), m.a, -32.0f * m.a);
     }
 };
 
@@ -142,8 +146,14 @@ struct T1GgufQ4_0 {
         return T1GgufQ8_0::seg(M, col, k, K);
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return float((w >> (4u * e)) & 0xfu);
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return m.a * fma(-8.0f, xsum, qdot);
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        return fma(float((w >> (4u * e)) & 0xfu), m.a, -8.0f * m.a);
+        return fma(raw(w, e, m), m.a, -8.0f * m.a);
     }
 };
 
@@ -155,8 +165,12 @@ struct T1GgufIQ4NL {
         return T1GgufQ8_0::seg(M, col, k, K);
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return T1_IQ4NL[(w >> (4u * e)) & 0xfu];
+    }
+    static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float(T1_IQ4NL[(w >> (4u * e)) & 0xfu]);
+        return m.a * raw(w, e, m);
     }
 };
 
@@ -169,8 +183,14 @@ struct T1GgufQ4_1 {
         return Meta{t1_gg_half(h0), t1_gg_half(h0 >> 16)};
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return float((w >> (4u * e)) & 0xfu);
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return fma(m.a, qdot, m.b * xsum);
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        return float((w >> (4u * e)) & 0xfu) * m.a + m.b;
+        return fma(raw(w, e, m), m.a, m.b);
     }
 };
 
@@ -185,9 +205,15 @@ struct T1GgufQ5L {
     }
     T1_GG_SB_DEFAULT
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.b, m.h >> (8u * j)}; }
+    static inline float raw(uint w, uint e, Meta m) {
+        return float(((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4));
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return MIN ? fma(m.a, qdot, m.b * xsum) : (m.a * fma(-16.0f, xsum, qdot));
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4);
-        return MIN ? (float(q) * m.a + m.b) : (float(int(q) - 16) * m.a);
+        const float q = raw(w, e, m);
+        return MIN ? fma(q, m.a, m.b) : fma(q, m.a, -16.0f * m.a);
     }
 };
 
@@ -203,8 +229,14 @@ struct T1GgufQ2K {
         return Meta{t1_gg_half(h0) * float(sc & 0xfu), t1_gg_half(h0 >> 16) * float(sc >> 4)};
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta) {
+        return float((w >> (2u * e)) & 3u);
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return fma(m.a, qdot, -m.b * xsum);
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float((w >> (2u * e)) & 3u) - m.b;
+        return fma(m.a, raw(w, e, m), -m.b);
     }
 };
 
@@ -225,9 +257,12 @@ struct T1GgufQ3K {
         return Meta{dl, (M[b + 4u + kb / 32u] >> (kb & 16u)) & 0xffffu};
     }
     T1_GG_SB_DEFAULT
+    static inline float raw(uint w, uint e, Meta m) {
+        return float(int((w >> (2u * e)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4));
+    }
+    static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
-        const int q = int((w >> (2u * e)) & 3u) - (((m.h >> e) & 1u) ? 0 : 4);
-        return m.a * float(q);
+        return m.a * raw(w, e, m);
     }
 };
 
@@ -254,9 +289,14 @@ struct T1GgufQ5K {
     }
     T1_GG_SB_DEFAULT
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.b, m.h >> (8u * j)}; }
+    static inline float raw(uint w, uint e, Meta m) {
+        return float(((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4));
+    }
+    static inline float apply(float qdot, float xsum, Meta m) {
+        return fma(m.a, qdot, -m.b * xsum);
+    }
     static inline float deq(uint w, uint e, Meta m) {
-        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4);
-        return m.a * float(q) - m.b;
+        return fma(m.a, raw(w, e, m), -m.b);
     }
 };
 
@@ -264,28 +304,29 @@ struct T1GgufIQ4XS {
     static constant constexpr uint PER = 8;
     typedef T1GgufAB Meta;
     T1_GG_SEG_SAME
-    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (2u * (K / 256u)) + 2u * (k / 256u);
-        const uint h0 = M[b], ib = (k % 256u) / 32u;
-        const uint ls = ((M[b + 1u] >> (4u * ib)) & 0xfu) | (((h0 >> (16u + 2u * ib)) & 3u) << 4);
-        return Meta{t1_gg_half(h0) * float(int(ls) - 32), 0.0f};
-    }
     struct SB {
         float d;
         uint h0, h1;
     };
     static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (2u * (K / 256u)) + 2u * (k / 256u);
-        const uint h0 = M[b];
-        return SB{t1_gg_half(h0), h0, M[b + 1u]};
+        const ulong b = ulong(col) * ((K >> 8) << 1) + ((k >> 8) << 1);
+        const uint2 v = *(device const uint2*)(M + b);
+        return SB{t1_gg_half(v.x), v.x, v.y};
     }
     static inline Meta seg_sb(device const uint*, ulong, uint k, uint, SB sb) {
-        const uint ib = (k % 256u) / 32u;
+        const uint ib = (k & 255u) >> 5;
         const uint ls = ((sb.h1 >> (4u * ib)) & 0xfu) | (((sb.h0 >> (16u + 2u * ib)) & 3u) << 4);
         return Meta{sb.d * float(int(ls) - 32), 0.0f};
     }
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        return seg_sb(M, col, k, K, load_sb(M, col, k, K));
+    }
+    static inline float raw(uint w, uint e, Meta) {
+        return T1_IQ4NL[(w >> (4u * e)) & 0xfu];
+    }
+    static inline float apply(float qdot, float, Meta m) { return m.a * qdot; }
     static inline float deq(uint w, uint e, Meta m) {
-        return m.a * float(T1_IQ4NL[(w >> (4u * e)) & 0xfu]);
+        return m.a * raw(w, e, m);
     }
 };
 

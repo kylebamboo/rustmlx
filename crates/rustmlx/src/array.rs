@@ -204,6 +204,8 @@ pub(crate) enum Prim {
     RelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
     /// Tier T1 fast `simdgroup_matrix` Inkling 2 relative-position + zero-sink Flash prefill (`ExecMode::Fast`).
     FastRelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
+    /// Tier T1 fused Inkling 2 causal depthwise shortconv (`ExecMode::Fast`).
+    FastShortConv { k: u32, h_kv: u32, scale_bits: u32 },
     /// Tier T2 exact Multi-head Latent Attention (MLA) over compressed single-head latent KV cache
     /// (`Q: [B, H, Tq, Dk]`, `kv_lat: [B, 1, Tk, Dk]`, `V = kv_lat[..., :dv]`).
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },

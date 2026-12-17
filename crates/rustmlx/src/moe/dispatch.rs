@@ -1,6 +1,6 @@
 //! GPU Metal dispatch and bit-exact CPU reference execution for MoE primitives.
 
-use super::{FAST_GATHER_BUCKET_MIN_ROWS, GATHER_QMV_MAX_ROWS, GATHER_SMALL_ROWS_PER_EXPERT, MoeBucket};
+use super::{GATHER_QMV_MAX_ROWS, GATHER_SMALL_ROWS_PER_EXPERT, MoeBucket, use_fast_bucketed_moe};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim};
 use crate::layout::{Win, span};
@@ -219,8 +219,8 @@ pub(crate) fn encode_gpu(
                     enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                 }
             };
-            let fast_dense_bucket =
-                prim == Prim::FastGatherMatmul && ctx.caps.simdgroup_f16_f32 && rows >= FAST_GATHER_BUCKET_MIN_ROWS;
+            let fast_bucket = use_fast_bucketed_moe(rows, e);
+            let fast_dense_bucket = prim == Prim::FastGatherMatmul && ctx.caps.simdgroup_f16_f32 && fast_bucket;
             if matches!(prim, Prim::GatherMatmul | Prim::FastGatherMatmul)
                 && !fast_dense_bucket
                 && rows <= GATHER_QMV_MAX_ROWS
@@ -270,7 +270,7 @@ pub(crate) fn encode_gpu(
                 return Ok(1);
             }
             if let Prim::FastGatherGgufMatmul(fmt) = prim
-                && rows < FAST_GATHER_BUCKET_MIN_ROWS
+                && !fast_bucket
                 && super::fast_dispatch::try_encode_qmv(ctx, enc, fmt, dt, inputs, ins, out, &p, n, k, rows)?
             {
                 return Ok(1);
@@ -279,7 +279,7 @@ pub(crate) fn encode_gpu(
                 && !(matches!(prim, Prim::FastGatherGgufMatmul(_))
                     && ctx.caps.simdgroup_f16_f32
                     && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
-                    && rows >= FAST_GATHER_BUCKET_MIN_ROWS)
+                    && fast_bucket)
                 && rows <= GATHER_QMV_MAX_ROWS
             {
                 let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;

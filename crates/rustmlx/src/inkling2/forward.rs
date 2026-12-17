@@ -3,9 +3,9 @@
 //! prelude-reset looped core passes with cross-pass message controllers, and coda output mixing.
 
 use super::{
-    Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2LoopLayer, depth_mix,
-    l2_clip_f32, loop_control, shortconv, tau_table, try_fast_rel_sink_attention,
-    try_rel_sink_attention,
+    Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2LoopLayer,
+    depth_mix_normed, l2_clip_f32, loop_control, norm_depth_block, shortconv_mode, tau_table,
+    try_fast_rel_sink_attention, try_rel_sink_attention,
 };
 use crate::kvcache::KvCache;
 use crate::linear::sigmoid_f32;
@@ -62,10 +62,13 @@ fn run_layer(
     };
 
     let inp_sa = cur.clone();
+    let mut cur_normed: Option<Array> = None;
     let mut inputs = match &layer.attn_res_query {
         None => [cur.clone(), cur.clone(), cur.clone()],
         Some(q_res) => {
-            let mixed = depth_mix(blocks, cur, q_res, &ink.unit_d, mm)?; // [B, T, 1 or 3, D]
+            let cn = norm_depth_block(cur, &ink.unit_d)?;
+            let mixed = depth_mix_normed(blocks, &cn, dt, q_res, mm)?; // [B, T, 1 or 3, D]
+            cur_normed = Some(cn);
             if is_swa {
                 let m0 = mixed.try_slice(2, 0, 1)?.try_reshape(&[b, t, d])?;
                 [m0.clone(), m0.clone(), m0]
@@ -127,8 +130,9 @@ fn run_layer(
     };
     let k_lin = crate::lora::linear_adapted(&layer.k_proj, &inputs[1], lora(M::K), mm)?;
     let v_lin = crate::lora::linear_adapted(&layer.v_proj, &inputs[2], lora(M::V), mm)?;
-    let (k_conv, next_k) = shortconv(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref())?;
-    let (v_conv, next_v) = shortconv(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref())?;
+    let fast_sc = model.exec_mode == crate::ExecMode::Fast;
+    let (k_conv, next_k) = shortconv_mode(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref(), fast_sc)?;
+    let (v_conv, next_v) = shortconv_mode(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref(), fast_sc)?;
 
     let mut q32 = l2_clip_f32(
         &q_raw.try_reshape(&[b, t, c.num_heads, c.head_dim])?.try_astype(Dtype::F32)?,
@@ -200,25 +204,30 @@ fn run_layer(
     let gate_sig = sigmoid_f32(&gate_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
     let gated_attn = attn_flat.try_binary(&gate_sig, BinaryOp::Mul)?;
     let o_lin = crate::lora::linear_adapted(&layer.o_proj, &gated_attn, lora(M::O), mm)?;
-    let (attn_out, next_ap) = shortconv(&past_ap, &o_lin, &layer.attn_post_conv, None)?;
+    let (attn_out, next_ap) = shortconv_mode(&past_ap, &o_lin, &layer.attn_post_conv, None, fast_sc)?;
 
     // Block attention residual boundary vs intra-block residual (`inkling2.cpp:405-410`).
     let ffn_inp = if ip.is_multiple_of(cfg.attn_res_block_size) {
-        blocks.push(inp_sa);
+        let nb = match cur_normed {
+            Some(cn) => cn,
+            None => norm_depth_block(&inp_sa, &ink.unit_d)?,
+        };
+        blocks.push(nb);
         attn_out
     } else {
         inp_sa.try_binary(&attn_out, BinaryOp::Add)?
     };
 
     // MoE FFN with depth mix, optional cross-pass controller `LOOP_CTRL_FFN = 3`, and post-conv.
-    let mut h_ffn = depth_mix(blocks, &ffn_inp, &layer.ffn_res_query, &ink.unit_d, mm)?.try_reshape(&[b, t, d])?;
+    let ffn_normed = norm_depth_block(&ffn_inp, &ink.unit_d)?;
+    let mut h_ffn = depth_mix_normed(blocks, &ffn_normed, dt, &layer.ffn_res_query, mm)?.try_reshape(&[b, t, d])?;
     if let (Some(msgs), Some(ll)) = (messages, loop_layer) {
         let msg_ffn = msgs.try_slice(2, 3, 4)?.try_reshape(&[b, t, d])?;
         h_ffn = loop_control(&h_ffn, &msg_ffn, &ll.ctrls[3], &ink.unit_d, mm)?;
     }
     let h_ffn = layer.ffn_norm.forward(&h_ffn)?;
     let moe_out = layer.moe.forward_adapted_with(&h_ffn, [lora(M::Gate), lora(M::Up), lora(M::Down)], mm)?;
-    let (ffn_out, next_fp) = shortconv(&past_fp, &moe_out, &layer.ffn_post_conv, None)?;
+    let (ffn_out, next_fp) = shortconv_mode(&past_fp, &moe_out, &layer.ffn_post_conv, None, fast_sc)?;
 
     if state.cache.is_some() {
         state.new_conv[il] = Some(Array::try_concatenate(&[&next_k, &next_v, &next_ap, &next_fp], 2)?);
@@ -287,19 +296,20 @@ pub fn forward_hidden(
             for pass in 0..lp.num_passes {
                 let prev_bank = if pass > 0 {
                     let bank = blocks[prelude_blocks.len() + 1..].to_vec();
-                    let bank_out = cur;
+                    let bank_out_normed = norm_depth_block(&cur, &ink.unit_d)?;
+                    let bank_dt = cur.dtype();
                     cur = prelude.clone();
                     blocks = prelude_blocks.clone();
-                    Some((bank, bank_out))
+                    Some((bank, bank_out_normed, bank_dt))
                 } else {
                     None
                 };
 
                 for ip in lp.core_start..lp.core_end {
                     let il = if pass == 0 { ip } else { n_phys + (pass - 1) * core_len + (ip - lp.core_start) };
-                    if let Some((bank, bank_out)) = &prev_bank {
+                    if let Some((bank, bank_out_normed, bank_dt)) = &prev_bank {
                         let ll = &ink.loop_layers[ip - lp.core_start];
-                        let msgs = depth_mix(bank, bank_out, &ll.msg_query, &ink.unit_d, model.effective_matmul())?;
+                        let msgs = depth_mix_normed(bank, bank_out_normed, *bank_dt, &ll.msg_query, model.effective_matmul())?;
                         cur = run_layer(
                             model,
                             ink,
@@ -326,7 +336,8 @@ pub fn forward_hidden(
         }
     }
 
-    let out = depth_mix(&blocks, &cur, &ink.output_res_query, &ink.unit_d, model.effective_matmul())?
+    let out_normed = norm_depth_block(&cur, &ink.unit_d)?;
+    let out = depth_mix_normed(&blocks, &out_normed, cur.dtype(), &ink.output_res_query, model.effective_matmul())?
         .try_reshape(&[b * t, c.hidden_size])?;
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {

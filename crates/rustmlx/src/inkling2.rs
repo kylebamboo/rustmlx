@@ -106,6 +106,8 @@ pub struct Inkling2LoopLayer {
 /// Pre-widened `f32` taps of a `[C, K_conv]` causal shortconv weight.
 pub struct ShortConvWeight {
     pub taps: Vec<Array>,
+    /// Pre-transposed `[K, C]` `f32` weight for fused T1 `FastShortConv`.
+    pub w_kc: Array,
     pub channels: usize,
     pub kernel: usize,
 }
@@ -118,7 +120,8 @@ impl ShortConvWeight {
         if c == 0 || k < 2 {
             return Err(Error::Format(format!("invalid shortconv shape [{c}, {k}]")));
         }
-        Ok(ShortConvWeight { taps: conv_taps(w)?, channels: c, kernel: k })
+        let w_kc = w.try_astype(Dtype::F32)?.try_transpose(&[1, 0])?.try_contiguous()?;
+        Ok(ShortConvWeight { taps: conv_taps(w)?, w_kc, channels: c, kernel: k })
     }
 }
 
@@ -292,10 +295,24 @@ pub fn l2_clip_f32(x: &Array, scale: Option<&Array>, threshold: f32) -> Result<A
     u.try_binary(&denom, BinaryOp::Div)?.try_binary(&thr, BinaryOp::Mul)
 }
 
-/// Depth-wise block attention residual mix (`§4.1`): returns `[B, T, Q_cnt, D]` in `cur.dtype()`.
-pub fn depth_mix(blocks: &[Array], cur: &Array, query: &Array, unit_d: &Array, mm: MatmulImpl) -> Result<Array> {
-    let &[b, t, d] = cur.shape() else {
-        return Err(Error::InvalidArgument(format!("depth_mix expects 3-D cur [B, T, D], got {:?}", cur.shape())));
+/// Pre-normalize a `[B, T, D]` residual block into `[B, T, 1, D]` `f32` once for [`depth_mix_normed`].
+pub(crate) fn norm_depth_block(x: &Array, unit_d: &Array) -> Result<Array> {
+    let &[b, t, d] = x.shape() else {
+        return Err(Error::InvalidArgument(format!("norm_depth_block expects 3-D [B, T, D], got {:?}", x.shape())));
+    };
+    x.try_astype(Dtype::F32)?.try_rms_norm(unit_d, MIX_RMS_EPS)?.try_reshape(&[b, t, 1, d])
+}
+
+/// Depth-wise block attention residual mix (`§4.1`) over pre-normalized `[B, T, 1, D]` `f32` blocks.
+pub(crate) fn depth_mix_normed(
+    normed_blocks: &[Array],
+    cur_normed: &Array,
+    dt: Dtype,
+    query: &Array,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    let &[b, t, _, d] = cur_normed.shape() else {
+        return Err(Error::InvalidArgument(format!("depth_mix_normed expects 4-D [B, T, 1, D], got {:?}", cur_normed.shape())));
     };
     let &[q_cnt, qd] = query.shape() else {
         return Err(Error::InvalidArgument(format!("depth_mix expects 2-D query [Q, D], got {:?}", query.shape())));
@@ -303,22 +320,24 @@ pub fn depth_mix(blocks: &[Array], cur: &Array, query: &Array, unit_d: &Array, m
     if qd != d {
         return Err(Error::InvalidArgument(format!("depth_mix query width {qd} != hidden_size {d}")));
     }
-    let dt = cur.dtype();
-    let norm1 = |x: &Array| -> Result<Array> {
-        x.try_astype(Dtype::F32)?.try_rms_norm(unit_d, MIX_RMS_EPS)?.try_reshape(&[b, t, 1, d])
-    };
-    let mut stack = Vec::with_capacity(blocks.len() + 1);
-    for blk in blocks.iter().rev() {
-        stack.push(norm1(blk)?);
+    let mut refs: Vec<&Array> = Vec::with_capacity(normed_blocks.len() + 1);
+    for blk in normed_blocks.iter().rev() {
+        refs.push(blk);
     }
-    stack.push(norm1(cur)?);
-    let refs: Vec<&Array> = stack.iter().collect();
+    refs.push(cur_normed);
     let states = Array::try_concatenate(&refs, 2)?; // [B, T, M, D] in f32
     let q_b = query.try_reshape(&[1, 1, q_cnt, d])?.try_broadcast_to(&[b, t, q_cnt, d])?;
-    let scale = Array::scalar(reference::ops::rsqrt(d as f32), cur.device())?;
+    let scale = Array::scalar(reference::ops::rsqrt(d as f32), cur_normed.device())?;
     let scores = mm.matmul(&q_b, &states.try_transpose(&[0, 1, 3, 2])?)?.try_binary(&scale, BinaryOp::Mul)?;
     let probs = scores.try_softmax(-1)?; // [B, T, Q_cnt, M]
     mm.matmul(&probs, &states)?.try_astype(dt)
+}
+
+/// Depth-wise block attention residual mix (`§4.1`): returns `[B, T, Q_cnt, D]` in `cur.dtype()`.
+pub fn depth_mix(blocks: &[Array], cur: &Array, query: &Array, unit_d: &Array, mm: MatmulImpl) -> Result<Array> {
+    let normed: Vec<Array> = blocks.iter().map(|blk| norm_depth_block(blk, unit_d)).collect::<Result<_>>()?;
+    let cur_normed = norm_depth_block(cur, unit_d)?;
+    depth_mix_normed(&normed, &cur_normed, cur.dtype(), query, mm)
 }
 
 /// Causal shortconv (`§3`): `past` `[B, K-1, C]` (`f32`), `cur` `[B, T, C]` (`dt`), optional
@@ -328,6 +347,17 @@ pub fn shortconv(
     cur: &Array,
     w: &ShortConvWeight,
     dynamic: Option<&Array>,
+) -> Result<(Array, Array)> {
+    shortconv_mode(past, cur, w, dynamic, false)
+}
+
+/// As [`shortconv`], optionally using the fused Tier T1 Metal kernel (`fast = true` on GPU).
+pub(crate) fn shortconv_mode(
+    past: &Array,
+    cur: &Array,
+    w: &ShortConvWeight,
+    dynamic: Option<&Array>,
+    fast: bool,
 ) -> Result<(Array, Array)> {
     let &[b, t, c] = cur.shape() else {
         return Err(Error::InvalidArgument(format!("shortconv expects 3-D [B, T, C], got {:?}", cur.shape())));
@@ -342,11 +372,65 @@ pub fn shortconv(
         )));
     }
     let dt = cur.dtype();
+    let n_eff = ((if dynamic.is_some() { 2 } else { 1 }) * k + 1) as f32;
+    let scale_f32 = reference::ops::rsqrt(n_eff);
+    let fits_u32 = b.checked_mul(t).and_then(|bt| bt.checked_mul(c)).is_some_and(|n| n <= u32::MAX as usize);
+    if fast && cur.device() == Device::Gpu && fits_u32 {
+        let h_kv = if let Some(dyn_taps) = dynamic {
+            let &[db, dt_q, h_kv, dk] = dyn_taps.shape() else {
+                return Err(Error::InvalidArgument(format!("dynamic conv taps must be 4-D, got {:?}", dyn_taps.shape())));
+            };
+            if db != b || dt_q != t || dk != k || h_kv == 0 || !c.is_multiple_of(h_kv) {
+                return Err(Error::InvalidArgument(format!("dynamic conv taps {:?} do not fit cur {:?}", dyn_taps.shape(), cur.shape())));
+            }
+            h_kv as u32
+        } else {
+            0u32
+        };
+        let past_c = past.try_astype(Dtype::F32)?.try_contiguous()?;
+        let cur_c = cur.try_contiguous()?;
+        let mut ins = Vec::with_capacity(if dynamic.is_some() { 4 } else { 3 });
+        ins.push(past_c.clone());
+        ins.push(cur_c.clone());
+        ins.push(w.w_kc.clone());
+        if let Some(d) = dynamic {
+            ins.push(d.try_astype(Dtype::F32)?.try_contiguous()?);
+        }
+        let y = Array::op(
+            crate::array::Prim::FastShortConv { k: k as u32, h_kv, scale_bits: scale_f32.to_bits() },
+            dt,
+            vec![b, t, c],
+            Device::Gpu,
+            ins,
+        )?;
+        let km1 = k - 1;
+        let new_past = if t >= km1 {
+            cur_c.try_slice(1, t - km1, t)?.try_astype(Dtype::F32)?.try_contiguous()?
+        } else {
+            let cur32 = cur_c.try_astype(Dtype::F32)?;
+            Array::try_concatenate(&[&past_c.try_slice(1, t, km1)?, &cur32], 1)?
+        };
+        return Ok((y, new_past));
+    }
     let cur32 = cur.try_astype(Dtype::F32)?;
-    let x = Array::try_concatenate(&[past, &cur32], 1)?; // [B, K - 1 + T, C]
-    let new_past = x.try_slice(1, t, t + k - 1)?.try_contiguous()?;
-
-    let rows = (0..k).map(|j| x.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+    let (rows, new_past) = if t == 1 {
+        let mut r = Vec::with_capacity(k);
+        for j in 0..k - 1 {
+            r.push(past.try_slice(1, j, j + 1)?);
+        }
+        r.push(cur32.clone());
+        let np = if k > 2 {
+            Array::try_concatenate(&[&past.try_slice(1, 1, k - 1)?, &cur32], 1)?
+        } else {
+            cur32.clone()
+        };
+        (r, np)
+    } else {
+        let x = Array::try_concatenate(&[past, &cur32], 1)?; // [B, K - 1 + T, C]
+        let np = x.try_slice(1, t, t + k - 1)?.try_contiguous()?;
+        let r = (0..k).map(|j| x.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+        (r, np)
+    };
     let mut out = conv_of_rows(&rows, &w.taps, Dtype::F32)?;
 
     if let Some(dyn_taps) = dynamic {
@@ -359,7 +443,7 @@ pub fn shortconv(
         let d_h = c / h_kv;
         for lag in 0..k {
             let off = k - 1 - lag;
-            let win = x.try_slice(1, off, off + t)?.try_reshape(&[b, t, h_kv, d_h])?;
+            let win = rows[off].try_reshape(&[b, t, h_kv, d_h])?;
             let tap = dyn_taps.try_slice(3, lag, lag + 1)?;
             let term = win.try_binary(&tap, BinaryOp::Mul)?.try_reshape(&[b, t, c])?;
             out = out.try_binary(&term, BinaryOp::Add)?;
@@ -453,5 +537,43 @@ pub(crate) fn adjust_kv_estimate(
             .saturating_sub(est.attention_scratch_bytes)
             .saturating_add(total_scratch);
         est.attention_scratch_bytes = total_scratch;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_shortconv_matches_exact_static_and_dynamic() {
+        let (b, c, k, h_kv) = (2usize, 16usize, 4usize, 4usize);
+        let w_vals: Vec<f32> = (0..c * k).map(|i| ((i as f32) * 0.13).sin() * 0.4).collect();
+        let w = Array::from_slice(&w_vals, &[c, k], Device::Gpu).unwrap_or_else(|_| unreachable!());
+        let scw = ShortConvWeight::from_weight(&w).unwrap_or_else(|_| unreachable!());
+        for t in [1usize, 7] {
+            let p_vals: Vec<f32> = (0..b * (k - 1) * c).map(|i| ((i as f32) * 0.07).cos() * 0.5).collect();
+            let c_vals: Vec<f32> = (0..b * t * c).map(|i| ((i as f32) * 0.11).sin() * 0.5).collect();
+            let d_vals: Vec<f32> = (0..b * t * h_kv * k).map(|i| ((i as f32) * 0.19).cos() * 0.3).collect();
+            let past = Array::from_slice(&p_vals, &[b, k - 1, c], Device::Gpu).unwrap_or_else(|_| unreachable!());
+            let dyn_t = Array::from_slice(&d_vals, &[b, t, h_kv, k], Device::Gpu).unwrap_or_else(|_| unreachable!());
+            for dt in [Dtype::F32, Dtype::BF16] {
+                let cur = Array::from_slice(&c_vals, &[b, t, c], Device::Gpu)
+                    .unwrap_or_else(|_| unreachable!())
+                    .try_astype(dt)
+                    .unwrap_or_else(|_| unreachable!());
+                for with_dyn in [false, true] {
+                    let dy = with_dyn.then_some(&dyn_t);
+                    let (yf, pf) = shortconv_mode(&past, &cur, &scw, dy, true).unwrap_or_else(|_| unreachable!());
+                    let (ye, pe) = shortconv_mode(&past, &cur, &scw, dy, false).unwrap_or_else(|_| unreachable!());
+                    let yfv = yf.try_astype(Dtype::F32).unwrap_or_else(|_| unreachable!()).to_vec().unwrap_or_else(|_| unreachable!());
+                    let yev = ye.try_astype(Dtype::F32).unwrap_or_else(|_| unreachable!()).to_vec().unwrap_or_else(|_| unreachable!());
+                    let tol = if dt == Dtype::F32 { 1e-5 } else { 1e-2 };
+                    for (a, b) in yfv.iter().zip(&yev) {
+                        assert!((a - b).abs() <= tol, "t={t} dt={dt:?} dyn={with_dyn}: {a} vs {b}");
+                    }
+                    assert_eq!(pf.to_vec().unwrap_or_else(|_| unreachable!()), pe.to_vec().unwrap_or_else(|_| unreachable!()));
+                }
+            }
+        }
     }
 }

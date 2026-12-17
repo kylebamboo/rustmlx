@@ -64,17 +64,35 @@ impl DraftPolicy {
 }
 
 /// Per-request speculative MTP & forced-run telemetry (always recorded even under greedy drafting).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MtpRequestStats {
     pub proposed: usize,
     pub accepted: usize,
     pub draft_steps: usize,
     pub forced_tokens: usize,
+    pub rolling_accept_ema: Option<f32>,
 }
 
 impl MtpRequestStats {
+    pub fn record_step(&mut self, proposed: usize, accepted: usize) {
+        self.draft_steps += 1;
+        self.proposed += proposed;
+        self.accepted += accepted;
+        if proposed > 0 {
+            let step_rate = accepted as f32 / proposed as f32;
+            self.rolling_accept_ema = Some(match self.rolling_accept_ema {
+                Some(prev) => 0.10 * step_rate + 0.90 * prev,
+                None => step_rate,
+            });
+        }
+    }
+
     pub fn accept_rate(&self) -> Option<f32> {
         (self.proposed > 0).then_some(self.accepted as f32 / self.proposed as f32)
+    }
+
+    pub fn rolling_accept_rate(&self) -> Option<f32> {
+        self.rolling_accept_ema.or_else(|| self.accept_rate())
     }
 
     pub fn log_suffix(&self) -> String {
