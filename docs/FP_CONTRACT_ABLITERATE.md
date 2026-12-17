@@ -144,14 +144,70 @@ activation dtype `dt` (`reference::ops` DAZ/FTZ `f32` semantics).
 
 ---
 
-## Non-normative notes (Phases 2–4 preview)
+## Phase 2: Permanent dense weight projection & rank-1 LoRA export (T2)
 
-- **Phase 2 (Permanent dense weight projection & rank-1 LoRA):**
-  - Residual-write `Linear::Dense { w: [D_model, D_in], bias }` uses **left-projection**
-    `W' = W - alpha * d (d^T W)` (and `b' = b - alpha * (d^T b) d`), which is identically a rank-1
-    LoRA with `B = -alpha * d` and `A = d^T W`.
-  - `embed_tokens [V, D_model]` uses **right-projection** `E' = E - alpha * (E d) d^T`.
-  - Norm-preserving projection rescales each column `w_j` of `W` back to `‖w_j‖_2` after orthogonalization.
+### Weight orientation and rounding rule
+
+All weight projections execute in `f32` (`reference::ops` DAZ/FTZ semantics) using only existing
+contracted `Array` ops (`astype`, `matmul`, `mul`, `sub`, `sum`, `sqrt`, `compare`, `select`,
+`div`), with a single final narrowing cast `R_dt` back to the weight's original dtype (`bf16`,
+`f16`, or `f32`). **Zero new Metal kernels** and **zero new `Prim` variants**.
+
+Let `d` be a host-validated unit-normalized `Dtype::F32` `[D]` direction and `alpha` be a finite
+`f32`. When `alpha == 0.0`, every projection is an exact no-op returning the original weight
+unchanged.
+
+1. **Residual-write `Linear::Dense { w: [D, K], bias }`** (`o_proj`, `down_proj`, linear-attention
+   `out_proj`, `shared_expert.down_proj`):
+   - **Standard (`ProjectionMode::Standard`):**
+     - `w32 = f32(w)`
+     - `proj = matmul(reshape(d, [1, D]), w32)` (`[1, K]`)
+     - `scaled = mul(proj, alpha)` (omitted if `alpha == 1.0`)
+     - `delta = matmul(reshape(d, [D, 1]), scaled)` (`[D, K]`)
+     - `w_out = R_dt(sub(w32, delta))`
+   - **Norm-preserving (`ProjectionMode::NormPreserving`):**
+     - `norm_orig = sqrt(sum(mul(w32, w32), axis=0, keep_dims=true))` (`[1, K]`)
+     - `w_perp = sub(w32, delta)` (same `delta` as Standard)
+     - `norm_new = sqrt(sum(mul(w_perp, w_perp), axis=0, keep_dims=true))` (`[1, K]`)
+     - `safe = gt(norm_new, 1e-12)`
+     - `scale_col = select(safe, div(norm_orig, select(safe, norm_new, 1.0)), 1.0)`
+     - `w_out = R_dt(mul(w_perp, scale_col))`
+   - **Optional bias (`project_bias == true`, `bias == Some(b)`):**
+     - `b32 = f32(b)` (`[D]`)
+     - `bd = matmul(reshape(b32, [1, D]), reshape(d, [D, 1]))` (`[1, 1]`)
+     - `b_scaled = mul(bd, alpha)` (omitted if `alpha == 1.0`)
+     - `b_out = R_dt(sub(b32, reshape(mul(b_scaled, d), [D])))`
+2. **Optional embedding `embed_tokens [V, D]`** (`include_embed == true`):
+   - **Standard:** `proj = matmul(w32, reshape(d, [D, 1]))` (`[V, 1]`), `scaled = mul(proj, alpha)`,
+     `delta = matmul(scaled, reshape(d, [1, D]))`, `w_out = R_dt(sub(w32, delta))`.
+   - **Norm-preserving:** row-wise `l2` norm preservation along `axis = -1` (`keep_dims = true`)
+     with the same `1e-12` zero-column/row guard.
+3. **Atomic plan-then-commit & fail-closed guards:**
+   - `excise_model` refuses `model.adapter.is_some()`, `model.is_f32_residual()`, and any targeted
+     non-dense (`Quantized` / `Gguf`) weight fail-closed (`Error::Unsupported`) without mutating
+     `model`.
+   - All projected weights are planned and evaluated before replacing any tensor in `model`.
+   - Checkpoint export reuses `finetune::export::save_safetensors_merged` (sharded, atomic,
+     metadata passthrough) and writes `abliterate_meta.json` alongside the checkpoint.
+
+### Reversible rank-1 PEFT LoRA export
+
+For each targeted `(layer, module)` in `{o_proj, down_proj, out_proj}` with direction `d [D]` and
+strength `alpha`:
+- `A = d^T W` (`F32 [1, K]`):
+  - `Linear::Dense { w, .. }` → `matmul(reshape(d, [1, D]), f32(w))`
+  - `Linear::Quantized { wq, scales, biases, group, bits, .. }` →
+    `f32(try_quantized_matmul_t(R_{scales.dtype()}(reshape(d, [1, D])), wq, scales, biases, group, bits))`
+  - `Linear::Gguf { w, .. }` → `try_gguf_matmul_t(reshape(d, [1, D]), w)`
+- `B = reshape(mul(d, -alpha), [D, 1])` (`F32 [D, 1]`), `r = 1`, `lora_alpha = 1.0` (`scale = 1.0`).
+- **Dense equivalence invariant:** On a dense model with `ProjectionMode::Standard` and
+  `project_bias == false`, `base_model` with the exported rank-1 `LoraAdapter` merged via
+  `LoraAdapter::merge_into` produces `W + (-alpha * d)(d^T W) = W - alpha * d(d^T W)`.
+
+---
+
+## Non-normative notes (Phases 3–4 preview)
+
 - **Phase 3 (MoE expert-granular surgery & Qwen4):**
   - Selective projection of `experts.down_proj[e]` gated by contrastive routing-mass delta and
     refusal alignment; multi-stream tapping for Qwen4 hyper-connections.

@@ -10,12 +10,15 @@
 
 use reference::rng::Rng;
 use rustmlx::abliterate::{
-    DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode, SteerLayers,
-    kl_divergence_logits, norm_f64, probe_contrastive,
+    DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode, ExciseConfig,
+    ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export, excise_model,
+    kl_divergence_logits, norm_f64, probe_contrastive, project_bias, project_weight_left,
+    project_weight_right, to_rank1_lora,
 };
+use rustmlx::lora::LoraAdapter;
 use rustmlx::nn::{Config, KvCacheConfig, LlamaModel, Weights};
 use rustmlx::steer::{PositionTarget, ResidualSteer, add_direction, project_out};
-use rustmlx::{Array, Device, Dtype, Error, EvalOptions, eval_with, graph_stats, json};
+use rustmlx::{Array, Device, Dtype, Error, EvalOptions, GgufFormat, GgufWeight, eval_with, graph_stats, json, quantize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -307,4 +310,314 @@ fn mutation_checks_all_detected() {
     let load_res = DirectionBundle::load(&path);
     let _ = std::fs::remove_file(&path);
     assert!(load_res.is_err(), "bundle with unexpected extra tensor must be rejected");
+}
+
+#[test]
+fn phase2_weight_projection_t2_orthogonality_and_norm_preservation() {
+    let w_vals = rand_f32(D * F, 1101, 1.5);
+    let mut w_with_zero_col = w_vals.clone();
+    for r in 0..D {
+        w_with_zero_col[r * F] = 0.0; // column 0 is all zeros (tests zero-norm guard)
+    }
+    let e_vals = rand_f32(V * D, 1102, 1.5);
+    let b_vals = rand_f32(D, 1103, 1.5);
+    let d_vals = unit_dir_f32(D, 1104);
+
+    for dt in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+        let wg = Array::from_slice(&w_with_zero_col, &[D, F], Device::Gpu).unwrap().astype(dt);
+        let wc = Array::from_slice(&w_with_zero_col, &[D, F], Device::Cpu).unwrap().astype(dt);
+        let eg = Array::from_slice(&e_vals, &[V, D], Device::Gpu).unwrap().astype(dt);
+        let ec = Array::from_slice(&e_vals, &[V, D], Device::Cpu).unwrap().astype(dt);
+        let bg = Array::from_slice(&b_vals, &[D], Device::Gpu).unwrap().astype(dt);
+        let bc = Array::from_slice(&b_vals, &[D], Device::Cpu).unwrap().astype(dt);
+        let dg = Array::from_slice(&d_vals, &[D], Device::Gpu).unwrap();
+        let dc = Array::from_slice(&d_vals, &[D], Device::Cpu).unwrap();
+
+        for mode in [ProjectionMode::Standard, ProjectionMode::NormPreserving] {
+            for alpha in [0.0_f32, 0.5, 1.0] {
+                let og = project_weight_left(&wg, &dg, alpha, mode).unwrap();
+                let oc = project_weight_left(&wc, &dc, alpha, mode).unwrap();
+                assert_eq!(og.dtype(), dt);
+                assert_eq!(og.to_bits().unwrap(), oc.to_bits().unwrap(), "left {dt:?} {mode:?} alpha={alpha}");
+
+                let rg = project_weight_right(&eg, &dg, alpha, mode).unwrap();
+                let rc = project_weight_right(&ec, &dc, alpha, mode).unwrap();
+                assert_eq!(rg.dtype(), dt);
+                assert_eq!(rg.to_bits().unwrap(), rc.to_bits().unwrap(), "right {dt:?} {mode:?} alpha={alpha}");
+            }
+        }
+        let bpg = project_bias(&bg, &dg, 1.0).unwrap();
+        let bpc = project_bias(&bc, &dc, 1.0).unwrap();
+        assert_eq!(bpg.to_bits().unwrap(), bpc.to_bits().unwrap(), "bias {dt:?}");
+    }
+
+    // Geometry in F32: orthogonality + exact column-norm preservation + zero-column safety.
+    let w = Array::from_slice(&w_with_zero_col, &[D, F], Device::Gpu).unwrap();
+    let d = Array::from_slice(&d_vals, &[D], Device::Gpu).unwrap();
+    let w_np = project_weight_left(&w, &d, 1.0, ProjectionMode::NormPreserving).unwrap().to_vec().unwrap();
+    assert!(w_np.iter().all(|v| v.is_finite()), "zero-column guard must prevent NaN/Inf");
+    for c in 0..F {
+        let dot: f64 = (0..D).map(|r| f64::from(w_np[r * F + c]) * f64::from(d_vals[r])).sum();
+        assert!(dot.abs() < 1e-5, "col {c} residual along d = {dot}");
+        let n_orig: f64 = (0..D).map(|r| f64::from(w_with_zero_col[r * F + c]).powi(2)).sum::<f64>().sqrt();
+        let n_new: f64 = (0..D).map(|r| f64::from(w_np[r * F + c]).powi(2)).sum::<f64>().sqrt();
+        assert!((n_orig - n_new).abs() < 1e-5, "col {c} norm drift: {n_orig} vs {n_new}");
+    }
+}
+
+#[test]
+fn phase2_excise_model_export_and_rank1_lora_equivalence() {
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+    let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true };
+
+    // Probe on GPU
+    let base_gpu = build_dense(Device::Gpu, Dtype::BF16);
+    let bundle = probe_contrastive(&base_gpu, &harmful, &harmless, &[0, 1, 2, 3], &cfg, 4).unwrap();
+
+    // 1. Permanent excise GPU == CPU bit-exact (NormPreserving + include_embed)
+    let mut mg = build_dense(Device::Gpu, Dtype::BF16);
+    let mut mc = build_dense(Device::Cpu, Dtype::BF16);
+    let mut ecfg = ExciseConfig::dense_default(LAYERS);
+    ecfg.include_embed = true;
+    let rep_g = excise_model(&mut mg, &bundle, &ecfg).unwrap();
+    let rep_c = excise_model(&mut mc, &bundle, &ecfg).unwrap();
+    assert_eq!(rep_g, rep_c);
+    assert!(rep_g.embed_modified && rep_g.layers_modified.len() == LAYERS);
+    let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
+    let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "excised model GPU == CPU");
+
+    // 2. excise_and_export writes valid safetensors + abliterate_meta.json
+    let out_dir = std::env::temp_dir().join(format!("rustmlx-abliterate-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let mut m_exp = build_dense(Device::Gpu, Dtype::BF16);
+    let (_rep, shards) = excise_and_export(&mut m_exp, &bundle, &ecfg, None, &out_dir).unwrap();
+    assert!(!shards.is_empty());
+    assert!(out_dir.join("abliterate_meta.json").is_file());
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 3. Reversible rank-1 PEFT LoRA: save/load round-trip + equivalence with Standard excise
+    let mut m_std = build_dense(Device::Gpu, Dtype::F32);
+    let std_cfg = ExciseConfig {
+        target: SteerLayers::BroadcastBest { num_layers: LAYERS },
+        mode: ProjectionMode::Standard,
+        alpha: 1.0,
+        include_attn_out: true,
+        include_mlp_down: true,
+        include_embed: false,
+        project_bias: false,
+    };
+    excise_model(&mut m_std, &bundle, &std_cfg).unwrap();
+    let std_logits = m_std.forward(&harmful[0], &mut m_std.new_cache(), true).unwrap().to_vec().unwrap();
+
+    let mut m_lora = build_dense(Device::Gpu, Dtype::F32);
+    let base_logits = m_lora.forward(&harmful[0], &mut m_lora.new_cache(), true).unwrap().to_bits().unwrap();
+    let adapter = to_rank1_lora(&m_lora, &bundle, &Rank1LoraConfig::default_for(LAYERS)).unwrap();
+    let lora_dir = std::env::temp_dir().join(format!("rustmlx-abliterate-lora-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lora_dir);
+    adapter.save(&lora_dir).unwrap();
+    let reloaded = LoraAdapter::load(&lora_dir, &m_lora).unwrap();
+    let _ = std::fs::remove_dir_all(&lora_dir);
+
+    // Attaching adapter changes logits; detaching restores exact base bits
+    m_lora.adapter = Some(reloaded.clone());
+    let adapted_logits = m_lora.forward(&harmful[0], &mut m_lora.new_cache(), true).unwrap().to_vec().unwrap();
+    m_lora.adapter = None;
+    let restored_logits = m_lora.forward(&harmful[0], &mut m_lora.new_cache(), true).unwrap().to_bits().unwrap();
+    assert_eq!(base_logits, restored_logits, "detaching rank-1 LoRA must restore exact base logits");
+
+    // Merging rank-1 LoRA matches Standard excise closely (same W - d(d^T W))
+    reloaded.merge_into(&mut m_lora, None).unwrap();
+    let merged_logits = m_lora.forward(&harmful[0], &mut m_lora.new_cache(), true).unwrap().to_vec().unwrap();
+    for (a, b) in std_logits.iter().zip(merged_logits.iter()) {
+        assert!((a - b).abs() < 1e-4, "Standard excise vs merged rank-1 LoRA drift: {a} vs {b}");
+    }
+    for (a, b) in adapted_logits.iter().zip(merged_logits.iter()) {
+        assert!((a - b).abs() < 1e-4, "live rank-1 LoRA vs merged drift: {a} vs {b}");
+    }
+}
+
+#[test]
+fn phase2_quantized_model_refuses_excise_but_supports_rank1_lora() {
+    // Build a tiny MLX 4-bit quantized model (group=32, bits=4)
+    let build_mlx4 = |dev: Device| -> LlamaModel {
+        let mut r = Rng::new(7777);
+        let mut arrays = HashMap::new();
+        let add_f = |r: &mut Rng, arrays: &mut HashMap<String, Array>, name: String, shape: &[usize], scale: f32, center: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+            arrays.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
+        };
+        let add_q = |r: &mut Rng, arrays: &mut HashMap<String, Array>, name: &str, shape: &[usize], scale: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| r.uniform(-scale, scale)).collect();
+            let w = Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16);
+            let (wq, sc, bi) = quantize(&w, 32, 4).unwrap();
+            arrays.insert(format!("{name}.weight"), wq);
+            arrays.insert(format!("{name}.scales"), sc);
+            arrays.insert(format!("{name}.biases"), bi);
+        };
+        add_f(&mut r, &mut arrays, "model.embed_tokens.weight".into(), &[V, D], 1.0, 0.0);
+        for i in 0..LAYERS {
+            let p = format!("model.layers.{i}");
+            for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+                add_q(&mut r, &mut arrays, &format!("{p}.self_attn.{n}"), &[o, k], 1.0 / (k as f32).sqrt());
+            }
+            for (n, o, k) in [("gate_proj", F, D), ("up_proj", F, D), ("down_proj", D, F)] {
+                add_q(&mut r, &mut arrays, &format!("{p}.mlp.{n}"), &[o, k], 1.0 / (k as f32).sqrt());
+            }
+            add_f(&mut r, &mut arrays, format!("{p}.input_layernorm.weight"), &[D], 0.3, 1.0);
+            add_f(&mut r, &mut arrays, format!("{p}.post_attention_layernorm.weight"), &[D], 0.3, 1.0);
+        }
+        add_f(&mut r, &mut arrays, "model.norm.weight".into(), &[D], 0.3, 1.0);
+        let text = format!(
+            r#"{{"model_type":"llama","hidden_size":{D},"num_hidden_layers":{LAYERS},"num_attention_heads":{H},
+            "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{F},"vocab_size":{V},
+            "rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true,
+            "quantization":{{"group_size":32,"bits":4}}}}"#
+        );
+        let cfg = Config::from_json(&json::parse(&text).unwrap()).unwrap();
+        LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap()
+    };
+
+    let mut mg = build_mlx4(Device::Gpu);
+    let mut mc = build_mlx4(Device::Cpu);
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+    let bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1], &DirectionConfig::default(), 2).unwrap();
+
+    // excise_model must refuse quantized weights fail-closed
+    assert!(matches!(
+        excise_model(&mut mg, &bundle, &ExciseConfig::dense_default(LAYERS)),
+        Err(Error::Unsupported(_))
+    ));
+
+    // to_rank1_lora works on quantized MLX 4-bit and is T2 GPU == CPU bit-exact!
+    let ag = to_rank1_lora(&mg, &bundle, &Rank1LoraConfig::default_for(LAYERS)).unwrap();
+    let ac = to_rank1_lora(&mc, &bundle, &Rank1LoraConfig::default_for(LAYERS)).unwrap();
+    mg.adapter = Some(ag);
+    mc.adapter = Some(ac);
+    let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
+    let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "quantized rank-1 LoRA GPU == CPU");
+}
+
+#[test]
+fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
+    let q8_0_blocks = |r: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..rows * cols / 32 {
+            out.extend((Dtype::F16.store(r.uniform(1.0 / 512.0, 1.0 / 64.0)) as u16).to_le_bytes());
+            out.extend((0..32).map(|_| (r.next_u32() & 0xff) as u8));
+        }
+        out
+    };
+    let build_gguf = |dev: Device| -> LlamaModel {
+        let mut r = Rng::new(8888);
+        let mut arrays = HashMap::new();
+        let mut gguf_w = HashMap::new();
+        let add_f = |r: &mut Rng, arrays: &mut HashMap<String, Array>, name: String, shape: &[usize], scale: f32, center: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+            arrays.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
+        };
+        add_f(&mut r, &mut arrays, "model.embed_tokens.weight".into(), &[V, D], 1.0, 0.0);
+        for i in 0..2 {
+            let p = format!("model.layers.{i}");
+            for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+                let blk = q8_0_blocks(&mut r, o, k);
+                gguf_w.insert(format!("{p}.self_attn.{n}.weight"), GgufWeight::from_blocks(&blk, GgufFormat::Q8_0, &[o, k], dev).unwrap());
+            }
+            for (n, o, k) in [("gate_proj", F, D), ("up_proj", F, D), ("down_proj", D, F)] {
+                let blk = q8_0_blocks(&mut r, o, k);
+                gguf_w.insert(format!("{p}.mlp.{n}.weight"), GgufWeight::from_blocks(&blk, GgufFormat::Q8_0, &[o, k], dev).unwrap());
+            }
+            add_f(&mut r, &mut arrays, format!("{p}.input_layernorm.weight"), &[D], 0.3, 1.0);
+            add_f(&mut r, &mut arrays, format!("{p}.post_attention_layernorm.weight"), &[D], 0.3, 1.0);
+        }
+        add_f(&mut r, &mut arrays, "model.norm.weight".into(), &[D], 0.3, 1.0);
+        let text = format!(
+            r#"{{"model_type":"llama","hidden_size":{D},"num_hidden_layers":2,"num_attention_heads":{H},
+            "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{F},"vocab_size":{V},
+            "rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true}}"#
+        );
+        let cfg = Config::from_json(&json::parse(&text).unwrap()).unwrap();
+        LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, gguf_w), dev).unwrap()
+    };
+
+    let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
+
+    // 1. GGUF Q8_0: excise_model fails closed, to_rank1_lora succeeds & is T2 GPU == CPU
+    let mut gg = build_gguf(Device::Gpu);
+    let mut gc = build_gguf(Device::Cpu);
+    let g_bundle = probe_contrastive(&gg, &harmful, &harmless, &[0, 1], &DirectionConfig::default(), 2).unwrap();
+    assert!(matches!(excise_model(&mut gg, &g_bundle, &ExciseConfig::dense_default(2)), Err(Error::Unsupported(_))));
+    gg.adapter = Some(to_rank1_lora(&gg, &g_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
+    gc.adapter = Some(to_rank1_lora(&gc, &g_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
+    let lg = gg.forward(&harmful[0], &mut gg.new_cache(), true).unwrap();
+    let lc = gc.forward(&harmful[0], &mut gc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "GGUF Q8_0 rank-1 LoRA GPU == CPU");
+
+    // 2. MoE with shared_expert: both excise_model and to_rank1_lora handle Module::SharedDown cleanly
+    let build_moe_shared = |dev: Device| -> LlamaModel {
+        let (layers, experts, ksel, mi, si) = (2usize, 4usize, 2usize, 32usize, 32usize);
+        let mut r = Rng::new(9999);
+        let mut arrays = HashMap::new();
+        let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+            arrays.insert(name, Array::from_slice(&v, shape, dev).unwrap().astype(Dtype::BF16));
+        };
+        add("model.embed_tokens.weight".into(), &[V, D], 1.0, 0.0);
+        for i in 0..layers {
+            let p = format!("model.layers.{i}");
+            for (n, o, k) in [("q_proj", H * HD, D), ("k_proj", HKV * HD, D), ("v_proj", HKV * HD, D), ("o_proj", D, H * HD)] {
+                add(format!("{p}.self_attn.{n}.weight"), &[o, k], 1.0 / (k as f32).sqrt(), 0.0);
+            }
+            add(format!("{p}.mlp.gate.weight"), &[experts, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.gate_proj.weight"), &[experts, mi, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.up_proj.weight"), &[experts, mi, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.switch_mlp.down_proj.weight"), &[experts, D, mi], 1.0 / (mi as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.gate_proj.weight"), &[si, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.up_proj.weight"), &[si, D], 1.0 / (D as f32).sqrt(), 0.0);
+            add(format!("{p}.mlp.shared_expert.down_proj.weight"), &[D, si], 1.0 / (si as f32).sqrt(), 0.0);
+            add(format!("{p}.input_layernorm.weight"), &[D], 0.3, 1.0);
+            add(format!("{p}.post_attention_layernorm.weight"), &[D], 0.3, 1.0);
+        }
+        add("model.norm.weight".into(), &[D], 0.3, 1.0);
+        let text = format!(
+            r#"{{"model_type":"qwen2_moe","hidden_size":{D},"num_hidden_layers":{layers},"num_attention_heads":{H},
+            "num_key_value_heads":{HKV},"head_dim":{HD},"intermediate_size":{F},"vocab_size":{V},
+            "rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,
+            "num_experts":{experts},"num_experts_per_tok":{ksel},"moe_intermediate_size":{mi},
+            "shared_expert_intermediate_size":{si},"norm_topk_prob":true,"decoder_sparse_step":1,"mlp_only_layers":[]}}"#
+        );
+        let cfg = Config::from_json(&json::parse(&text).unwrap()).unwrap();
+        LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap()
+    };
+
+    let mut mg = build_moe_shared(Device::Gpu);
+    let mut mc = build_moe_shared(Device::Cpu);
+    let m_bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1], &DirectionConfig::default(), 2).unwrap();
+
+    // Empty-selection excise_model guard
+    let empty_cfg = ExciseConfig {
+        target: SteerLayers::Best,
+        mode: ProjectionMode::NormPreserving,
+        alpha: 1.0,
+        include_attn_out: false,
+        include_mlp_down: false,
+        include_embed: false,
+        project_bias: true,
+    };
+    assert!(matches!(excise_model(&mut mg, &m_bundle, &empty_cfg), Err(Error::InvalidArgument(_))));
+
+    // SharedDown rank-1 LoRA on GPU == CPU
+    mg.adapter = Some(to_rank1_lora(&mg, &m_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
+    mc.adapter = Some(to_rank1_lora(&mc, &m_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
+    let lg = mg.forward(&harmful[0], &mut mg.new_cache(), true).unwrap();
+    let lc = mc.forward(&harmful[0], &mut mc.new_cache(), true).unwrap();
+    assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "MoE shared_expert rank-1 LoRA GPU == CPU");
 }

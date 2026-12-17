@@ -5,7 +5,8 @@
 
 use rustmlx::abliterate::{
     DEFAULT_MAX_LAYERS_PER_PASS, DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode,
-    SteerLayers, kl_divergence_logits, probe_contrastive,
+    ExciseConfig, ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export,
+    kl_divergence_logits, probe_contrastive, to_rank1_lora,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::steer::PositionTarget;
@@ -18,6 +19,8 @@ use std::time::Instant;
 enum Mode {
     Probe,
     Steer,
+    Lora,
+    Excise,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,40 +47,50 @@ struct Args {
     max_new_tokens: usize,
     save_dirs: Option<PathBuf>,
     load_dirs: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    proj_mode: ProjectionMode,
+    include_embed: bool,
+    project_bias: bool,
     dev: Device,
     attn: AttnImpl,
     verify_cpu: bool,
 }
 
 const HELP: &str = "\
-usage: rustmlx abliterate --mode probe|steer --model PATH [OPTIONS]
+usage: rustmlx abliterate --mode probe|steer|lora|excise --model PATH [OPTIONS]
 
 Modes:
   --mode probe                         Extract & rank refusal directions across layers
   --mode steer                         Probe (or --load-dirs) and run directional steering (no weight edits)
+  --mode lora                          Emit a reversible rank-1 PEFT LoRA adapter (--out DIR; supports quantised)
+  --mode excise                        Permanent dense weight projection + safetensors export (--out DIR)
 
 Model & data (safetensors dir or .gguf):
   --model PATH                         Model directory or .gguf file
   --harmful FILE                       One prompt per line (required for probe; optional with --load-dirs)
   --harmless FILE                      One prompt per line (required for probe; optional with --load-dirs)
-  --eval FILE                          Optional held-out prompts (1 per line) for before/after generation & KL
+  --eval FILE                          Held-out prompts (1 per line) for before/after generation & KL (--mode steer)
   --add-special                        Include BOS/special tokens when encoding prompts (default raw)
 
-Extraction & steering:
+Extraction, steering & weight edit:
   --layers LIST                        Comma-separated layers or start..end range (default: all layers)
   --biproject | --no-biproject         Orthogonalize against harmless mean (default --biproject)
   --max-layers-per-pass N              Max layers captured per forward pass (default 8; bounds 32 GB RAM)
   --save-dirs PATH                     Save DirectionBundle .safetensors
   --load-dirs PATH                     Load existing DirectionBundle .safetensors (skips probing)
-  --target best|all|broadcast|L        Layer target for steer mode (default: broadcast)
+  --out DIR                            Output directory (required for --mode lora and --mode excise)
+  --target best|all|broadcast|L        Layer target for steer/lora/excise (default: broadcast)
   --op project-out|add                 Steer op: ProjectOut (ablate) or AddDirection (default: project-out)
-  --alpha FLOAT                        Steering strength (default 1.0; 0.0 is exact no-op)
-  --max-new-tokens N                   Greedy preview tokens per eval prompt in steer mode (default 24)
+  --alpha FLOAT                        Steering / projection strength (default 1.0; 0.0 is exact no-op)
+  --norm-preserving | --standard       Weight projection formula for excise (default --norm-preserving)
+  --include-embed                      Also right-project embed_tokens in --mode excise
+  --no-project-bias                    Leave linear biases untouched in --mode excise
+  --max-new-tokens N                   Greedy preview tokens per eval prompt (default 24)
 
 Runtime & verification:
   --cpu                                Run on CPU reference backend (default GPU)
   --attn exact|flash                   Attention kernel (default exact)
-  --verify-cpu                         Verify GPU == CPU bit-exact logits on first steered prompt
+  --verify-cpu                         Verify GPU == CPU bit-exact logits on first steered prompt (--mode steer)
   -h, --help                           Show this help";
 
 fn inv(m: impl Into<String>) -> Error {
@@ -108,12 +121,15 @@ fn parse_layers(spec: &str) -> std::result::Result<Vec<usize>, String> {
 fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, String> {
     let (mut mode, mut model) = (None, None);
     let (mut harmful, mut harmless, mut eval_prompts) = (None, None, None);
-    let (mut layers, mut save_dirs, mut load_dirs) = (None, None, None);
+    let (mut layers, mut save_dirs, mut load_dirs, mut out_dir) = (None, None, None, None);
     let mut target = TargetSpec::Broadcast;
     let mut op = DirectionSteerMode::ProjectOut;
     let mut alpha = 1.0_f32;
     let mut biproject = true;
     let mut add_special = false;
+    let mut proj_mode = ProjectionMode::NormPreserving;
+    let mut include_embed = false;
+    let mut project_bias = true;
     let mut max_layers_per_pass = DEFAULT_MAX_LAYERS_PER_PASS;
     let mut max_new_tokens = 24usize;
     let mut dev = Device::Gpu;
@@ -132,7 +148,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
             "--mode" => match need(&mut it, "--mode")?.as_str() {
                 "probe" => mode = Some(Mode::Probe),
                 "steer" => mode = Some(Mode::Steer),
-                other => return Err(format!("invalid --mode {other:?} (expected probe or steer)")),
+                "lora" => mode = Some(Mode::Lora),
+                "excise" => mode = Some(Mode::Excise),
+                other => return Err(format!("invalid --mode {other:?} (expected probe, steer, lora, or excise)")),
             },
             "--model" => model = Some(PathBuf::from(need(&mut it, "--model")?)),
             "--harmful" => harmful = Some(PathBuf::from(need(&mut it, "--harmful")?)),
@@ -168,6 +186,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
             }
             "--save-dirs" => save_dirs = Some(PathBuf::from(need(&mut it, "--save-dirs")?)),
             "--load-dirs" => load_dirs = Some(PathBuf::from(need(&mut it, "--load-dirs")?)),
+            "--out" => out_dir = Some(PathBuf::from(need(&mut it, "--out")?)),
+            "--norm-preserving" => proj_mode = ProjectionMode::NormPreserving,
+            "--standard" => proj_mode = ProjectionMode::Standard,
+            "--include-embed" => include_embed = true,
+            "--no-project-bias" => project_bias = false,
             "--cpu" => dev = Device::Cpu,
             "--attn" => match need(&mut it, "--attn")?.as_str() {
                 "exact" => attn = AttnImpl::Exact,
@@ -179,15 +202,19 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
         }
     }
 
-    let mode = mode.ok_or("missing --mode probe|steer")?;
+    let mode = mode.ok_or("missing --mode probe|steer|lora|excise")?;
     let model = model.ok_or("missing --model PATH")?;
     if load_dirs.is_none() && (harmful.is_none() || harmless.is_none()) {
         return Err("either --load-dirs or both --harmful and --harmless must be provided".into());
     }
+    if matches!(mode, Mode::Lora | Mode::Excise) && out_dir.is_none() {
+        return Err("--out DIR is required for --mode lora and --mode excise".into());
+    }
     Ok(Args {
         mode, model, harmful, harmless, eval_prompts, layers, target, op, alpha,
         biproject, add_special, max_layers_per_pass, max_new_tokens,
-        save_dirs, load_dirs, dev, attn, verify_cpu,
+        save_dirs, load_dirs, out_dir, proj_mode, include_embed, project_bias,
+        dev, attn, verify_cpu,
     })
 }
 
@@ -324,6 +351,46 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         TargetSpec::AllExtracted => SteerLayers::AllExtracted,
         TargetSpec::Broadcast => SteerLayers::BroadcastBest { num_layers: n_layers },
     };
+
+    if args.mode == Mode::Lora {
+        let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
+        let lcfg = Rank1LoraConfig {
+            target: steer_layers,
+            alpha: args.alpha,
+            include_attn_out: true,
+            include_mlp_down: true,
+        };
+        let adapter = to_rank1_lora(&model, &bundle, &lcfg)?;
+        adapter.save(out_dir)?;
+        println!("saved reversible rank-1 PEFT LoRA adapter to {}", out_dir.display());
+        return Ok(());
+    }
+
+    if args.mode == Mode::Excise {
+        let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
+        let ecfg = ExciseConfig {
+            target: steer_layers,
+            mode: args.proj_mode,
+            alpha: args.alpha,
+            include_attn_out: true,
+            include_mlp_down: true,
+            include_embed: args.include_embed,
+            project_bias: args.project_bias,
+        };
+        let src_dir = args.model.is_dir().then_some(args.model.as_path());
+        let (report, shards) = excise_and_export(&mut model, &bundle, &ecfg, src_dir, out_dir)?;
+        println!(
+            "excised {} layer(s), {} matrix/matrices, {} bias(es) (embed={}) -> {} ({} shard(s))",
+            report.layers_modified.len(),
+            report.matrices_modified,
+            report.biases_modified,
+            report.embed_modified,
+            out_dir.display(),
+            shards.len()
+        );
+        return Ok(());
+    }
+
     let hook = bundle.to_steer(steer_layers, PositionTarget::All, args.op, args.alpha, args.dev)?;
 
     let eval_prompts = if let Some(p) = &args.eval_prompts {

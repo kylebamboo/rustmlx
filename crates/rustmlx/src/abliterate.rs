@@ -11,6 +11,14 @@
 //! - Zero-weight-mutation inference-time ablation ([`SteerOp::ProjectOut`]) and restoration
 //!   ([`SteerOp::AddDirection`]) across single or multiple layers via [`ResidualSteer::multi`].
 
+mod lora_export;
+mod project;
+
+pub use lora_export::{Rank1LoraConfig, to_rank1_lora};
+pub use project::{
+    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export, excise_model,
+    project_bias, project_weight_left, project_weight_right,
+};
 pub use reference::abliterate::{
     DirectionConfig, DirectionFit, DirectionMethod, extract_direction, norm_f64, unit_tol_f32,
 };
