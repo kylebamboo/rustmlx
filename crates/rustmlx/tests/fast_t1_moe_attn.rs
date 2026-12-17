@@ -241,13 +241,13 @@ fn t1_flash_attention_alpha_underflow_and_nonzero_q_offset_regression() {
 fn t1_qsa_attention_simdgroup_matrix_matches_exact() {
     use rustmlx::qwen4::{QsaSelection, sparse_gqa_attention_cached_with, try_fast_qsa_attention};
 
-    let cap = 96usize;
-    let max_keys = 70usize;
+    let cap = 256usize;
+    let max_keys = 192usize;
     for (b, h, hkv, tq, d) in [
-        (1usize, 16usize, 2usize, 20usize, 256usize), // Qwen4 exact G=8, D=256
-        (1usize, 12usize, 1usize, 18usize, 128usize), // G=12 -> 2 tg.z slices (8 + 4)
-        (2usize, 8usize, 2usize, 16usize, 64usize),   // D=64, B=2
-        (1usize, 16usize, 2usize, 1usize, 256usize),  // Tq=1 -> T2 decode fallback
+        (1usize, 16usize, 2usize, 20usize, 256usize), // Qwen4 exact G=8, D=256 (Split-K n_splits=3)
+        (1usize, 12usize, 1usize, 4usize, 128usize),  // G=12 -> 2 tg.z slices (8 + 4), low Tq Split-K
+        (2usize, 8usize, 2usize, 16usize, 64usize),   // D=64, B=2 (Split-K)
+        (1usize, 16usize, 2usize, 1usize, 256usize),  // Tq=1 -> Split-K decode
     ] {
         let scale = (d as f32).recip().sqrt();
         let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.041).sin() * 0.6).collect();
@@ -258,8 +258,15 @@ fn t1_qsa_attention_simdgroup_matrix_matches_exact() {
         let mut cnt_vals = vec![0u32; b * tq];
         for bi in 0..b {
             for qi in 0..tq {
-                // Row 0 of batch 0 tests cnt == 0 (must output 0.0, not NaN)
-                let cnt = if bi == 0 && qi == 0 && tq > 1 { 0 } else { (17 + (qi * 11) % (max_keys - 17)).min(max_keys) };
+                // Row 0 tests cnt==0 (canonical NaN), row 1 tests cnt=7 < BC (empty trailing splits),
+                // remaining rows span 1..=max_keys across all splits.
+                let cnt = if bi == 0 && qi == 0 && tq > 1 {
+                    0
+                } else if bi == 0 && qi == 1 && tq > 2 {
+                    7
+                } else {
+                    (65 + (qi * 37) % (max_keys - 64)).min(max_keys)
+                };
                 cnt_vals[bi * tq + qi] = cnt as u32;
                 for m in 0..cnt {
                     ki_vals[(bi * tq + qi) * max_keys + m] = ((m * 3 + qi) % cap) as u32;
@@ -301,6 +308,21 @@ fn t1_qsa_attention_simdgroup_matrix_matches_exact() {
                 &format!("T1 QSA B={b} H={h} Hkv={hkv} Tq={tq} D={d} {q_dt:?}/{kv_dt:?}"),
             );
         }
+    }
+
+    // Split-K NaN propagation across splits: a NaN key in split 1 must not be silently skipped.
+    {
+        let (b, h, hkv, tq, d) = (1usize, 8usize, 1usize, 2usize, 64usize);
+        let q = Array::from_slice(&vec![0.25f32; b * h * tq * d], &[b, h, tq, d], Device::Gpu).unwrap();
+        let mut kv = vec![0.1f32; b * hkv * cap * d];
+        kv[100 * d] = f32::NAN;
+        let k = Array::from_slice(&kv, &[b, hkv, cap, d], Device::Gpu).unwrap();
+        let v = Array::from_slice(&vec![0.2f32; b * hkv * cap * d], &[b, hkv, cap, d], Device::Gpu).unwrap();
+        let ki_vals: Vec<u32> = (0..tq * max_keys).map(|i| (i % max_keys) as u32).collect();
+        let ki = Array::from_indices(&ki_vals, &[b, tq, max_keys], Device::Gpu).unwrap();
+        let cs = Array::from_indices(&vec![max_keys as u32; tq], &[b, tq], Device::Gpu).unwrap();
+        let out = try_fast_qsa_attention(&q, &k, &v, 0.125, &ki, &cs).unwrap().to_vec().unwrap();
+        assert!(out.iter().all(|x| x.is_nan()), "Split-K QSA must propagate NaN from any split");
     }
 
     // Autodiff refusal on FastQsaAttention

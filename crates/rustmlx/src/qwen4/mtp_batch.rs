@@ -464,24 +464,56 @@ impl Qwen4MtpHead {
                 let mut dead_end_flags = Vec::new();
                 let mut logit_rows = Vec::new();
                 let mut commit_state = Vec::new();
+                // Prepare per-slot draft masks in parallel when >= 2 active slots hold grammar probes.
+                let mut prep_plans: Vec<Option<(DraftMaskPlan, bool)>> = (0..b).map(|_| None).collect();
+                let vocab_size = model.config.vocab_size;
+                let probe_count = (0..b)
+                    .filter(|&s| active[s] && step < k_per_slot[s] && probes[s].is_some())
+                    .count();
+                if probe_count >= 2 {
+                    std::thread::scope(|sc| {
+                        for ((s, pr), out) in probes.iter_mut().enumerate().zip(prep_plans.iter_mut()) {
+                            if !active[s] || step >= k_per_slot[s] {
+                                continue;
+                            }
+                            if let Some((probe, trie)) = pr.as_mut() {
+                                sc.spawn(move || {
+                                    *out = Some(match probe.prepare_draft_mask(vocab_size, trie) {
+                                        Ok(p) => (p, false),
+                                        Err(_) => (DraftMaskPlan::Forced(0), true),
+                                    });
+                                });
+                            }
+                        }
+                    });
+                }
+
                 for s in 0..b {
                     if !active[s] || step >= k_per_slot[s] {
                         continue;
                     }
-                    let (plan, dead_end) = match &mut probes[s] {
-                        Some((probe, trie)) => match probe.prepare_draft_mask(model.config.vocab_size, trie) {
-                            Ok(p) => (p, false),
-                            Err(_) => {
-                                // Grammar dead-end: deactivate this slot without failing sibling slots.
-                                // On `step == 0`, still advance `state` by the verified anchor token (`saved + 1`).
-                                if step > 0 {
-                                    active[s] = false;
-                                    continue;
+                    let (plan, dead_end) = if let Some((p, de)) = prep_plans[s].take() {
+                        if de && step > 0 {
+                            active[s] = false;
+                            continue;
+                        }
+                        (p, de)
+                    } else {
+                        match &mut probes[s] {
+                            Some((probe, trie)) => match probe.prepare_draft_mask(vocab_size, trie) {
+                                Ok(p) => (p, false),
+                                Err(_) => {
+                                    // Grammar dead-end: deactivate this slot without failing sibling slots.
+                                    // On `step == 0`, still advance `state` by the verified anchor token (`saved + 1`).
+                                    if step > 0 {
+                                        active[s] = false;
+                                        continue;
+                                    }
+                                    (DraftMaskPlan::Forced(0), true)
                                 }
-                                (DraftMaskPlan::Forced(0), true)
-                            }
-                        },
-                        None => (DraftMaskPlan::Dormant, false),
+                            },
+                            None => (DraftMaskPlan::Dormant, false),
+                        }
                     };
                     let will_continue = !dead_end && step + 1 < k_per_slot[s];
                     // On the final draft step (`step > 0 && !will_continue`), a grammar-`Forced(t)`
@@ -556,6 +588,33 @@ impl Qwen4MtpHead {
                     }
                 }
 
+                // Parallelize CPU masked_argmax_evaluated across >= 2 grammar-Multiple slots.
+                let mut masked_toks: Vec<Option<Result<u32>>> = (0..b).map(|_| None).collect();
+                let mut slot_row_map: Vec<Option<&Array>> = vec![None; b];
+                let mut multi_count = 0usize;
+                for (j, &s) in step_slots.iter().enumerate() {
+                    if !dead_end_flags[j]
+                        && matches!(plans[j], DraftMaskPlan::Multiple)
+                        && let Some(ref row) = full_logit_rows[j]
+                    {
+                        slot_row_map[s] = Some(row);
+                        multi_count += 1;
+                    }
+                }
+                if multi_count >= 2 {
+                    std::thread::scope(|sc| {
+                        for ((pr, row_opt), out) in
+                            probes.iter_mut().zip(slot_row_map.iter()).zip(masked_toks.iter_mut())
+                        {
+                            if let (Some((probe, _)), Some(row)) = (pr.as_mut(), *row_opt) {
+                                sc.spawn(move || {
+                                    *out = Some(probe.masked_argmax_evaluated(row));
+                                });
+                            }
+                        }
+                    });
+                }
+
                 for ((j, &s), (plan, next_hc)) in step_slots.iter().enumerate().zip(plans.into_iter().zip(next_hcs)) {
                     if dead_end_flags[j] {
                         active[s] = false;
@@ -570,13 +629,17 @@ impl Qwen4MtpHead {
                             am.to_bits()?.first().copied().ok_or_else(|| Error::Internal("empty draft argmax".into()))?
                         }
                         DraftMaskPlan::Multiple => {
-                            let row = full_logit_rows[j]
-                                .as_ref()
-                                .ok_or_else(|| Error::Internal("missing draft logits".into()))?;
-                            let (probe, _) = probes[s]
-                                .as_mut()
-                                .ok_or_else(|| Error::Internal("missing grammar probe".into()))?;
-                            probe.masked_argmax_evaluated(row)?
+                            if let Some(res_tok) = masked_toks[s].take() {
+                                res_tok?
+                            } else {
+                                let row = full_logit_rows[j]
+                                    .as_ref()
+                                    .ok_or_else(|| Error::Internal("missing draft logits".into()))?;
+                                let (probe, _) = probes[s]
+                                    .as_mut()
+                                    .ok_or_else(|| Error::Internal("missing grammar probe".into()))?;
+                                probe.masked_argmax_evaluated(row)?
+                            }
                         }
                     };
                     if stop_ids.contains(&next_tok) {

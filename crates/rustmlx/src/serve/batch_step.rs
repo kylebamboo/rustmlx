@@ -15,9 +15,8 @@ use crate::grammar::{GrammarDraftProbe, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nn::{KvCache, LlamaModel};
 use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
-use crate::random::{Key, SamplingParams};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Device, Error, Result};
+use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
@@ -208,52 +207,6 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
     }
 }
 
-fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
-    let mut out = vec![None; slots.len()];
-    let mut pending: Vec<(usize, Array)> = Vec::new();
-    for (idx, slot) in slots.iter().enumerate() {
-        let Some(act) = slot.active.as_ref() else { continue };
-        if act.prefill_pos < act.job.prompt_tokens.len()
-            || act.pending_token.is_some()
-            || act.grammar_session.is_some()
-            || !act.job.params.is_basic()
-            || act.job.params.validate().is_err()
-        {
-            continue;
-        }
-        let Some(logits) = act.next_logits.as_ref() else { continue };
-        let ok_shape = matches!(logits.shape(), [v] | [1, v] if *v > 0 && *v <= kernels::MAX_ROW);
-        if !ok_shape || !logits.dtype().is_float() || logits.device() != Device::Gpu {
-            continue;
-        }
-        let Ok(s32) = u32::try_from(act.completion_tokens) else { continue };
-        let sp = SamplingParams {
-            temperature: act.job.params.temperature,
-            top_k: act.job.params.top_k,
-            top_p: act.job.params.top_p,
-        };
-        let key = Key::new(act.job.seed).fold_in(s32);
-        if let Ok(arr) = crate::random::sample(logits, &sp, key) {
-            pending.push((idx, arr));
-        }
-    }
-    if pending.len() < 2 {
-        return out;
-    }
-    let refs: Vec<&Array> = pending.iter().map(|(_, a)| a).collect();
-    if crate::eval(&refs).is_err() {
-        return out;
-    }
-    for (idx, arr) in pending {
-        if let Ok(bits) = arr.to_bits()
-            && let Some(&tok) = bits.first()
-        {
-            out[idx] = Some(tok);
-        }
-    }
-    out
-}
-
 fn sample_for_slot(
     tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     slot: &EngineSlot, act: &mut ActiveJob, pre_sampled: Option<u32>,
@@ -285,7 +238,7 @@ fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     q4_mtp: Option<&Qwen4MtpHead>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
     mtp_draft_k: usize, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
-    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot],
+    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot], prof: &mut super::batch_profile::BatchStepClock,
 ) -> Result<()> {
     // 1. Emit any grammar forced-run tokens up front (identical to `radix.rs:487-502`),
     //    and collect per-slot token plans (`forced_run` or candidate MTP / 1-token decode).
@@ -398,12 +351,12 @@ fn run_decode_chunk(
             }
         }
     }
-
-    // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens_selected`) +
-    //    ONE `eval` across all slots, skipping unused `head_hc`/`lm_head` rows for forced-run slots.
+    prof.mark_draft();
+    // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens_selected`) + ONE `eval`.
     let any_spec = plans.iter().any(|p| p.draft_len > 0);
     let plan_indices: Vec<usize> = plans.iter().map(|p| p.idx).collect();
     let token_slices: Vec<&[u32]> = plans.iter().map(|p| p.tokens.as_slice()).collect();
+    let m_tot: usize = token_slices.iter().map(|s| s.len()).sum();
     let all_rows_per_slot: Vec<bool> = plans.iter().map(|p| p.draft_len > 0).collect();
     let all_logits = {
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
@@ -413,10 +366,14 @@ fn run_decode_chunk(
     for p in &plans {
         batch_hcs.push(slots[p.idx].cache.qwen4_last_res_hc.take());
     }
+    prof.mark_build();
     {
         let mut roots: Vec<&Array> = Vec::new();
         for (p, hc_opt) in plans.iter().zip(&batch_hcs) {
             roots.extend(slots[p.idx].cache.arrays());
+            if let Some(ms) = slots[p.idx].mtp_state.as_ref() {
+                roots.extend(ms.arrays());
+            }
             if let Some(h) = hc_opt {
                 roots.push(h);
             }
@@ -424,6 +381,7 @@ fn run_decode_chunk(
         roots.push(&all_logits);
         crate::eval(&roots)?;
     }
+    prof.mark_eval();
 
     // 4. Verify MTP drafts (or commit forced-run / 1-token outputs) and collect all `blk.N`
     //    KV-sync inputs for ONE batched `populate_state_only_batch` call.
@@ -433,14 +391,35 @@ fn run_decode_chunk(
     let mut sync_hcs: Vec<Array> = Vec::new();
     let mut sync_tokens: Vec<Vec<u32>> = Vec::new();
     let mut completed_indices: Vec<usize> = Vec::new();
+    // Pre-verify all speculative MTP slots concurrently (parallel CPU grammar masking + sampling).
+    let mut plan_spans: Vec<(usize, usize)> = Vec::with_capacity(plans.len());
+    let mut mtp_verify_items: Vec<(usize, u32, &[u32], Vec<Array>)> = Vec::new();
+    let mut mtp_outcome_pos: Vec<Option<usize>> = vec![None; plans.len()];
     let mut row_cursor = 0usize;
-    *clock += 1;
-
-    for (p, hc_opt) in plans.iter().zip(batch_hcs) {
-        let m = p.tokens.len();
-        let n_logit_rows = if p.draft_len > 0 { m } else { 1 };
+    for (pi, p) in plans.iter().enumerate() {
+        let n_logit_rows = if p.draft_len > 0 { p.tokens.len() } else { 1 };
         let (lo, hi) = (row_cursor, row_cursor + n_logit_rows);
         row_cursor = hi;
+        plan_spans.push((lo, hi));
+        if p.draft_len > 0 && slots[p.idx].active.is_some() {
+            let draft = &p.tokens[1..];
+            let mut rows = Vec::with_capacity(draft.len());
+            for i in 0..draft.len() {
+                rows.push(all_logits.try_slice(0, lo + i, lo + i + 1)?);
+            }
+            mtp_outcome_pos[pi] = Some(mtp_verify_items.len());
+            mtp_verify_items.push((p.idx, p.tokens[0], draft, rows));
+        }
+    }
+    let mut mtp_outcomes: Vec<Option<Result<super::batch_sample::MtpVerifyOutcome>>> =
+        super::batch_sample::verify_mtp_slots(tok, stop_ids, vocab_trie, slots, &mtp_verify_items)
+            .into_iter()
+            .map(Some)
+            .collect();
+
+    *clock += 1;
+    for ((pi, (p, hc_opt)), &(lo, hi)) in plans.iter().zip(batch_hcs).enumerate().zip(&plan_spans) {
+        let m = p.tokens.len();
         let slot = &mut slots[p.idx];
 
         if p.draft_len == 0 {
@@ -451,7 +430,7 @@ fn run_decode_chunk(
                 // keep `ms` intact and retain `hc_opt` for the next step (matching `radix.rs:554-568`).
                 slot.mtp_last_hc = hc_opt;
             } else if let (Some(_), Some(ms), Some(prev), Some(ch_hc)) =
-                (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.as_ref(), hc_opt)
+                (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.as_ref(), hc_opt.as_ref())
             {
                 if ms.len() + 1 == slot.cached_tokens.len() {
                     let mtp_in = if m == 1 {
@@ -483,62 +462,36 @@ fn run_decode_chunk(
 
         // Speculative MTP verification slot (`tokens = [sampled, draft[0..draft_len]]`).
         let batch_hc = hc_opt.ok_or_else(|| Error::Internal("Qwen4 batch MTP verify missing res_hc".into()))?;
-        if slot.active.is_none() {
-            continue;
-        }
-        slot.cached_tokens.push(p.tokens[0]);
+        let Some(oi) = mtp_outcome_pos[pi] else { continue };
+        let outcome = mtp_outcomes[oi]
+            .take()
+            .ok_or_else(|| Error::Internal("missing MTP verify outcome".into()))??;
         let draft = &p.tokens[1..];
-        let mut step_accepted = 0usize;
-        let mut rejected_or_done = false;
-        for (i, &d_tok) in draft.iter().enumerate() {
-            let row = all_logits.try_slice(0, lo + i, lo + i + 1)?;
-            let (v_tok, done) = {
-                let Some(act_ref) = slot.active.as_mut() else { break };
-                let prompt_len = act_ref.job.prompt_tokens.len();
-                let g_step = act_ref.grammar_session.as_mut().zip(vocab_trie);
-                let v_tok = sample_one(
-                    &row, &act_ref.job.params, &mut act_ref.sampler, g_step, act_ref.job.seed, act_ref.completion_tokens,
-                )?;
-                let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok)?;
-                if v_tok == d_tok {
-                    step_accepted += 1;
-                }
-                (v_tok, done)
-            };
-            if done || v_tok != d_tok {
-                if let Some(act_ref) = slot.active.as_mut() {
-                    act_ref.mtp_stats.record_step(draft.len(), step_accepted);
-                }
-                let keep = p.base_len + 1 + i;
-                slot.cache.truncate_speculative_no_eval(keep)?;
-                slot.cached_tokens.truncate(keep);
-                if i > 0 {
-                    sync_slot_indices.push(p.idx);
-                    sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
-                    sync_tokens.push(draft[..i].to_vec());
-                }
-                if done {
-                    slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?);
-                    completed_indices.push(p.idx);
-                } else {
-                    slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_copy()?);
-                    let cached_len = slot.cached_tokens.len();
-                    if let Some(act_ref) = slot.active.as_mut() {
-                        act_ref.pending_token = Some(v_tok);
-                        sched.update_slot(slot.id, true, Some(act_ref.job.req_id), cached_len, act_ref.completion_tokens);
-                    }
-                }
-                rejected_or_done = true;
-                break;
+        if let Some(act_ref) = slot.active.as_mut() {
+            act_ref.mtp_stats.record_step(draft.len(), outcome.step_accepted);
+        }
+        if outcome.rejected_or_done {
+            let i = outcome.stop_idx;
+            let keep = p.base_len + 1 + i;
+            slot.cache.truncate_speculative_no_eval(keep)?;
+            slot.cached_tokens.truncate(keep);
+            if i > 0 {
+                sync_slot_indices.push(p.idx);
+                sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
+                sync_tokens.push(draft[..i].to_vec());
             }
-            slot.cached_tokens.push(v_tok);
-        }
-        if !rejected_or_done
-            && let Some(act_ref) = slot.active.as_mut()
-        {
-            act_ref.mtp_stats.record_step(draft.len(), step_accepted);
-        }
-        if !rejected_or_done {
+            if outcome.done {
+                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?);
+                completed_indices.push(p.idx);
+            } else {
+                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_copy()?);
+                let cached_len = slot.cached_tokens.len();
+                if let Some(act_ref) = slot.active.as_mut() {
+                    act_ref.pending_token = Some(outcome.rejected_tok);
+                    sched.update_slot(slot.id, true, Some(act_ref.job.req_id), cached_len, act_ref.completion_tokens);
+                }
+            }
+        } else {
             slot.cache.clear_speculative();
             let n_d = draft.len();
             sync_slot_indices.push(p.idx);
@@ -588,6 +541,8 @@ fn run_decode_chunk(
             complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
         }
     }
+    prof.mark_verify();
+    prof.finish(plans.len(), m_tot);
     Ok(())
 }
 
@@ -621,8 +576,9 @@ pub(super) fn step_ready_decode_batch(
     }
 
     // 2. Pre-forward sample & partition pass across remaining active slots.
-    //    Batch basic GPU sampling across all eligible slots into ONE `crate::eval` round-trip.
-    let pre_sampled = pre_batch_gpu_sample(slots);
+    let mut prof = super::batch_profile::BatchStepClock::start();
+    let pre_sampled = super::batch_sample::pre_batch_gpu_sample(slots);
+    let mut cpu_pre = super::batch_sample::parallel_pre_sample(tok, vocab_trie, slots, &pre_sampled);
     let mut fallback_slots = Vec::new();
     let mut ready_decode: Vec<ReadySlot> = Vec::new();
     for (idx, slot) in slots.iter_mut().enumerate() {
@@ -632,7 +588,15 @@ pub(super) fn step_ready_decode_batch(
             fallback_slots.push(idx);
             continue;
         }
-        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, slot, &mut act, pre_sampled[idx]) {
+        let pre_tok = match cpu_pre[idx].take() {
+            Some(Ok(t)) => Some(t),
+            Some(Err(e)) => {
+                fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
+                continue;
+            }
+            None => pre_sampled[idx],
+        };
+        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, slot, &mut act, pre_tok) {
             Ok(None) => {
                 complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
                 continue;
@@ -689,10 +653,10 @@ pub(super) fn step_ready_decode_batch(
             continue;
         }
         let chunk_mtp_k = effective_chunk_mtp_k(slots, chunk, mtp_draft_k);
-        let chunk_q4_mtp = q4_mtp.filter(|_| chunk_mtp_k > 0);
+        prof.mark_sample();
         if let Err(e) = run_decode_chunk(
-            model, tok, stop_ids, vocab_trie, chunk_q4_mtp, allow_prefix_reuse, allow_spec_lookup,
-            chunk_mtp_k, radix, sched, clock, slots, chunk,
+            model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
+            chunk_mtp_k, radix, sched, clock, slots, chunk, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];

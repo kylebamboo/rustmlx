@@ -376,6 +376,7 @@ struct T1QsaAttnParams {
     d: u32,
     max_keys: u32,
     cap: u32,
+    n_splits: u32,
     scale: f32,
     kv_hs: u64,
     k_off: u64,
@@ -394,7 +395,7 @@ impl T1QsaAttnParams {
         out[16..20].copy_from_slice(&self.d.to_ne_bytes());
         out[20..24].copy_from_slice(&self.max_keys.to_ne_bytes());
         out[24..28].copy_from_slice(&self.cap.to_ne_bytes());
-        // 28..32: _pad
+        out[28..32].copy_from_slice(&self.n_splits.to_ne_bytes());
         out[32..36].copy_from_slice(&self.scale.to_ne_bytes());
         // 36..40: _pad2
         out[40..48].copy_from_slice(&self.kv_hs.to_ne_bytes());
@@ -406,8 +407,8 @@ impl T1QsaAttnParams {
     }
 }
 
-/// Encode `Prim::FastQsaAttention` on GPU via `t1_attn_qsa_d{64,128,256}_{dt}`, falling back to
-/// T2 `qwen4::encode_qsa_gpu` when `D` is unsupported or `K`/`V` head strides differ.
+/// Encode `Prim::FastQsaAttention` on GPU via `t1_attn_qsa[_splitk]_d{64,128,256}_{dt}`,
+/// falling back to T2 `qwen4::encode_qsa_gpu` when `D` is unsupported or `K`/`V` layouts differ.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_qsa_gpu(
     ctx: &kernels::Context,
@@ -432,8 +433,8 @@ pub(crate) fn encode_qsa_gpu(
         (Some(ks), Some(vs))
             if ks == vs
                 && ctx.caps.simdgroup_f16_f32
-                && tq >= T1_FLASH_MIN_TQ
-                && matches!(d, 64 | 128 | 256) =>
+                && matches!(d, 64 | 128 | 256)
+                && ((q.offset() | k.offset() | v.offset() | ks) & 3) == 0 =>
         {
             ks as u64
         }
@@ -441,12 +442,13 @@ pub(crate) fn encode_qsa_gpu(
     };
 
     let g = h / hkv;
-    let total_tgs = tq.saturating_mul(b).saturating_mul(hkv).saturating_mul(g.div_ceil(8));
-    // T1 QSA tiles keys inside one TG per (tq, b, hkv, g_block); at decode/MTP (tq <= 4 on
-    // Qwen4 hkv=2 -> 2..8 TGs), fall back to key-parallel T2 QSA which saturates the GPU.
-    if total_tgs < 32 {
-        return crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch);
-    }
+    let base_tgs = tq.saturating_mul(b).saturating_mul(hkv).saturating_mul(g.div_ceil(8));
+    let max_useful_splits = (max_keys / 64).clamp(1, 32);
+    let n_splits = if base_tgs < 256 && max_useful_splits > 1 {
+        256usize.div_ceil(base_tgs.max(1)).min(max_useful_splits).clamp(2, 32)
+    } else {
+        1
+    };
 
     let params = T1QsaAttnParams {
         b: b as u32,
@@ -456,6 +458,7 @@ pub(crate) fn encode_qsa_gpu(
         d: d as u32,
         max_keys: max_keys as u32,
         cap: cap as u32,
+        n_splits: n_splits as u32,
         scale: f32::from_bits(scale_bits),
         kv_hs,
         k_off: k.offset() as u64,
@@ -463,19 +466,50 @@ pub(crate) fn encode_qsa_gpu(
         idx_off: key_idx.offset() as u64,
         cnt_off: counts.offset() as u64,
     };
+    let p_bytes = params.to_bytes();
     let dtag = crate::kvcache::kernel_dt(q.dtype(), k.dtype());
-    let pso = ctx.pipeline(&format!("t1_attn_qsa_d{d}_{dtag}"))?;
-    enc.set_pipeline(&pso);
+
+    if n_splits == 1 {
+        let pso = ctx.pipeline(&format!("t1_attn_qsa_d{d}_{dtag}"))?;
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, ins[2].buffer(), 0);
+        enc.set_buffer(3, ins[3].buffer(), 0);
+        enc.set_buffer(4, ins[4].buffer(), 0);
+        enc.set_buffer(5, out.buffer(), 0);
+        enc.set_bytes(6, &p_bytes);
+        enc.dispatch_threadgroups(MTLSize::new(tq, b * hkv, g.div_ceil(8)), MTLSize::x(128));
+        return Ok(1);
+    }
+
+    let rows = b * h * tq;
+    let o_part = Arc::new(Storage::alloc(rows * n_splits * d * 4)?);
+    let ml_part = Arc::new(Storage::alloc(rows * n_splits * 8)?);
+
+    let sk_pso = ctx.pipeline(&format!("t1_attn_qsa_splitk_d{d}_{dtag}"))?;
+    enc.set_pipeline(&sk_pso);
     enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
     enc.set_buffer(1, ins[1].buffer(), 0);
     enc.set_buffer(2, ins[2].buffer(), 0);
     enc.set_buffer(3, ins[3].buffer(), 0);
     enc.set_buffer(4, ins[4].buffer(), 0);
-    enc.set_buffer(5, out.buffer(), 0);
-    enc.set_bytes(6, &params.to_bytes());
-    let grid = MTLSize::new(tq, b * hkv, g.div_ceil(8));
-    enc.dispatch_threadgroups(grid, MTLSize::x(128));
-    Ok(1)
+    enc.set_buffer(5, o_part.buffer(), 0);
+    enc.set_buffer(6, ml_part.buffer(), 0);
+    enc.set_bytes(7, &p_bytes);
+    enc.dispatch_threadgroups(MTLSize::new(tq * n_splits, b * hkv, g.div_ceil(8)), MTLSize::x(128));
+
+    let red_pso = ctx.pipeline(&format!("t1_attn_qsa_reduce_{}", q.dtype().name()))?;
+    enc.set_pipeline(&red_pso);
+    enc.set_buffer(0, o_part.buffer(), 0);
+    enc.set_buffer(1, ml_part.buffer(), 0);
+    enc.set_buffer(2, out.buffer(), 0);
+    enc.set_bytes(3, &p_bytes);
+    enc.dispatch_threadgroups(MTLSize::new(tq, b * h, 1), MTLSize::x(d));
+
+    scratch.push(o_part);
+    scratch.push(ml_part);
+    Ok(2)
 }
 
 struct T1RelSinkParams {

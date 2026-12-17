@@ -2,10 +2,10 @@
 //! parallel Dense + 128E MoE and `gemma-4-31B-it` dense) models (`docs/FP_CONTRACT_GEMMA4.md`).
 //!
 //! Batches all weight-heavy projections (`input_norm`, `a.qkv`, hoisted `q_norm`/`k_norm`/unit
-//! `v_norm`, `a.o`, `post_attn_norm`, dense GeGLU MLP, parallel 128E GeGLU MoE, `layer_output_scale`,
-//! and `lm_head` + `final_logit_softcapping`) across `[1, M_tot, D]` so every model weight is read
-//! **once** across all `B` slots, while running per-slot RoPE and heterogeneous 5:1 SWA / global
-//! `k_eq_v` attention (`D = 256 / 512`) independently at each slot's arbitrary context offset
+//! `v_norm`, batched RoPE, `a.o`, `post_attn_norm`, dense GeGLU MLP, parallel 128E GeGLU MoE,
+//! `layer_output_scale`, and `lm_head` + `final_logit_softcapping`) across `[1, M_tot, D]` so
+//! every model weight is read **once** across all `B` slots, while running heterogeneous 5:1 SWA /
+//! global `k_eq_v` attention (`D = 256 / 512`) independently at each slot's arbitrary context offset
 //! (`0-ULP` identical to `B` independent `forward()` calls under `ExecMode::Exact`).
 
 use super::{Gemma4Extra, geglu, run_gemma4_moe};
@@ -18,8 +18,6 @@ struct Gemma4SlotSpan {
     lo: usize,
     hi: usize,
     m: usize,
-    rope_swa: Option<(Array, Array)>,
-    rope_glo: Option<(Array, Array)>,
 }
 
 /// Ragged `B >= 1` batched multi-token forward for Gemma 4 models, returning `[M_tot, vocab_size]`.
@@ -80,31 +78,47 @@ pub(crate) fn forward_batch_tokens(
 
     let mut slots = Vec::with_capacity(b);
     let mut flat_tokens = Vec::with_capacity(m_tot);
+    let (mut cos_swa_v, mut sin_swa_v) = (Vec::with_capacity(b), Vec::with_capacity(b));
+    let (mut cos_glo_v, mut sin_glo_v) = (Vec::with_capacity(b), Vec::with_capacity(b));
     let mut cursor = 0usize;
     for (&toks, ca) in slot_tokens.iter().zip(caches.iter()) {
         let m = toks.len();
         let off = ca.len();
         let off32 = u32::try_from(off).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let end = (off + m) as u64;
-        let rope_swa = if has_swa {
-            Some(crate::rope::scaled_tables(
+        if has_swa {
+            let (c_s, s_s) = crate::rope::scaled_tables(
                 off32, m, g4.config.head_dim_swa, g4.config.rope_freq_base_swa, &c.rope_scaling, end, dev,
-            )?)
-        } else {
-            None
-        };
-        let rope_glo = if has_glo {
-            Some(scaled_tables_with_freqs(
+            )?;
+            cos_swa_v.push(c_s);
+            sin_swa_v.push(s_s);
+        }
+        if has_glo {
+            let (c_g, s_g) = scaled_tables_with_freqs(
                 off32, m, g4.config.head_dim_global, g4.config.rope_freq_base_global,
                 &c.rope_scaling, g4.rope_freqs_global.as_deref(), end, dev,
-            )?)
-        } else {
-            None
-        };
-        slots.push(Gemma4SlotSpan { lo: cursor, hi: cursor + m, m, rope_swa, rope_glo });
+            )?;
+            cos_glo_v.push(c_g);
+            sin_glo_v.push(s_g);
+        }
+        slots.push(Gemma4SlotSpan { lo: cursor, hi: cursor + m, m });
         flat_tokens.extend_from_slice(toks);
         cursor += m;
     }
+    let rope_swa_all = if has_swa {
+        let cs: Vec<&Array> = cos_swa_v.iter().collect();
+        let ss: Vec<&Array> = sin_swa_v.iter().collect();
+        Some((Array::try_concatenate(&cs, 0)?, Array::try_concatenate(&ss, 0)?))
+    } else {
+        None
+    };
+    let rope_glo_all = if has_glo {
+        let cs: Vec<&Array> = cos_glo_v.iter().collect();
+        let ss: Vec<&Array> = sin_glo_v.iter().collect();
+        Some((Array::try_concatenate(&cs, 0)?, Array::try_concatenate(&ss, 0)?))
+    } else {
+        None
+    };
 
     // Post-embedding sqrt(D) scaling (docs/FP_CONTRACT_GEMMA4.md §2.2)
     let emb = model.embed.forward(&flat_tokens, dev)?.try_reshape(&[1, m_tot, c.hidden_size])?;
@@ -148,22 +162,31 @@ pub(crate) fn forward_batch_tokens(
         let is_swa = g4.config.is_swa[i];
         let unit_v = if is_swa { &unit_v_swa } else { &unit_v_glo };
 
-        // Hoist Q/K/V norms across all M_tot tokens once (last-axis norm is 0-ULP identical).
-        let q_all = q_norm.forward(&yq.try_reshape(&[1, m_tot, c.num_heads, hd])?)?;
-        let k_all = k_norm.forward(&yk.try_reshape(&[1, m_tot, hkv, hd])?)?;
-        let v_all = yv.try_reshape(&[1, m_tot, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?;
+        // Hoist Q/K/V norms and batched RoPE across all M_tot tokens once (0-ULP identical).
+        let (cos_all, sin_all) = if is_swa {
+            rope_swa_all.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
+        } else {
+            rope_glo_all.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
+        };
+        let q_all = q_norm
+            .forward(&yq.try_reshape(&[1, m_tot, c.num_heads, hd])?)?
+            .try_transpose(&[0, 2, 1, 3])?
+            .try_rope(cos_all, sin_all, false)?;
+        let k_all = k_norm
+            .forward(&yk.try_reshape(&[1, m_tot, hkv, hd])?)?
+            .try_transpose(&[0, 2, 1, 3])?
+            .try_rope(cos_all, sin_all, false)?;
+        let v_all = yv
+            .try_reshape(&[1, m_tot, hkv, hd])?
+            .try_rms_norm(unit_v, c.rms_norm_eps)?
+            .try_transpose(&[0, 2, 1, 3])?;
 
         let window = if is_swa { swa_w } else { 0 };
         let mut slot_outs = Vec::with_capacity(b);
         for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {
-            let (cos, sin) = if is_swa {
-                sl.rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
-            } else {
-                sl.rope_glo.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
-            };
-            let q_s = q_all.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
-            let k_s = k_all.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
-            let v_s = v_all.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?;
+            let q_s = q_all.try_slice(2, sl.lo, sl.hi)?;
+            let k_s = k_all.try_slice(2, sl.lo, sl.hi)?;
+            let v_s = v_all.try_slice(2, sl.lo, sl.hi)?;
             let (o_s, kv_s) = ca.attend_window_mode(i, &q_s, &k_s, &v_s, 1.0, window, model.attn_impl, fast)?;
             new_kv[s].push(Some(kv_s));
             slot_outs.push(o_s.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, sl.m, c.num_heads * hd])?);
