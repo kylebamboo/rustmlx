@@ -6,7 +6,7 @@ use super::{DirectionBundle, SteerLayers, inv};
 use crate::finetune::{precheck_merged_export, save_safetensors_merged};
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
-use crate::steer::validate_dir_host;
+use crate::steer::{validate_basis_host, validate_dir_host};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,8 +85,19 @@ pub struct ExciseReport {
     pub embed_modified: bool,
 }
 
-/// Left-project unit direction `dir [D]` out of residual-write weight `w [D, K]`:
-/// `W' = W - alpha * d (d^T W)`, with optional column-wise `l2` norm preservation.
+fn as_basis_2d(dir: &Array, d: usize, device: crate::Device, label: &str) -> Result<Array> {
+    if dir.dtype() != Dtype::F32 || dir.device() != device {
+        return Err(inv(format!("{label}: direction/basis must be F32 on {device:?}, got {:?} on {:?}", dir.dtype(), dir.device())));
+    }
+    match dir.shape() {
+        [d2] if *d2 == d => dir.try_reshape(&[d, 1]),
+        [d2, k] if *d2 == d && *k >= 1 => Ok(dir.clone()),
+        s => Err(inv(format!("{label}: expected [{d}] or [{d}, k>=1], got {s:?}"))),
+    }
+}
+
+/// Left-project unit direction `[D]` or orthonormal basis `[D, k]` out of residual-write weight `w [D, K]`:
+/// `W' = W - alpha * U (U^T W)`, with optional column-wise `l2` norm preservation.
 /// Executes in `f32` with one final `R_dt` cast back to `w.dtype()`.
 pub fn project_weight_left(w: &Array, dir: &Array, alpha: f32, mode: ProjectionMode) -> Result<Array> {
     if !alpha.is_finite() {
@@ -95,27 +106,20 @@ pub fn project_weight_left(w: &Array, dir: &Array, alpha: f32, mode: ProjectionM
     if !w.dtype().is_float() || w.ndim() != 2 {
         return Err(inv(format!("project_weight_left expects 2-D float weight, got {:?} {:?}", w.dtype(), w.shape())));
     }
-    let (d, _k) = (w.shape()[0], w.shape()[1]);
-    if dir.dtype() != Dtype::F32 || dir.device() != w.device() || dir.shape() != [d] {
-        return Err(inv(format!(
-            "project_weight_left direction must be F32 [{d}] on {:?}, got {:?} {:?} on {:?}",
-            w.device(), dir.dtype(), dir.shape(), dir.device()
-        )));
-    }
+    let d = w.shape()[0];
+    let basis = as_basis_2d(dir, d, w.device(), "project_weight_left")?;
     if alpha == 0.0 {
         return Ok(w.clone());
     }
     let dt = w.dtype();
     let w32 = if dt == Dtype::F32 { w.clone() } else { w.try_astype(Dtype::F32)? };
-    let d_row = dir.try_reshape(&[1, d])?;
-    let d_col = dir.try_reshape(&[d, 1])?;
-    let proj = d_row.try_matmul(&w32)?; // [1, K]
+    let proj = basis.try_t()?.try_matmul(&w32)?; // [k, K]
     let scaled = if alpha == 1.0 {
         proj
     } else {
         proj.try_binary(&Array::scalar(alpha, w.device())?, BinaryOp::Mul)?
     };
-    let delta = d_col.try_matmul(&scaled)?; // [D, K]
+    let delta = basis.try_matmul(&scaled)?; // [D, K]
     let w_perp = w32.try_binary(&delta, BinaryOp::Sub)?;
     let out32 = match mode {
         ProjectionMode::Standard => w_perp,
@@ -125,8 +129,8 @@ pub fn project_weight_left(w: &Array, dir: &Array, alpha: f32, mode: ProjectionM
     out.try_contiguous()
 }
 
-/// Right-project unit direction `dir [D]` out of embedding weight `w [V, D]`:
-/// `E' = E - alpha * (E d) d^T`, with optional row-wise `l2` norm preservation.
+/// Right-project unit direction `[D]` or orthonormal basis `[D, k]` out of embedding weight `w [V, D]`:
+/// `E' = E - alpha * (E U) U^T`, with optional row-wise `l2` norm preservation.
 pub fn project_weight_right(w: &Array, dir: &Array, alpha: f32, mode: ProjectionMode) -> Result<Array> {
     if !alpha.is_finite() {
         return Err(inv(format!("project_weight_right alpha must be finite, got {alpha}")));
@@ -134,27 +138,20 @@ pub fn project_weight_right(w: &Array, dir: &Array, alpha: f32, mode: Projection
     if !w.dtype().is_float() || w.ndim() != 2 {
         return Err(inv(format!("project_weight_right expects 2-D float weight, got {:?} {:?}", w.dtype(), w.shape())));
     }
-    let (_v, d) = (w.shape()[0], w.shape()[1]);
-    if dir.dtype() != Dtype::F32 || dir.device() != w.device() || dir.shape() != [d] {
-        return Err(inv(format!(
-            "project_weight_right direction must be F32 [{d}] on {:?}, got {:?} {:?} on {:?}",
-            w.device(), dir.dtype(), dir.shape(), dir.device()
-        )));
-    }
+    let d = w.shape()[1];
+    let basis = as_basis_2d(dir, d, w.device(), "project_weight_right")?;
     if alpha == 0.0 {
         return Ok(w.clone());
     }
     let dt = w.dtype();
     let w32 = if dt == Dtype::F32 { w.clone() } else { w.try_astype(Dtype::F32)? };
-    let d_col = dir.try_reshape(&[d, 1])?;
-    let d_row = dir.try_reshape(&[1, d])?;
-    let proj = w32.try_matmul(&d_col)?; // [V, 1]
+    let proj = w32.try_matmul(&basis)?; // [V, k]
     let scaled = if alpha == 1.0 {
         proj
     } else {
         proj.try_binary(&Array::scalar(alpha, w.device())?, BinaryOp::Mul)?
     };
-    let delta = scaled.try_matmul(&d_row)?; // [V, D]
+    let delta = scaled.try_matmul(&basis.try_t()?)?; // [V, D]
     let w_perp = w32.try_binary(&delta, BinaryOp::Sub)?;
     let out32 = match mode {
         ProjectionMode::Standard => w_perp,
@@ -164,7 +161,8 @@ pub fn project_weight_right(w: &Array, dir: &Array, alpha: f32, mode: Projection
     out.try_contiguous()
 }
 
-/// Orthogonalize a 1-D bias `b [D]` against unit direction `dir [D]`: `b' = b - alpha * <b, d> * d`.
+/// Orthogonalize a 1-D bias `b [D]` against unit direction `[D]` or orthonormal basis `[D, k]`:
+/// `b' = b - alpha * (b U) U^T`.
 pub fn project_bias(bias: &Array, dir: &Array, alpha: f32) -> Result<Array> {
     if !alpha.is_finite() {
         return Err(inv(format!("project_bias alpha must be finite, got {alpha}")));
@@ -173,24 +171,19 @@ pub fn project_bias(bias: &Array, dir: &Array, alpha: f32) -> Result<Array> {
         return Err(inv(format!("project_bias expects 1-D float bias, got {:?} {:?}", bias.dtype(), bias.shape())));
     }
     let d = bias.shape()[0];
-    if dir.dtype() != Dtype::F32 || dir.device() != bias.device() || dir.shape() != [d] {
-        return Err(inv(format!(
-            "project_bias direction must be F32 [{d}] on {:?}, got {:?} {:?} on {:?}",
-            bias.device(), dir.dtype(), dir.shape(), dir.device()
-        )));
-    }
+    let basis = as_basis_2d(dir, d, bias.device(), "project_bias")?;
     if alpha == 0.0 {
         return Ok(bias.clone());
     }
     let dt = bias.dtype();
     let b32 = if dt == Dtype::F32 { bias.clone() } else { bias.try_astype(Dtype::F32)? };
-    let bd = b32.try_reshape(&[1, d])?.try_matmul(&dir.try_reshape(&[d, 1])?)?; // [1, 1]
+    let bd = b32.try_reshape(&[1, d])?.try_matmul(&basis)?; // [1, k]
     let b_scaled = if alpha == 1.0 {
         bd
     } else {
         bd.try_binary(&Array::scalar(alpha, bias.device())?, BinaryOp::Mul)?
     };
-    let delta = b_scaled.try_binary(dir, BinaryOp::Mul)?.try_reshape(&[d])?;
+    let delta = b_scaled.try_matmul(&basis.try_t()?)?.try_reshape(&[d])?;
     let out32 = b32.try_binary(&delta, BinaryOp::Sub)?;
     let out = if dt == Dtype::F32 { out32 } else { out32.try_astype(dt)? };
     out.try_contiguous()
@@ -209,25 +202,30 @@ fn rescale_norms(w_orig: &Array, w_perp: &Array, axis: isize) -> Result<Array> {
     w_perp.try_binary(&scale, BinaryOp::Mul)
 }
 
-/// Resolve `(layer, dir_array)` pairs for `target`, validating each uploaded direction on host.
+/// Resolve `(layer, basis_array)` pairs for `target`, validating each uploaded direction/basis on host.
 pub(crate) fn resolve_layer_dirs(
     bundle: &DirectionBundle,
     target: SteerLayers,
     num_layers: usize,
     device: crate::Device,
 ) -> Result<Vec<(usize, Array)>> {
+    let upload = |fit: &super::DirectionFit| -> Result<Array> {
+        let arr = DirectionBundle::basis_array(fit, device)?;
+        if fit.rank == 1 {
+            validate_dir_host(&arr, true)?;
+        } else {
+            validate_basis_host(&arr)?;
+        }
+        Ok(arr)
+    };
     let out = match target {
         SteerLayers::Best => {
             let best = bundle.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-            let dir = DirectionBundle::direction_array(&best.fit, device)?;
-            validate_dir_host(&dir, true)?;
-            vec![(best.layer, dir)]
+            vec![(best.layer, upload(&best.fit)?)]
         }
         SteerLayers::Single(l) => {
             let ld = bundle.get(l).ok_or_else(|| inv(format!("layer {l} not present in DirectionBundle")))?;
-            let dir = DirectionBundle::direction_array(&ld.fit, device)?;
-            validate_dir_host(&dir, true)?;
-            vec![(ld.layer, dir)]
+            vec![(ld.layer, upload(&ld.fit)?)]
         }
         SteerLayers::AllExtracted => {
             if bundle.layers.is_empty() {
@@ -235,9 +233,7 @@ pub(crate) fn resolve_layer_dirs(
             }
             let mut pairs = Vec::with_capacity(bundle.layers.len());
             for ld in &bundle.layers {
-                let dir = DirectionBundle::direction_array(&ld.fit, device)?;
-                validate_dir_host(&dir, true)?;
-                pairs.push((ld.layer, dir));
+                pairs.push((ld.layer, upload(&ld.fit)?));
             }
             pairs
         }
@@ -246,9 +242,8 @@ pub(crate) fn resolve_layer_dirs(
                 return Err(inv(format!("BroadcastBest num_layers={n} invalid for model with {num_layers} layers")));
             }
             let best = bundle.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-            let dir = DirectionBundle::direction_array(&best.fit, device)?;
-            validate_dir_host(&dir, true)?;
-            (0..n).map(|l| (l, dir.clone())).collect()
+            let arr = upload(&best.fit)?;
+            (0..n).map(|l| (l, arr.clone())).collect()
         }
     };
     for &(l, _) in &out {
@@ -332,12 +327,16 @@ pub fn excise_model_with_routing(
 
     let embed_patch = if cfg.include_embed {
         let best = bundle.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-        let dir = DirectionBundle::direction_array(&best.fit, model.device)?;
-        validate_dir_host(&dir, true)?;
+        let arr = DirectionBundle::basis_array(&best.fit, model.device)?;
+        if best.fit.rank == 1 {
+            validate_dir_host(&arr, true)?;
+        } else {
+            validate_basis_host(&arr)?;
+        }
         let Linear::Dense { w, .. } = &model.embed.0 else {
             return Err(Error::Unsupported("excise_model --include-embed requires dense embed_tokens".into()));
         };
-        Some(project_weight_right(w, &dir, cfg.alpha, cfg.mode)?)
+        Some(project_weight_right(w, &arr, cfg.alpha, cfg.mode)?)
     } else {
         None
     };

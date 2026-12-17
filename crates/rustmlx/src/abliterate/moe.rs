@@ -55,12 +55,16 @@ pub fn score_moe_experts(
         return Err(inv(format!("experts.down_proj must be 3-D float, got {:?} {:?}", w.dtype(), w.shape())));
     }
     let (e_count, d, inter) = (w.shape()[0], w.shape()[1], w.shape()[2]);
-    if dir.dtype() != Dtype::F32 || dir.device() != w.device() || dir.shape() != [d] {
-        return Err(inv(format!(
-            "score_moe_experts direction must be F32 [{d}] on {:?}, got {:?} {:?} on {:?}",
-            w.device(), dir.dtype(), dir.shape(), dir.device()
-        )));
-    }
+    let d_rows = match dir.shape() {
+        [d2] if dir.dtype() == Dtype::F32 && dir.device() == w.device() && *d2 == d => dir.try_reshape(&[1, d])?,
+        [d2, k] if dir.dtype() == Dtype::F32 && dir.device() == w.device() && *d2 == d && *k >= 1 => dir.try_t()?.try_contiguous()?,
+        _ => {
+            return Err(inv(format!(
+                "score_moe_experts direction/basis must be F32 [{d}] or [{d}, k>=1] on {:?}, got {:?} {:?} on {:?}",
+                w.device(), dir.dtype(), dir.shape(), dir.device()
+            )));
+        }
+    };
     if let Some(rd) = routing_delta {
         if rd.len() != e_count {
             return Err(inv(format!("routing_delta length {} != num_experts {e_count}", rd.len())));
@@ -70,13 +74,12 @@ pub fn score_moe_experts(
         }
     }
 
-    let d_row = dir.try_reshape(&[1, d])?;
     let mut num_sqs = Vec::with_capacity(e_count);
     let mut den_sqs = Vec::with_capacity(e_count);
     for e in 0..e_count {
         let we = w.try_slice(0, e, e + 1)?.try_reshape(&[d, inter])?;
         let we32 = if we.dtype() == Dtype::F32 { we } else { we.try_astype(Dtype::F32)? };
-        let proj = d_row.try_matmul(&we32)?; // [1, I]
+        let proj = d_rows.try_matmul(&we32)?; // [k, I]
         let den_sq = we32.try_binary(&we32, BinaryOp::Mul)?.try_sum_axes(&[0, 1], false)?;
         let num_sq = proj.try_binary(&proj, BinaryOp::Mul)?.try_sum_axes(&[0, 1], false)?;
         den_sqs.push(den_sq);
@@ -178,9 +181,16 @@ pub fn project_experts_left(
     if mask.len() != e_count {
         return Err(inv(format!("project_experts_left mask length {} != num_experts {e_count}", mask.len())));
     }
-    if dir.dtype() != Dtype::F32 || dir.device() != w.device() || dir.shape() != [d] {
+    let valid_dir = dir.dtype() == Dtype::F32
+        && dir.device() == w.device()
+        && match dir.shape() {
+            [d2] => *d2 == d,
+            [d2, k] => *d2 == d && *k >= 1,
+            _ => false,
+        };
+    if !valid_dir {
         return Err(inv(format!(
-            "project_experts_left direction must be F32 [{d}] on {:?}, got {:?} {:?} on {:?}",
+            "project_experts_left direction/basis must be F32 [{d}] or [{d}, k>=1] on {:?}, got {:?} {:?} on {:?}",
             w.device(), dir.dtype(), dir.shape(), dir.device()
         )));
     }

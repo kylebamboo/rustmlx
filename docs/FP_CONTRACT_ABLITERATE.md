@@ -278,6 +278,71 @@ forming a `d × d` matrix, where `Σ_l = (1 / n_l) L_c^⊤ L_c` is the centered 
 
 ---
 
-## Non-normative notes (Future work)
+## Phase 5A: Robust estimators, multi-direction `MultiBiproject`, and rank-$k$ `SubspaceSvd`
 
-- Multi-stream tapping and projection for Qwen4 hyper-connection models.
+### Pin 6: Trimmed Difference-in-Means (`DirectionMethod::TrimmedDiffInMeans`, `trim_frac ∈ [0.0, 0.5)`)
+
+1. Validate `trim_frac.is_finite() && 0.0 <= trim_frac && trim_frac < 0.5` (default `0.1`).
+2. Compute initial unit direction `d_0` via Pin 1 (`raw / raw_norm`).
+3. Project every harmful sample `p_h[i] = <harmful[i], d_0>` and every harmless sample
+   `p_l[i] = <harmless[i], d_0>` (ascending `j`).
+4. Let `drop_h = floor(n_h * trim_frac)` (clamped to `n_h - 1`) and `drop_l = floor(n_l * trim_frac)`
+   (clamped to `n_l - 1`).
+5. Sort harmful sample indices by ascending `p_h[i]` (tie-break: ascending `i`) and drop the
+   lowest `drop_h` indices (non-refused false negatives). Sort harmless sample indices by
+   descending `p_l[i]` (tie-break: ascending `i`) and drop the highest `drop_l` indices
+   (over-refused outliers).
+6. Recompute `mu_h_trim` and `mu_l_trim` over the retained indices in ascending original sample
+   order and form `est = mu_h_trim - mu_l_trim`.
+
+### Pin 7: Multi-direction harmless biprojection (`harmless_biproject_rank: usize`)
+
+- When `biproject == false` or `harmless_biproject_rank == 0`: no biprojection.
+- When `biproject == true` and `harmless_biproject_rank == 1`: identical to Pin 2 (1-D `mu_l`).
+- When `biproject == true` and `harmless_biproject_rank = m >= 2`:
+  1. Start the orthonormal harmless basis `H` with `h_0 = mu_l / ||mu_l||_2` (if `||mu_l||_2 > 0`).
+  2. Extract up to `m - 1` leading right singular vectors of the centered harmless cloud `L_c`
+     (via `right_singular_basis`), and append each vector to `H` via two-pass modified
+     Gram–Schmidt (`MGS_INDEP_TOL = 1e-12`).
+  3. Orthogonalize each candidate refusal vector `v` against `H` via two-pass MGS in ascending
+     column order (`v <- v - Σ_c <v, h_c> h_c`, repeated once).
+
+### Pin 8: Rank-$k$ Refusal Subspace (`DirectionMethod::SubspaceSvd`, `rank: usize >= 1`)
+
+1. Form the shifted harmful cloud `Z[i, j] = harmful[i, j] - mu_l[j]` scaled by `s_z = max |Z|`.
+2. Extract up to `rank` leading right singular vectors `V [d, r_eff]` (`1 <= r_eff <= min(rank, n_h, d)`).
+3. Canonical sign alignment: for each column `c = 0 .. r_eff - 1`, if `<v_c, raw> < 0.0`, negate `v_c`.
+4. If `biproject == true`: orthogonalize each column `c` against `H` (Pin 7) and against previously
+   accepted columns `0..c` via two-pass MGS (`MGS_INDEP_TOL = 1e-12`), dropping any column whose
+   post-projection norm is `<= 1e-12` (error if zero columns survive).
+5. Normalize each surviving column to unit length in `f64`, storing row-major `basis [d, k]`
+   (`U^T U = I_k`) alongside `dir = basis[:, 0]` (leading direction).
+
+### Rank-$k$ Runtime Steering, Weight Projection & PEFT LoRA (T2)
+
+- **Host basis validation (`validate_basis_host`):** `basis` is `Dtype::F32` `[D, k]` (`k >= 1`),
+  all finite, and `||U^T U - I_k||_F <= ortho_tol_f32(k)` (`max(1e-5, 4 * k * f32::EPSILON)`).
+- **`SteerOp::ProjectOutSubspace { basis, alpha }`:**
+  - Pure no-op when `alpha == 0.0`.
+  - `x32 = f32(x)` → `proj_coeff = matmul(x32, basis)` (`[..., k]`) →
+    `scaled = mul(proj_coeff, alpha)` (omitted if `alpha == 1.0`) →
+    `proj = matmul(scaled, transpose(basis))` (`[..., D]`) → `out = R_dt(sub(x32, proj))`.
+- **Rank-$k$ weight projection:**
+  - Residual-write `W [D, K]`: `delta = matmul(basis, mul(matmul(transpose(basis), w32), alpha))`,
+    `w_perp = sub(w32, delta)` (+ optional column-wise norm-preserving rescaling).
+  - Embedding `E [V, D]`: `delta = matmul(mul(matmul(w32, basis), alpha), transpose(basis))`,
+    `w_perp = sub(w32, delta)` (+ optional row-wise norm-preserving rescaling).
+- **Rank-$k$ PEFT LoRA scale convention:**
+  - Sets `r = k`, `lora_alpha = k as f64` (`use_rslora = false`), so PEFT's internal scale factor
+    `lora_alpha / r == 1.0`. Therefore `B = -alpha * U [D, k]` and `A = U^T W [k, K]` produce the
+    exact effective update `W + (lora_alpha / r) * B @ A = W - alpha * U (U^T W)` (effective
+    strength is `alpha`, **not** `alpha / k`).
+
+---
+
+## Non-normative notes (Phases 5B–5C preview)
+
+- **Phase 5B (Verification harness):** logit-level KL / top-1 / refusal-token margin, generation-level
+  phrase refusal rate (with override file), repetition-loop guard, optional chunked PPL, JSON report.
+- **Phase 5C (Causal auto-selection):** 2-stage structural + KL-constrained causal sweep with
+  base-logit caching and a small default grid.

@@ -4,10 +4,10 @@
 //! Supports both Hugging Face safetensors directories and `.gguf` checkpoints.
 
 use rustmlx::abliterate::{
-    DEFAULT_MAX_LAYERS_PER_PASS, DEFAULT_WHITEN_RIDGE, DirectionBundle, DirectionConfig,
-    DirectionMethod, DirectionSteerMode, ExciseConfig, ExpertSelection, ProjectionMode,
-    Rank1LoraConfig, SteerLayers, excise_and_export_with_routing, kl_divergence_logits,
-    probe_contrastive, probe_moe_routing, to_rank1_lora,
+    DEFAULT_MAX_LAYERS_PER_PASS, DEFAULT_TRIM_FRAC, DEFAULT_WHITEN_RIDGE, DirectionBundle,
+    DirectionConfig, DirectionMethod, DirectionSteerMode, ExciseConfig, ExpertSelection,
+    ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export_with_routing,
+    kl_divergence_logits, probe_contrastive, probe_moe_routing, to_rank1_lora,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::steer::PositionTarget;
@@ -44,7 +44,10 @@ struct Args {
     alpha: f32,
     method: DirectionMethod,
     ridge: f64,
+    trim_frac: f64,
+    rank: usize,
     biproject: bool,
+    harmless_biproject_rank: usize,
     add_special: bool,
     max_layers_per_pass: usize,
     max_new_tokens: usize,
@@ -78,9 +81,12 @@ Model & data (safetensors dir or .gguf):
 
 Extraction, steering & weight edit:
   --layers LIST                        Comma-separated layers or start..end range (default: all layers)
-  --method diff-in-means|pca-svd|whitened-svd  Direction estimator (default: diff-in-means)
+  --method NAME                        diff-in-means|trimmed-diff-in-means|pca-svd|whitened-svd|subspace-svd
   --ridge FLOAT                        Relative ridge for whitened-svd (default: 0.01)
-  --biproject | --no-biproject         Orthogonalize against harmless mean (default --biproject)
+  --trim-frac FLOAT                    Outlier trim fraction in [0, 0.5) for trimmed-diff-in-means (default: 0.1)
+  --rank K                             Subspace rank for subspace-svd (default: 1)
+  --biproject | --no-biproject         Orthogonalize against harmless subspace (default --biproject)
+  --harmless-biproject-rank M          Harmless basis rank for MultiBiproject (default: 1)
   --max-layers-per-pass N              Max layers captured per forward pass (default 8; bounds 32 GB RAM)
   --save-dirs PATH                     Save DirectionBundle .safetensors
   --load-dirs PATH                     Load existing DirectionBundle .safetensors (skips probing)
@@ -134,7 +140,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     let mut alpha = 1.0_f32;
     let mut method = DirectionMethod::DiffInMeans;
     let mut ridge = DEFAULT_WHITEN_RIDGE;
+    let mut trim_frac = DEFAULT_TRIM_FRAC;
+    let mut rank = 1usize;
     let mut biproject = true;
+    let mut harmless_biproject_rank = 1usize;
     let mut add_special = false;
     let mut proj_mode = ProjectionMode::NormPreserving;
     let mut moe_experts = ExpertSelection::None;
@@ -189,8 +198,25 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
                     return Err("--ridge must be finite and > 0.0".into());
                 }
             }
+            "--trim-frac" => {
+                trim_frac = need(&mut it, "--trim-frac")?.parse().map_err(|_| "invalid --trim-frac".to_string())?;
+                if !trim_frac.is_finite() || !(0.0..0.5).contains(&trim_frac) {
+                    return Err("--trim-frac must be in [0.0, 0.5)".into());
+                }
+            }
+            "--rank" => {
+                rank = need(&mut it, "--rank")?.parse().map_err(|_| "invalid --rank".to_string())?;
+                if rank == 0 {
+                    return Err("--rank must be >= 1".into());
+                }
+            }
             "--biproject" => biproject = true,
             "--no-biproject" => biproject = false,
+            "--harmless-biproject-rank" => {
+                harmless_biproject_rank = need(&mut it, "--harmless-biproject-rank")?
+                    .parse()
+                    .map_err(|_| "invalid --harmless-biproject-rank".to_string())?;
+            }
             "--add-special" => add_special = true,
             "--max-layers-per-pass" => {
                 max_layers_per_pass = need(&mut it, "--max-layers-per-pass")?.parse().map_err(|_| "invalid --max-layers-per-pass".to_string())?;
@@ -241,11 +267,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<Args,
     if matches!(mode, Mode::Lora | Mode::Excise) && out_dir.is_none() {
         return Err("--out DIR is required for --mode lora and --mode excise".into());
     }
+    if rank > 1 && method != DirectionMethod::SubspaceSvd {
+        return Err("--rank > 1 requires --method subspace-svd".into());
+    }
     Ok(Args {
         mode, model, harmful, harmless, eval_prompts, layers, target, op, alpha,
-        method, ridge, biproject, add_special, max_layers_per_pass, max_new_tokens,
-        save_dirs, load_dirs, out_dir, proj_mode, moe_experts, include_embed, project_bias,
-        dev, attn, verify_cpu,
+        method, ridge, trim_frac, rank, biproject, harmless_biproject_rank, add_special,
+        max_layers_per_pass, max_new_tokens, save_dirs, load_dirs, out_dir, proj_mode,
+        moe_experts, include_embed, project_bias, dev, attn, verify_cpu,
     })
 }
 
@@ -349,7 +378,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let h_toks = encode_all(&tok, &harmful_txt, args.add_special)?;
         let l_toks = encode_all(&tok, &harmless_txt, args.add_special)?;
         let layers = args.layers.clone().unwrap_or_else(|| (0..n_layers).collect());
-        let cfg = DirectionConfig { method: args.method, biproject: args.biproject, ridge: args.ridge };
+        let cfg = DirectionConfig {
+            method: args.method,
+            biproject: args.biproject,
+            harmless_biproject_rank: args.harmless_biproject_rank,
+            ridge: args.ridge,
+            trim_frac: args.trim_frac,
+            rank: args.rank,
+        };
         let t0 = Instant::now();
         let b = probe_contrastive(&model, &h_toks, &l_toks, &layers, &cfg, args.max_layers_per_pass)?;
         eprintln!("probed {} layers ({} harmful / {} harmless) in {:.2?}", layers.len(), h_toks.len(), l_toks.len(), t0.elapsed());

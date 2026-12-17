@@ -44,6 +44,8 @@ pub enum SteerOp {
     BlendTarget { target: Array, alpha: f32 },
     /// Directional ablation: `x - alpha * <x, dir> * dir` (`dir` is `F32` `[D]`, unit-normalized).
     ProjectOut { dir: Array, alpha: f32 },
+    /// Rank-`k` subspace ablation: `x - alpha * (x @ basis) @ basis^T` (`basis` is `F32` `[D, k]`, orthonormal).
+    ProjectOutSubspace { basis: Array, alpha: f32 },
     /// Activation addition: `x + alpha * dir` (`dir` is `F32` `[D]`).
     AddDirection { dir: Array, alpha: f32 },
     /// Multi-layer composition of flat (non-nested) [`ResidualSteer`] hooks applied in slice order.
@@ -71,6 +73,13 @@ impl ResidualSteer {
     pub fn project_out(layer: usize, position: PositionTarget, dir: Array, alpha: f32) -> Result<Self> {
         validate_dir_host(&dir, true)?;
         Self::new(layer, position, SteerOp::ProjectOut { dir, alpha })
+    }
+
+    /// Construct a [`SteerOp::ProjectOutSubspace`] hook and verify on host that `basis [D, k]` is
+    /// finite and orthonormal within `ortho_tol_f32(k)`.
+    pub fn project_out_subspace(layer: usize, position: PositionTarget, basis: Array, alpha: f32) -> Result<Self> {
+        validate_basis_host(&basis)?;
+        Self::new(layer, position, SteerOp::ProjectOutSubspace { basis, alpha })
     }
 
     /// Construct a [`SteerOp::AddDirection`] hook and verify on host that `dir` is finite.
@@ -102,6 +111,12 @@ impl ResidualSteer {
                 if !alpha.is_finite() { return Err(inv(format!("ResidualSteer alpha must be finite, got {alpha}"))); }
                 if dir.dtype() != Dtype::F32 || dir.ndim() != 1 || dir.shape()[0] == 0 {
                     return Err(inv(format!("direction must be 1-D non-empty F32, got {:?} {:?}", dir.dtype(), dir.shape())));
+                }
+            }
+            SteerOp::ProjectOutSubspace { basis, alpha } => {
+                if !alpha.is_finite() { return Err(inv(format!("ResidualSteer alpha must be finite, got {alpha}"))); }
+                if basis.dtype() != Dtype::F32 || basis.ndim() != 2 || basis.shape()[0] == 0 || basis.shape()[1] == 0 {
+                    return Err(inv(format!("subspace basis must be 2-D non-empty F32, got {:?} {:?}", basis.dtype(), basis.shape())));
                 }
             }
             SteerOp::Multi(hooks) => {
@@ -169,6 +184,13 @@ impl ResidualSteer {
                 if lo == 0 && hi == t { return project_out(x, dir, *alpha); }
                 Array::try_write_slice(x, &project_out(&x.try_slice(1, lo, hi)?, dir, *alpha)?, 1, lo)
             }
+            SteerOp::ProjectOutSubspace { basis, alpha } => {
+                check_basis(basis, d, x.device())?;
+                if *alpha == 0.0 { return Ok(x.clone()); }
+                let Some((lo, hi, _, _)) = span else { return Ok(x.clone()); };
+                if lo == 0 && hi == t { return project_out_subspace(x, basis, *alpha); }
+                Array::try_write_slice(x, &project_out_subspace(&x.try_slice(1, lo, hi)?, basis, *alpha)?, 1, lo)
+            }
             SteerOp::AddDirection { dir, alpha } => {
                 check_dir(dir, d, x.device())?;
                 if *alpha == 0.0 { return Ok(x.clone()); }
@@ -217,6 +239,27 @@ pub fn project_out(x: &Array, dir: &Array, alpha: f32) -> Result<Array> {
     let dot = x32.try_matmul(&dir.try_reshape(&[d, 1])?)?;
     let coeff = if alpha == 1.0 { dot } else { dot.try_binary(&Array::scalar(alpha, x.device())?, BinaryOp::Mul)? };
     let proj = coeff.try_binary(dir, BinaryOp::Mul)?;
+    let out32 = x32.try_binary(&proj, BinaryOp::Sub)?;
+    if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
+}
+
+/// Contract rank-`k` subspace ablation `R_dt(sub(f32(x), matmul(mul(matmul(f32(x), basis), alpha), basis^T)))`
+/// (pure no-op when `alpha == 0.0`).
+pub fn project_out_subspace(x: &Array, basis: &Array, alpha: f32) -> Result<Array> {
+    if !alpha.is_finite() { return Err(inv(format!("project_out_subspace alpha must be finite, got {alpha}"))); }
+    let Some(&d) = x.shape().last() else {
+        return Err(inv(format!("project_out_subspace expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    };
+    if !x.dtype().is_float() {
+        return Err(inv(format!("project_out_subspace expects non-scalar float x, got {:?} {:?}", x.dtype(), x.shape())));
+    }
+    check_basis(basis, d, x.device())?;
+    if alpha == 0.0 { return Ok(x.clone()); }
+    let dt = x.dtype();
+    let x32 = if dt == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
+    let coeff = x32.try_matmul(basis)?;
+    let scaled = if alpha == 1.0 { coeff } else { coeff.try_binary(&Array::scalar(alpha, x.device())?, BinaryOp::Mul)? };
+    let proj = scaled.try_matmul(&basis.try_t()?)?;
     let out32 = x32.try_binary(&proj, BinaryOp::Sub)?;
     if dt == Dtype::F32 { Ok(out32) } else { out32.try_astype(dt) }
 }
@@ -306,6 +349,38 @@ pub fn validate_dir_host(dir: &Array, require_unit: bool) -> Result<()> {
         if (norm - 1.0).abs() > tol {
             return Err(inv(format!("ProjectOut direction must be unit-normalized (||d||_2 = {norm:.6}, tol = {tol:.2e})")));
         }
+    }
+    Ok(())
+}
+
+fn check_basis(basis: &Array, d: usize, device: Device) -> Result<()> {
+    if basis.dtype() != Dtype::F32 || basis.device() != device || basis.ndim() != 2 || basis.shape()[0] != d || basis.shape()[1] == 0 {
+        return Err(inv(format!(
+            "subspace basis must be F32 [{d}, k>=1] on {device:?}, got {:?} {:?} on {:?}",
+            basis.dtype(), basis.shape(), basis.device()
+        )));
+    }
+    Ok(())
+}
+
+/// Host-side finiteness and orthonormality (`||U^T U - I_k||_F <= ortho_tol_f32(k)`) validation for `[D, k]` basis.
+pub fn validate_basis_host(basis: &Array) -> Result<()> {
+    if basis.dtype() != Dtype::F32 || basis.ndim() != 2 || basis.shape()[0] == 0 || basis.shape()[1] == 0 {
+        return Err(inv(format!("subspace basis must be 2-D non-empty F32, got {:?} {:?}", basis.dtype(), basis.shape())));
+    }
+    let (d, k) = (basis.shape()[0], basis.shape()[1]);
+    if k > d {
+        return Err(inv(format!("subspace basis rank {k} > hidden_size {d}")));
+    }
+    let vals = basis.to_vec()?;
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(inv("subspace basis contains non-finite values"));
+    }
+    let f64s: Vec<f64> = vals.iter().map(|&v| f64::from(v)).collect();
+    let err = reference::abliterate::basis_ortho_err_f64(&f64s, d, k);
+    let tol = reference::procrustes::ortho_tol_f32(k);
+    if err > tol {
+        return Err(inv(format!("subspace basis not orthonormal (||U^T U - I||_F = {err:.3e} > tol {tol:.3e})")));
     }
     Ok(())
 }

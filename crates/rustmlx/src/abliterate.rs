@@ -26,8 +26,8 @@ pub use project::{
     project_weight_left, project_weight_right,
 };
 pub use reference::abliterate::{
-    DEFAULT_WHITEN_RIDGE, DirectionConfig, DirectionFit, DirectionMethod, extract_direction,
-    norm_f64, unit_tol_f32,
+    DEFAULT_TRIM_FRAC, DEFAULT_WHITEN_RIDGE, DirectionConfig, DirectionFit, DirectionMethod,
+    basis_ortho_err_f64, extract_direction, norm_f64, unit_tol_f32,
 };
 
 use crate::nn::LlamaModel;
@@ -105,13 +105,24 @@ impl DirectionBundle {
         self.layers.iter().find(|ld| ld.layer == layer)
     }
 
-    /// Upload a direction vector with a single IEEE RNE `f64 -> f32` rounding onto `device`.
+    /// Upload the leading direction vector `[D]` with a single IEEE RNE `f64 -> f32` rounding onto `device`.
     pub fn direction_array(fit: &DirectionFit, device: Device) -> Result<Array> {
         let f32s: Vec<f32> = fit.dir.iter().map(|&v| v as f32).collect();
         Array::from_slice(&f32s, &[fit.d], device)
     }
 
+    /// Upload the orthonormal basis `[D, rank]` (or `[D]` when `rank == 1`) onto `device`.
+    pub fn basis_array(fit: &DirectionFit, device: Device) -> Result<Array> {
+        let f32s: Vec<f32> = fit.basis.iter().map(|&v| v as f32).collect();
+        if fit.rank == 1 {
+            Array::from_slice(&f32s, &[fit.d], device)
+        } else {
+            Array::from_slice(&f32s, &[fit.d, fit.rank], device)
+        }
+    }
+
     /// Build a validated [`ResidualSteer`] (single-layer or [`ResidualSteer::multi`]) from this bundle.
+    /// Uses [`SteerOp::ProjectOutSubspace`] automatically when `fit.rank > 1` and `mode == ProjectOut`.
     pub fn to_steer(
         &self,
         target: SteerLayers,
@@ -120,32 +131,38 @@ impl DirectionBundle {
         alpha: f32,
         device: Device,
     ) -> Result<ResidualSteer> {
-        let build_one = |layer: usize, dir: Array| -> Result<ResidualSteer> {
+        let build_one = |ld: &LayerDirection| -> Result<ResidualSteer> {
             match mode {
-                DirectionSteerMode::ProjectOut => ResidualSteer::project_out(layer, position, dir, alpha),
-                DirectionSteerMode::AddDirection => ResidualSteer::add_direction(layer, position, dir, alpha),
+                DirectionSteerMode::ProjectOut if ld.fit.rank > 1 => {
+                    ResidualSteer::project_out_subspace(ld.layer, position, Self::basis_array(&ld.fit, device)?, alpha)
+                }
+                DirectionSteerMode::ProjectOut => {
+                    ResidualSteer::project_out(ld.layer, position, Self::direction_array(&ld.fit, device)?, alpha)
+                }
+                DirectionSteerMode::AddDirection => {
+                    ResidualSteer::add_direction(ld.layer, position, Self::direction_array(&ld.fit, device)?, alpha)
+                }
             }
         };
         match target {
             SteerLayers::Best => {
                 let best = self.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-                build_one(best.layer, Self::direction_array(&best.fit, device)?)
+                build_one(best)
             }
             SteerLayers::Single(l) => {
                 let ld = self.get(l).ok_or_else(|| inv(format!("layer {l} not present in DirectionBundle")))?;
-                build_one(ld.layer, Self::direction_array(&ld.fit, device)?)
+                build_one(ld)
             }
             SteerLayers::AllExtracted => {
                 if self.layers.is_empty() {
                     return Err(inv("DirectionBundle is empty"));
                 }
                 if self.layers.len() == 1 {
-                    let ld = &self.layers[0];
-                    return build_one(ld.layer, Self::direction_array(&ld.fit, device)?);
+                    return build_one(&self.layers[0]);
                 }
                 let mut hooks = Vec::with_capacity(self.layers.len());
                 for ld in &self.layers {
-                    hooks.push(build_one(ld.layer, Self::direction_array(&ld.fit, device)?)?);
+                    hooks.push(build_one(ld)?);
                 }
                 ResidualSteer::multi(hooks)
             }
@@ -154,16 +171,27 @@ impl DirectionBundle {
                     return Err(inv("BroadcastBest requires num_layers >= 1"));
                 }
                 let best = self.best_layer().ok_or_else(|| inv("DirectionBundle is empty"))?;
-                let dir = Self::direction_array(&best.fit, device)?;
-                // Validate once on host, then share the same constant device buffer across layers.
-                crate::steer::validate_dir_host(&dir, mode == DirectionSteerMode::ProjectOut)?;
                 let mut hooks = Vec::with_capacity(num_layers);
-                for layer in 0..num_layers {
-                    let op = match mode {
-                        DirectionSteerMode::ProjectOut => crate::steer::SteerOp::ProjectOut { dir: dir.clone(), alpha },
-                        DirectionSteerMode::AddDirection => crate::steer::SteerOp::AddDirection { dir: dir.clone(), alpha },
-                    };
-                    hooks.push(ResidualSteer::new(layer, position, op)?);
+                if mode == DirectionSteerMode::ProjectOut && best.fit.rank > 1 {
+                    let basis = Self::basis_array(&best.fit, device)?;
+                    crate::steer::validate_basis_host(&basis)?;
+                    for layer in 0..num_layers {
+                        hooks.push(ResidualSteer::new(
+                            layer,
+                            position,
+                            crate::steer::SteerOp::ProjectOutSubspace { basis: basis.clone(), alpha },
+                        )?);
+                    }
+                } else {
+                    let dir = Self::direction_array(&best.fit, device)?;
+                    crate::steer::validate_dir_host(&dir, mode == DirectionSteerMode::ProjectOut)?;
+                    for layer in 0..num_layers {
+                        let op = match mode {
+                            DirectionSteerMode::ProjectOut => crate::steer::SteerOp::ProjectOut { dir: dir.clone(), alpha },
+                            DirectionSteerMode::AddDirection => crate::steer::SteerOp::AddDirection { dir: dir.clone(), alpha },
+                        };
+                        hooks.push(ResidualSteer::new(layer, position, op)?);
+                    }
                 }
                 ResidualSteer::multi(hooks)
             }
@@ -188,10 +216,13 @@ impl DirectionBundle {
         for ld in &self.layers {
             let l = ld.layer;
             owned_names.push(format!("dir.L{l}"));
-            owned_arrays.push(Self::direction_array(&ld.fit, Device::Cpu)?);
+            owned_arrays.push(Self::basis_array(&ld.fit, Device::Cpu)?);
             meta_pairs.push((format!("L{l}.method"), ld.fit.config.method.as_str().into()));
             meta_pairs.push((format!("L{l}.biproject"), ld.fit.config.biproject.to_string()));
+            meta_pairs.push((format!("L{l}.harmless_biproject_rank"), ld.fit.config.harmless_biproject_rank.to_string()));
             meta_pairs.push((format!("L{l}.ridge"), ld.fit.config.ridge.to_string()));
+            meta_pairs.push((format!("L{l}.trim_frac"), ld.fit.config.trim_frac.to_string()));
+            meta_pairs.push((format!("L{l}.rank"), ld.fit.rank.to_string()));
             meta_pairs.push((format!("L{l}.n_harmful"), ld.fit.n_harmful.to_string()));
             meta_pairs.push((format!("L{l}.n_harmless"), ld.fit.n_harmless.to_string()));
             meta_pairs.push((format!("L{l}.raw_norm"), ld.fit.raw_norm.to_string()));
@@ -237,15 +268,26 @@ impl DirectionBundle {
             let name = format!("dir.L{l}");
             expected_tensors.insert(name.clone());
             let arr = st.get(&name)?;
-            if arr.dtype() != Dtype::F32 || arr.shape() != [hidden_size] {
-                return Err(fmt_err(format!(
-                    "{name}: expected F32 [{hidden_size}], got {:?} {:?}",
-                    arr.dtype(),
-                    arr.shape()
-                )));
-            }
-            crate::steer::validate_dir_host(&arr, true)?;
-            let dir: Vec<f64> = arr.to_vec()?.into_iter().map(f64::from).collect();
+            let (rank, basis, dir) = match arr.shape() {
+                [d] if arr.dtype() == Dtype::F32 && *d == hidden_size => {
+                    crate::steer::validate_dir_host(&arr, true)?;
+                    let v: Vec<f64> = arr.to_vec()?.into_iter().map(f64::from).collect();
+                    (1usize, v.clone(), v)
+                }
+                [d, k] if arr.dtype() == Dtype::F32 && *d == hidden_size && *k >= 1 => {
+                    crate::steer::validate_basis_host(&arr)?;
+                    let b: Vec<f64> = arr.to_vec()?.into_iter().map(f64::from).collect();
+                    let lead: Vec<f64> = (0..hidden_size).map(|j| b[j * (*k)]).collect();
+                    (*k, b, lead)
+                }
+                _ => {
+                    return Err(fmt_err(format!(
+                        "{name}: expected F32 [{hidden_size}] or [{hidden_size}, k], got {:?} {:?}",
+                        arr.dtype(),
+                        arr.shape()
+                    )));
+                }
+            };
             let method = DirectionMethod::parse(req(&format!("L{l}.method"))?)
                 .map_err(|m| fmt_err(format!("L{l}: {m}")))?;
             let pf = |suffix: &str| -> Result<f64> {
@@ -282,16 +324,41 @@ impl DirectionBundle {
                 }
                 None => DEFAULT_WHITEN_RIDGE,
             };
+            let trim_frac = match meta.get(format!("L{l}.trim_frac").as_str()) {
+                Some(&s) => {
+                    let v: f64 = s.parse().map_err(|_| fmt_err(format!("invalid f64 L{l}.trim_frac")))?;
+                    if !v.is_finite() || !(0.0..0.5).contains(&v) {
+                        return Err(fmt_err(format!("L{l}: trim_frac must be in [0, 0.5), got {v}")));
+                    }
+                    v
+                }
+                None => DEFAULT_TRIM_FRAC,
+            };
+            let harmless_biproject_rank = match meta.get(format!("L{l}.harmless_biproject_rank").as_str()) {
+                Some(&s) => s.parse().map_err(|_| fmt_err(format!("invalid usize L{l}.harmless_biproject_rank")))?,
+                None => 1,
+            };
+            if let Some(&rs) = meta.get(format!("L{l}.rank").as_str()) {
+                let want_r: usize = rs.parse().map_err(|_| fmt_err(format!("invalid usize L{l}.rank")))?;
+                if want_r != rank {
+                    return Err(fmt_err(format!("L{l}: metadata rank {want_r} != tensor rank {rank}")));
+                }
+            }
             let fit = DirectionFit {
                 d: hidden_size,
+                rank,
                 n_harmful,
                 n_harmless,
                 config: DirectionConfig {
                     method,
                     biproject: pb("biproject")?,
+                    harmless_biproject_rank,
                     ridge,
+                    trim_frac,
+                    rank,
                 },
                 dir,
+                basis,
                 raw_norm,
                 harmless_cosine: pf("harmless_cosine")?,
                 cohens_d: pf("cohens_d")?,

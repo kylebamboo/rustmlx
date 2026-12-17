@@ -39,31 +39,39 @@ impl Rank1LoraConfig {
     }
 }
 
-/// Compute `d_row [1, D] @ W [D, K] -> F32 [1, K]` for any [`Linear`] (dense, MLX-quantized, or GGUF).
+/// Compute `U^T [k, D] @ W [D, K] -> F32 [k, K]` for any [`Linear`] (dense, MLX-quantized, or GGUF),
+/// accepting either 1-D `[D]` (rank-1) or 2-D `[D, k]` orthonormal basis.
 fn dir_transpose_matmul(dir: &Array, lin: &Linear) -> Result<Array> {
-    let d = dir.shape()[0];
-    let d_row = dir.try_reshape(&[1, d])?;
+    let d_rows = match dir.shape() {
+        [d] => dir.try_reshape(&[1, *d])?,
+        [_d, _k] => dir.try_t()?.try_contiguous()?,
+        s => return Err(inv(format!("dir_transpose_matmul: invalid direction/basis shape {s:?}"))),
+    };
     let out = match lin {
         Linear::Dense { w, .. } => {
             let w32 = if w.dtype() == Dtype::F32 { w.clone() } else { w.try_astype(Dtype::F32)? };
-            d_row.try_matmul(&w32)?
+            d_rows.try_matmul(&w32)?
         }
         Linear::Quantized { wq, scales, biases, group, bits, .. } => {
             let dt = scales.dtype();
-            let d_in = if dt == Dtype::F32 { d_row } else { d_row.try_astype(dt)? };
+            let d_in = if dt == Dtype::F32 { d_rows } else { d_rows.try_astype(dt)? };
             let y = d_in.try_quantized_matmul_t(wq, scales, biases, *group, *bits)?;
             if y.dtype() == Dtype::F32 { y } else { y.try_astype(Dtype::F32)? }
         }
         Linear::Gguf { w, .. } => {
             let (qs, meta) = w.planes();
-            d_row.try_gguf_matmul_t(w.format(), qs, meta)?
+            d_rows.try_gguf_matmul_t(w.format(), qs, meta)?
         }
     };
     out.try_contiguous()
 }
 
-/// Construct a reversible, PEFT-compatible rank-1 [`LoraAdapter`] implementing
-/// `W + (-alpha * d)(d^T W) = W - alpha * d (d^T W)` on `model`.
+/// Construct a reversible, PEFT-compatible rank-`k` (`k >= 1`) [`LoraAdapter`] implementing
+/// `W + (-alpha * U)(U^T W) = W - alpha * U (U^T W)` on `model`.
+///
+/// **PEFT scale convention:** sets `r = k` and `lora_alpha = k as f64` (`use_rslora = false`),
+/// so PEFT's internal scale `lora_alpha / r == 1.0`. The effective ablation strength is therefore
+/// `alpha`, **not** `alpha / k`.
 ///
 /// Works on dense, MLX-quantized, and GGUF checkpoints. Save with `adapter.save(dir)`,
 /// attach at runtime via `--adapter dir`, or merge permanently into a dense checkpoint
@@ -90,6 +98,19 @@ pub fn to_rank1_lora(
     }
 
     let layer_dirs = resolve_layer_dirs(bundle, cfg.target, model.layers.len(), model.device)?;
+    let rank = match layer_dirs.first().map(|(_, a)| a.shape()) {
+        Some([_]) => 1usize,
+        Some([_, k]) => *k,
+        _ => return Err(inv("empty layer_dirs in to_rank1_lora")),
+    };
+    for &(l, ref arr) in &layer_dirs {
+        let r_l = if arr.ndim() == 1 { 1 } else { arr.shape()[1] };
+        if r_l != rank {
+            return Err(inv(format!(
+                "to_rank1_lora requires uniform subspace rank across targeted layers (layer {l} has rank {r_l} != {rank})"
+            )));
+        }
+    }
     let dir_map: HashMap<usize, Array> = layer_dirs.iter().cloned().collect();
     let target_layers: Vec<usize> = layer_dirs.iter().map(|(l, _)| *l).collect();
 
@@ -121,8 +142,8 @@ pub fn to_rank1_lora(
     }
 
     let lora_cfg = LoraConfig {
-        r: 1,
-        alpha: 1.0,
+        r: rank,
+        alpha: rank as f64, // PEFT scale = alpha / r == 1.0, so effective strength is `cfg.alpha` (not `cfg.alpha / rank`).
         target_modules: Targets::Modules(target_names),
         layers_to_transform: Some(target_layers),
         ..Default::default()
@@ -136,7 +157,7 @@ pub fn to_rank1_lora(
         let Some(dir) = dir_map.get(&i) else {
             continue;
         };
-        let b_mat = dir.try_binary(&neg_alpha, BinaryOp::Mul)?.try_reshape(&[d, 1])?.try_contiguous()?;
+        let b_mat = dir.try_binary(&neg_alpha, BinaryOp::Mul)?.try_reshape(&[d, rank])?.try_contiguous()?;
         for m in Module::ALL {
             if adapter.get(i, m).is_none() {
                 continue;
