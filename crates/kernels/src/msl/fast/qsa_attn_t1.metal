@@ -27,35 +27,34 @@ inline half4 t1_qsa_load_half4<half>(device const half* ptr) {
     return *(device const half4*)ptr;
 }
 
-template <uint D>
+template <uint D, uint BC>
 struct T1QsaSram {
     half Qs[8][D + 8];
-    half KVs[16][D + 8];
-    float Ss[8][16];
+    half KVs[BC][D + 8];
+    float Ss[8][BC];
     float Otmp[4][8][8];
-    half Ps[8][24];
-    uint idx_s[16];
+    half Ps[8][BC + 8];
+    uint idx_s[BC];
 };
 
-template <typename QT, typename KVT, uint D, bool SPLIT_K>
+template <typename QT, typename KVT, uint D, uint BC, bool SPLIT_K>
 inline void t1_attn_qsa_impl(
-    device const QT*          Q,
-    device const KVT*         K,
-    device const KVT*         V,
-    device const uint*        key_idx,
-    device const uint*        counts,
-    device QT*                O,
-    device float*             O_part,
-    device float2*            ML_part,
-    constant T1QsaAttnParams& P,
-    threadgroup T1QsaSram<D>& smem,
-    uint3                     tg,
-    uint                      tid,
-    uint                      sg_id,
-    uint                      lane
+    device const QT*              Q,
+    device const KVT*             K,
+    device const KVT*             V,
+    device const uint*            key_idx,
+    device const uint*            counts,
+    device QT*                    O,
+    device float*                 O_part,
+    device float2*                ML_part,
+    constant T1QsaAttnParams&     P,
+    threadgroup T1QsaSram<D, BC>& smem,
+    uint3                         tg,
+    uint                          tid,
+    uint                          sg_id,
+    uint                          lane
 ) {
     constexpr uint BG = 8;
-    constexpr uint BC = 16;
     constexpr uint D4 = D / 4;
     constexpr uint Q_STRIDE = D + 8;
     constexpr uint KV_STRIDE = D + 8;
@@ -153,27 +152,37 @@ inline void t1_attn_qsa_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Q [8, D] @ K^T [D, 16]: SG pairs split D/2 for keys [0..7] and [8..15].
+        // Q [8, D] @ K^T [D, BC]:
+        //   - BC == 32 (prefill): each SG owns 8 keys directly (zero Split-D reduction barrier!)
+        //   - BC == 16 (Split-K): SG pairs split D/2 for keys [0..7] and [8..15] (<= 16 KiB SRAM)
         simdgroup_float8x8 s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        _Pragma("unroll") for (uint ds = 0; ds < D / 2u; ds += 8u) {
-            simdgroup_half8x8 mq;
-            simdgroup_half8x8 mk;
-            simdgroup_load(mq, &Qs[0][d_half_off + ds], Q_STRIDE);
-            simdgroup_load(mk, &KVs[k_sg][d_half_off + ds], KV_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s_acc, mq, mk, s_acc);
-        }
-        simdgroup_store(s_acc, &Otmp[sg_id][0][0], 8);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Reduce the two D/2 halves into Ss[8][16] (128 threads = 8x16 exact).
-        {
+        if (BC == 32u) {
+            _Pragma("unroll") for (uint ds = 0; ds < D; ds += 8u) {
+                simdgroup_half8x8 mq;
+                simdgroup_half8x8 mk;
+                simdgroup_load(mq, &Qs[0][ds], Q_STRIDE);
+                simdgroup_load(mk, &KVs[sg_id * 8u][ds], KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc, mq, mk, s_acc);
+            }
+            simdgroup_store(s_acc, &Ss[0][sg_id * 8u], BC);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            _Pragma("unroll") for (uint ds = 0; ds < D / 2u; ds += 8u) {
+                simdgroup_half8x8 mq;
+                simdgroup_half8x8 mk;
+                simdgroup_load(mq, &Qs[0][d_half_off + ds], Q_STRIDE);
+                simdgroup_load(mk, &KVs[k_sg][d_half_off + ds], KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc, mq, mk, s_acc);
+            }
+            simdgroup_store(s_acc, &Otmp[sg_id][0][0], 8);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint sr = tid >> 4;
             const uint sc = tid & 15u;
             const uint bsg = (sc >> 3) * 2u;
             const uint lc = sc & 7u;
             Ss[sr][sc] = Otmp[bsg][sr][lc] + Otmp[bsg + 1u][sr][lc];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Online softmax across BC=16 keys (lanes 0..15 valid; all 4 SGs track m_row/l_row/alpha).
         float alpha[8];
@@ -298,8 +307,8 @@ template <typename QT, typename KVT, uint D>
     uint                      sg_id   [[simdgroup_index_in_threadgroup]],
     uint                      lane    [[thread_index_in_simdgroup]]
 ) {
-    threadgroup T1QsaSram<D> smem;
-    t1_attn_qsa_impl<QT, KVT, D, false>(Q, K, V, key_idx, counts, O, nullptr, nullptr, P, smem, tg, tid, sg_id, lane);
+    threadgroup T1QsaSram<D, 32> smem;
+    t1_attn_qsa_impl<QT, KVT, D, 32, false>(Q, K, V, key_idx, counts, O, nullptr, nullptr, P, smem, tg, tid, sg_id, lane);
 }
 
 template <typename QT, typename KVT, uint D>
@@ -317,8 +326,8 @@ template <typename QT, typename KVT, uint D>
     uint                      sg_id   [[simdgroup_index_in_threadgroup]],
     uint                      lane    [[thread_index_in_simdgroup]]
 ) {
-    threadgroup T1QsaSram<D> smem;
-    t1_attn_qsa_impl<QT, KVT, D, true>(Q, K, V, key_idx, counts, nullptr, O_part, ML_part, P, smem, tg, tid, sg_id, lane);
+    threadgroup T1QsaSram<D, 16> smem;
+    t1_attn_qsa_impl<QT, KVT, D, 16, true>(Q, K, V, key_idx, counts, nullptr, O_part, ML_part, P, smem, tg, tid, sg_id, lane);
 }
 
 template <typename QT>

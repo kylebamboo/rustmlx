@@ -472,8 +472,16 @@ impl Gguf {
         let act = if opts.f32_residual { Dtype::F32 } else { embd.ty.dtype().unwrap_or(Dtype::F32) };
         let lin = c.hybrid.as_ref().map(|h| h.linear.clone());
         let lin = lin.as_ref();
+        struct PendingQuant<'a> {
+            hf: String,
+            fmt: crate::GgufFormat,
+            shape: Vec<usize>,
+            raw_slice: &'a [u8],
+            owned_raw: Option<Vec<u8>>,
+        }
         let mut arrays = HashMap::new();
         let mut quantised = HashMap::new();
+        let mut pending_small_q: Vec<PendingQuant<'_>> = Vec::new();
         // layers whose block-quantised ssm_out keeps the tiled column order (per layer: a file
         // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
         let mut out_tiled = std::collections::HashSet::new();
@@ -541,7 +549,11 @@ impl Gguf {
                         None => {}
                     }
                     let raw = owned_raw.as_deref().unwrap_or(raw_slice);
-                    quantised.insert(hf, crate::GgufWeight::from_blocks(raw, format, &shape, self.device)?);
+                    if raw.len() < (8 << 20) {
+                        pending_small_q.push(PendingQuant { hf, fmt: format, shape, raw_slice, owned_raw });
+                    } else {
+                        quantised.insert(hf, crate::GgufWeight::from_blocks(raw, format, &shape, self.device)?);
+                    }
                     continue;
                 }
                 let a = self.array(&t.name)?;
@@ -572,6 +584,40 @@ impl Gguf {
                     a = super::hybrid::untile(&a, usize::from(part == "ssm_out"), start, hd, l)?;
                 }
                 arrays.insert(hf, a);
+            }
+        }
+        if !pending_small_q.is_empty() {
+            let n_jobs = pending_small_q.len();
+            let dev = self.device;
+            let n_threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16).min(n_jobs);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let res_slots: Vec<std::sync::Mutex<Option<Result<crate::GgufWeight>>>> =
+                (0..n_jobs).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| -> Result<()> {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _ in 0..n_threads {
+                    handles.push(s.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_jobs {
+                            break;
+                        }
+                        let job = &pending_small_q[i];
+                        let raw = job.owned_raw.as_deref().unwrap_or(job.raw_slice);
+                        let r = crate::GgufWeight::from_blocks_serial(raw, job.fmt, &job.shape, dev);
+                        if let Ok(mut g) = res_slots[i].lock() {
+                            *g = Some(r);
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| Error::Internal("GGUF parallel repack worker panicked".into()))?;
+                }
+                Ok(())
+            })?;
+            for (job, slot) in pending_small_q.into_iter().zip(res_slots) {
+                let res_opt = slot.into_inner().ok().flatten();
+                let w = res_opt.ok_or_else(|| Error::Internal("GGUF parallel repack missed tensor".into()))??;
+                quantised.insert(job.hf, w);
             }
         }
         if mc.arch == Arch::Llama && c.moe.is_some() {

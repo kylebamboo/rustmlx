@@ -24,6 +24,7 @@
 mod iq2;
 mod iq2s;
 mod iq3;
+mod pack;
 #[cfg(test)]
 mod tests;
 
@@ -361,12 +362,7 @@ pub fn repack_into_slices(
         }
         mi += 1;
     };
-    let pack_s = |dst: &mut [u32], bits: usize, count: usize, v: &dyn Fn(usize) -> u8| {
-        dst.fill(0);
-        for e in 0..count {
-            dst[e * bits / 32] |= (v(e) as u32) << ((e * bits) % 32);
-        }
-    };
+    use pack::{pack8_lo_hi, pack16_2bit, pack16_q4, pack32_q4k, pack_s};
     for blk in raw.chunks_exact(fmt.block_bytes()) {
         match fmt {
             GgufFormat::Q8_0 => {
@@ -381,7 +377,9 @@ pub fn repack_into_slices(
                     push_meta(le32(&blk[4 * w..]));
                 }
                 let q = &blk[16..];
-                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf);
+                for g in 0..4 {
+                    pack32_q4k(&q[32 * g..32 * (g + 1)], &mut qs_out[qi + 8 * g..qi + 8 * (g + 1)]);
+                }
                 qi += 32;
             }
             GgufFormat::Q5K => {
@@ -390,33 +388,43 @@ pub fn repack_into_slices(
                 }
                 let mut hb = [0u32; 8];
                 let h = &blk[16..48];
-                pack_s(&mut hb, 1, 256, &|e| (h[e % 32] >> (e / 32)) & 1);
+                pack_s(&mut hb, 1, 256, |e| (h[e % 32] >> (e / 32)) & 1);
                 for w in hb {
                     push_meta(w);
                 }
                 let q = &blk[48..];
-                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[32 * (e / 64) + e % 32] >> (4 * ((e % 64) / 32))) & 0xf);
+                for g in 0..4 {
+                    pack32_q4k(&q[32 * g..32 * (g + 1)], &mut qs_out[qi + 8 * g..qi + 8 * (g + 1)]);
+                }
                 qi += 32;
             }
             GgufFormat::Q6K => {
                 let (ql, qh, sc) = (&blk[..128], &blk[128..192], &blk[192..208]);
-                let at = |e: usize| (e / 128, (e % 128) / 32, e % 32);
-                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| {
-                    let (h, t, l) = at(e);
-                    (ql[64 * h + 32 * (t & 1) + l] >> (4 * (t / 2))) & 0xf
-                });
+                for h in 0..2 {
+                    let c0 = &ql[64 * h..64 * h + 32];
+                    let c1 = &ql[64 * h + 32..64 * h + 64];
+                    let base = qi + 16 * h;
+                    for j in 0..4 {
+                        let (l0, h0) = pack8_lo_hi(&c0[8 * j..8 * j + 8]);
+                        let (l1, h1) = pack8_lo_hi(&c1[8 * j..8 * j + 8]);
+                        qs_out[base + j] = l0;
+                        qs_out[base + 4 + j] = l1;
+                        qs_out[base + 8 + j] = h0;
+                        qs_out[base + 12 + j] = h1;
+                    }
+                }
                 qi += 32;
-                let mut hi = [0u32; 16];
-                pack_s(&mut hi, 2, 256, &|e| {
-                    let (h, t, l) = at(e);
-                    (qh[32 * h + l] >> (2 * t)) & 3
-                });
                 push_meta(le16(&blk[208..]));
                 for w in 0..4 {
                     push_meta(le32(&sc[4 * w..]));
                 }
-                for w in hi {
-                    push_meta(w);
+                for h in 0..2 {
+                    let qh_h = &qh[32 * h..32 * h + 32];
+                    for t in 0..4 {
+                        let sh = 2 * t as u32;
+                        push_meta(pack16_2bit(&qh_h[0..16], sh));
+                        push_meta(pack16_2bit(&qh_h[16..32], sh));
+                    }
                 }
             }
             GgufFormat::Q3K => {
@@ -426,12 +434,12 @@ pub fn repack_into_slices(
                 }
                 let mut hb = [0u32; 8];
                 let h = &blk[..32];
-                pack_s(&mut hb, 1, 256, &|e| (h[e % 32] >> (e / 32)) & 1);
+                pack_s(&mut hb, 1, 256, |e| (h[e % 32] >> (e / 32)) & 1);
                 for w in hb {
                     push_meta(w);
                 }
                 let q = &blk[32..96];
-                pack_s(&mut qs_out[qi..qi + 16], 2, 256, &|e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
+                pack_s(&mut qs_out[qi..qi + 16], 2, 256, |e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
                 qi += 16;
             }
             GgufFormat::Q2K => {
@@ -440,40 +448,38 @@ pub fn repack_into_slices(
                     push_meta(le32(&blk[4 * w..]));
                 }
                 let q = &blk[16..80];
-                pack_s(&mut qs_out[qi..qi + 16], 2, 256, &|e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
+                pack_s(&mut qs_out[qi..qi + 16], 2, 256, |e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
                 qi += 16;
             }
             GgufFormat::Q4_0 | GgufFormat::IQ4NL => {
                 push_meta(le16(blk));
-                let q = &blk[2..];
-                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                pack16_q4(&blk[2..], &mut qs_out[qi..qi + 4]);
                 qi += 4;
             }
             GgufFormat::Q4_1 => {
                 push_meta(le32(blk));
-                let q = &blk[4..];
-                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                pack16_q4(&blk[4..], &mut qs_out[qi..qi + 4]);
                 qi += 4;
             }
             GgufFormat::Q5_0 => {
                 push_meta(le16(blk));
                 push_meta(le32(&blk[2..]));
-                let q = &blk[6..];
-                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                pack16_q4(&blk[6..], &mut qs_out[qi..qi + 4]);
                 qi += 4;
             }
             GgufFormat::Q5_1 => {
                 push_meta(le32(blk));
                 push_meta(le32(&blk[4..]));
-                let q = &blk[8..];
-                pack_s(&mut qs_out[qi..qi + 4], 4, 32, &|e| if e < 16 { q[e] & 0xf } else { q[e - 16] >> 4 });
+                pack16_q4(&blk[8..], &mut qs_out[qi..qi + 4]);
                 qi += 4;
             }
             GgufFormat::IQ4XS => {
                 push_meta(le32(blk));
                 push_meta(le32(&blk[4..]));
                 let q = &blk[8..];
-                pack_s(&mut qs_out[qi..qi + 32], 4, 256, &|e| (q[16 * (e / 32) + e % 16] >> (4 * ((e % 32) / 16))) & 0xf);
+                for g in 0..8 {
+                    pack16_q4(&q[16 * g..16 * (g + 1)], &mut qs_out[qi + 4 * g..qi + 4 * (g + 1)]);
+                }
                 qi += 32;
             }
             GgufFormat::IQ3XXS => {

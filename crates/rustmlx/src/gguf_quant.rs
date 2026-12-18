@@ -61,6 +61,15 @@ impl GgufWeight {
     /// `raw.len()` must equal `N * K / QK * block_bytes`. No alignment is required. The bytes
     /// are copied (repacked) into new device-visible storage; `raw` may be dropped afterwards.
     pub fn from_blocks(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
+        Self::from_blocks_inner(raw, format, shape, device, true)
+    }
+
+    /// Single-threaded variant for callers already parallelizing across multiple tensors.
+    pub(crate) fn from_blocks_serial(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
+        Self::from_blocks_inner(raw, format, shape, device, false)
+    }
+
+    fn from_blocks_inner(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device, parallel: bool) -> Result<GgufWeight> {
         let (&k, lead) = shape.split_last().ok_or_else(|| invalid("GGUF weight: empty shape".into()))?;
         let n = lead.iter().try_fold(1usize, |a, &x| a.checked_mul(x)).ok_or_else(|| invalid(format!("GGUF weight: shape {shape:?} overflows")))?;
         let len = format.raw_len(n, k).map_err(invalid)?;
@@ -86,6 +95,7 @@ impl GgufWeight {
             &mut qs_mem.as_mut_slice::<u32>()[..q_elems],
             &mut meta_mem,
             m_elems,
+            parallel,
         )?;
         let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;
         let meta = Array::from_storage(Arc::new(Storage::from_host_mem(meta_mem)?), m_dt, &m_shape, 0, device)?;
@@ -178,6 +188,7 @@ impl GgufWeight {
 
 /// Parallel zero-copy repack of `n` GGUF rows directly into pre-allocated `HostMem` plane slices
 /// (`qs_out` and `meta_mem`), avoiding per-block and per-chunk heap allocations and copies.
+#[allow(clippy::too_many_arguments)]
 fn repack_rows_into(
     format: GgufFormat,
     raw: &[u8],
@@ -186,13 +197,14 @@ fn repack_rows_into(
     qs_out: &mut [u32],
     meta_mem: &mut HostMem,
     m_elems: usize,
+    parallel: bool,
 ) -> Result<()> {
-    const CHUNK_BYTES: usize = 4 << 20;
+    const MIN_PARALLEL_BYTES: usize = 512 << 10;
     let is_u32 = format.meta_dtype() == Dtype::U32;
     if n == 0 {
         return Ok(());
     }
-    if raw.len() <= CHUNK_BYTES {
+    if !parallel || n <= 1 || raw.len() <= MIN_PARALLEL_BYTES {
         let res = if is_u32 {
             reference::gguf::repack_into_slices(format, raw, n, k, qs_out, Some(&mut meta_mem.as_mut_slice::<u32>()[..m_elems]), None)
         } else {
@@ -204,7 +216,7 @@ fn repack_rows_into(
     let q_row = k / format.per_word();
     let m_row = format.meta_per_row(k);
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16);
-    let rows_per_chunk = (CHUNK_BYTES / row_bytes.max(1)).max(1).min(n.div_ceil(threads).max(1));
+    let rows_per_chunk = n.div_ceil(threads).max(1);
     if is_u32 {
         let meta_s = &mut meta_mem.as_mut_slice::<u32>()[..m_elems];
         std::thread::scope(|s| {
