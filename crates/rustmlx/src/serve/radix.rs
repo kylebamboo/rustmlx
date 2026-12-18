@@ -107,9 +107,12 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 mod reuse;
-pub(super) use reuse::{apply_reuse_plan, import_radix_hit_into_slot, peer_prefix_lcp, plan_slot_reuse, select_idle_slot};
+pub(super) use reuse::{
+    apply_reuse_plan, import_radix_hit_into_slot, late_bind_radix_prefix, peer_prefix_lcp,
+    plan_slot_reuse, select_idle_slot,
+};
 
-fn next_prefill_end(
+pub(super) fn next_prefill_end(
     pos: usize,
     chunk: usize,
     prompt_len: usize,
@@ -349,27 +352,9 @@ pub(super) fn step_slot(
         );
         let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
         let logits = model.forward(chunk, &mut slot.cache, true)?;
-        let new_last_hc = match (q4_mtp, slot.mtp_state.as_mut(), slot.cache.qwen4_last_res_hc.take()) {
-            (Some(mtp), Some(ms), Some(ch_hc))
-                if (act.prefill_pos == 0 && ms.is_empty())
-                    || (act.prefill_pos > 0
-                        && ms.len() + 1 == act.prefill_pos
-                        && slot.mtp_last_hc.is_some()) =>
-            {
-                let prev = if act.prefill_pos == 0 {
-                    None
-                } else {
-                    slot.mtp_last_hc.as_ref()
-                };
-                Some(mtp.advance_prefill_chunk(model, prev, &ch_hc, chunk, ms)?)
-            }
-            (_, ms_opt, _) => {
-                if let Some(ms) = ms_opt {
-                    ms.clear();
-                }
-                None
-            }
-        };
+        let ch_hc = slot.cache.qwen4_last_res_hc.take();
+        let new_last_hc =
+            super::batch_prefill::advance_prefill_mtp(model, q4_mtp, slot, act.prefill_pos, chunk, ch_hc)?;
         {
             let mut roots = slot.cache.arrays();
             if let Some(ms) = slot.mtp_state.as_ref() {
@@ -383,83 +368,21 @@ pub(super) fn step_slot(
             }
             crate::eval(&roots)?;
         }
-        slot.mtp_last_hc = new_last_hc;
-        slot.cached_tokens.extend_from_slice(chunk);
-        act.prefill_pos = end;
-        let export_mtp = |s: &EngineSlot| -> Option<(Qwen4MtpState, Array)> {
-            match (s.mtp_state.as_ref(), s.mtp_last_hc.as_ref()) {
-                (Some(ms), Some(hc)) if ms.len() + 1 == s.cached_tokens.len() => {
-                    Some((ms.clone(), hc.clone()))
-                }
-                _ => None,
-            }
-        };
-        if act.sys_anchor_at == Some(end) {
-            slot.system_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-                mtp_last_hc: slot.mtp_last_hc.clone(),
-            });
-            if allow_prefix_reuse
-                && act.job.cache_prompt
-                && let Ok(shared) = slot.cache.export_shared_prefix()
-            {
-                radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
-            }
+        match super::batch_prefill::finish_prefill_chunk(
+            slot,
+            act,
+            end,
+            logits,
+            new_last_hc,
+            allow_prefix_reuse,
+            radix,
+            clock,
+            None,
+        )? {
+            super::batch_prefill::PrefillOutcome::Intermediate => return Ok(false),
+            super::batch_prefill::PrefillOutcome::DoneMaxNewZero => return Ok(true),
+            super::batch_prefill::PrefillOutcome::ReadyToDecode => {}
         }
-        if act.shared_anchor_at == Some(end) {
-            slot.shared_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-                mtp_last_hc: slot.mtp_last_hc.clone(),
-            });
-            if allow_prefix_reuse
-                && act.job.cache_prompt
-                && let Ok(shared) = slot.cache.export_shared_prefix()
-            {
-                radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
-            }
-        }
-        if act.body_anchor_at == Some(end) {
-            slot.body_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-                mtp_last_hc: slot.mtp_last_hc.clone(),
-            });
-        }
-        if act.prompt_anchor_at == Some(end) {
-            slot.prompt_anchor = Some(PrefixAnchor {
-                tokens: slot.cached_tokens.clone(),
-                snap: slot.cache.snapshot_prefix()?,
-                mtp_last_hc: slot.mtp_last_hc.clone(),
-            });
-        }
-        if end == prompt_len && allow_prefix_reuse && act.job.cache_prompt && prompt_len >= MIN_LEARNED_PREFIX_TOKENS {
-            radix.record_prompt(slot.cached_tokens.clone());
-        }
-        if prompt_len - act.reused_tokens >= 2048 {
-            eprintln!(
-                "[slot {}] req #{}: prefill {end}/{prompt_len} ({:.0}%)",
-                slot.id,
-                act.job.req_id,
-                100.0 * end as f64 / prompt_len as f64
-            );
-        }
-        if end < prompt_len {
-            return Ok(false);
-        }
-        act.prefill_done_at = Some(Instant::now());
-        if act.job.max_new == 0 {
-            let _ = act.job.tx.send(JobEvent::Done {
-                finish_reason: "length",
-                prompt_tokens: prompt_len,
-                reused_tokens: act.reused_tokens,
-                completion_tokens: 0,
-                tool_calls: Vec::new(),
-            });
-            return Ok(true);
-        }
-        act.next_logits = Some(logits);
     }
 
     let sampled = if let Some(tok) = act.pending_token.take() {

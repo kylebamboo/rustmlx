@@ -87,8 +87,10 @@ pub fn to_rank1_lora(
     if !cfg.include_attn_out && !cfg.include_mlp_down {
         return Err(inv("to_rank1_lora requires at least one of include_attn_out or include_mlp_down"));
     }
-    if model.qwen4.is_some() || model.inkling2.is_some() {
-        return Err(Error::Unsupported("to_rank1_lora is not yet supported on Qwen4 or Inkling 2 models".into()));
+    if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
+        return Err(Error::Unsupported(
+            "to_rank1_lora is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
+        ));
     }
     if bundle.hidden_size != model.config.hidden_size {
         return Err(inv(format!(
@@ -164,7 +166,14 @@ pub fn to_rank1_lora(
             }
             let lin = match (m, &model.layers[i].mixer, &model.layers[i].mlp) {
                 (Module::O, Mixer::Attention(a), _) => &a.o,
-                (Module::OutProj, Mixer::Linear(la), _) => &la.out,
+                (Module::OutProj, Mixer::Linear(la), _) => {
+                    if la.out_tiled.is_some() {
+                        return Err(Error::Unsupported(format!(
+                            "to_rank1_lora is not yet supported on quantised hybrid models with tiled linear-attention heads (layer {i})"
+                        )));
+                    }
+                    &la.out
+                }
                 (Module::Down, _, FeedForward::Dense(mlp)) => &mlp.down,
                 (Module::SharedDown, _, FeedForward::Moe(moe)) => {
                     &moe.shared.as_ref().ok_or_else(|| Error::Internal(format!("missing shared_expert at layer {i}")))?.mlp.down

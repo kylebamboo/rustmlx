@@ -425,6 +425,7 @@ pub fn handle_messages(
             system_prefix_len: enc.system_prefix_len,
             explicit_prefix_len,
             cache_prompt: opts.cache_prompt,
+            stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning: true,
             max_new,

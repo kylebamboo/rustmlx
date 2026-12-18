@@ -8,6 +8,8 @@
 //! - `POST /v1/completions` / `POST /completion` (`stream: false` and `stream: true`)
 
 pub mod anthropic;
+mod batch_prefill;
+pub use batch_prefill::ServeProfile;
 mod batch_profile;
 mod batch_sample;
 mod batch_step;
@@ -50,6 +52,8 @@ pub struct ServeConfig {
     pub slots: usize,
     pub ctx_size: usize,
     pub prefill_chunk: usize,
+    pub profile: ServeProfile,
+    pub coop_prefill_chunk: Option<usize>,
     pub default_max_tokens: usize,
     pub alias: String,
     pub api_key: Option<String>,
@@ -74,6 +78,8 @@ impl Default for ServeConfig {
             slots: 2,
             ctx_size: 32768,
             prefill_chunk: 2048,
+            profile: ServeProfile::Auto,
+            coop_prefill_chunk: None,
             default_max_tokens: 512,
             alias: "rustmlx".into(),
             api_key: None,
@@ -97,6 +103,9 @@ impl ServeConfig {
         }
         if self.prefill_chunk == 0 {
             return Err(Error::InvalidArgument("--prefill-chunk must be >= 1".into()));
+        }
+        if self.coop_prefill_chunk == Some(0) {
+            return Err(Error::InvalidArgument("--coop-prefill-chunk must be >= 1".into()));
         }
         Ok(())
     }
@@ -223,7 +232,7 @@ pub fn serve_with_listener(
         let mtp_k = cfg
             .mtp_draft_k
             .unwrap_or(crate::qwen4::QWEN4_MTP_DEFAULT_K);
-        let res = run_engine_loop(model, tok, &sched, kv_cfg, prefill_chunk, mtp_k);
+        let res = run_engine_loop(model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k);
         sched.signal_shutdown();
         conn_q.close();
         let _ = TcpStream::connect(addr);
@@ -451,6 +460,7 @@ fn handle_chat_completions(
             system_prefix_len: enc.system_prefix_len,
             explicit_prefix_len,
             cache_prompt: opts.cache_prompt,
+            stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning: opts.split_reasoning,
             max_new,
@@ -650,6 +660,7 @@ fn handle_raw_completions(
             system_prefix_len: 0,
             explicit_prefix_len: opts.cache_prefix_tokens,
             cache_prompt: opts.cache_prompt,
+            stream: opts.stream,
             protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
             split_reasoning: false,
             max_new,

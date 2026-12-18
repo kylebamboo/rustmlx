@@ -349,14 +349,12 @@ impl Gguf {
                 // DeepSeek2/Glm5Next fold YaRN mscale^2 into `attn_scale` in `deepseek2_config`.
                 1.0
             } else {
-                match (
-                    rope_scaling.attn_factor.filter(|&v| v.is_finite() && v > 0.0),
-                    rope_scaling.yarn_log_mul.filter(|&v| v.is_finite() && v > 0.0),
-                ) {
-                    (Some(af), _) => af,
-                    (None, Some(lm)) => 1.0 + lm * factor.ln(),
-                    (None, None) => reference::rope::yarn_mscale(factor, 1.0),
-                }
+                // Match llama.cpp: yarn_log_mul carries mscale_all_dim (nets 1.0 on Mistral3).
+                let base_af = match rope_scaling.yarn_log_mul.filter(|&v| v.is_finite() && v > 0.0) {
+                    Some(m) => reference::rope::yarn_mscale(factor, 1.0) / reference::rope::yarn_mscale(factor, m),
+                    None => reference::rope::yarn_mscale(factor, 1.0),
+                };
+                base_af * rope_scaling.attn_factor.filter(|&v| v.is_finite() && v > 0.0).unwrap_or(1.0)
             };
             crate::rope::Scaling::Yarn {
                 factor,

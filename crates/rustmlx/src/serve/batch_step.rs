@@ -6,10 +6,12 @@
 //! Qwen4 `blk.N` MTP speculative verification (`K <= 3`, batched `propose_draft_batch` + batched
 //! `populate_state_only_batch`) inside the same batch!
 
-use super::engine::{JobEvent, SharedScheduler};
+use super::batch_prefill::{complete_slot, fail_slot};
+use super::batch_sample::sample_for_slot;
+use super::engine::SharedScheduler;
 use super::radix::{
-    ActiveJob, EngineSlot, RadixPrefixCache, emit_verified_token, flush_pending_mtp,
-    publish_completed_anchors, sample_one,
+    EngineSlot, RadixPrefixCache, emit_verified_token, flush_pending_mtp,
+    publish_completed_anchors,
 };
 use crate::grammar::{GrammarDraftProbe, GrammarSession, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
@@ -18,9 +20,10 @@ use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 
-const MAX_DECODE_BATCH: usize = 4;
+/// Maximum slots folded into one ragged batched decode forward pass (matches
+/// `MAX_GDN_BATCH = 16` and `MAX_FLASH_DECODE_BATCH = 16` so `--slots 8..16` share one weight read).
+const MAX_DECODE_BATCH: usize = 16;
 
 /// Batch-adaptive Qwen4 MTP draft depth `K(B)`:
 /// - `B == 1`: full `K = configured_k.min(3)` (`M_tot = 4, rows = 32`, `+30%` on M3 Ultra).
@@ -102,6 +105,7 @@ struct ChunkSlotPlan {
     draft_len: usize,
     mtp_anchor_committed: bool,
     base_len: usize,
+    prefill: Option<(usize, usize)>,
 }
 
 fn collect_mut_caches<'a>(slots: &'a mut [EngineSlot], indices: &[usize]) -> Result<Vec<&'a mut KvCache>> {
@@ -155,49 +159,6 @@ fn collect_mut_mtp_and_probes<'a>(
     Ok((mtp_out, probe_out))
 }
 
-fn complete_slot(
-    slot: &mut EngineSlot, act: &ActiveJob, radix: &mut RadixPrefixCache,
-    sched: &SharedScheduler, allow_prefix_reuse: bool, clock: &mut u64,
-) {
-    let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
-    let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
-    let n_gen = act.completion_tokens;
-    eprintln!(
-        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{})",
-        slot.id, act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
-        n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix()
-    );
-    *clock += 1;
-    slot.last_used = *clock;
-    publish_completed_anchors(
-        slot, radix, act.job.prompt_tokens.len(), allow_prefix_reuse && act.job.cache_prompt, *clock,
-    );
-    sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), n_gen);
-}
-
-fn fail_slot(
-    model: &LlamaModel, kv_cfg: KvCacheConfig, sched: &SharedScheduler,
-    slot: &mut EngineSlot, req_id: u64, tx: &mpsc::Sender<JobEvent>, err: &Error,
-) {
-    eprintln!("[slot {}] req #{req_id}: error: {err}", slot.id);
-    let _ = tx.send(JobEvent::Error { code: 500, message: err.to_string() });
-    if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
-        fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-        slot.cache = fresh;
-    }
-    if let Some(ms) = slot.mtp_state.as_mut() {
-        ms.clear();
-    }
-    slot.mtp_last_hc = None;
-    slot.cached_tokens.clear();
-    slot.system_anchor = None;
-    slot.shared_anchor = None;
-    slot.body_anchor = None;
-    slot.prompt_anchor = None;
-    slot.active = None;
-    sched.update_slot(slot.id, false, None, 0, 0);
-}
-
 fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &mut Vec<usize>) {
     for item in items {
         if let Some(act) = slots[item.idx].active.as_mut() {
@@ -207,38 +168,14 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
     }
 }
 
-fn sample_for_slot(
-    tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
-    slot: &EngineSlot, act: &mut ActiveJob, pre_sampled: Option<u32>,
-) -> Result<Option<u32>> {
-    if let Some(t) = act.pending_token.take() {
-        return Ok(Some(t));
-    }
-    let s = if let Some(s) = pre_sampled {
-        act.next_logits = None;
-        s
-    } else {
-        let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
-        if let Some(gs) = act.grammar_session.as_mut() {
-            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
-        }
-        let step_idx = act.completion_tokens;
-        let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?
-    };
-    if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
-        flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
-        return Ok(None);
-    }
-    Ok(Some(s))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     q4_mtp: Option<&Qwen4MtpHead>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
     mtp_draft_k: usize, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
-    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot], prof: &mut super::batch_profile::BatchStepClock,
+    clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot],
+    piggyback: Option<super::batch_prefill::PiggybackPrefill>,
+    prof: &mut super::batch_profile::BatchStepClock,
 ) -> Result<()> {
     // 1. Emit any grammar forced-run tokens up front (identical to `radix.rs:487-502`),
     //    and collect per-slot token plans (`forced_run` or candidate MTP / 1-token decode).
@@ -287,6 +224,7 @@ fn run_decode_chunk(
                 draft_len: 0,
                 mtp_anchor_committed: false,
                 base_len,
+                prefill: None,
             });
             continue;
         }
@@ -315,7 +253,20 @@ fn run_decode_chunk(
             draft_len: 0,
             mtp_anchor_committed: false,
             base_len,
+            prefill: None,
         });
+    }
+    if let Some(pb) = piggyback {
+        let base_len = slots[pb.idx].cache.len();
+        plans.push(ChunkSlotPlan {
+            idx: pb.idx,
+            tokens: pb.tokens,
+            draft_len: 0,
+            mtp_anchor_committed: false,
+            base_len,
+            prefill: Some((pb.start, pb.end)),
+        });
+        plans.sort_unstable_by_key(|p| p.idx);
     }
     if plans.is_empty() {
         return Ok(());
@@ -366,6 +317,17 @@ fn run_decode_chunk(
     for p in &plans {
         batch_hcs.push(slots[p.idx].cache.qwen4_last_res_hc.take());
     }
+    let mut prefill_new_hc: Option<(usize, Array)> = None;
+    for (pi, p) in plans.iter().enumerate() {
+        if let Some((pstart, _)) = p.prefill {
+            let ch_hc = batch_hcs[pi].take();
+            if let Some(lhc) = super::batch_prefill::advance_prefill_mtp(
+                model, q4_mtp, &mut slots[p.idx], pstart, &p.tokens, ch_hc,
+            )? {
+                prefill_new_hc = Some((pi, lhc));
+            }
+        }
+    }
     prof.mark_build();
     {
         let mut roots: Vec<&Array> = Vec::new();
@@ -377,6 +339,9 @@ fn run_decode_chunk(
             if let Some(h) = hc_opt {
                 roots.push(h);
             }
+        }
+        if let Some((_, ref lhc)) = prefill_new_hc {
+            roots.push(lhc);
         }
         roots.push(&all_logits);
         crate::eval(&roots)?;
@@ -421,6 +386,21 @@ fn run_decode_chunk(
     for ((pi, (p, hc_opt)), &(lo, hi)) in plans.iter().zip(batch_hcs).enumerate().zip(&plan_spans) {
         let m = p.tokens.len();
         let slot = &mut slots[p.idx];
+
+        if let Some((_, pend)) = p.prefill {
+            let new_lhc = prefill_new_hc.take_if(|(idx, _)| *idx == pi).map(|(_, a)| a);
+            let last_logits = all_logits.try_slice(0, hi - 1, hi)?;
+            let Some(mut act) = slot.active.take() else { continue };
+            let out = super::batch_prefill::finish_prefill_chunk(
+                slot, &mut act, pend, last_logits, new_lhc,
+                allow_prefix_reuse, radix, *clock, Some(sched),
+            );
+            slot.active = Some(act);
+            if matches!(out?, super::batch_prefill::PrefillOutcome::DoneMaxNewZero) {
+                completed_indices.push(p.idx);
+            }
+            continue;
+        }
 
         if p.draft_len == 0 {
             slot.cache.clear_speculative();
@@ -546,14 +526,16 @@ fn run_decode_chunk(
     Ok(())
 }
 
-/// Advance all ready `B >= 2` decoding slots in batched chunks of [`MAX_DECODE_BATCH`], and return
-/// the sorted indices of remaining active slots that should run through [`super::radix::step_slot`].
+/// Advance all ready decoding slots in batched chunks of [`MAX_DECODE_BATCH`], optionally
+/// piggybacking one prefilling slot (`step_prefill_chunk` tokens) into the first chunk so decode
+/// slots ride for free on the prefill weight read. Returns `(fallback_slots, prefill_stepped)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
-    kv_cfg: KvCacheConfig, allow_prefix_reuse: bool, allow_spec_lookup: bool, mtp_draft_k: usize,
-    radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
-) -> Vec<usize> {
+    kv_cfg: KvCacheConfig, step_prefill_chunk: usize, allow_prefix_reuse: bool,
+    allow_spec_lookup: bool, mtp_draft_k: usize, radix: &mut RadixPrefixCache,
+    sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
+) -> (Vec<usize>, bool) {
     // 1. Cancellation pass across all active slots.
     for slot in slots.iter_mut() {
         if slot.active.as_ref().is_some_and(|a| a.job.cancelled.load(Ordering::Relaxed))
@@ -634,11 +616,19 @@ pub(super) fn step_ready_decode_batch(
         }
     }
 
-    // 3. Single-slot or unsupported models fall back to `step_slot`.
-    if ready_decode.len() < 2 || !model.supports_batch_decode() {
+    // 3. Piggyback at most 1 prefill slot onto the decode batch (true continuous batching);
+    //    single-slot or unsupported models fall back to `step_slot`.
+    let piggyback = if !ready_decode.is_empty() && model.supports_batch_decode() {
+        super::batch_prefill::select_piggyback_prefill(
+            model, step_prefill_chunk, allow_prefix_reuse, radix, *clock, slots, &mut fallback_slots,
+        )
+    } else {
+        None
+    };
+    if ready_decode.len() + usize::from(piggyback.is_some()) < 2 || !model.supports_batch_decode() {
         route_to_fallback(slots, &ready_decode, &mut fallback_slots);
         fallback_slots.sort_unstable();
-        return fallback_slots;
+        return (fallback_slots, false);
     }
 
     // 4. Ragged multi-token batched forward in chunks of MAX_DECODE_BATCH.
@@ -647,7 +637,28 @@ pub(super) fn step_ready_decode_batch(
         .as_deref()
         .and_then(|q| q.mtp.as_deref())
         .filter(|_| allow_spec_lookup && mtp_draft_k > 0 && model.adapter.is_none());
-    for chunk in ready_decode.chunks(MAX_DECODE_BATCH) {
+    let mut prefill_stepped = false;
+    let mut decode_slice = ready_decode.as_slice();
+    if let Some(pb) = piggyback {
+        prefill_stepped = true;
+        let pb_idx = pb.idx;
+        let take = decode_slice.len().min(MAX_DECODE_BATCH - 1);
+        let (first, rest) = decode_slice.split_at(take);
+        decode_slice = rest;
+        prof.mark_sample();
+        if let Err(e) = run_decode_chunk(
+            model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
+            0, radix, sched, clock, slots, first, Some(pb), &mut prof,
+        ) {
+            for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
+                let slot = &mut slots[idx];
+                if let Some(act) = slot.active.take() {
+                    fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
+                }
+            }
+        }
+    }
+    for chunk in decode_slice.chunks(MAX_DECODE_BATCH) {
         if chunk.len() < 2 {
             route_to_fallback(slots, chunk, &mut fallback_slots);
             continue;
@@ -656,7 +667,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
-            chunk_mtp_k, radix, sched, clock, slots, chunk, &mut prof,
+            chunk_mtp_k, radix, sched, clock, slots, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];
@@ -667,7 +678,7 @@ pub(super) fn step_ready_decode_batch(
         }
     }
     fallback_slots.sort_unstable();
-    fallback_slots
+    (fallback_slots, prefill_stepped)
 }
 
 #[cfg(test)]
@@ -683,7 +694,9 @@ mod tests {
         assert_eq!(effective_batch_mtp_k(1, 5), 3);
         assert_eq!(effective_batch_mtp_k(2, 3), 0);
         assert_eq!(effective_batch_mtp_k(4, 3), 0);
+        assert_eq!(effective_batch_mtp_k(8, 3), 0);
         assert_eq!(effective_batch_mtp_k(4, 0), 0);
+        assert_eq!(super::MAX_DECODE_BATCH, 16);
     }
 
     #[test]

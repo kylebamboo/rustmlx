@@ -290,6 +290,29 @@ impl LlamaModel {
         crate::linear::kv_estimate(self, prompt, context, config, usage)
     }
 
+    /// MoE routing geometry `(num_experts, top_k)` across this model's layers, or `(1, 1)` for
+    /// dense models.
+    pub fn moe_geometry(&self) -> (usize, usize) {
+        if let Some(mc) = &self.config.moe
+            && mc.num_experts > 0
+            && mc.num_experts_per_tok > 0
+        {
+            return (mc.num_experts, mc.num_experts_per_tok);
+        }
+        if let Some(g4) = &self.gemma4
+            && g4.config.num_experts > 0
+            && g4.config.num_experts_per_tok > 0
+        {
+            return (g4.config.num_experts, g4.config.num_experts_per_tok);
+        }
+        for layer in &self.layers {
+            if let super::layers::FeedForward::Moe(m) = &layer.mlp {
+                return (m.down.num_experts().max(1), m.top_k.max(1));
+            }
+        }
+        (1, 1)
+    }
+
     /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
     /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
     /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
@@ -458,6 +481,9 @@ impl LlamaModel {
             return crate::llama4::forward_hidden(self, l4, tokens, b, cache, rope_len);
         }
         if let Some(ink) = &self.inkling2 {
+            if self.steer.is_some() {
+                return Err(Error::Unsupported("residual steering is not yet supported on Inkling 2 models".into()));
+            }
             return crate::inkling2::forward_hidden(self, ink, tokens, b, cache);
         }
         if let Some(mu) = &self.muse {
@@ -467,9 +493,15 @@ impl LlamaModel {
             return crate::gemma4::forward_hidden(self, g4, tokens, b, cache, rope_len);
         }
         if let Some(ds) = &self.deepseek2 {
+            if self.steer.is_some() {
+                return Err(Error::Unsupported("residual steering is not yet supported on DeepSeek2/GLM-4.7 models".into()));
+            }
             return crate::deepseek2::forward_hidden(self, ds, tokens, b, cache, rope_len);
         }
         if let Some(g5) = &self.glm5 {
+            if self.steer.is_some() {
+                return Err(Error::Unsupported("residual steering is not yet supported on GLM-5 models".into()));
+            }
             return crate::glm5::model::forward_hidden(self, g5, tokens, b, cache, rope_len);
         }
         let dev = self.device;

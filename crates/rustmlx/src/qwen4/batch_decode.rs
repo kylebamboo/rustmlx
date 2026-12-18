@@ -216,16 +216,6 @@ fn qsa_batch_select(
 ///
 /// Returns flattened logits of shape `[M_tot, vocab_size]`, where slot `s`'s logits occupy rows
 /// `[sum(m_0..m_{s-1}) .. sum(m_0..m_s)]`.
-pub(crate) fn forward_batch_tokens(
-    model: &LlamaModel,
-    q4: &Qwen4Extra,
-    slot_tokens: &[&[u32]],
-    caches: &mut [&mut KvCache],
-    capture_spec_steps: bool,
-) -> Result<Array> {
-    forward_batch_tokens_selected(model, q4, slot_tokens, caches, capture_spec_steps, None)
-}
-
 pub(crate) fn forward_batch_tokens_selected(
     model: &LlamaModel,
     q4: &Qwen4Extra,

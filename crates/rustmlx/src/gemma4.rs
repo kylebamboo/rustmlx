@@ -4,7 +4,7 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 mod batch_decode;
-pub(crate) use batch_decode::forward_batch_tokens;
+pub(crate) use batch_decode::forward_batch_tokens_selected;
 
 use crate::inkling2::tanh_f32;
 use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};

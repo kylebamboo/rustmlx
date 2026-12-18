@@ -5,11 +5,37 @@
 //! on an already-evaluated `logits` row. Running them concurrently via [`std::thread::scope`]
 //! reduces `B = 4` CPU sampling/verification wall time by ~3–3.5× with bit-identical output.
 
-use super::radix::{EngineSlot, emit_verified_token, sample_one};
+use super::radix::{ActiveJob, EngineSlot, emit_verified_token, flush_pending_mtp, sample_one};
 use crate::grammar::VocabByteTrie;
 use crate::random::{Key, SamplingParams};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Device, Result};
+use crate::{Array, Device, Error, Result};
+
+pub(super) fn sample_for_slot(
+    tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
+    slot: &EngineSlot, act: &mut ActiveJob, pre_sampled: Option<u32>,
+) -> Result<Option<u32>> {
+    if let Some(t) = act.pending_token.take() {
+        return Ok(Some(t));
+    }
+    let s = if let Some(s) = pre_sampled {
+        act.next_logits = None;
+        s
+    } else {
+        let logits = act.next_logits.take().ok_or_else(|| Error::Internal("decode step missing next_logits".into()))?;
+        if let Some(gs) = act.grammar_session.as_mut() {
+            gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
+        }
+        let step_idx = act.completion_tokens;
+        let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
+        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?
+    };
+    if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
+        flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
+        return Ok(None);
+    }
+    Ok(Some(s))
+}
 
 /// Batch-sample non-grammar basic-params slots on GPU in a single `eval`.
 pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {

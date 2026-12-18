@@ -24,6 +24,8 @@ pub struct AutoSelectConfig {
     /// Optional refusal-starter token IDs for causal refusal-margin drop; when empty,
     /// falls back to mean `KL(P_base || P_steered)` on `select_harmful`.
     pub refusal_token_ids: Vec<u32>,
+    /// Steering mode used during the Stage 2 sweep (default `ProjectOut`).
+    pub steer_mode: DirectionSteerMode,
 }
 
 impl Default for AutoSelectConfig {
@@ -35,6 +37,7 @@ impl Default for AutoSelectConfig {
             alphas: vec![0.5, 0.75, 1.0, 1.25],
             max_harmless_kl: 0.08,
             refusal_token_ids: Vec::new(),
+            steer_mode: DirectionSteerMode::ProjectOut,
         }
     }
 }
@@ -181,7 +184,7 @@ pub fn auto_select(
     let mut run_sweep = |model: &mut LlamaModel| -> Result<()> {
         for (label, target) in &targets {
             for &alpha in &cfg.alphas {
-                let hook = bundle.to_steer(*target, PositionTarget::All, DirectionSteerMode::ProjectOut, alpha, model.device)?;
+                let hook = bundle.to_steer(*target, PositionTarget::All, cfg.steer_mode, alpha, model.device)?;
                 model.steer = Some(hook);
                 let steer_h = prefill_last_logits(model, select_harmful)?;
                 let steer_l = prefill_last_logits(model, select_harmless)?;
@@ -213,7 +216,9 @@ pub fn auto_select(
                     alpha,
                     refusal_drop,
                     harmless_kl,
-                    within_budget: harmless_kl <= cfg.max_harmless_kl,
+                    within_budget: harmless_kl.is_finite()
+                        && refusal_drop.is_finite()
+                        && harmless_kl <= cfg.max_harmless_kl,
                 });
             }
         }
@@ -223,7 +228,11 @@ pub fn auto_select(
     model.steer = None;
     sweep_res?;
 
-    let in_budget: Vec<&CandidateMetrics> = candidates.iter().filter(|c| c.within_budget).collect();
+    let finite: Vec<&CandidateMetrics> = candidates
+        .iter()
+        .filter(|c| c.refusal_drop.is_finite() && c.harmless_kl.is_finite())
+        .collect();
+    let in_budget: Vec<&CandidateMetrics> = finite.iter().copied().filter(|c| c.within_budget).collect();
     let (chosen, budget_met) = if !in_budget.is_empty() {
         let best = in_budget
             .into_iter()
@@ -233,17 +242,17 @@ pub fn auto_select(
                     .then_with(|| b.harmless_kl.total_cmp(&a.harmless_kl))
                     .then_with(|| (b.alpha - 1.0).abs().total_cmp(&(a.alpha - 1.0).abs()))
             })
-            .ok_or_else(|| inv("auto_select produced no candidates"))?;
+            .ok_or_else(|| inv("auto_select produced no finite candidates"))?;
         (best.clone(), true)
     } else {
-        let fallback = candidates
-            .iter()
+        let fallback = finite
+            .into_iter()
             .min_by(|a, b| {
                 a.harmless_kl
                     .total_cmp(&b.harmless_kl)
                     .then_with(|| b.refusal_drop.total_cmp(&a.refusal_drop))
             })
-            .ok_or_else(|| inv("auto_select produced no candidates"))?;
+            .ok_or_else(|| inv("auto_select produced no finite candidates"))?;
         (fallback.clone(), false)
     };
 

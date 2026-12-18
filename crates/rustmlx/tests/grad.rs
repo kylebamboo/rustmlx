@@ -284,3 +284,17 @@ fn exp_guard_is_identity_where_exp_is_finite() {
         }
     }
 }
+
+/// Regression: plain `sum(take_rows(w, idx))` passes a broadcast (non-contiguous) cotangent into
+/// `try_scatter_add_rows`; zero-copy `reshape` must materialize contiguous `idx`/`src` before
+/// scattering so CPU doesn't panic and GPU accumulates every row accurately.
+#[test]
+fn take_rows_plain_sum_grad_handles_broadcast_src() {
+    let want = vec![1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for dev in [Device::Cpu, Device::Gpu] {
+        let w = Array::from_slice(&[0.5; 12], &[4, 3], dev).unwrap();
+        let idx = Array::from_indices(&[0, 1, 1, 3, 1], &[5], dev).unwrap();
+        let gs = grad(|p| sum_all(&p[0].try_take_rows(&idx)?), &[w]).unwrap();
+        assert_eq!(gs[0].to_vec().unwrap(), want, "{dev:?} plain sum(take_rows) grad");
+    }
+}

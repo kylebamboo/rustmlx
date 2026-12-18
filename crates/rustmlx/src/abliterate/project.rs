@@ -321,8 +321,10 @@ pub fn excise_model_with_routing(
     if model.is_f32_residual() {
         return Err(Error::Unsupported("excise_model is not supported on --f32-residual models".into()));
     }
-    if model.qwen4.is_some() || model.inkling2.is_some() {
-        return Err(Error::Unsupported("excise_model is not yet supported on Qwen4 or Inkling 2 models".into()));
+    if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
+        return Err(Error::Unsupported(
+            "excise_model is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
+        ));
     }
     if bundle.hidden_size != model.config.hidden_size {
         return Err(inv(format!(

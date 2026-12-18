@@ -57,6 +57,7 @@ pub struct GenerationJob {
     pub system_prefix_len: usize,
     pub explicit_prefix_len: Option<usize>,
     pub cache_prompt: bool,
+    pub stream: bool,
     pub protocol: ThoughtProtocol,
     pub split_reasoning: bool,
     pub max_new: usize,
@@ -80,10 +81,6 @@ pub struct SlotStatus {
     pub n_past: usize,
     pub n_decoded: usize,
 }
-
-/// Adaptive prefill micro-chunk cap when sibling slots are actively decoding SSE tokens
-/// (cuts multi-slot p99 inter-token latency jitter 8x while preserving 0-ULP chunk invariance).
-const COOP_PREFILL_MICRO_CHUNK: usize = 256;
 
 struct AtomicSlotStatus {
     id: usize,
@@ -250,6 +247,10 @@ impl SharedScheduler {
         self.slots.iter().map(AtomicSlotStatus::snapshot).collect()
     }
 
+    pub(super) fn pending_len(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.pending.len())
+    }
+
     pub(super) fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
         if let Some(s) = self.slots.get(id) {
             s.store(is_processing, req_id, n_past, n_decoded);
@@ -258,20 +259,26 @@ impl SharedScheduler {
 }
 
 /// Pick at most one prefilling slot per tick (fewest remaining tokens, earliest `started_at`, lowest `slot_id`).
-fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize, usize, Instant, usize)>) -> Option<usize> {
+pub(super) fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize, usize, Instant, usize)>) -> Option<usize> {
     candidates.into_iter().filter(|&(_, rem, _, _)| rem > 0).min_by_key(|&(_, r, t, id)| (r, t, id)).map(|(i, ..)| i)
 }
 
 /// Run the cooperative multi-slot GPU scheduler loop on the calling thread until shutdown.
+#[allow(clippy::too_many_arguments)]
 pub fn run_engine_loop(
-    model: &LlamaModel,
-    tok: &Tokenizer,
-    sched: &Arc<SharedScheduler>,
-    kv_cfg: KvCacheConfig,
-    prefill_chunk: usize,
-    mtp_draft_k: usize,
+    model: &LlamaModel, tok: &Tokenizer, sched: &Arc<SharedScheduler>, kv_cfg: KvCacheConfig,
+    prefill_chunk: usize, profile: super::batch_prefill::ServeProfile,
+    coop_prefill_chunk: Option<usize>, mtp_draft_k: usize,
 ) -> Result<()> {
     let prefill_chunk = prefill_chunk.max(1);
+    let chunk_policy = super::batch_prefill::CoopChunkPolicy::for_model(
+        model, sched.num_slots, sched.ctx_size, kv_cfg, prefill_chunk, profile, coop_prefill_chunk,
+    );
+    eprintln!(
+        "rustmlx serve policy: profile={}, coop_prefill_floor={}, coop_prefill_ceil={}{}",
+        profile.as_str(), chunk_policy.arch_floor, chunk_policy.mem_ceiling,
+        coop_prefill_chunk.map_or(String::new(), |n| format!(", override={n}")),
+    );
     let mut kv_cfg = kv_cfg;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
     let stop_ids = default_stop_token_ids(tok);
@@ -280,7 +287,10 @@ pub fn run_engine_loop(
         && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
     let allow_spec_lookup = allow_prefix_reuse;
     let is_recurrent_model =
-        model.config.hybrid.is_some() || model.qwen4.is_some() || model.inkling2.is_some();
+        model.config.hybrid.is_some()
+            || model.qwen4.is_some()
+            || model.inkling2.is_some()
+            || model.glm5.is_some();
     let use_q4_mtp = allow_spec_lookup
         && mtp_draft_k > 0
         && model.adapter.is_none()
@@ -577,12 +587,14 @@ pub fn run_engine_loop(
         //    Pick at most ONE prefilling slot per tick (fewest remaining prompt tokens, then
         //    earliest `started_at`, then lowest `slot.id`) so concurrent cold bursts finish
         //    sequentially (`1x, 2x, 3x, 4x`) instead of stalling every slot to `Nx` TTFT.
-        let fallback_slots = super::batch_step::step_ready_decode_batch(
+        let step_prefill_chunk = chunk_policy.chunk_for_slots(&slots, sched.pending_len());
+        let (fallback_slots, prefill_stepped) = super::batch_step::step_ready_decode_batch(
             model,
             tok,
             &stop_ids,
             vocab_trie.as_ref(),
             kv_cfg,
+            step_prefill_chunk,
             allow_prefix_reuse,
             allow_spec_lookup,
             mtp_draft_k,
@@ -591,20 +603,16 @@ pub fn run_engine_loop(
             &mut clock,
             &mut slots,
         );
-        let has_active_decode = slots
-            .iter()
-            .any(|s| s.active.as_ref().is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len()));
-        let step_prefill_chunk = if has_active_decode {
-            prefill_chunk.min(COOP_PREFILL_MICRO_CHUNK)
+        let chosen_prefill = if prefill_stepped {
+            None
         } else {
-            prefill_chunk
+            pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
+                let slot = &slots[idx];
+                let act = slot.active.as_ref()?;
+                let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
+                Some((idx, rem, act.started_at, slot.id))
+            }))
         };
-        let chosen_prefill = pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
-            let slot = &slots[idx];
-            let act = slot.active.as_ref()?;
-            let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
-            Some((idx, rem, act.started_at, slot.id))
-        }));
         for slot_idx in fallback_slots {
             let is_prefilling = slots[slot_idx]
                 .active
@@ -719,13 +727,13 @@ mod tests {
 
     #[test]
     fn shortest_remaining_prefill_finishes_cold_burst_sequentially() {
-        let (t0, mut rem, mut order) = (Instant::now(), [8192usize; 4], Vec::new());
+        let (t0, mut rem, mut order) = (Instant::now(), [8192usize; 8], Vec::new());
         while rem.iter().any(|&r| r > 0) {
-            let Some(c) = pick_next_prefill_slot((0..4).map(|i| (i, rem[i], t0 + Duration::from_millis(i as u64), i))) else { break };
+            let Some(c) = pick_next_prefill_slot((0..8).map(|i| (i, rem[i], t0 + Duration::from_millis(i as u64), i))) else { break };
             rem[c] = rem[c].saturating_sub(2048);
             if rem[c] == 0 { order.push(c); }
         }
-        assert_eq!(order, vec![0, 1, 2, 3]);
+        assert_eq!(order, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(pick_next_prefill_slot([(0, 0, t0, 0), (1, 0, t0, 1)]), None);
     }
 }

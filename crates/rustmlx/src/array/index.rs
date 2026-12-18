@@ -58,7 +58,10 @@ impl Array {
             )));
         }
         let n = idx.size();
-        let (idx, src) = (idx.try_reshape(&[n])?, src.try_reshape(&[n, base.shape()[1]])?);
+        let (idx, src) = (
+            idx.try_reshape(&[n])?.try_contiguous()?,
+            src.try_reshape(&[n, base.shape()[1]])?.try_contiguous()?,
+        );
         Array::op(Prim::ScatterAddRows, base.dtype(), base.shape().to_vec(), base.device(), vec![base.try_contiguous()?, idx, src])
     }
 

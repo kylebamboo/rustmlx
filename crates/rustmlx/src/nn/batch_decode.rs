@@ -53,6 +53,16 @@ impl LlamaModel {
         caches: &mut [&mut KvCache],
         capture_spec_steps: bool,
     ) -> Result<Array> {
+        self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, None)
+    }
+
+    fn forward_batch_tokens_inner(
+        &self,
+        slot_tokens: &[&[u32]],
+        caches: &mut [&mut KvCache],
+        capture_spec_steps: bool,
+        all_rows_per_slot: Option<&[bool]>,
+    ) -> Result<Array> {
         let b = slot_tokens.len();
         if b == 0 || b != caches.len() {
             return Err(Error::InvalidArgument(format!(
@@ -61,10 +71,11 @@ impl LlamaModel {
             )));
         }
         if b == 1 {
+            let last_only = all_rows_per_slot.is_some_and(|f| !f[0]);
             return if capture_spec_steps {
                 caches[0].forward_speculative(self, slot_tokens[0])
             } else {
-                self.forward(slot_tokens[0], caches[0], false)
+                self.forward(slot_tokens[0], caches[0], last_only)
             };
         }
         if let Some(q4) = &self.qwen4
@@ -72,13 +83,17 @@ impl LlamaModel {
             && self.steer.is_none()
             && self.attn_impl != crate::AttnImpl::Flash
         {
-            return crate::qwen4::forward_batch_tokens(self, q4, slot_tokens, caches, capture_spec_steps);
+            return crate::qwen4::forward_batch_tokens_selected(
+                self, q4, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,
+            );
         }
         if let Some(g4) = &self.gemma4
             && self.adapter.is_none()
             && self.steer.is_none()
         {
-            return crate::gemma4::forward_batch_tokens(self, g4, slot_tokens, caches);
+            return crate::gemma4::forward_batch_tokens_selected(
+                self, g4, slot_tokens, caches, all_rows_per_slot,
+            );
         }
         // Specialized architectures or active adapters/steering fall back cleanly to per-slot forwards.
         let standard_gqa = self.qwen4.is_none()
@@ -242,7 +257,25 @@ impl LlamaModel {
         }
 
         // Build final norm + lm_head before committing caches so any error leaves caches untouched.
-        let h_flat = x.try_reshape(&[m_tot, c.hidden_size])?;
+        let (head_in, logits_rows) = match all_rows_per_slot {
+            Some(flags) if flags.iter().zip(&spans).any(|(&all, &(_, _, m))| !all && m > 1) => {
+                let mut parts = Vec::with_capacity(b);
+                let mut n_rows = 0usize;
+                for (&all, &(lo, hi, m)) in flags.iter().zip(&spans) {
+                    if all || m == 1 {
+                        parts.push(x.try_slice(1, lo, hi)?);
+                        n_rows += m;
+                    } else {
+                        parts.push(x.try_slice(1, hi - 1, hi)?);
+                        n_rows += 1;
+                    }
+                }
+                let refs: Vec<&Array> = parts.iter().collect();
+                (Array::try_concatenate(&refs, 1)?, n_rows)
+            }
+            _ => (x, m_tot),
+        };
+        let h_flat = head_in.try_reshape(&[logits_rows, c.hidden_size])?;
         let normed = self.norm.forward(&h_flat)?;
         let logits = match &self.lm_head {
             Some(head) => head.forward_with(&normed, mm)?,
@@ -272,23 +305,24 @@ impl LlamaModel {
                 all_rows_per_slot.len()
             )));
         }
-        if b > 1
-            && let Some(q4) = &self.qwen4
-            && self.adapter.is_none()
-            && self.steer.is_none()
-            && self.attn_impl != crate::AttnImpl::Flash
+        // Standard GQA, Qwen4, and Gemma4 all slice hidden rows before `lm_head` inside
+        // `forward_batch_tokens_inner`; only non-standard fallback architectures return `M_tot` rows.
+        let has_native_slice = (b == 1 && !capture_spec_steps)
+            || (self.adapter.is_none()
+                && self.steer.is_none()
+                && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
+                    || self.gemma4.is_some()
+                    || (self.qwen4.is_none()
+                        && self.llama4.is_none()
+                        && self.inkling2.is_none()
+                        && self.muse.is_none()
+                        && self.deepseek2.is_none()
+                        && self.glm5.is_none()
+                        && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_))))));
+        let all = self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))?;
+        if has_native_slice
+            || all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1)
         {
-            return crate::qwen4::forward_batch_tokens_selected(
-                self,
-                q4,
-                slot_tokens,
-                caches,
-                capture_spec_steps,
-                Some(all_rows_per_slot),
-            );
-        }
-        let all = self.forward_batch_tokens(slot_tokens, caches, capture_spec_steps)?;
-        if all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1) {
             return Ok(all);
         }
         let mut rows = Vec::with_capacity(b);

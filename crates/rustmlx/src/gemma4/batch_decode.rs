@@ -20,12 +20,15 @@ struct Gemma4SlotSpan {
     m: usize,
 }
 
-/// Ragged `B >= 1` batched multi-token forward for Gemma 4 models, returning `[M_tot, vocab_size]`.
-pub(crate) fn forward_batch_tokens(
+/// Ragged `B >= 1` batched multi-token forward for Gemma 4 models. When `all_rows_per_slot` is
+/// provided and `flags[s]` is `false`, slices hidden states to the last row of slot `s` before
+/// `norm + lm_head`.
+pub(crate) fn forward_batch_tokens_selected(
     model: &LlamaModel,
     g4: &Gemma4Extra,
     slot_tokens: &[&[u32]],
     caches: &mut [&mut KvCache],
+    all_rows_per_slot: Option<&[bool]>,
 ) -> Result<Array> {
     let b = slot_tokens.len();
     if b == 0 || b != caches.len() {
@@ -270,7 +273,37 @@ pub(crate) fn forward_batch_tokens(
     }
 
     // Compute final norm + lm_head + final_logit_softcapping BEFORE committing any cache (atomic).
-    let logits = model.logits_from_hidden(&x.try_reshape(&[m_tot, c.hidden_size])?)?;
+    // When `all_rows_per_slot` is provided, slice to only the requested rows before `lm_head`
+    // (saves ~1 GiB of unused 262k-vocab logits when piggybacking a prefill chunk!).
+    let (head_in, logits_rows) = match all_rows_per_slot {
+        Some(flags) => {
+            if flags.len() != b {
+                return Err(Error::InvalidArgument(format!(
+                    "Gemma4 forward_batch_tokens_selected: flags len {} != b ({b})",
+                    flags.len()
+                )));
+            }
+            if flags.iter().zip(&slots).any(|(&all, sl)| !all && sl.m > 1) {
+                let mut parts = Vec::with_capacity(b);
+                let mut n_rows = 0usize;
+                for (&all, sl) in flags.iter().zip(&slots) {
+                    if all || sl.m == 1 {
+                        parts.push(x.try_slice(1, sl.lo, sl.hi)?);
+                        n_rows += sl.m;
+                    } else {
+                        parts.push(x.try_slice(1, sl.hi - 1, sl.hi)?);
+                        n_rows += 1;
+                    }
+                }
+                let refs: Vec<&Array> = parts.iter().collect();
+                (Array::try_concatenate(&refs, 1)?, n_rows)
+            } else {
+                (x, m_tot)
+            }
+        }
+        None => (x, m_tot),
+    };
+    let logits = model.logits_from_hidden(&head_in.try_reshape(&[logits_rows, c.hidden_size])?)?;
     for ((ca, kv), sl) in caches.iter_mut().zip(new_kv).zip(&slots) {
         ca.commit(kv, vec![None; n], sl.m);
     }

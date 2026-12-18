@@ -6,7 +6,7 @@
 
 use rustmlx::nn::LlamaModel;
 use rustmlx::serve::http::{read_request, write_error};
-use rustmlx::serve::{ServeConfig, serve_with_listener};
+use rustmlx::serve::{ServeConfig, ServeProfile, serve_with_listener};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{AttnImpl, Device, Error, MatmulImpl, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -29,6 +29,8 @@ server & slot options:
   -np, --slots N                   Concurrent KV cache slots sharing the loaded model (default: 2)
   -c, --ctx-size N                 Max context tokens (prompt + completion) per slot (default: 32768)
   --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
+  --profile auto|interactive|batch Cooperative prefill sizing profile (default: auto)
+  --coop-prefill-chunk N           Pin cooperative prefill chunk cap while sibling slots decode (overrides --profile)
   --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
   --api-key KEY                    Optional Bearer API key required on HTTP requests
@@ -156,6 +158,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--prefill-chunk" => {
                     cfg.prefill_chunk = val.parse().unwrap_or_else(|_| bad("a positive integer"));
                     prefill_set = true;
+                }
+                "--profile" => {
+                    cfg.profile = ServeProfile::parse(&val).unwrap_or_else(|_| bad("auto, interactive, or batch"));
+                }
+                "--coop-prefill-chunk" => {
+                    cfg.coop_prefill_chunk = Some(val.parse().unwrap_or_else(|_| bad("a positive integer")));
                 }
                 "--max-tokens" | "-n" => cfg.default_max_tokens = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--alias" => alias_opt = Some(val),

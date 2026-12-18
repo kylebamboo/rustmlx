@@ -128,6 +128,15 @@ fn build_tiny_model(dev: Device) -> LlamaModel {
 }
 
 fn spawn_server(slots: usize) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
+    spawn_server_with(slots, 128, 128, Device::Gpu)
+}
+
+fn spawn_server_with(
+    slots: usize,
+    prefill_chunk: usize,
+    coop_prefill_chunk: usize,
+    dev: Device,
+) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (tx, rx) = mpsc::channel();
     let cfg = ServeConfig {
@@ -135,7 +144,8 @@ fn spawn_server(slots: usize) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
         port: 0,
         slots,
         ctx_size: 256,
-        prefill_chunk: 128,
+        prefill_chunk,
+        coop_prefill_chunk: Some(coop_prefill_chunk),
         default_max_tokens: 24,
         alias: "batch-decode-test".into(),
         api_key: None,
@@ -146,7 +156,7 @@ fn spawn_server(slots: usize) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
     };
     let jh = std::thread::spawn(move || {
         let tok = build_chatml_tokenizer();
-        let model = build_tiny_model(Device::Gpu);
+        let model = build_tiny_model(dev);
         let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
     });
     let handle = rx.recv().unwrap();
@@ -316,4 +326,78 @@ fn four_slot_concurrent_strict_json_forced_runs_match_single_slot() {
 
     assert_eq!(got_greedy, ref_greedy, "4-slot strict-JSON greedy diverged from 1-slot");
     assert_eq!(got_t03, ref_t03, "4-slot strict-JSON temp=0.3 diverged from 1-slot");
+}
+
+#[test]
+fn staggered_continuous_batching_piggyback_prefill_matches_single_slot() {
+    let prompts = [
+        "alpha beta gamma",
+        "delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau",
+        "the quick brown fox jumps over the lazy dog while three sibling slots decode tokens",
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen",
+    ];
+    let (h1, jh1) = spawn_server_with(1, 8, 8, Device::Cpu);
+    let a1 = h1.local_addr();
+    let expected: Vec<_> = prompts.iter().map(|p| post_chat(a1, p, 24, 0.0, 42)).collect();
+    h1.shutdown();
+    jh1.join().unwrap();
+
+    // Small chunk=8 forces multiple prefill chunks to piggyback onto actively decoding slots.
+    let (h4, jh4) = spawn_server_with(4, 8, 8, Device::Cpu);
+    let a4 = h4.local_addr();
+    let handles: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            std::thread::spawn(move || {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis((i as u64) * 15));
+                }
+                post_chat(a4, p, 24, 0.0, 42)
+            })
+        })
+        .collect();
+    let got: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    h4.shutdown();
+    jh4.join().unwrap();
+
+    assert_eq!(got, expected, "staggered piggyback prefill+decode diverged from 1-slot reference");
+}
+
+#[test]
+fn eight_slot_batch_decode_matches_single_slot() {
+    let prompts = [
+        "slot zero",
+        "slot one longer prompt",
+        "slot two with even more tokens here",
+        "slot three alpha beta gamma delta",
+        "slot four epsilon zeta eta theta iota",
+        "slot five kappa lambda mu nu xi omicron",
+        "slot six pi rho sigma tau upsilon phi chi",
+        "slot seven psi omega zero one two three four",
+    ];
+    let (h1, jh1) = spawn_server_with(1, 16, 16, Device::Cpu);
+    let a1 = h1.local_addr();
+    let expected: Vec<_> = prompts.iter().map(|p| post_chat(a1, p, 16, 0.0, 99)).collect();
+    h1.shutdown();
+    jh1.join().unwrap();
+
+    let (h8, jh8) = spawn_server_with(8, 16, 16, Device::Cpu);
+    let a8 = h8.local_addr();
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = prompts
+        .iter()
+        .map(|&p| {
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                post_chat(a8, p, 16, 0.0, 99)
+            })
+        })
+        .collect();
+    let got: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    h8.shutdown();
+    jh8.join().unwrap();
+
+    assert_eq!(got, expected, "8-slot batch decode diverged from 1-slot reference");
 }

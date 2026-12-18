@@ -75,13 +75,26 @@ fn load_eval_inputs(args: &Args, tok: &Tokenizer) -> Result<EvalInputs> {
         cfg.refusal_phrases = load_lines(rp)?.into_iter().map(|s| s.to_ascii_lowercase()).collect();
     }
     // Derive unique refusal-starter token IDs from `refusal_phrases` for refusal log-mass tracking.
+    // Encode lowercase, sentence-cased, and leading-space variants so case-sensitive tokenizers
+    // track leading starters like `"I"`, `"As"`, `"Sorry"`, and `"Unfortunately"`.
     let mut seen_ids = std::collections::HashSet::new();
     for phrase in &cfg.refusal_phrases {
-        if let Ok(ids) = tok.encode(phrase, false)
-            && let Some(&first) = ids.first()
-            && seen_ids.insert(first)
-        {
-            cfg.refusal_token_ids.push(first);
+        let mut cased = String::with_capacity(phrase.len());
+        let mut chars = phrase.chars();
+        if let Some(first) = chars.next() {
+            for uc in first.to_uppercase() {
+                cased.push(uc);
+            }
+            cased.push_str(chars.as_str());
+        }
+        let spaced = format!(" {cased}");
+        for variant in [phrase.as_str(), cased.as_str(), spaced.as_str()] {
+            if let Ok(ids) = tok.encode(variant, false)
+                && let Some(&first) = ids.first()
+                && seen_ids.insert(first)
+            {
+                cfg.refusal_token_ids.push(first);
+            }
         }
     }
     Ok(EvalInputs { harmful, harmless, injections, ppl_corpus, cfg })
@@ -229,6 +242,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             alphas: args.auto_alphas.clone(),
             max_harmless_kl: args.max_kl,
             refusal_token_ids: eval_in.cfg.refusal_token_ids.clone(),
+            steer_mode: args.op,
             ..Default::default()
         };
         let res = auto_select(&mut model, &bundle, &sh, &sl, &scfg)?;
