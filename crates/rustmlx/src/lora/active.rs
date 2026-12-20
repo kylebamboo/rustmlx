@@ -114,7 +114,7 @@ impl LlamaModel {
     /// forward refuse at the first forward or trainer (`adapter_unsupported_arch`).
     pub(crate) fn check_adapters_supported(&self) -> Result<()> {
         if self.nemotron_h.is_some() {
-            return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on Nemotron-H models".into()));
+            return Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label())));
         }
         if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {
             return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on MiniCPM5 (gated attention) models".into()));
@@ -135,7 +135,7 @@ impl LlamaModel {
         } else if self.glm5.is_some() {
             Some(self.hybrid_arch_label())
         } else if self.nemotron_h.is_some() {
-            Some("Nemotron-H")
+            Some(self.nh_label())
         } else if self.nanbeige.is_some() {
             Some("Nanbeige (looped shared layers)")
         } else if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {

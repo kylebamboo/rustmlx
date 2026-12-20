@@ -1,13 +1,13 @@
-//! The REAL chat templates of Muse Glimmer 1.5, Mistral Small 4, Nemotron-3 Nano and Nanbeige4.3, read from the model files, rendered by the
+//! The REAL chat templates of Muse Glimmer 1.5, Mistral Small 4, Nemotron-3 Nano, Nanbeige4.3 and LFM2 (the last two under non-permissive or separate licences: only synthetic stand-ins are committed), read from the model files, rendered by the
 //! Jinja engine and compared with goldens that Python jinja2 made from the same templates. Neither the template
 //! text nor the goldens are committed (the committed fixtures are synthetic, see `tests/muse15_template.rs`,
 //! `tests/mistral4_template.rs` and `tests/nemotron_h/template.rs`, `tests/nanbeige.rs`; Nemotron's is under the NVIDIA Open Model License): generate the goldens locally with
 //!
 //! `python3 scripts/gen_template_fixtures.py local`   (needs `pip install jinja2==3.1.6`)
 //!
-//! which writes `tests/fixtures/local/{muse15,small4,nemotron,nanbeige}_cases.json` (git-ignored) from the GGUF under
+//! which writes `tests/fixtures/local/{muse15,small4,nemotron,nanbeige,minicpm5,lfm2}_cases.json` (git-ignored) from the GGUF under
 //! `$RUSTMLX_MODELS_DIR` (default `$HOME/models`): `Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`,
-//! `Mistral-Small-4-GGUF/*-00001-of-00002.gguf` `Nemotron-3-Nano-GGUF/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf` and `Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf`. Only the header is read (the weights stay unloaded). Each
+//! `Mistral-Small-4-GGUF/*-00001-of-00002.gguf` `Nemotron-3-Nano-GGUF/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf` `Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf` and `LFM2-8B-A1B-GGUF/LFM2-8B-A1B-Q4_K_M.gguf`. Only the header is read (the weights stay unloaded). Each
 //! test prints why it skipped when the model file or the goldens are absent.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -112,4 +112,13 @@ fn real_minicpm5_template_matches_python_jinja2() {
     let n = check("minicpm5", &tok, &goldens);
     assert!(rustmlx::serve::tools::ToolFamily::detect(&tok, false) == rustmlx::serve::tools::ToolFamily::MiniCpm);
     eprintln!("minicpm5: {n} cases identical to jinja2");
+}
+
+#[test]
+fn real_lfm2_template_matches_python_jinja2() {
+    let Some((tok, goldens)) = load("lfm2", "LFM2-8B-A1B-GGUF", "-Q4_K_M.gguf") else { return };
+    let n = check("lfm2", &tok, &goldens);
+    let src = tok.chat_template().unwrap();
+    assert!(src.contains("tool_list_start") && src.contains("tool_response_start"));
+    eprintln!("lfm2: {n} cases identical to jinja2");
 }

@@ -31,11 +31,13 @@ pub enum Arch {
     NemotronHMoe,
     Nanbeige,
     MiniCpm5Moe,
+    Lfm2,
+    Lfm2Moe,
 }
 
 /// The GGUF reference's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 29] = [
+const ARCH_NAMES: [(&str, Arch); 31] = [
     ("llama", Arch::Llama),
     ("mistral3", Arch::Llama),
     ("ministral3", Arch::Llama),
@@ -65,6 +67,8 @@ const ARCH_NAMES: [(&str, Arch); 29] = [
     ("nemotron_h_moe", Arch::NemotronHMoe),
     ("nanbeige", Arch::Nanbeige),
     ("minicpm5_moe", Arch::MiniCpm5Moe),
+    ("lfm2", Arch::Lfm2),
+    ("lfm2moe", Arch::Lfm2Moe),
 ];
 
 /// Mistral Small 4's YaRN `original_max_position_embeddings`, also the query temperature's bucket length.
@@ -87,6 +91,11 @@ impl Arch {
     /// Whether the architecture is Nemotron-H (`nemotron_h` / `nemotron_h_moe`).
     pub fn is_nemotron_h(self) -> bool {
         matches!(self, Arch::NemotronH | Arch::NemotronHMoe)
+    }
+
+    /// Whether the architecture is LFM2 (`lfm2` / `lfm2moe`).
+    pub fn is_lfm2(self) -> bool {
+        matches!(self, Arch::Lfm2 | Arch::Lfm2Moe)
     }
 
     fn from_name(name: &str) -> Option<Arch> {
@@ -240,6 +249,9 @@ impl Gguf {
         let arch = Arch::check_supported(name)?;
         if arch.is_nemotron_h() {
             return self.nemotron_h_config(arch, name);
+        }
+        if arch.is_lfm2() {
+            return self.lfm2_config(arch, name);
         }
         let k = |s: &str| format!("{name}.{s}");
         let need = |s: &str| self.usize_key(&k(s))?.ok_or_else(|| md_err(format!("missing {}", k(s))));

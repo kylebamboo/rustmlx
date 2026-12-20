@@ -42,6 +42,7 @@ pub mod imatrix;
 pub mod inkling2;
 pub mod json;
 pub mod kvcache;
+pub mod lfm2;
 pub mod linear;
 pub mod llama4;
 pub mod lora;

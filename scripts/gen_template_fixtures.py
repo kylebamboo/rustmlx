@@ -12,10 +12,11 @@ Two modes.
         crates/rustmlx/tests/fixtures/nemotron_h_chat_template.jinja -> nemotron_h_template_cases.json
         crates/rustmlx/tests/fixtures/nanbeige_chat_template.jinja -> nanbeige_template_cases.json
         crates/rustmlx/tests/fixtures/minicpm5_chat_template.jinja -> minicpm5_template_cases.json
+        crates/rustmlx/tests/fixtures/lfm2_chat_template.jinja -> lfm2_template_cases.json
       The case files are the only place the inputs (`ctx`) live; add a case by adding an entry with a
       `ctx` and running this mode.
 
-  gen_template_fixtures.py local [--muse15 GGUF] [--small4 GGUF] [--nemotron GGUF] [--nanbeige GGUF] [--minicpm5 GGUF] [--models DIR]
+  gen_template_fixtures.py local [--muse15 GGUF] [--small4 GGUF] [--nemotron GGUF] [--nanbeige GGUF] [--minicpm5 GGUF] [--lfm2 GGUF] [--models DIR]
       Renders the same inputs through the REAL template embedded in a model's GGUF
       (`tokenizer.chat_template`) and writes the goldens to crates/rustmlx/tests/fixtures/local/
       (git-ignored). The real template text is never written to disk by this script and must not be
@@ -27,7 +28,9 @@ Two modes.
         Nemotron-3-Nano-GGUF/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf
         Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf
         MiniCPM5-15B-A2.5B-GGUF/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
-      (the Nemotron template is under the NVIDIA Open Model License, which is why only a synthetic stand-in is committed)
+        LFM2-8B-A1B-GGUF/LFM2-8B-A1B-Q4_K_M.gguf
+      (the Nemotron template is under the NVIDIA Open Model License and the LFM2 one under Liquid AI's LFM Open License,
+      which is why only synthetic stand-ins are committed)
 
 Environment: `pip install jinja2==3.1.6` (any virtualenv; the repository itself has no Python
 dependency). The renderer mirrors the Hugging Face chat-template environment: an immutable sandbox,
@@ -146,6 +149,7 @@ def main(argv):
         ("nemotron_h_chat_template.jinja", "nemotron_h_template_cases.json", "nemotron", "--nemotron", "Nemotron-3-Nano-GGUF/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf"),
         ("nanbeige_chat_template.jinja", "nanbeige_template_cases.json", "nanbeige", "--nanbeige", "Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf"),
         ("minicpm5_chat_template.jinja", "minicpm5_template_cases.json", "minicpm5", "--minicpm5", "MiniCPM5-15B-A2.5B-GGUF/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"),
+        ("lfm2_chat_template.jinja", "lfm2_template_cases.json", "lfm2", "--lfm2", "LFM2-8B-A1B-GGUF/LFM2-8B-A1B-Q4_K_M.gguf"),
     ]
     for tmpl, cases_file, tag, flag, default in pairs:
         cases = read_json(os.path.join(FIX, cases_file))

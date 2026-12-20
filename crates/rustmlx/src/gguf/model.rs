@@ -71,6 +71,9 @@ impl Gguf {
         if mc.arch.is_nemotron_h() {
             return self.load_nemotron_h_model(&mc, opts);
         }
+        if mc.arch.is_lfm2() {
+            return self.load_lfm2_model(&mc, opts);
+        }
         let has_divisors = llama_divisors.is_some();
         if let Some(divisors) = llama_divisors {
             mc.config.rope_scaling = crate::rope::Scaling::FreqDivisors { divisors };

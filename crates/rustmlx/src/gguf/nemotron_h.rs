@@ -54,9 +54,90 @@ fn is_known_tensor(name: &str, layers: usize, mtp: usize) -> bool {
     l.parse::<usize>().is_ok_and(|i| l == i.to_string() && (i < layers && LAYER_TENSORS.contains(&rest) || (layers..layers + mtp).contains(&i)))
 }
 
+/// Reads the float and block-quantised tensors a hybrid loader needs, checking shapes. Float tensors are copied (detached
+/// from the mapped file), widened to f32 when small, and evaluated together by [`TensorReader::finish`].
+pub(super) struct TensorReader<'a> {
+    g: &'a Gguf,
+    owned: std::cell::RefCell<Vec<Array>>,
+}
+
+impl<'a> TensorReader<'a> {
+    pub(super) fn new(g: &'a Gguf) -> Self {
+        TensorReader { g, owned: std::cell::RefCell::new(Vec::new()) }
+    }
+
+    /// The block format of a quantised tensor, `None` for a float one.
+    fn quant(&self, name: &str) -> Result<Option<GgufFormat>> {
+        let t = self.g.need(name)?;
+        if t.ty.dtype().is_some() {
+            return Ok(None);
+        }
+        GgufFormat::from_ggml_type(t.ty.id()).map(Some).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name())))
+    }
+
+    fn check_float(&self, name: &str, shape: &[usize]) -> Result<()> {
+        let t = self.g.need(name)?;
+        if t.shape() != shape || t.ty.dtype().is_none() {
+            return Err(Error::Format(format!("{name}: expected float {shape:?}, got {:?} {}", t.shape(), t.ty.name())));
+        }
+        Ok(())
+    }
+
+    /// A small float tensor as f32 (a copy).
+    pub(super) fn float(&self, name: &str, shape: &[usize]) -> Result<Array> {
+        self.check_float(name, shape)?;
+        let a = self.g.array(name)?.try_astype(Dtype::F32)?.try_copy()?;
+        self.owned.borrow_mut().push(a.clone());
+        Ok(a)
+    }
+
+    /// A large dense matrix keeps the file's dtype (the matmul widens the activations, not the weights).
+    pub(super) fn native(&self, name: &str, shape: &[usize]) -> Result<Array> {
+        self.check_float(name, shape)?;
+        let a = self.g.array(name)?.try_copy()?;
+        self.owned.borrow_mut().push(a.clone());
+        Ok(a)
+    }
+
+    /// A projection `[out_dim, in_dim]` with its optional `.bias`.
+    pub(super) fn linear(&self, name: &str, out_dim: usize, in_dim: usize) -> Result<Linear> {
+        let bias = name.strip_suffix(".weight").map(|b| format!("{b}.bias")).filter(|b| self.g.info(b).is_some()).map(|b| self.float(&b, &[out_dim])).transpose()?;
+        match self.quant(name)? {
+            Some(fmt) => {
+                let t = self.g.need(name)?;
+                if t.shape() != [out_dim, in_dim] {
+                    return Err(Error::Format(format!("{name}: expected [{out_dim}, {in_dim}], got {:?}", t.shape())));
+                }
+                Ok(Linear::Gguf { w: self.g.gguf_weight(name, fmt, &[out_dim, in_dim])?, bias })
+            }
+            None => Ok(Linear::Dense { w: self.native(name, &[out_dim, in_dim])?, bias }),
+        }
+    }
+
+    /// Packed experts `[E, N, K]`.
+    pub(super) fn experts(&self, name: &str, shape: [usize; 3]) -> Result<Experts> {
+        match self.quant(name)? {
+            Some(fmt) => {
+                let t = self.g.need(name)?;
+                if t.shape() != shape {
+                    return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
+                }
+                Ok(Experts::Gguf { w: self.g.gguf_weight(name, fmt, &shape)? })
+            }
+            None => Ok(Experts::Dense { w: self.native(name, &shape)? }),
+        }
+    }
+
+    /// Evaluate every float tensor read.
+    pub(super) fn finish(&self) -> Result<()> {
+        let owned = self.owned.borrow();
+        crate::eval(&owned.iter().collect::<Vec<_>>())
+    }
+}
+
 impl Gguf {
     /// Per-layer integers: a scalar repeated, or an array of `layers` entries.
-    fn per_layer(&self, key: &str, layers: usize) -> Result<Option<Vec<usize>>> {
+    pub(super) fn per_layer(&self, key: &str, layers: usize) -> Result<Option<Vec<usize>>> {
         let Some(v) = self.get(key) else { return Ok(None) };
         if let Some(x) = v.as_u64() {
             return Ok(Some(vec![usize::try_from(x).map_err(|_| md_err(format!("{key} overflows")))?; layers]));
@@ -140,7 +221,7 @@ impl Gguf {
         };
         let norm_topk_prob = self.get(&k("expert_weights_norm")).and_then(super::Value::as_bool).unwrap_or(false);
         let routed_scale = self.f64_key(&k("expert_weights_scale"))?.map_or(1.0, |x| x as f32);
-        let nh = NemotronHConfig { mamba, kinds, ff, num_experts: experts, num_experts_per_tok: top_k, norm_topk_prob, routed_scale };
+        let nh = NemotronHConfig { mamba: Some(mamba), lfm2: None, kinds, ff, num_experts: experts, num_experts_per_tok: top_k, norm_topk_prob, routed_scale };
         Ok(ModelConfig {
             arch,
             config,
@@ -170,71 +251,20 @@ impl Gguf {
             }
         }
         // activations are f32 (the Mamba2 and routing arithmetic is f32 whatever the file's dtype)
-        let act = Dtype::F32;
-        let quant = |name: &str| -> Result<Option<GgufFormat>> {
-            let t = self.need(name)?;
-            if t.ty.dtype().is_some() {
-                return Ok(None);
-            }
-            GgufFormat::from_ggml_type(t.ty.id()).map(Some).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name())))
-        };
-        // float tensors are copied (detached from the mapped file) and evaluated together at the end
-        let owned = std::cell::RefCell::new(Vec::<Array>::new());
-        let float = |name: &str, shape: &[usize]| -> Result<Array> {
-            let t = self.need(name)?;
-            if t.shape() != shape || t.ty.dtype().is_none() {
-                return Err(Error::Format(format!("{name}: expected float {shape:?}, got {:?} {}", t.shape(), t.ty.name())));
-            }
-            let a = self.array(name)?.try_astype(act)?.try_copy()?;
-            owned.borrow_mut().push(a.clone());
-            Ok(a)
-        };
-        // a large dense matrix keeps the file's dtype (the matmul widens the activations, not the weights)
-        let native = |name: &str, shape: &[usize]| -> Result<Array> {
-            let t = self.need(name)?;
-            if t.shape() != shape || t.ty.dtype().is_none() {
-                return Err(Error::Format(format!("{name}: expected float {shape:?}, got {:?} {}", t.shape(), t.ty.name())));
-            }
-            let a = self.array(name)?.try_copy()?;
-            owned.borrow_mut().push(a.clone());
-            Ok(a)
-        };
-        let linear = |name: &str, out_dim: usize, in_dim: usize| -> Result<Linear> {
-            let bias = name.strip_suffix(".weight").map(|b| format!("{b}.bias")).filter(|b| self.info(b).is_some()).map(|b| float(&b, &[out_dim])).transpose()?;
-            match quant(name)? {
-                Some(fmt) => {
-                    let t = self.need(name)?;
-                    if t.shape() != [out_dim, in_dim] {
-                        return Err(Error::Format(format!("{name}: expected [{out_dim}, {in_dim}], got {:?}", t.shape())));
-                    }
-                    Ok(Linear::Gguf { w: self.gguf_weight(name, fmt, &[out_dim, in_dim])?, bias })
-                }
-                None => Ok(Linear::Dense { w: native(name, &[out_dim, in_dim])?, bias }),
-            }
-        };
-        let experts = |name: &str, shape: [usize; 3]| -> Result<Experts> {
-            match quant(name)? {
-                Some(fmt) => {
-                    let t = self.need(name)?;
-                    if t.shape() != shape {
-                        return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
-                    }
-                    Ok(Experts::Gguf { w: self.gguf_weight(name, fmt, &shape)? })
-                }
-                None => Ok(Experts::Dense { w: native(name, &shape)? }),
-            }
-        };
+        let rd = TensorReader::new(self);
+        let (float, linear, experts) = (|n: &str, s: &[usize]| rd.float(n, s), |n: &str, o: usize, i: usize| rd.linear(n, o, i), |n: &str, s: [usize; 3]| rd.experts(n, s));
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
         let embed = linear("token_embd.weight", c.vocab_size, d)?;
         let output_norm = norm(float("output_norm.weight", &[d])?);
         let lm_head = if self.info("output.weight").is_some() { Some(linear("output.weight", c.vocab_size, d)?) } else { None };
-        let m = &nh.mamba;
+        let m = nh.mamba.as_ref().ok_or_else(|| Error::Internal("missing Mamba2Config".into()))?;
         let (h, hkv, hd) = (c.num_heads, c.num_kv_heads, c.head_dim);
         let mut blocks = Vec::with_capacity(layers);
         for (i, kind) in nh.kinds.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");
             let block_norm = norm(float(&p("attn_norm.weight"), &[d])?);
             let mixer = match kind {
+                NhKind::Conv | NhKind::Ffn => return Err(Error::Internal("an LFM2 block kind in a Nemotron-H file".into())),
                 NhKind::Mamba => NhMixer::Mamba(Box::new(Mamba2Layer::new(
                     m,
                     linear(&p("ssm_in.weight"), m.in_proj_dim(), d)?,
@@ -283,9 +313,7 @@ impl Gguf {
             };
             blocks.push(NhBlock { norm: block_norm, mixer });
         }
-        let refs = owned.borrow();
-        let refs: Vec<&Array> = refs.iter().collect();
-        crate::eval(&refs)?;
+        rd.finish()?;
         let model = LlamaModel {
             config: c,
             embed: Embedding(embed, true),

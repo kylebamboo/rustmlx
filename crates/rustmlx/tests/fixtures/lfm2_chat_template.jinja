@@ -1,0 +1,31 @@
+{#- Synthetic stand-in for the LFM2 chat template, written for this repository in its own words (the real one is
+    under Liquid AI's LFM Open License and is not committed): a bos prefix, ChatML turns, tool declarations appended to
+    the system turn inside <|tool_list_start|>[..]<|tool_list_end|>, tool results wrapped in
+    <|tool_response_start|>..<|tool_response_end|>, non-string content written as JSON. -#}
+{{- bos_token -}}
+{%- set sys = namespace(text='') -%}
+{%- set turns = messages -%}
+{%- if turns and turns[0].role == 'system' -%}
+    {%- set sys.text = turns[0].content -%}
+    {%- set turns = turns[1:] -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set sys.text = sys.text + ('\n' if sys.text else '') + 'Available tools: <|tool_list_start|>[' -%}
+    {%- for tool in tools -%}
+        {%- set sys.text = sys.text + (tool if tool is string else tool | tojson) + ('' if loop.last else ', ') -%}
+    {%- endfor -%}
+    {%- set sys.text = sys.text + ']<|tool_list_end|>' -%}
+{%- endif -%}
+{%- if sys.text -%}
+    {{- '<|im_start|>system\n' + sys.text + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for turn in turns -%}
+    {%- set body = turn.content if turn.content is string else turn.content | tojson -%}
+    {%- if turn.role == 'tool' -%}
+        {%- set body = '<|tool_response_start|>' + body + '<|tool_response_end|>' -%}
+    {%- endif -%}
+    {{- '<|im_start|>' + turn.role + '\n' + body + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}

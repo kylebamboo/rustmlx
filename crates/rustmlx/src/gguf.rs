@@ -41,6 +41,7 @@ mod deepseek2;
 mod kimi_linear;
 mod gemma4;
 mod glm5;
+mod lfm2;
 mod nemotron_h;
 mod gpt_oss;
 mod hybrid;

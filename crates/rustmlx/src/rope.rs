@@ -60,6 +60,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("nemotron_h_moe", 1.0),
     ("nanbeige", 1.0),
     ("minicpm5_moe", 1.0),
+    ("lfm2", 1.0),
+    ("lfm2moe", 1.0),
     ("glm5next", 1.0),
     ("glm5-next", 1.0),
     ("kimi-linear", 1.0),

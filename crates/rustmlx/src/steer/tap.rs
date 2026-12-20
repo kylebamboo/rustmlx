@@ -14,7 +14,7 @@ impl LlamaModel {
             return Err(Error::Unsupported(format!("residual-stream tapping is not supported on {arch} models (their decoder blocks are not in `model.layers`)")));
         }
         if self.nemotron_h.is_some() {
-            return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Nemotron-H models (their decoder blocks are not in `model.layers`)".into()));
+            return Err(Error::Unsupported(format!("residual-stream tapping and steering are not supported on {} models (their decoder blocks are not in `model.layers`)", self.nh_label())));
         }
         if self.qwen4.is_some() {
             return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Qwen4 multi-stream hyper-connection models".into()));
@@ -35,7 +35,7 @@ impl LlamaModel {
     /// forward.
     pub fn steerable_layers(&self) -> Result<usize> {
         let refused = if self.nemotron_h.is_some() {
-            Some("Nemotron-H")
+            Some(self.nh_label())
         } else if self.glm5.is_some() {
             Some(self.hybrid_arch_label())
         } else if self.inkling2.is_some() {

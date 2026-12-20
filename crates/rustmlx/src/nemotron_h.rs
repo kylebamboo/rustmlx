@@ -7,11 +7,16 @@
 //!
 //! The Mamba2 layers keep a [`crate::linear::LinearState`] in the cache's linear slots, the
 //! attention layers a K/V store; MoE and MLP layers keep nothing.
+//!
+//! LFM2 ([`crate::lfm2`]) runs on the same blocks: a layer is two of them, the operator (a gated
+//! short convolution, whose window lives in a linear slot, or attention with q/k norms and RoPE) and
+//! the feed-forward (`NhMixer::Ffn`).
 
 use crate::array::Array;
+use crate::lfm2::{Lfm2Config, ShortConv};
 use crate::mamba2::{Mamba2Config, Mamba2Layer};
 use crate::moe::{Experts, V3RoutingConfig, combine, route_v3};
-use crate::nn::{Attention, LlamaModel, Linear, RmsNorm};
+use crate::nn::{Attention, FeedForward, LlamaModel, Linear, RmsNorm};
 use crate::{BinaryOp, Result};
 
 mod forward;
@@ -25,6 +30,10 @@ pub enum NhMixer {
     /// Dense feed-forward `down(relu(up(x))^2)`.
     Mlp { up: Linear, down: Linear },
     Moe(Box<NhMoe>),
+    /// LFM2's gated short convolution.
+    Conv(Box<ShortConv>),
+    /// LFM2's feed-forward: a SwiGLU MLP or a sparse MoE.
+    Ffn(FeedForward),
 }
 
 /// One block: the pre-norm (`attn_norm`) and its mixer.
@@ -54,7 +63,10 @@ pub struct NhMoe {
 /// Architecture-level configuration beyond [`crate::nn::Config`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct NemotronHConfig {
-    pub mamba: Mamba2Config,
+    /// The Mamba2 mixer (`None` on LFM2).
+    pub mamba: Option<Mamba2Config>,
+    /// LFM2's convolution and RoPE parameters (`None` on Nemotron-H).
+    pub lfm2: Option<Lfm2Config>,
     /// The mixer kind of each block.
     pub kinds: Vec<NhKind>,
     /// Per block: the dense feed-forward size (`feed_forward_length`; the expert size on MoE blocks).
@@ -66,6 +78,13 @@ pub struct NemotronHConfig {
     pub routed_scale: f32,
 }
 
+impl NemotronHConfig {
+    /// The architecture's name in user-facing messages.
+    pub fn label(&self) -> &'static str {
+        if self.lfm2.is_some() { "LFM2" } else { "Nemotron-H" }
+    }
+}
+
 /// The mixer kind of a block.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NhKind {
@@ -73,6 +92,17 @@ pub enum NhKind {
     Attention,
     Mlp,
     Moe,
+    /// LFM2 gated short convolution.
+    Conv,
+    /// LFM2 feed-forward.
+    Ffn,
+}
+
+impl LlamaModel {
+    /// The Nemotron-H / LFM2 architecture's name for refusal messages (`""` on other models).
+    pub(crate) fn nh_label(&self) -> &'static str {
+        self.nemotron_h.as_ref().map_or("", |nh| nh.config.label())
+    }
 }
 
 /// Nemotron-H configuration and blocks on [`LlamaModel`] (whose own `layers` are empty).
@@ -134,6 +164,8 @@ impl NhMixer {
             NhMixer::Attention(_) => NhKind::Attention,
             NhMixer::Mlp { .. } => NhKind::Mlp,
             NhMixer::Moe(_) => NhKind::Moe,
+            NhMixer::Conv(_) => NhKind::Conv,
+            NhMixer::Ffn(_) => NhKind::Ffn,
         }
     }
 }
@@ -143,35 +175,48 @@ impl NhMixer {
 /// six `[t, C]` arrays) and four `[t, inner]` arrays of the scan / gate / norm; an MoE block the
 /// expert up / squared-ReLU / down rows (`[t, k, ff]`, `[t, k, D]`) and the shared expert's. The forward evaluates a
 /// multi-token call block by block, so one block's worth is live (measured at Nano's shapes: 0.65x
-/// of the estimate).
+/// of the estimate). LFM2: a short conv holds the `[t, 3D]` projection and about six `[t, D]` arrays; its
+/// gated experts the gate / up / SwiGLU / down rows.
 fn block_transient(nh: &NemotronHExtra, hidden: usize, heads: usize, t: usize, context: usize) -> usize {
-    let m = &nh.config.mamba;
     let f = |words: usize| t.saturating_mul(words).saturating_mul(4);
     let blk = |b: &NhBlock, i: usize| match &b.mixer {
-        NhMixer::Mamba(_) => f(m.in_proj_dim() + 6 * m.conv_dim() + 4 * m.inner()),
+        NhMixer::Mamba(l) => {
+            let m = &l.cfg;
+            f(m.in_proj_dim() + 6 * m.conv_dim() + 4 * m.inner())
+        }
         // the `[heads, t, context]` f32 scores (the softmax reuses them)
         NhMixer::Attention(_) => f(4 * hidden + heads * context.max(t)),
         NhMixer::Mlp { .. } => f(3 * nh.config.ff[i] + hidden),
         NhMixer::Moe(e) => f(e.top_k * (3 * nh.config.ff[i] + 2 * hidden) + 2 * e.shared_up.out_features() + 2 * hidden),
+        NhMixer::Conv(c) => f(9 * c.dim()),
+        NhMixer::Ffn(FeedForward::Dense(m)) => f(3 * m.down.in_features() + hidden),
+        NhMixer::Ffn(FeedForward::Moe(e)) => f(e.top_k * (4 * e.gate.dims().0 + 2 * hidden) + 2 * hidden),
     };
     nh.layers.iter().enumerate().map(|(i, b)| blk(b, i)).max().unwrap_or(0)
 }
 
 /// Bytes of one cache's recurrent states and the activations they need, for `kv_estimate`:
-/// (stored, checkpoint, transient), `None` when the model is not Nemotron-H.
+/// (stored, checkpoint, transient), `None` when the model is not Nemotron-H / LFM2.
 pub(crate) fn state_estimate(m: &LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> Option<(usize, usize, usize)> {
     let nh = m.nemotron_h.as_deref()?;
     let call = if usage == crate::kvcache::KvUse::MultiTurn { prompt.max(context.saturating_sub(prompt)) } else { prompt };
     let t = config.chunk().map_or(call, |c| c.min(call)).max(1);
-    let c = &nh.config.mamba;
     let bucket = crate::alloc::bucket;
-    let layers = nh.config.kinds.iter().filter(|&&k| k == NhKind::Mamba).count();
-    let conv = bucket((c.conv_kernel - 1) * c.conv_dim() * 4);
-    let s = c.heads * c.head_dim * c.state * 4;
-    let stored = layers * (conv + bucket(s));
-    // the scan's packed [state | y] and the state copy, plus the f32 buffers of the widest block of one call
-    let transient = bucket(s + t * c.inner() * 4) + bucket(s) + bucket(block_transient(nh, m.config.hidden_size, m.config.num_heads, t, context));
+    let count = |k: NhKind| nh.config.kinds.iter().filter(|&&x| x == k).count();
+    let (mut stored, mut scan) = (0, 0);
+    if let Some(c) = &nh.config.mamba {
+        let s = c.heads * c.head_dim * c.state * 4;
+        stored += count(NhKind::Mamba) * (bucket((c.conv_kernel - 1) * c.conv_dim() * 4) + bucket(s));
+        // the scan's packed [state | y] and the state copy
+        scan = bucket(s + t * c.inner() * 4) + bucket(s);
+    }
+    if let Some(l) = &nh.config.lfm2 {
+        // the window of each short-conv layer (the unused scan slot of all of them is one shared element)
+        let convs = count(NhKind::Conv);
+        stored += convs * bucket((l.conv_kernel - 1) * m.config.hidden_size * 4) + if convs > 0 { bucket(4) } else { 0 };
+    }
+    // plus the f32 buffers of the widest block of one call
+    let transient = scan + bucket(block_transient(nh, m.config.hidden_size, m.config.num_heads, t, context));
     let later = usage == crate::kvcache::KvUse::MultiTurn;
     (stored > 0).then_some((stored, if later { stored } else { 0 }, if t > 1 { transient } else { 0 }))
 }
-

@@ -1,0 +1,321 @@
+{
+ "user": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "no_gen_prompt": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>user\nHi<|im_end|>\n"
+ },
+ "multi_turn": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    },
+    {
+     "role": "user",
+     "content": "Bye"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "tools": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ]
+  },
+  "out": "<|startoftext|><|im_start|>system\nAvailable tools: <|tool_list_start|>[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]<|tool_list_end|><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "tools_system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Sys"
+    },
+    {
+     "role": "user",
+     "content": "Weather?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ]
+  },
+  "out": "<|startoftext|><|im_start|>system\nSys\nAvailable tools: <|tool_list_start|>[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]<|tool_list_end|><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "tool_string": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>",
+   "tools": [
+    "{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}"
+   ]
+  },
+  "out": "<|startoftext|><|im_start|>system\nAvailable tools: <|tool_list_start|>[{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}]<|tool_list_end|><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "tool_result": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "<|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|>"
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 18}"
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ]
+  },
+  "out": "<|startoftext|><|im_start|>system\nAvailable tools: <|tool_list_start|>[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]<|tool_list_end|><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|><|im_end|>\n<|im_start|>tool\n<|tool_response_start|>{\"temp\": 18}<|tool_response_end|><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "non_string_content": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "hi"
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>user\n[{\"type\": \"text\", \"text\": \"hi\"}]<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "unicode": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße 日本語 \"quoted\""
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "description": "Zeichen: ü 日本"
+     }
+    }
+   ]
+  },
+  "out": "<|startoftext|><|im_start|>system\nAvailable tools: <|tool_list_start|>[{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"Zeichen: ü 日本\"}}]<|tool_list_end|><|im_end|>\n<|im_start|>user\nGrüße 日本語 \"quoted\"<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "empty_system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "system_only": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<|startoftext|>"
+  },
+  "out": "<|startoftext|><|im_start|>system\nS<|im_end|>\n<|im_start|>assistant\n"
+ }
+}

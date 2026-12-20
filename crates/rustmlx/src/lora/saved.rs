@@ -297,6 +297,8 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                     lin(down, &mut v);
                 }
                 crate::nemotron_h::NhMixer::Moe(m) => v.extend(m.arrays()),
+                crate::nemotron_h::NhMixer::Conv(c) => v.extend(c.arrays()),
+                crate::nemotron_h::NhMixer::Ffn(f) => ffn(f, &mut v),
             }
         }
     }

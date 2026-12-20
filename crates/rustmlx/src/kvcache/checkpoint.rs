@@ -501,7 +501,7 @@ impl KvCache {
     ) -> Result<Array> {
         self.spec_steps = None;
         if model.nemotron_h.is_some() {
-            return Err(Error::Unsupported("speculative verification is not supported on Nemotron-H models (no per-step Mamba2 state snapshots)".into()));
+            return Err(Error::Unsupported(format!("speculative verification is not supported on {} models (no per-step recurrent state snapshots)", model.nh_label())));
         }
         if let Some(c) = self.config.chunk()
             && tokens.len() > c

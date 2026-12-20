@@ -308,7 +308,7 @@ pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<
         return Err(Error::Unsupported("detach or merge model.adapter before running excise_model".into()));
     }
     if model.nemotron_h.is_some() {
-        return Err(Error::Unsupported("excise_model is not supported on Nemotron-H models (their decoder blocks are not in `model.layers`)".into()));
+        return Err(Error::Unsupported(format!("excise_model is not supported on {} models (their decoder blocks are not in `model.layers`)", model.nh_label())));
     }
     if model.is_f32_residual() {
         return Err(Error::Unsupported("excise_model is not supported on --f32-residual models".into()));
