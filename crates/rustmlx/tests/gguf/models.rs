@@ -329,6 +329,7 @@ fn unsupported_models_are_clear_errors() {
     assert!(with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(1.0))], "lin1").load_model().is_ok());
     assert!(unsupported(&with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(2.0))], "lin2")));
     assert!(unsupported(&with(&[("qwen3.rope.scale_linear", Md::F32(2.0))], "scale_linear")));
+    assert!(unsupported(&with(&[("prism.hadamard.version", Md::U32(1))], "hadamard")), "Hadamard-folded weights");
     assert!(unsupported(&with(&[("general.architecture", Md::Str("gemma".into()))], "gemma")));
     assert!(unsupported(&with(&[("qwen3.rope.dimension_count", Md::U32(16))], "partial")));
     assert!(unsupported(&with(&[("qwen3.attention.head_count", Md::Arr(4, vec![Md::U32(4), Md::U32(4)]))], "perlayer")));

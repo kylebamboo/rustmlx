@@ -24,6 +24,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   `NVFP4` is refused there because a written file would lack the `.scale` tensors). `Q1_0` is stored as 2-bit codes in
   memory. See [QUANT_LAYOUT.md](docs/QUANT_LAYOUT.md).
 
+### Changed
+
+- A GGUF file with `prism.hadamard.*` metadata (PrismML's Hadamard-folded weights, whose matmul inputs are rotated) is refused
+  at load with `Error::Unsupported`; it used to load as a different, broken model.
+
 ## [0.4.0] - 2026-12-20
 
 The first release since v0.3.1: new model families, vision input, tool-call parity with llama-server, quant

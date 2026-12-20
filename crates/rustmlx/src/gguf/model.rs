@@ -23,13 +23,18 @@ impl Gguf {
     /// [`SUPPORTED_QUANT`] become GGUF block-quantised layers (a quantised embedding makes
     /// activations f32). `llama` Q/K rows are un-permuted (exact, also for quantised rows).
     /// Other quantised types (Q8_1, Q8_K, integer types) and
-    /// RoPE scaling other than the identity are `Error::Unsupported`.
+    /// RoPE scaling other than the identity and Hadamard-folded weights (`prism.hadamard.*`) are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
         self.load_model_with(GgufLoadOptions::default())
     }
 
     /// Load the decoder with explicit [`GgufLoadOptions`] (e.g. `f32_residual: true`).
     pub fn load_model_with(&self, opts: GgufLoadOptions) -> Result<LlamaModel> {
+        // Hadamard-folded weights (PrismML files: `prism.hadamard.*`) read a rotated input; ignoring the rotation would
+        // load a different, broken model
+        if self.get("prism.hadamard.version").is_some() {
+            return Err(Error::Unsupported("GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into()));
+        }
         let mut mc = self.model_config()?;
         let llama_divisors = super::names::llama_rope_divisors(self, &mc)?;
         // Llama 4, Gemma 4 and a plain llama file's divisors load their rope_freqs themselves
