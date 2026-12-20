@@ -175,8 +175,8 @@ template <typename QT, typename KVT, uint D, uint NSG_D>
             half2 ph;
             _Pragma("unroll") for (uint e = 0; e < 2u; ++e) {
                 const float p = valid[jj * 2u + e] ? fast::exp2(sv[jj * 2u + e] - new_m) : 0.0f;
-                psum += p;
                 ph[e] = half(p);
+                psum += float(ph[e]); // the half-rounded P that P V uses, so numerator and denominator match
             }
             simdgroup_half8x8 mp;
             mp.thread_elements()[0] = ph[0];

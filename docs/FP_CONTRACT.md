@@ -61,7 +61,8 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
   changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
-  `gguf_policies_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`),
+  `gguf_policies_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
+  `flash_decode_t1.metal`, `decode_pv_splitk_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
