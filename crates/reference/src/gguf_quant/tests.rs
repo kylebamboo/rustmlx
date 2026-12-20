@@ -473,3 +473,58 @@ fn q4_1_and_q5_1_match_pinned_reference_quantize() {
         assert_eq!(fnv(&raw), weighted, "{fmt:?} weighted");
     }
 }
+
+/// NVFP4, Q1_0, Q2_0 and PTQ1_0 == the GGUF reference's `ggml_quantize_chunk` (Homebrew ggml 1.3.0, run
+/// once offline on these values): FNV-1a of the block bytes.
+#[test]
+fn nvfp4_and_low_bit_match_pinned_reference_quantize() {
+    let x: Vec<f32> = (0..32 * 256).map(|i: i64| (((i * 7919) % 2001 - 1000) as f64 / 37.0 * 2f64.powi(((i / 32) % 9 - 4) as i32)) as f32).collect();
+    let fnv = |raw: &[u8]| raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    for (fmt, len, want) in [
+        (GgufFormat::NVFP4, 4608, 0xf24c_c15e_2bcc_0f9au64),
+        (GgufFormat::Q1_0, 1152, 0xd867_fac1_8209_2634),
+        (GgufFormat::Q2_0, 2304, 0xb0e7_be0a_2ccc_aeb0),
+        (GgufFormat::PTQ1_0, 1792, 0x3605_1806_33e0_3e24),
+    ] {
+        let raw = quantize(fmt, &x, None).unwrap();
+        assert_eq!((raw.len(), fnv(&raw)), (len, want), "{fmt:?}");
+    }
+}
+
+/// Round trips: values on each format's grid survive exactly; the others decode to the nearest grid point.
+#[test]
+fn nvfp4_and_low_bit_round_trip() {
+    let mut r = Rng::new(0x41);
+    for fmt in [GgufFormat::NVFP4, GgufFormat::Q1_0, GgufFormat::Q2_0, GgufFormat::PTQ1_0] {
+        let be = fmt.block_elems();
+        let row: Vec<f32> = (0..4 * be).map(|_| r.uniform(-2.0, 2.0)).collect();
+        let raw = quantize(fmt, &row, None).unwrap();
+        assert_eq!(raw.len(), 4 * fmt.block_bytes(), "{fmt:?}");
+        let p = repack(fmt, &raw, 1, row.len()).unwrap();
+        let (mut num, mut den) = (0f64, 0f64);
+        for (k, &x) in row.iter().enumerate() {
+            let w = dequant_f32(fmt, &p, row.len(), 0, k);
+            num += (w as f64 - x as f64).powi(2);
+            den += (x as f64).powi(2);
+        }
+        let rel = (num / den).sqrt();
+        let bound = match fmt {
+            GgufFormat::NVFP4 => 0.16,
+            GgufFormat::Q1_0 => 0.7,
+            _ => 0.9,
+        };
+        assert!(rel < bound, "{fmt:?} relative RMS {rel}");
+        assert_eq!(quantize(fmt, &vec![0.0; be], None).unwrap().len(), fmt.block_bytes());
+        assert!(quantize(fmt, &vec![1.0; be - 1], None).is_err());
+    }
+    // exactly representable rows survive: Q2_0 and PTQ1_0 take {-d, 0, d} (and Q2_0 2d), Q1_0 +-d
+    let row: Vec<f32> = (0..128).map(|i| [0.5f32, -0.5, 0.0, 0.25][i % 4].copysign(if i % 3 == 0 { -1.0 } else { 1.0 }) * 2.0).collect();
+    for fmt in [GgufFormat::Q2_0, GgufFormat::PTQ1_0] {
+        let raw = quantize(fmt, &row, None).unwrap();
+        let p = repack(fmt, &raw, 1, 128).unwrap();
+        for (k, &x) in row.iter().enumerate() {
+            let w = dequant_f32(fmt, &p, 128, 0, k);
+            assert!(w == x || (x.abs() == 0.5 && w.abs() == 1.0) || x == 0.0, "{fmt:?} k {k}: {x} -> {w}");
+        }
+    }
+}

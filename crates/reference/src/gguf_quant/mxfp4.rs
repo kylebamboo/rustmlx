@@ -12,7 +12,7 @@ use crate::gguf::{e8m0_to_f32_half_bits, GgufFormat, KVALUES_MXFP4};
 use crate::ops::ieee::{mul, sub};
 
 /// GGUF reference `best_index_mxfp4(x, d)`: first index with the smallest `|kv * d - x|`.
-fn best_index_mxfp4(x: f32, d: f32) -> u8 {
+pub(super) fn best_index_mxfp4(x: f32, d: f32) -> u8 {
     let err = |i: usize| sub(mul(KVALUES_MXFP4[i] as f32, d), x).abs();
     let mut best = 0usize;
     let mut best_err = err(0);

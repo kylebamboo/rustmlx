@@ -162,6 +162,22 @@ pub fn repack_into_slices(
                 });
                 qi += 16;
             }
+            GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
+                let w = &mut qs_out[qi..qi + fmt.block_elems() / 16];
+                push_meta(match fmt {
+                    GgufFormat::Q1_0 => super::lowbit::repack_q1_0(blk, w),
+                    GgufFormat::Q2_0 => super::lowbit::repack_q2_0(blk, w),
+                    _ => super::lowbit::repack_ptq1_0(blk, w),
+                });
+                qi += fmt.block_elems() / 16;
+            }
+            GgufFormat::NVFP4 => {
+                // the 4 scales leave as f32 (times the tensor scale, 1 here: see `apply_nvfp4_scales`)
+                let mut m = [0u32; 4];
+                super::nvfp4::repack_nvfp4(blk, &mut qs_out[qi..qi + 8], &mut m, 1.0);
+                m.into_iter().for_each(&mut push_meta);
+                qi += 8;
+            }
             GgufFormat::MXFP4 => {
                 push_meta(blk[0] as u32);
                 pack16_q4(&blk[1..], &mut qs_out[qi..qi + 4]);

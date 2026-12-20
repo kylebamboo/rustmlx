@@ -139,6 +139,9 @@ fn plane_sizes_and_ids() {
             GgufFormat::IQ1S => 16,
             GgufFormat::IQ1M => 10,
             GgufFormat::TQ1_0 => 12,
+            GgufFormat::NVFP4 => 12,
+            GgufFormat::Q1_0 => 16,
+            GgufFormat::PTQ1_0 => 6,
             GgufFormat::Q5_0
             | GgufFormat::Q4_0 // a lone block takes the 5-word tail row
             | GgufFormat::Q3K
@@ -205,5 +208,90 @@ fn q4k_qs_is_the_files_bytes() {
     for f in GgufFormat::ALL {
         assert_eq!(f.verbatim(), f == GgufFormat::Q4K, "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
+    }
+}
+
+#[test]
+fn nvfp4_known_block_and_tensor_scale() {
+    // scales 0x38 (1.0 / 2), 0x40 (2.0 / 2), 0x00 (0), 0x7f (0: the reference decodes it as zero); nibble 5 = 3.0,
+    // 13 = -3.0 doubled; qs[j] = (13 << 4) | 5 for every byte
+    let mut raw = vec![0x38, 0x40, 0x00, 0x7f];
+    raw.extend([0xd5u8; 32]);
+    let p = repack(GgufFormat::NVFP4, &raw, 1, 64).unwrap();
+    for k in 0..64 {
+        let kv = if k % 16 < 8 { 6.0f32 } else { -6.0 };
+        assert_eq!(dequant_f32(GgufFormat::NVFP4, &p, 64, 0, k), kv * [0.5f32, 1.0, 0.0, 0.0][k / 16], "k {k}");
+    }
+    // a tensor scale of 0.125 per row / per group of rows multiplies the planes exactly
+    let two = [raw.clone(), raw].concat();
+    let mut p2 = repack(GgufFormat::NVFP4, &two, 2, 64).unwrap();
+    apply_nvfp4_scales(&mut p2.meta, 2, 64, &[0.125, 0.5]).unwrap();
+    assert_eq!(dequant_f32(GgufFormat::NVFP4, &p2, 64, 0, 0), 6.0 * 0.5 * 0.125);
+    assert_eq!(dequant_f32(GgufFormat::NVFP4, &p2, 64, 1, 25), -6.0 * 1.0 * 0.5);
+    assert!(apply_nvfp4_scales(&mut p2.meta, 2, 64, &[1.0, 1.0, 1.0]).is_err());
+    assert_eq!(ue4m3_to_f32(0x01), 2f32.powi(-10));
+    assert_eq!(ue4m3_to_f32(0x7e), 224.0);
+    assert_eq!(ue4m3_to_f32(0xb8), 0.5, "the sign bit is ignored");
+}
+
+#[test]
+fn q1_q2_ptq1_known_blocks() {
+    // Q1_0: d = 2.0 (0x4000), bit set = +d: bytes 0b0000_0101 then zeros
+    let mut raw = vec![0x00, 0x40, 0b0000_0101];
+    raw.extend([0u8; 15]);
+    let p = repack(GgufFormat::Q1_0, &raw, 1, 128).unwrap();
+    let w: Vec<f32> = (0..9).map(|k| dequant_f32(GgufFormat::Q1_0, &p, 128, 0, k)).collect();
+    assert_eq!(w, [2.0, -2.0, 2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0]);
+    // Q2_0: d = 0.5; codes 0, 1, 2, 3 in byte 0 -> -0.5, 0, 0.5, 1
+    let mut raw = vec![0x00, 0x38, 0b11_10_01_00];
+    raw.extend([0xffu8; 15]);
+    let p = repack(GgufFormat::Q2_0, &raw, 1, 64).unwrap();
+    let w: Vec<f32> = (0..5).map(|k| dequant_f32(GgufFormat::Q2_0, &p, 64, 0, k)).collect();
+    assert_eq!(w, [-0.5, 0.0, 0.5, 1.0, 1.0]);
+    // PTQ1_0: encoding then decoding a ternary row gives it back (d = 1)
+    let row: Vec<f32> = (0..128).map(|i| [-1.0f32, 0.0, 1.0][(i * 7 + i / 5) % 3]).collect();
+    let raw = crate::gguf_quant::quantize(GgufFormat::PTQ1_0, &row, None).unwrap();
+    let p = repack(GgufFormat::PTQ1_0, &raw, 1, 128).unwrap();
+    for (k, &x) in row.iter().enumerate() {
+        assert_eq!(dequant_f32(GgufFormat::PTQ1_0, &p, 128, 0, k), x, "k {k}");
+    }
+}
+
+/// `dequantize_row_*` of the GGUF reference (Homebrew ggml 1.3.0, run once offline) on 128 random blocks per type.
+#[test]
+fn nvfp4_and_low_bit_match_pinned_reference_dequantize() {
+    for (fmt, seed, want) in [
+        (GgufFormat::NVFP4, 0x01a1_0010u64, 0xf889_a3d5_cc3e_8bbbu64),
+        (GgufFormat::Q1_0, 0x01a1_0011, 0x2465_bd60_7903_9c25),
+        (GgufFormat::Q2_0, 0x01a1_0012, 0x8d56_f5c5_5bb5_3cd2),
+        (GgufFormat::PTQ1_0, 0x01a1_0013, 0xf153_0192_c5b9_7af0),
+    ] {
+        let mut st = seed;
+        let mut step = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 56) as u16
+        };
+        let mut raw = Vec::new();
+        for _ in 0..128 {
+            let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| step() as u8).collect();
+            let d = 0x2c00u16 | (step() << 2);
+            match fmt {
+                GgufFormat::Q1_0 | GgufFormat::Q2_0 => b[0..2].copy_from_slice(&d.to_le_bytes()),
+                GgufFormat::PTQ1_0 => b[26..28].copy_from_slice(&d.to_le_bytes()),
+                _ => {}
+            }
+            raw.extend(b);
+        }
+        let k = 2 * fmt.block_elems();
+        let p = repack(fmt, &raw, 64, k).unwrap();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for n in 0..64 {
+            for kk in 0..k {
+                for b in dequant_f32(fmt, &p, k, n, kk).to_le_bytes() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        assert_eq!(h, want, "{fmt:?}");
     }
 }

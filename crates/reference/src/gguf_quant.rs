@@ -20,6 +20,7 @@ use crate::fp::{f16_to_f32, f32_to_f16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, round, sqrt, sub};
 
+mod lowbit;
 mod mxfp4;
 mod q2_iq4;
 mod q3_legacy;
@@ -27,6 +28,7 @@ mod weighted;
 #[cfg(test)]
 mod tests;
 
+pub use lowbit::{quantize_nvfp4, quantize_ptq1_0, quantize_q1_0, quantize_q2_0};
 pub use mxfp4::quantize_mxfp4;
 pub use q2_iq4::{quantize_iq4_nl, quantize_iq4_xs, quantize_q2_k};
 pub use q3_legacy::{quantize_q3_k, quantize_q4_0, quantize_q4_1, quantize_q5_1};
@@ -58,9 +60,13 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::IQ4NL => quantize_iq4_nl(row, weights),
         GgufFormat::IQ4XS => quantize_iq4_xs(row, weights),
         GgufFormat::MXFP4 => quantize_mxfp4(row, weights),
+        GgufFormat::NVFP4 => quantize_nvfp4(row, weights),
+        GgufFormat::Q1_0 => quantize_q1_0(row, weights),
+        GgufFormat::Q2_0 => quantize_q2_0(row, weights),
+        GgufFormat::PTQ1_0 => quantize_ptq1_0(row, weights),
         // the other formats (IQ1/IQ2/IQ3, TQ) can be read (dequantised) but not yet written
         other => Err(format!(
-            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)",
+            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0)",
             other.name()
         )),
     }

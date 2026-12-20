@@ -17,6 +17,8 @@
 //!   IQ3_S: db = mul(d, 1 + 2 * sc); w = R(mul(mul(db, g9), sign))
 //!   IQ4_NL: w = R(mul(d, kv[q]));   IQ4_XS: dl = mul(d, ls - 32); w = R(mul(dl, kv[q]))
 //!   TQ1_0, TQ2_0: w = R(mul(c - 1, d));   IQ1_S, IQ1_M: w = R(mul(mul(d, 2s + 1), add(g, +-1/8)))
+//!   NVFP4: w = R(mul(kvalues_mxfp4[q], scale)), scale = ue4m3(d) * tensor scale as f32 (gguf/nvfp4.rs)
+//!   Q1_0, Q2_0, PTQ1_0: as TQ2_0 (2-bit codes c, w = R(mul(c - 1, d)); Q1_0 codes are 0 and 2)
 //!   MXFP4: w = R(mul(2^(e - 128), kvalues_mxfp4[q]))   (two exact steps for e < 2: gguf/mxfp4.rs)
 //!
 //! with d, dmin, m widened exactly from f16, the integers converted exactly, and R = one store
@@ -27,7 +29,9 @@ mod iq2;
 mod iq2s;
 mod iq1;
 mod iq3;
+mod lowbit;
 mod mxfp4;
+mod nvfp4;
 mod pack;
 mod repack;
 #[cfg(test)]
@@ -41,6 +45,7 @@ pub use iq2s::IQ2S_GRID;
 pub use iq1::{IQ1S_GRID, iq1s_grid_u64};
 pub use iq3::{IQ3S_GRID, IQ3XXS_GRID};
 pub use mxfp4::{e8m0_to_f32_half_bits, mxfp4_value, KVALUES_MXFP4};
+pub use nvfp4::{apply_nvfp4_scales, nvfp4_value, ue4m3_to_f32};
 pub use repack::repack_into_slices;
 
 /// A GGUF block-quantisation format.
@@ -109,6 +114,15 @@ pub enum GgufFormat {
     TQ1_0,
     /// 256 weights per 66-byte super-block: `qs[64]` (2-bit, Q2_K order), f16 `d`; w = (q - 1) * d.
     TQ2_0,
+    /// 64 weights per 36-byte block: `d[4]` (a UE4M3 scale per 16 weights), `qs[32]` (E2M1 nibbles);
+    /// planes carry the scales times the tensor scale as f32 (see `gguf/nvfp4.rs`); w = kv * scale.
+    NVFP4,
+    /// 128 weights per 18-byte block: f16 `d`, `qs[16]` (one sign bit per weight); w = +-d.
+    Q1_0,
+    /// 64 weights per 18-byte block: f16 `d`, `qs[16]` (2 bits); w = (q - 1) * d.
+    Q2_0,
+    /// 128 weights per 28-byte block: `qs[24]`, `qh[2]` (base-3 digits), f16 `d`; w = (t - 1) * d.
+    PTQ1_0,
 }
 
 /// GGUF reference `kvalues_iq4nl`: the IQ4_NL / IQ4_XS non-linear 4-bit grid.
@@ -116,7 +130,7 @@ pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1
 
 impl GgufFormat {
     /// Every supported format.
-    pub const ALL: [GgufFormat; 22] = [
+    pub const ALL: [GgufFormat; 26] = [
         GgufFormat::Q8_0,
         GgufFormat::Q4K,
         GgufFormat::Q6K,
@@ -139,6 +153,10 @@ impl GgufFormat {
         GgufFormat::IQ1M,
         GgufFormat::TQ1_0,
         GgufFormat::TQ2_0,
+        GgufFormat::NVFP4,
+        GgufFormat::Q1_0,
+        GgufFormat::Q2_0,
+        GgufFormat::PTQ1_0,
     ];
 
     /// The format with GGUF `ggml_type` id `id`, if supported.
@@ -150,6 +168,8 @@ impl GgufFormat {
     pub const fn block_elems(self) -> usize {
         match self {
             GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::Q4_1 | GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4NL | GgufFormat::MXFP4 => 32,
+            GgufFormat::NVFP4 | GgufFormat::Q2_0 => 64,
+            GgufFormat::Q1_0 | GgufFormat::PTQ1_0 => 128,
             GgufFormat::Q4K
             | GgufFormat::Q6K
             | GgufFormat::Q5K
@@ -191,6 +211,9 @@ impl GgufFormat {
             GgufFormat::IQ1M => 56,
             GgufFormat::TQ1_0 => 54,
             GgufFormat::TQ2_0 => 66,
+            GgufFormat::NVFP4 => 36,
+            GgufFormat::Q1_0 | GgufFormat::Q2_0 => 18,
+            GgufFormat::PTQ1_0 => 28,
         }
     }
 
@@ -208,7 +231,10 @@ impl GgufFormat {
             | GgufFormat::IQ1S
             | GgufFormat::IQ1M
             | GgufFormat::TQ1_0
-            | GgufFormat::TQ2_0 => 16,
+            | GgufFormat::TQ2_0
+            | GgufFormat::Q1_0
+            | GgufFormat::Q2_0
+            | GgufFormat::PTQ1_0 => 16,
             _ => 8,
         }
     }
@@ -218,6 +244,8 @@ impl GgufFormat {
         match self {
             GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::Q4_1 | GgufFormat::MXFP4 => 1,
             GgufFormat::IQ1S | GgufFormat::IQ1M | GgufFormat::TQ1_0 | GgufFormat::TQ2_0 => 1,
+            GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => 1,
+            GgufFormat::NVFP4 => 4,
             GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4XS | GgufFormat::IQ2XXS => 2,
             GgufFormat::IQ2XS => 3,
             GgufFormat::Q4K => 4,
@@ -299,6 +327,7 @@ impl GgufFormat {
         match self {
             GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::MXFP4 => Dtype::F16,
             GgufFormat::IQ1S | GgufFormat::IQ1M | GgufFormat::TQ1_0 | GgufFormat::TQ2_0 => Dtype::F16,
+            GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => Dtype::F16,
             _ => Dtype::U32,
         }
     }
@@ -328,13 +357,17 @@ impl GgufFormat {
             GgufFormat::IQ1M => "iq1_m",
             GgufFormat::TQ1_0 => "tq1_0",
             GgufFormat::TQ2_0 => "tq2_0",
+            GgufFormat::NVFP4 => "nvfp4",
+            GgufFormat::Q1_0 => "q1_0",
+            GgufFormat::Q2_0 => "q2_0",
+            GgufFormat::PTQ1_0 => "ptq1_0",
         }
     }
 
     /// GGUF `ggml_type` id (Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q2_K = 10,
     /// Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18,
     /// IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, TQ1_0 = 34,
-    /// TQ2_0 = 35, MXFP4 = 39).
+    /// TQ2_0 = 35, MXFP4 = 39, NVFP4 = 40, Q1_0 = 41, Q2_0 = 42, PTQ1_0 = 143).
     pub const fn ggml_type(self) -> u32 {
         match self {
             GgufFormat::Q4_0 => 2,
@@ -359,6 +392,10 @@ impl GgufFormat {
             GgufFormat::IQ1M => 29,
             GgufFormat::TQ1_0 => 34,
             GgufFormat::TQ2_0 => 35,
+            GgufFormat::NVFP4 => 40,
+            GgufFormat::Q1_0 => 41,
+            GgufFormat::Q2_0 => 42,
+            GgufFormat::PTQ1_0 => 143,
         }
     }
 
@@ -562,7 +599,10 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         }
         GgufFormat::IQ4NL => mul(half(m[0]), KVALUES_IQ4NL[nib() as usize] as f32),
         GgufFormat::MXFP4 => mxfp4_value(m[0] as u8, KVALUES_MXFP4[nib() as usize]),
-        GgufFormat::TQ1_0 | GgufFormat::TQ2_0 => mul((crumb() as i32 - 1) as f32, half(m[0])),
+        GgufFormat::TQ1_0 | GgufFormat::TQ2_0 | GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
+            mul((crumb() as i32 - 1) as f32, half(m[0]))
+        }
+        GgufFormat::NVFP4 => nvfp4_value(m[kb / 16], KVALUES_MXFP4[nib() as usize]),
         GgufFormat::IQ1S | GgufFormat::IQ1M => {
             let h = e / 8;
             let idx = ((word >> (11 * h)) & 0x7ff) as usize;

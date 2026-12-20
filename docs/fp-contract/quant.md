@@ -173,6 +173,18 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}` (E2M1 doubled; -0 reads +0) and the scale is
     `GGML_E8M0_TO_FP32_HALF(e)` = 2^(e - 128) (f32 bits `(e - 1) << 23`, subnormal `0x00200000 << e` for e < 2;
     e = 0xff is 2^127, not NaN).
+  - **NVFP4** (ggml_type 40, NVIDIA FP4): QK = 64, 36 bytes: `d[4]` (UE4M3, one per 16 weights), `qs[32]` (E2M1
+    nibbles; in each 16-weight group element j < 8 is the low nibble of byte j, element j + 8 its high nibble).
+    Planes (PER 8): `qs` U32 [N, K/8] nibbles in element order; meta U32 [N, K/16] = the f32 bits of
+    `mul(ue4m3(d), s)`, `ue4m3(x)` = the unsigned E4M3 value halved (the sign bit is ignored, 0 and 0x7f read 0)
+    and `s` the F32 tensor scale of the file's `<name>.scale` tensor (a scalar, one per row, or one per expert;
+    required, as the reference refuses an NVFP4 tensor without one), multiplied in once at load. The activation scale `<name>.input_scale` cancels (no activation
+    quantisation) and is not read. A nibble maps through `kvalues_mxfp4` as for MXFP4.
+  - **Q1_0** (41, 18 B / 128: f16 `d`, `qs[16]`, element j = bit j mod 8 of byte j / 8), **Q2_0** (42, 18 B / 64:
+    `d`, `qs[16]`, element j = bits 2(j mod 4) of byte j / 4), **PTQ1_0** (143, 28 B / 128: `qs[24]`, `qh[2]`, `d`;
+    base-3 digits `((b * 3^n mod 256) * 3) >> 8`, five per `qs` byte in a 16-byte stage then an 8-byte stage
+    (element `16n + m` of byte m, then `80 + 8n + m`), four per `qh` byte (element `120 + 2n + h`)). Planes as TQ2_0
+    (PER 16 two-bit codes `c`, 16-bit `d` per block; Q1_0's `c` is 2 for a set bit and 0 otherwise).
   - **IQ1_S** (19, 50 B: `d`, `qs[32]`, `qh[8]` u16), **IQ1_M** (29, 56 B: `qs[32]`, `qh[16]`, `scales[8]`, f16 `d`
     in the top nibbles of the four scale u16s), **TQ1_0** (34, 54 B: `qs[48]` five base-3 digits per byte,
     `qh[4]` four, `d`), **TQ2_0** (35, 66 B: `qs[64]` 2-bit in Q2_K order, `d`). Planes (PER 16, 16-bit `d`
@@ -201,8 +213,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     (llama.cpp: `db = d * (1 + 2 * sc)`, `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
     `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
+  - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))`, exact up to the product with the tensor scale (llama.cpp:
+    `v * ue4m3(d)`, then the matmul result times the tensor scale). Q1_0, Q2_0, PTQ1_0: as TQ2_0 (`w = +-d` for Q1_0).
   - TQ1_0, TQ2_0: `w = R(mul(i→f32(c - 1), d))`. IQ1_S, IQ1_M: `w = R(mul(mul(d, u→f32(2s + 1)), add(g, ±0.125)))`
-    (llama.cpp: `dl * (grid[j] + delta)`); all exact. Pinned to ggml 1.3.0's `dequantize_row_*` (FNV of the bits).
+    (llama.cpp: `dl * (grid[j] + delta)`); all exact. Pinned to ggml 1.3.0's `dequantize_row_*` (FNV of the bits, also for NVFP4, Q1_0, Q2_0 and PTQ1_0).
   - MXFP4: `w = R(mul(2^(e - 128), i→f32(kvalues_mxfp4[n])))` (llama.cpp: `x0*d`). The product is exact
     except at the f32 limits: e < 2 is a subnormal scale read as zero (DAZ), e ≥ 252 can overflow to ±inf.
   - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
