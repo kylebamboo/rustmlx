@@ -22,7 +22,7 @@ impl Gguf {
     /// (the safetensors path computes them in f32). Tensors of the block-quantised types in
     /// [`SUPPORTED_QUANT`] become GGUF block-quantised layers (a quantised embedding makes
     /// activations f32). `llama` Q/K rows are un-permuted (exact, also for quantised rows).
-    /// Other quantised types (NVFP4, Q8_1, Q8_K, integer types) and
+    /// Other quantised types (Q8_1, Q8_K, integer types) and
     /// RoPE scaling other than the identity are `Error::Unsupported`.
     pub fn load_model(&self) -> Result<LlamaModel> {
         self.load_model_with(GgufLoadOptions::default())
@@ -92,6 +92,9 @@ impl Gguf {
         // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
         let mut out_tiled = std::collections::HashSet::new();
         for t in self.tensors() {
+            if self.is_nvfp4_scale_of(&t.name) {
+                continue; // folded into the NVFP4 weight's planes (`tensor_scale`)
+            }
             let (layer, part) = layer_part(&t.name);
             if mc.arch == Arch::MiniCpm5Moe && matches!(part, "attn_q" | "attn_gate") && t.name.ends_with(".weight") {
                 continue; // joined into `q_proj` by `load_minicpm5_qgate`
@@ -162,6 +165,7 @@ impl Gguf {
                         None => {}
                     }
                     let raw = owned_raw.as_deref().unwrap_or(raw_slice);
+                    let scales = if format == crate::GgufFormat::NVFP4 { Some(self.tensor_scale(&t.name, shape[..shape.len() - 1].iter().product(), shape[0])?) } else { None };
                     // the file's own words (Q4_K): used in place from the mapping, no repack, unless rows were permuted
                     if owned_raw.is_none()
                         && let Some(w) = self.mapped_weight(range.0, range.1, range.2, format, &shape)?
@@ -170,9 +174,13 @@ impl Gguf {
                         continue;
                     }
                     if raw.len() < (8 << 20) {
-                        pending_small_q.push(PendingQuant { hf, fmt: format, shape, raw_slice, owned_raw, release: self.release_target(range.0, range.1, range.2)? });
+                        pending_small_q.push(PendingQuant { hf, fmt: format, shape, raw_slice, owned_raw, scales, release: self.release_target(range.0, range.1, range.2)? });
                     } else {
-                        quantised.insert(hf, crate::GgufWeight::from_blocks(raw, format, &shape, self.device)?);
+                        let w = match &scales {
+                            Some(s) => crate::GgufWeight::from_blocks_scaled(raw, format, &shape, self.device, s)?,
+                            None => crate::GgufWeight::from_blocks(raw, format, &shape, self.device)?,
+                        };
+                        quantised.insert(hf, w);
                         self.release_tensor_bytes(range.0, range.1, range.2)?;
                     }
                     continue;

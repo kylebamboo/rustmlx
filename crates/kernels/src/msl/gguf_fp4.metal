@@ -33,6 +33,22 @@ struct RxGgufMXFP4 {
     }
 };
 
+// NVFP4 (ggml_type 40; 36 B / 64): PER = 8; QS U32 [N, K/8] (E2M1 nibbles in element order); META U32 [N, K/16] =
+// the f32 bits of ue4m3(d) * tensor scale per 16 weights (baked at repack): w = R(kvalues_mxfp4[q] * scale), exact
+// but for the final f32 product of a small integer and the scale.
+struct RxGgufNVFP4 {
+    static constant constexpr uint PER = 8;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    RX_GG_SEG_IS_META
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        return Meta{as_type<float>(M[ulong(col) * (K / 16u) + k / 16u]), 0.0f};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return float(RX_MXFP4[(w >> (4u * e)) & 0xfu]) * m.a;
+    }
+};
+
 RX_INST_GGUF(mxfp4, RxGgufMXFP4, f32, RxF32)
 RX_INST_GGUF(mxfp4, RxGgufMXFP4, f16, RxF16)
 RX_INST_GGUF(mxfp4, RxGgufMXFP4, bf16, RxBF16)
@@ -40,3 +56,11 @@ RX_INST_GGUF(mxfp4, RxGgufMXFP4, bf16, RxBF16)
 RX_INST_GATHER_GGUF(mxfp4, RxGgufMXFP4)
 
 RX_INST_GGUF_SEG16(mxfp4, RxGgufMXFP4)
+
+RX_INST_GGUF(nvfp4, RxGgufNVFP4, f32, RxF32)
+RX_INST_GGUF(nvfp4, RxGgufNVFP4, f16, RxF16)
+RX_INST_GGUF(nvfp4, RxGgufNVFP4, bf16, RxBF16)
+
+RX_INST_GATHER_GGUF(nvfp4, RxGgufNVFP4)
+
+RX_INST_GGUF_SEG16(nvfp4, RxGgufNVFP4)

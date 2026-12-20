@@ -34,7 +34,8 @@ fn f16_fields(fmt: GgufFormat) -> &'static [usize] {
         GgufFormat::Q3K => &[108],
         GgufFormat::TQ1_0 => &[52],
         GgufFormat::TQ2_0 => &[64],
-        GgufFormat::IQ1M => &[],
+        GgufFormat::NVFP4 | GgufFormat::IQ1M => &[],
+        GgufFormat::PTQ1_0 => &[26],
         _ => &[0],
     }
 }
@@ -63,6 +64,9 @@ fn gguf_raw_blocks(fmt: GgufFormat, r: &mut Rng, count: usize) -> Vec<u8> {
                 }
                 if fmt == GgufFormat::MXFP4 {
                     blk[0] = 116 + (r.next_u32() % 12) as u8; // E8M0 scale 2^-12 .. 2^-1
+                }
+                if fmt == GgufFormat::NVFP4 {
+                    (0..4).for_each(|i| blk[i] = 0x34 + (r.next_u32() % 12) as u8); // UE4M3 scales 2^-3 .. 2^0
                 }
                 if fmt == GgufFormat::IQ1M {
                     // IQ1_M's f16 d lives in the top nibbles of its four scale u16s (bytes 49, 51, 53, 55)

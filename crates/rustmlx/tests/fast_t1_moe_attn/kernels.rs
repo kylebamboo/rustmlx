@@ -13,6 +13,8 @@ fn t1_gguf_qmv_and_moe_qmv_act_match_t2_exact() {
         (GgufFormat::Q4K, GgmlType::Q4_K),
         (GgufFormat::Q6K, GgmlType::Q6_K),
         (GgufFormat::MXFP4, GgmlType::MXFP4),
+        (GgufFormat::NVFP4, GgmlType::NVFP4),
+        (GgufFormat::Q2_0, GgmlType::Q2_0),
     ] {
         let raw_w = rustmlx::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
         let w = GgufWeight::from_blocks(&raw_w, fmt, &[n, k], Device::Gpu).unwrap();
@@ -213,6 +215,8 @@ fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
         (GgufFormat::Q4K, GgmlType::Q4_K),
         (GgufFormat::Q6K, GgmlType::Q6_K),
         (GgufFormat::MXFP4, GgmlType::MXFP4),
+        (GgufFormat::NVFP4, GgmlType::NVFP4),
+        (GgufFormat::Q1_0, GgmlType::Q1_0),
     ] {
         let raw_g = rustmlx::gguf_quantize::encode(ty, &wg_f32, k, 1, None).unwrap();
         let raw_u = rustmlx::gguf_quantize::encode(ty, &wu_f32, k, 1, None).unwrap();

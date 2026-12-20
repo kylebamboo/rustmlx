@@ -66,7 +66,9 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
         G::Q2K => &[(80, false), (82, false)],
         G::Q4_0 | G::Q5_0 | G::IQ4NL | G::IQ4XS | G::IQ3XXS | G::IQ3S | G::IQ2XXS | G::IQ2XS | G::IQ2S => &[(0, false)],
         G::Q4_1 | G::Q5_1 => &[(0, false), (2, true)],
-        G::MXFP4 | G::IQ1M => &[],
+        G::MXFP4 | G::NVFP4 | G::IQ1M => &[],
+        G::Q1_0 | G::Q2_0 => &[(0, false)],
+        G::PTQ1_0 => &[(26, false)],
         G::IQ1S => &[(0, false)],
         G::TQ1_0 => &[(52, false)],
         G::TQ2_0 => &[(64, false)],
@@ -81,6 +83,9 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
         }
         if fmt == G::MXFP4 {
             b[0] = 118 + (r.next_u32() % 4) as u8; // E8M0 scale 2^-10 .. 2^-7
+        }
+        if fmt == G::NVFP4 {
+            (0..4).for_each(|i| b[i] = 0x34 + (r.next_u32() % 12) as u8); // UE4M3 scales 2^-3 .. 2^0
         }
         if fmt == G::IQ1M {
             // IQ1_M's f16 d lives in the top nibbles of its four scale u16s (bytes 49, 51, 53, 55)
@@ -126,7 +131,36 @@ fn write_quantised(arch: Arch, dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rust
     let ggml = |f: GgufFormat| GgmlType::from_id(f.ggml_type()).unwrap();
     let by_name: std::collections::HashMap<&str, &(GgufFormat, Vec<u8>)> = t.iter().zip(&blocks).filter_map(|((n, _, _), b)| b.as_ref().map(|b| (n.as_str(), b))).collect();
     let qpath = write_gguf_with(&t, arch, Dtype::F32, Dtype::F32, 32, &format!("{tag}-{arch:?}"), dims, &|n, _| by_name.get(n).map(|(f, b)| (ggml(*f), b.clone())));
+    let qpath = if blocks.iter().flatten().any(|(f, _)| *f == GgufFormat::NVFP4) { with_scales(&qpath, &[], &format!("{tag}-{arch:?}-scaled.gguf")) } else { qpath };
     (t, blocks, qpath)
+}
+
+/// The tensors of the GGUF file at `path`, with F32 `<base>.scale` tensors added: `extra` (name, values), and 1.0 for
+/// every NVFP4 weight not named there (the loader refuses an NVFP4 tensor without its scale). Returns the new file.
+fn with_scales(path: &Path, extra: &[(&str, Vec<f32>)], tag: &str) -> TmpPath {
+    let bytes = std::fs::read(path).unwrap();
+    let g = gguf::parse_header(&bytes).unwrap();
+    let mut tensors: Vec<T> = g
+        .tensors
+        .iter()
+        .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
+        .collect();
+    let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let mut scales: Vec<(String, Vec<f32>)> = extra.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+    tensors.retain(|t| !scales.iter().any(|(n, _)| *n == t.name)); // `extra` replaces a scale the file has
+    let have: Vec<String> = tensors.iter().map(|t| t.name.clone()).collect();
+    for t in tensors.iter().filter(|t| t.ty == GgmlType::NVFP4) {
+        let name = format!("{}.scale", t.name.strip_suffix(".weight").unwrap());
+        if !have.contains(&name) && !scales.iter().any(|(n, _)| *n == name) {
+            scales.push((name, vec![1.0]));
+        }
+    }
+    tensors.extend(scales.iter().map(|(n, v)| T { name: n.clone(), ty: GgmlType::F32, dims: vec![v.len() as u64], data: f32s(v) }));
+    let md: Vec<(String, Md)> = g.metadata.iter().map(|(k, v)| (k.clone(), match v { Value::String(s) => Md::Str(s.clone()), Value::U32(x) => Md::U32(*x), Value::F32(x) => Md::F32(*x), _ => unreachable!() })).collect();
+    let md: Vec<(&str, Md)> = md.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let p = tmp(tag);
+    std::fs::write(&p, build(&md, &tensors, 32)).unwrap();
+    p
 }
 
 fn quantised_model_case(dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) {
@@ -236,4 +270,46 @@ fn all_types_gguf_model_equals_dequantised_dense() {
         };
         GgufFormat::ALL[(i + 3) % GgufFormat::ALL.len()]
     });
+}
+
+/// `<name>.scale` tensors of NVFP4 weights are folded into the weight: a scalar (`attn_output`), one value per row
+/// (`output`); `.input_scale` is ignored; a scale of any other length, or none, is refused.
+#[test]
+fn nvfp4_scale_tensors_are_applied_when_loading() {
+    use rustmlx::GgufFormat;
+    let (t, blocks, qpath) = write_quantised(Arch::Llama, WIDE, "nvfp4-scale", &|_| GgufFormat::NVFP4);
+    let g = gguf::parse_header(&std::fs::read(&qpath).unwrap()).unwrap();
+    let rows = g.tensors.iter().find(|t| t.name == "output.weight").unwrap().dims[1];
+    let row_scales: Vec<f32> = (0..rows).map(|i| 0.25 + i as f32 / 64.0).collect();
+    let p = with_scales(&qpath, &[("blk.0.attn_output.scale", vec![0.375]), ("blk.0.attn_output.input_scale", vec![7.0]), ("output.scale", row_scales.clone())], "nvfp4-scale-applied.gguf");
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = Gguf::open(&p, dev).unwrap().load_model().unwrap();
+        let blk = |name: &str| blocks.iter().zip(&t).find(|(_, (n, _, _))| n == name).map(|(b, (_, _, s))| (b.as_ref().unwrap().1.clone(), s.clone())).unwrap();
+        let (raw, shape) = blk("lm_head.weight");
+        let want = rustmlx::GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &shape, dev, &row_scales).unwrap().dequantize(Dtype::F32).to_bits().unwrap();
+        let Some(rustmlx::nn::Linear::Gguf { w, .. }) = &m.lm_head else { panic!("lm_head not a GGUF weight") };
+        assert_eq!(w.dequantize(Dtype::F32).to_bits().unwrap(), want, "{dev:?}: per-row scale");
+        let (raw, shape) = blk("model.layers.0.self_attn.o_proj.weight");
+        let want = rustmlx::GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &shape, dev, &[0.375]).unwrap().dequantize(Dtype::F32).to_bits().unwrap();
+        let rustmlx::nn::Mixer::Attention(a) = &m.layers[0].mixer else { panic!("not attention") };
+        let rustmlx::nn::Linear::Gguf { w, .. } = &a.o else { panic!("o_proj not a GGUF weight") };
+        assert_eq!(w.dequantize(Dtype::F32).to_bits().unwrap(), want, "{dev:?}: scalar scale");
+        assert!(gguf_logits(&p, dev).iter().all(|&b| f32::from_bits(b).is_finite()));
+    }
+    let bad = with_scales(&qpath, &[("output.scale", vec![1.0; 3])], "nvfp4-scale-bad.gguf");
+    assert!(matches!(Gguf::open(&bad, Device::Cpu).unwrap().load_model(), Err(Error::Unsupported(m)) if m.contains("output.scale")));
+    // no scale tensor at all: refused, naming the tensor
+    let raw_file = std::fs::read(&qpath).unwrap();
+    let g = gguf::parse_header(&raw_file).unwrap();
+    let tensors: Vec<T> = g
+        .tensors
+        .iter()
+        .filter(|ti| !ti.name.ends_with(".scale"))
+        .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: raw_file[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
+        .collect();
+    let md: Vec<(String, Md)> = g.metadata.iter().map(|(k, v)| (k.clone(), match v { Value::String(s) => Md::Str(s.clone()), Value::U32(x) => Md::U32(*x), Value::F32(x) => Md::F32(*x), _ => unreachable!() })).collect();
+    let md: Vec<(&str, Md)> = md.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let none = tmp("nvfp4-scale-none.gguf");
+    std::fs::write(&none, build(&md, &tensors, 32)).unwrap();
+    assert!(matches!(Gguf::open(&none, Device::Cpu).unwrap().load_model(), Err(Error::Unsupported(m)) if m.contains("needs its weight scale")));
 }

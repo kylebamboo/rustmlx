@@ -363,6 +363,52 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
                 }
             }
         }
+        GgufFormat::NVFP4 => {
+            // Literal transcription of GGUF reference dequantize_row_nvfp4: the UE4M3 scale of each 16 weights (sign bit
+            // ignored, 0 and 0x7f read as 0, halved) times the doubled E2M1 integers.
+            let kv = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+            let ue = |x: u8| match x {
+                0 | 0x7f => 0.0,
+                _ if (x >> 3) & 0xf == 0 => (x & 7) as f64 * 2f64.powi(-9) * 0.5,
+                _ => (1.0 + (x & 7) as f64 / 8.0) * 2f64.powi(((x >> 3) & 0xf) as i32 - 7) * 0.5,
+            };
+            for b in raw.chunks(36) {
+                for s in 0..4 {
+                    let d = ue(b[s]);
+                    out.extend((0..8).map(|j| kv[(b[4 + 8 * s + j] & 0xf) as usize] as f64 * d));
+                    out.extend((0..8).map(|j| kv[(b[4 + 8 * s + j] >> 4) as usize] as f64 * d));
+                }
+            }
+        }
+        GgufFormat::Q1_0 => {
+            for b in raw.chunks(18) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                out.extend((0..128).map(|j| if (b[2 + j / 8] >> (j % 8)) & 1 != 0 { d } else { -d }));
+            }
+        }
+        GgufFormat::Q2_0 => {
+            for b in raw.chunks(18) {
+                let d = half(u16::from_le_bytes([b[0], b[1]]));
+                out.extend((0..64).map(|j| (((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1) as f64 * d));
+            }
+        }
+        GgufFormat::PTQ1_0 => {
+            // Literal transcription of GGUF reference dequantize_row_ptq1_0: 16- then 8-byte stages of five digits
+            // per byte, then the two `qh` bytes with four.
+            let pow3 = [1u8, 3, 9, 27, 81];
+            let tri = |b: u8, n: usize| ((((b.wrapping_mul(pow3[n])) as u16 * 3) >> 8) as i32 - 1) as f64;
+            for b in raw.chunks(28) {
+                let d = half(u16::from_le_bytes([b[26], b[27]]));
+                for (j, c) in [(0usize, 16usize), (16, 8)] {
+                    for n in 0..5 {
+                        out.extend((0..c).map(|m| tri(b[j + m], n) * d));
+                    }
+                }
+                for n in 0..4 {
+                    out.extend((0..2).map(|h| tri(b[24 + h], n) * d));
+                }
+            }
+        }
         GgufFormat::IQ2XXS => {
             // Literal transcription of GGUF reference dequantize_row_iq2_xxs (ggml-quants.c:2341).
             for b in raw.chunks(66) {

@@ -85,6 +85,10 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
         (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
         (GgufFormat::IQ3S, GgmlType::IQ3_S),
         (GgufFormat::MXFP4, GgmlType::MXFP4),
+        (GgufFormat::NVFP4, GgmlType::NVFP4),
+        (GgufFormat::Q1_0, GgmlType::Q1_0),
+        (GgufFormat::Q2_0, GgmlType::Q2_0),
+        (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
     ];
 
     let (n, k) = (71usize, 256usize);
@@ -320,5 +324,30 @@ fn t1_q4_0_decode_does_not_cancel_on_a_massive_activation() {
     for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
         let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
         assert!((g - w_).abs() <= 2e-6 * scale, "row {i}: {g} vs {w_} (scale {scale})");
+    }
+}
+
+/// The decode kernels of the formats that decode to f32 weights directly (no regrouped `sum(q * x) - c * sum(x)`
+/// algebra) stay exact on a massive activation at an element whose weight is zero.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn t1_new_formats_decode_does_not_cancel_on_a_massive_activation() {
+    let mut r = reference::rng::Rng::new(0x3a56);
+    let (n, k) = (64usize, 2048usize);
+    for (fmt, ty) in [(GgufFormat::NVFP4, GgmlType::NVFP4), (GgufFormat::Q2_0, GgmlType::Q2_0), (GgufFormat::PTQ1_0, GgmlType::PTQ1_0), (GgufFormat::Q1_0, GgmlType::Q1_0)] {
+        let mut wf: Vec<f32> = (0..n * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        (0..n).for_each(|row| wf[row * k] = 0.0);
+        let raw = rustmlx::gguf_quantize::encode(ty, &wf, k, 1, None).unwrap();
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+        let mut xv: Vec<f32> = (0..k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        xv[0] = 2.0e4;
+        let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+        let x = Array::from_slice(&xv, &[1, 1, k], Device::Gpu).unwrap();
+        let want = x.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
+            let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
+            assert!((g - w_).abs() <= 2e-6 * scale, "{fmt:?} row {i}: {g} vs {w_} (scale {scale})");
+        }
     }
 }

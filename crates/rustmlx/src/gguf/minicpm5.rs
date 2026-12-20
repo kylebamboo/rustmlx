@@ -28,6 +28,8 @@ impl Gguf {
             }
             let format = GgufFormat::from_ggml_type(q.ty.id())
                 .ok_or_else(|| Error::Unsupported(format!("GGUF tensor {qn:?} is {}: not a supported quantised type", q.ty.name())))?;
+            self.refuse_tensor_scale(&qn)?;
+            self.refuse_tensor_scale(&gn)?;
             let rb = q.row_bytes();
             let (qr, gr) = (self.tensor_slice(&qn, q.offset, q.offset + q.nbytes)?, self.tensor_slice(&gn, g.offset, g.offset + g.nbytes)?);
             let mut raw = Vec::with_capacity(qr.len() + gr.len());

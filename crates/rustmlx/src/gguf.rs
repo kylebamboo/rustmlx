@@ -54,6 +54,7 @@ mod muse;
 mod parse;
 mod qwen4;
 mod repack;
+mod scale;
 mod tensor_load;
 
 pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
@@ -104,13 +105,16 @@ pub enum GgmlType {
     TQ2_0,
     MXFP4,
     NVFP4,
+    Q1_0,
+    Q2_0,
+    PTQ1_0,
 }
 
 /// The block-quantised ggml types that [`Gguf::load_model`] loads (as [`crate::GgufFormat`]).
-pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M, TQ1_0, TQ2_0 and MXFP4";
+pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0 and PTQ1_0";
 
 /// (type, id, elements per block, bytes per block), as ggml defines them.
-const GGML_TYPES: [(GgmlType, u32, usize, usize); 33] = [
+const GGML_TYPES: [(GgmlType, u32, usize, usize); 36] = [
     (GgmlType::F32, 0, 1, 4),
     (GgmlType::F16, 1, 1, 2),
     (GgmlType::Q4_0, 2, 32, 18),
@@ -144,6 +148,9 @@ const GGML_TYPES: [(GgmlType, u32, usize, usize); 33] = [
     (GgmlType::TQ2_0, 35, 256, 66),
     (GgmlType::MXFP4, 39, 32, 17),
     (GgmlType::NVFP4, 40, 64, 36),
+    (GgmlType::Q1_0, 41, 128, 18),
+    (GgmlType::Q2_0, 42, 64, 18),
+    (GgmlType::PTQ1_0, 143, 128, 28),
 ];
 
 impl GgmlType {
@@ -615,7 +622,13 @@ impl Gguf {
         if let Some(w) = self.mapped_weight(name, begin, end, format, shape)? {
             return Ok(w);
         }
-        let w = crate::GgufWeight::from_blocks(img.slice(begin, end)?, format, shape, self.device)?;
+        let raw = img.slice(begin, end)?;
+        let w = if format == crate::GgufFormat::NVFP4 {
+            let scales = self.tensor_scale(name, shape[..shape.len() - 1].iter().product(), shape[0])?;
+            crate::GgufWeight::from_blocks_scaled(raw, format, shape, self.device, &scales)?
+        } else {
+            crate::GgufWeight::from_blocks(raw, format, shape, self.device)?
+        };
         img.release(begin, end);
         Ok(w)
     }

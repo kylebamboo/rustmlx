@@ -73,7 +73,7 @@ impl Domain {
         } else if name.starts_with("t1_mhc_") || name.starts_with("t1_kda_") {
             return Domain::FastGlm5;
         }
-        let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s", "_mxfp4", "_iq1_s", "_iq1_m", "_tq1_0", "_tq2_0"]
+        let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s", "_mxfp4", "_iq1_s", "_iq1_m", "_tq1_0", "_tq2_0", "_nvfp4", "_q1_0", "_q2_0", "_ptq1_0"]
             .iter()
             .any(|s| name.contains(s));
         if is_iq23 && (name.starts_with("gguf_") || name.starts_with("gather_gguf_")) {
@@ -197,11 +197,11 @@ impl Domain {
             ),
             Domain::FastDense => (&[], &["dense_matmul_t1.metal", "dense_mv_t1.metal"]),
             Domain::FastGguf => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
                 &["gguf_mm_t1.metal", "gguf_qmv_t1.metal", "gguf_q4k_t1.metal", "gguf_q5k_t1.metal", "gguf_q6k_t1.metal", "gguf_q40_t1.metal"],
             ),
             Domain::FastMoe => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
                 &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal"],
             ),
             Domain::FastAttn => (

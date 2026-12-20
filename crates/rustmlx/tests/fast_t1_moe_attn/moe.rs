@@ -12,6 +12,8 @@ fn t1_moe_gguf_simdgroup_matrix_matches_t2_exact() {
         (GgufFormat::Q4K, GgmlType::Q4_K),
         (GgufFormat::Q6K, GgmlType::Q6_K),
         (GgufFormat::MXFP4, GgmlType::MXFP4),
+        (GgufFormat::NVFP4, GgmlType::NVFP4),
+        (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
     ] {
         let raw = rustmlx::gguf_quantize::encode(ty, &w_f32, k, 1, None).unwrap();
         let wg = GgufWeight::from_blocks(&raw, fmt, &[e, n, k], Device::Gpu).unwrap();

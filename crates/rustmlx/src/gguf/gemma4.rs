@@ -315,6 +315,7 @@ impl Gguf {
                     return Err(Error::Format(format!("{name}: {} bytes not divisible by {total_rows} rows", t.nbytes)));
                 }
                 let row_bytes = t.nbytes / total_rows;
+                self.refuse_tensor_scale(name)?;
                 let half_bytes = im * row_bytes;
                 let exp_bytes = 2 * half_bytes;
                 let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;

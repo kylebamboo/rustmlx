@@ -4,7 +4,7 @@
 //! Each matvec cycles through a ring of distinct weights (about 1.5 GB per shape, so the system cache
 //! never holds the next one: cold-weight GB/s, comparable to a decode step). Min GPU time of `reps`
 //! (default 200) calls, so a shared GPU adds little noise to the minimum.
-//! `cargo run --release -p rustmlx --example bench_muse_decode -- [reps] [muse|qwen3] [q4k|q6k|q5k|q8_0|q4_0|q5_0|iq4nl|iq4xs|mxfp4] [gptoss]`
+//! `cargo run --release -p rustmlx --example bench_muse_decode -- [reps] [muse|qwen3] [q4k|q6k|q5k|q8_0|q4_0|q5_0|iq4nl|iq4xs|mxfp4|nvfp4|q1_0|q2_0|ptq1_0] [gptoss]`
 //! `[reps] moe <format> [gptoss]` times the gathered expert matvec instead (gptoss: gpt-oss-20b's 32 experts of 2880 x 2880, 4 slots)
 use reference::rng::Rng;
 use rustmlx::{Array, AttnImpl, AttnMask, Device, Dtype, GgufFormat, GgufWeight, alloc::gpu_seconds};
@@ -32,6 +32,10 @@ fn parse_fmt(name: &str) -> (GgufFormat, &'static [usize]) {
         "iq4nl" | "iq4_nl" => (GgufFormat::IQ4NL, &[0]),
         "iq4xs" | "iq4_xs" => (GgufFormat::IQ4XS, &[0]),
         "mxfp4" => (GgufFormat::MXFP4, &[]),
+        "nvfp4" => (GgufFormat::NVFP4, &[]),
+        "q1_0" => (GgufFormat::Q1_0, &[0]),
+        "q2_0" => (GgufFormat::Q2_0, &[0]),
+        "ptq1_0" => (GgufFormat::PTQ1_0, &[26]),
         "q2k" | "q2_k" => (GgufFormat::Q2K, &[80, 82]),
         "q3k" | "q3_k" => (GgufFormat::Q3K, &[108]),
         _ => (GgufFormat::Q4K, &[0, 2]),
@@ -50,6 +54,9 @@ fn quant_raw(fmt: GgufFormat, d_offs: &[usize], n: usize, k: usize, r: &mut Rng)
         }
         if fmt == GgufFormat::MXFP4 {
             b[0] = 118 + (r.next_u32() % 8) as u8;
+        }
+        if fmt == GgufFormat::NVFP4 {
+            (0..4).for_each(|i| b[i] = 0x34 + (r.next_u32() % 12) as u8); // UE4M3 scales 2^-3 .. 2^0
         }
         raw.extend(b);
     }

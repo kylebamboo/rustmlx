@@ -30,6 +30,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("gguf_iq2_t1.metal", include_str!("msl/fast/gguf_iq2_t1.metal")),
     ("gguf_iq2s_t1.metal", include_str!("msl/fast/gguf_iq2s_t1.metal")),
     ("gguf_fp4_t1.metal", include_str!("msl/fast/gguf_fp4_t1.metal")),
+    ("gguf_lowbit_t1.metal", include_str!("msl/fast/gguf_lowbit_t1.metal")),
     ("gguf_mm_t1.metal", include_str!("msl/fast/gguf_mm_t1.metal")),
     ("gguf_qmv_t1.metal", include_str!("msl/fast/gguf_qmv_t1.metal")),
     ("gguf_q4k_t1.metal", include_str!("msl/fast/gguf_q4k_t1.metal")),

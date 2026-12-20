@@ -521,3 +521,58 @@ fn fast_matmul_falls_back_exactly_for_iq1_and_ternary() {
         }
     }
 }
+
+/// NVFP4, Q1_0, Q2_0 and PTQ1_0 against the GGUF reference's `dequantize_row_*` (Homebrew ggml 1.3.0, run once
+/// offline): 128 random blocks, f16 `d` moderate; NVFP4's four UE4M3 scales are random bytes (0 and 0x7f read as 0).
+#[test]
+fn nvfp4_and_low_bit_match_pinned_reference_dequantize() {
+    for (fmt, seed, want) in [
+        (GgufFormat::NVFP4, 0x01a1_0010u64, 0xf889_a3d5_cc3e_8bbbu64),
+        (GgufFormat::Q1_0, 0x01a1_0011, 0x2465_bd60_7903_9c25),
+        (GgufFormat::Q2_0, 0x01a1_0012, 0x8d56_f5c5_5bb5_3cd2),
+        (GgufFormat::PTQ1_0, 0x01a1_0013, 0xf153_0192_c5b9_7af0),
+    ] {
+        let mut state = seed;
+        let mut step = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 56) as u16
+        };
+        let mut raw = Vec::new();
+        for _ in 0..128 {
+            let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| step() as u8).collect();
+            let d = 0x2c00u16 | (step() << 2);
+            match fmt {
+                GgufFormat::Q1_0 | GgufFormat::Q2_0 => b[0..2].copy_from_slice(&d.to_le_bytes()),
+                GgufFormat::PTQ1_0 => b[26..28].copy_from_slice(&d.to_le_bytes()),
+                _ => {}
+            }
+            raw.extend(b);
+        }
+        let w = GgufWeight::from_blocks(&raw, fmt, &[64, 2 * fmt.block_elems()], Device::Gpu).unwrap();
+        let bits = on_both(|d| w.on(d).dequantize(Dtype::F32));
+        let h = bits.iter().flat_map(|w| w.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+        assert_eq!(h, want, "{fmt:?} differs from GGUF reference dequantize_row");
+    }
+}
+
+/// The tensor scale of an NVFP4 weight multiplies every value exactly, per tensor, per row and per expert, on both streams.
+#[test]
+fn nvfp4_tensor_scale_is_baked_exactly() {
+    let mut r = Rng::new(0x5ca1e);
+    let (n, k) = (8usize, 128usize);
+    let raw = blocks::blocks(GgufFormat::NVFP4, &mut r, n * k / 64, false);
+    let plain = GgufWeight::from_blocks(&raw, GgufFormat::NVFP4, &[n, k], Device::Gpu).unwrap();
+    let base = on_both(|d| plain.on(d).dequantize(Dtype::F32));
+    for (shape, scales) in [(vec![n, k], vec![0.25f32]), (vec![n, k], vec![0.5, 2.0, 1.5, 0.125, 3.0, 0.75, 1.0, 0.0625]), (vec![2, n / 2, k], vec![0.5, 4.0])] {
+        let w = GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &shape, Device::Gpu, &scales).unwrap();
+        let got = on_both(|d| w.on(d).dequantize(Dtype::F32));
+        let rows_per = n / scales.len();
+        for (i, (&g, &b)) in got.iter().zip(&base).enumerate() {
+            let want = f32::from_bits(b) * scales[i / k / rows_per];
+            assert_eq!(f32::from_bits(g).to_bits(), if want == 0.0 { g } else { want.to_bits() }, "{scales:?} element {i}");
+        }
+    }
+    assert!(GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &[n, k], Device::Gpu, &[1.0; 3]).is_err());
+    assert!(GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &[n, k], Device::Gpu, &[1.0; 2]).is_err(), "2 scales need an expert axis");
+    assert!(GgufWeight::from_blocks_scaled(&raw[..36], GgufFormat::Q8_0, &[1, 32], Device::Gpu, &[1.0]).is_err());
+}

@@ -83,21 +83,40 @@ impl GgufWeight {
     /// - `IQ4XS` (136 bytes): `d`, `scales_h: u16`, `scales_l: [u8; 4]`, `qs: [u8; 128]`;
     ///   `w = d * (ls - 32) * kvalues_iq4nl[q]` with a 6-bit `ls` per 32 weights.
     /// - `MXFP4` (17 bytes / 32): E8M0 `e`, `qs[16]` (Q4_0 order); `w = 2^(e-128) * kvalues_mxfp4[q]`.
+    /// - `NVFP4` (36 bytes / 64): `d[4]` (UE4M3, one per 16 weights), `qs[32]` (E2M1 nibbles, element j and
+    ///   j + 8 of a 16-weight group in the low and high nibble of byte j); `w = kvalues_mxfp4[q] * ue4m3(d)`
+    ///   (times the tensor scale, [`from_blocks_scaled`](Self::from_blocks_scaled)).
+    /// - `Q1_0` (18 bytes / 128: `d`, one sign bit per weight, `w = +-d`), `Q2_0` (18 bytes / 64: `d`,
+    ///   2-bit `q`, `w = (q - 1) d`) and `PTQ1_0` (28 bytes / 128: `qs[24]`, `qh[2]` base-3 digits, `d`;
+    ///   `w = (t - 1) d`, the TQ1_0 digit order in 16- then 8-byte stages).
     ///
     /// The exact bit layouts and op orders are pinned in docs/FP_CONTRACT.md.
     ///
     /// `raw.len()` must equal `N * K / QK * block_bytes`. No alignment is required. The bytes
     /// are copied (repacked) into new device-visible storage; `raw` may be dropped afterwards.
     pub fn from_blocks(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
-        Self::from_blocks_inner(raw, format, shape, device, true)
+        Self::from_blocks_inner(raw, format, shape, device, true, None)
+    }
+
+    /// As [`from_blocks`](Self::from_blocks) for an `NVFP4` tensor with its F32 tensor scale (the file's
+    /// `<name>.scale`): `scales` holds one value for the whole tensor, one per row, or one per leading-axis
+    /// slice (expert), and is multiplied into the block scales exactly (docs/QUANT_LAYOUT.md). Any other
+    /// format, or a length that is none of those, is an error.
+    pub fn from_blocks_scaled(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device, scales: &[f32]) -> Result<GgufWeight> {
+        Self::from_blocks_inner(raw, format, shape, device, true, Some(scales))
     }
 
     /// Single-threaded variant for callers already parallelizing across multiple tensors.
     pub(crate) fn from_blocks_serial(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device) -> Result<GgufWeight> {
-        Self::from_blocks_inner(raw, format, shape, device, false)
+        Self::from_blocks_inner(raw, format, shape, device, false, None)
     }
 
-    fn from_blocks_inner(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device, parallel: bool) -> Result<GgufWeight> {
+    /// [`from_blocks_scaled`](Self::from_blocks_scaled), single-threaded.
+    pub(crate) fn from_blocks_scaled_serial(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device, scales: &[f32]) -> Result<GgufWeight> {
+        Self::from_blocks_inner(raw, format, shape, device, false, Some(scales))
+    }
+
+    fn from_blocks_inner(raw: &[u8], format: GgufFormat, shape: &[usize], device: Device, parallel: bool, scales: Option<&[f32]>) -> Result<GgufWeight> {
         let (&k, lead) = shape.split_last().ok_or_else(|| invalid("GGUF weight: empty shape".into()))?;
         let n = lead.iter().try_fold(1usize, |a, &x| a.checked_mul(x)).ok_or_else(|| invalid(format!("GGUF weight: shape {shape:?} overflows")))?;
         let len = format.raw_len(n, k).map_err(invalid)?;
@@ -116,6 +135,15 @@ impl GgufWeight {
         let mut qs_mem = HostMem::zeroed(q_elems * 4)?;
         let mut meta_mem = if m_row == 0 { None } else { Some(HostMem::zeroed(m_elems * m_dt.size())?) };
         repack_rows_into(format, raw, n, k, &mut qs_mem.as_mut_slice::<u32>()[..q_elems], meta_mem.as_mut(), m_elems, parallel)?;
+        if let Some(scales) = scales {
+            let (Some(mm), GgufFormat::NVFP4) = (meta_mem.as_mut(), format) else {
+                return Err(invalid(format!("{}: a tensor scale applies to NVFP4 only", format.name())));
+            };
+            if !(scales.len() == 1 || scales.len() == n || (shape.len() >= 3 && scales.len() == shape[0])) {
+                return Err(invalid(format!("NVFP4: {} tensor scales for shape {shape:?}", scales.len())));
+            }
+            reference::gguf::apply_nvfp4_scales(&mut mm.as_mut_slice::<u32>()[..m_elems], n, k, scales).map_err(invalid)?;
+        }
         let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;
         // an interleaved weight has no meta plane: its header words are in `qs`, and kernels bind the same array twice
         let meta = match meta_mem {

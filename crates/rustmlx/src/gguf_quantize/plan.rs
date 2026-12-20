@@ -35,7 +35,12 @@ impl PlanOverrides {
 
 /// A ggml type by its name (`q8_0`, `Q4_K`, `bf16`, ...), case-insensitive.
 pub fn parse_ggml_type(s: &str) -> Result<GgmlType> {
-    (0..64u32).filter_map(GgmlType::from_id).find(|t| t.name().eq_ignore_ascii_case(s)).ok_or_else(|| Error::InvalidArgument(format!("unknown ggml type {s:?}")))
+    let ty = (0..64u32).chain([143]).filter_map(GgmlType::from_id).find(|t| t.name().eq_ignore_ascii_case(s)).ok_or_else(|| Error::InvalidArgument(format!("unknown ggml type {s:?}")))?;
+    if ty == GgmlType::NVFP4 {
+        // the blocks are encodable (`encode`), but a GGUF NVFP4 tensor needs the F32 `.scale` tensor next to it, which this tool does not write
+        return Err(Error::Unsupported("quantising to NVFP4: the output would lack the per-tensor scale tensors that NVFP4 files carry".into()));
+    }
+    Ok(ty)
 }
 
 /// The GGUF reference's tensor categories (`tensor_get_category`), the subset its K-quant mixing rules use.

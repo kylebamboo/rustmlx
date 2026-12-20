@@ -117,6 +117,8 @@ fn f16_fields(fmt: GgufFormat) -> &'static [usize] {
         GgufFormat::Q3K => &[108],
         GgufFormat::TQ1_0 => &[52],
         GgufFormat::TQ2_0 => &[64],
+        GgufFormat::NVFP4 => &[],
+        GgufFormat::PTQ1_0 => &[26],
         GgufFormat::IQ1M => &[],
         _ => &[0],
     }

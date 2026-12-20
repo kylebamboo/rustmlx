@@ -9,6 +9,8 @@ pub(super) struct PendingQuant<'a> {
     pub shape: Vec<usize>,
     pub raw_slice: &'a [u8],
     pub owned_raw: Option<Vec<u8>>,
+    /// the NVFP4 tensor scale (see [`Gguf::tensor_scale`])
+    pub scales: Option<Vec<f32>>,
     /// the tensor and its byte range in the file, released once repacked
     pub release: Option<(&'a kernels::metal::ReadOnlyMap, usize, usize)>,
 }
@@ -33,7 +35,10 @@ pub(super) fn repack_parallel(jobs: Vec<PendingQuant<'_>>, dev: Device) -> Resul
                 }
                 let job = &jobs[i];
                 let raw = job.owned_raw.as_deref().unwrap_or(job.raw_slice);
-                let r = GgufWeight::from_blocks_serial(raw, job.fmt, &job.shape, dev);
+                let r = match &job.scales {
+                    Some(s) => GgufWeight::from_blocks_scaled_serial(raw, job.fmt, &job.shape, dev, s),
+                    None => GgufWeight::from_blocks_serial(raw, job.fmt, &job.shape, dev),
+                };
                 if let (Ok(_), Some((m, off, len))) = (&r, job.release) {
                     m.release(off, len);
                 }

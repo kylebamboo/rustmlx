@@ -28,4 +28,20 @@ struct T1GgufMXFP4 {
     T1_GG_DEQ_HALF4_DEFAULT
 };
 
+// NVFP4 (ggml_type 40): QS U32 [N, K/8] (E2M1 nibbles in element order), META U32 [N, K/16] = the f32 bits of
+// ue4m3(d) * tensor scale per 16 weights (baked at repack); w = kvalues_mxfp4[q] * scale.
+struct T1GgufNVFP4 {
+    static constant constexpr uint PER = 8;
+    typedef T1GgufAB Meta;
+    T1_GG_SEG_SAME
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        return Meta{as_type<float>(M[ulong(col) * (K / 16u) + k / 16u]), 0.0f};
+    }
+    T1_GG_SB_DEFAULT
+    static inline float deq(uint w, uint e, Meta m) {
+        return T1_MXFP4[(w >> (4u * e)) & 0xfu] * m.a;
+    }
+    T1_GG_DEQ_HALF4_DEFAULT
+};
+
 #endif // RX_T1_GGUF_FP4_H

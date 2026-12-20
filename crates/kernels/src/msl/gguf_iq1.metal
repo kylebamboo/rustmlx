@@ -1,6 +1,6 @@
 // GGUF ternary and 1-bit formats over rustmlx's aligned planes (twin of crates/reference/src/gguf.rs
 // + gguf/iq1.rs): TQ1_0 (ggml_type 34, 54 B / 256), TQ2_0 (35, 66 B / 256), IQ1_S (19, 50 B / 256),
-// IQ1_M (29, 56 B / 256). Concatenated after gguf.metal and gguf_moe.metal.
+// IQ1_M (29, 56 B / 256), and Q1_0 (41), Q2_0 (42), PTQ1_0 (143) below. Concatenated after gguf.metal and gguf_moe.metal.
 //
 //   TQ1_0, TQ2_0 (PER = 16; QS U32 [N, K/16] of 2-bit codes c (base-3 TQ1_0 digits decoded exactly at
 //   repack); META 16-bit d [N, K/256]):  w = R(float(c - 1) * d)
@@ -206,6 +206,23 @@ struct RxGgufTQ {
     }
 };
 
+// Q1_0 (ggml_type 41, 128 per f16 d), Q2_0 (42, 64) and PTQ1_0 (143, 128): the TQ planes (2-bit codes c, c - 1
+// scaled by d) with d per BLK weights (16-bit plane [N, K/BLK]); Q1_0's codes are 0 and 2 (w = -d, +d)
+template <uint BLK, uint TAG>
+struct RxGgufLowBit {
+    static constant constexpr uint PER = 16;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    RX_GG_SEG_IS_META
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        device const ushort* d = (device const ushort*)M;
+        return Meta{float(as_type<half>(d[ulong(col) * (K / BLK) + k / BLK])), 0.0f}; // exact widening
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return float(int((w >> (2u * e)) & 3u) - 1) * m.a; // exact
+    }
+};
+
 template <uint TAG>
 struct RxGgufIQ1 {
     static constant constexpr uint PER = 16;
@@ -231,6 +248,19 @@ RX_INST_GGUF(tq1_0, RxGgufTQ<1>, bf16, RxBF16)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, f32, RxF32)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, f16, RxF16)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, bf16, RxBF16)
+typedef RxGgufLowBit<128, 1> RxGgufQ1_0;
+typedef RxGgufLowBit<64, 2> RxGgufQ2_0;
+typedef RxGgufLowBit<128, 3> RxGgufPTQ1_0;
+
+RX_INST_GGUF(q1_0, RxGgufQ1_0, f32, RxF32)
+RX_INST_GGUF(q1_0, RxGgufQ1_0, f16, RxF16)
+RX_INST_GGUF(q1_0, RxGgufQ1_0, bf16, RxBF16)
+RX_INST_GGUF(q2_0, RxGgufQ2_0, f32, RxF32)
+RX_INST_GGUF(q2_0, RxGgufQ2_0, f16, RxF16)
+RX_INST_GGUF(q2_0, RxGgufQ2_0, bf16, RxBF16)
+RX_INST_GGUF(ptq1_0, RxGgufPTQ1_0, f32, RxF32)
+RX_INST_GGUF(ptq1_0, RxGgufPTQ1_0, f16, RxF16)
+RX_INST_GGUF(ptq1_0, RxGgufPTQ1_0, bf16, RxBF16)
 RX_INST_GGUF(iq1_s, RxGgufIQ1<1>, f32, RxF32)
 RX_INST_GGUF(iq1_s, RxGgufIQ1<1>, f16, RxF16)
 RX_INST_GGUF(iq1_s, RxGgufIQ1<1>, bf16, RxBF16)
@@ -240,10 +270,16 @@ RX_INST_GGUF(iq1_m, RxGgufIQ1<2>, bf16, RxBF16)
 
 RX_INST_GATHER_GGUF(tq1_0, RxGgufTQ<1>)
 RX_INST_GATHER_GGUF(tq2_0, RxGgufTQ<2>)
+RX_INST_GATHER_GGUF(q1_0, RxGgufQ1_0)
+RX_INST_GATHER_GGUF(q2_0, RxGgufQ2_0)
+RX_INST_GATHER_GGUF(ptq1_0, RxGgufPTQ1_0)
 RX_INST_GATHER_GGUF(iq1_s, RxGgufIQ1<1>)
 RX_INST_GATHER_GGUF(iq1_m, RxGgufIQ1<2>)
 
 RX_INST_GGUF_SEG16(tq1_0, RxGgufTQ<1>)
 RX_INST_GGUF_SEG16(tq2_0, RxGgufTQ<2>)
+RX_INST_GGUF_SEG16(q1_0, RxGgufQ1_0)
+RX_INST_GGUF_SEG16(q2_0, RxGgufQ2_0)
+RX_INST_GGUF_SEG16(ptq1_0, RxGgufPTQ1_0)
 RX_INST_GGUF_SEG16(iq1_s, RxGgufIQ1<1>)
 RX_INST_GGUF_SEG16(iq1_m, RxGgufIQ1<2>)

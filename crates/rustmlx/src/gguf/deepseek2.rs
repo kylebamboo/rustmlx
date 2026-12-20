@@ -216,6 +216,7 @@ impl Gguf {
                 if rows == 0 || !t.nbytes.is_multiple_of(rows) {
                     return Err(Error::Format(format!("{name}: {} bytes not divisible by {rows} rows", t.nbytes)));
                 }
+                self.refuse_tensor_scale(name)?;
                 let half = im * (t.nbytes / rows);
                 let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
                 let (mut g, mut u) = (Vec::with_capacity(e * half), Vec::with_capacity(e * half));

@@ -229,6 +229,7 @@ impl Gguf {
                                 t0.ty.name()
                             )));
                         }
+                        self.refuse_tensor_scale(&en)?;
                         raw.extend_from_slice(self.tensor_slice(&en, te.offset, te.offset + te.nbytes)?);
                         self.release_tensor_bytes(&en, te.offset, te.offset + te.nbytes)?;
                     }
