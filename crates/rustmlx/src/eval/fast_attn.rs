@@ -341,7 +341,7 @@ pub(crate) fn encode_gpu(
 
     let kv_hs = match (kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())) {
         (Some(ks), Some(vs))
-            if ks == vs && (d < 256 || ((q.offset() | k.offset() | v.offset() | ks) & 3) == 0) =>
+            if ks == vs =>
         {
             ks as u64
         }

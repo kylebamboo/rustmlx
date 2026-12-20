@@ -9,6 +9,12 @@ fn t1_flash_attention_simdgroup_matrix_matches_exact_across_dims_masks_and_gqa()
         (128usize, 48usize, 80usize, AttnMask::Causal { offset: 32, window: 24 }),
         (256usize, 35usize, 67usize, AttnMask::Causal { offset: 32, window: 0 }),
         (512usize, 35usize, 67usize, AttnMask::Causal { offset: 32, window: 0 }),
+        (256usize, 70usize, 150usize, AttnMask::Causal { offset: 80, window: 40 }), // sliding window starts mid-sequence
+        (512usize, 70usize, 150usize, AttnMask::Causal { offset: 80, window: 40 }),
+        (256usize, 40usize, 90usize, AttnMask::None),
+        (256usize, 600usize, 600usize, AttnMask::Causal { offset: 0, window: 0 }),
+        (256usize, 600usize, 600usize, AttnMask::Causal { offset: 0, window: 300 }),
+        (512usize, 600usize, 600usize, AttnMask::Causal { offset: 0, window: 0 }),
         (512usize, 1usize, 1024usize, AttnMask::Causal { offset: 1023, window: 0 }), // Split-K decode P.V!
         (64usize, 20usize, 45usize, AttnMask::None),
         // decode below 256 keys takes the split-K kernel too (one or two splits, 64 keys each)
@@ -347,24 +353,67 @@ fn t1_gated_decode_attention_folds_the_gate_and_every_fallback_applies_it() {
     assert!(Array::try_fast_flash_decode_gated(&q, &kv, &kv, &bad_gate, 0.125, AttnMask::None).is_err(), "gate shape");
 }
 
-/// Q / K / V views at an odd element offset cannot use the vec4 tile loads of the D <= 128 prefill
-/// kernel; the scalar staging path must give the same answer as the aligned one, for both head dims
-/// and with a sliding window.
+/// Q / K / V views the vec4 tile loads cannot address take the scalar staging path of the prefill kernels
+/// (every head dim, including the wide 256 / 512 kernels); it must give the same answer as the aligned one,
+/// for f32 / f16 / bf16 Q and KV, with and without a sliding window. Two layouts: every view at an odd
+/// element offset, and only the K / V head stride unaligned (offsets all 0, rows padded by 2 elements).
 #[test]
 fn t1_flash_prefill_misaligned_views_match_exact() {
-    for (d, window) in [(64usize, 0u32), (128, 0), (128, 40)] {
-        let (h, hkv, tq, tk) = (4usize, 2usize, 70usize, 70usize);
-        let flat = |n: usize, seed: f32| -> Array {
-            let vals: Vec<f32> = (0..n + 1).map(|i| ((i as f32) * seed).sin() * 0.7).collect();
-            Array::from_slice(&vals, &[n + 1], Device::Gpu).unwrap().try_slice(0, 1, n + 1).unwrap()
-        };
-        let q = flat(h * tq * d, 0.013).try_reshape(&[1, h, tq, d]).unwrap();
-        let k = flat(hkv * tk * d, 0.017).try_reshape(&[1, hkv, tk, d]).unwrap();
-        let v = flat(hkv * tk * d, 0.023).try_reshape(&[1, hkv, tk, d]).unwrap();
-        assert!(q.offset() % 4 != 0 && k.offset() % 4 != 0, "views must be misaligned");
+    let dtypes = [
+        (Dtype::F32, Dtype::F32, 3e-3f32),
+        (Dtype::F16, Dtype::F16, 6e-3),
+        (Dtype::BF16, Dtype::BF16, 4e-2),
+        (Dtype::F32, Dtype::BF16, 3e-2),
+    ];
+    for (d, window) in [(64usize, 0u32), (128, 0), (128, 40), (256, 0), (256, 40), (512, 0), (512, 40)] {
+        for (q_dt, kv_dt, tol) in dtypes {
+            for stride_only in [false, true] {
+                let (h, hkv, tq, tk) = (4usize, 2usize, 70usize, 70usize);
+                let vals = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * seed).sin() * 0.7).collect() };
+                // Every view at an odd offset: slice off the first element of a flat array.
+                let odd = |n: usize, seed: f32, dt: Dtype| -> Array {
+                    let a = Array::from_slice(&vals(n + 1, seed), &[n + 1], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                    a.try_slice(0, 1, n + 1).unwrap()
+                };
+                // Offset 0, but each kv head's rows are followed by 2 unused elements: head stride tk * d + 2.
+                let padded = |seed: f32, dt: Dtype| -> Array {
+                    let row = tk * d + 2;
+                    let a = Array::from_slice(&vals(hkv * row, seed), &[hkv, row], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                    a.try_slice(1, 0, tk * d).unwrap().try_reshape(&[1, hkv, tk, d]).unwrap()
+                };
+                let (q, k, v) = if stride_only {
+                    let q = Array::from_slice(&vals(h * tq * d, 0.013), &[1, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+                    (q, padded(0.017, kv_dt), padded(0.023, kv_dt))
+                } else {
+                    let q = odd(h * tq * d, 0.013, q_dt).try_reshape(&[1, h, tq, d]).unwrap();
+                    (q, odd(hkv * tk * d, 0.017, kv_dt).try_reshape(&[1, hkv, tk, d]).unwrap(), odd(hkv * tk * d, 0.023, kv_dt).try_reshape(&[1, hkv, tk, d]).unwrap())
+                };
+                if stride_only {
+                    assert!(k.offset() == 0 && k.strides()[1] % 4 != 0, "K head stride must be the only unaligned thing: {:?}", k.strides());
+                } else {
+                    assert!(q.offset() % 4 != 0 && k.offset() % 4 != 0, "views must be misaligned");
+                }
+                let mask = AttnMask::Causal { offset: 0, window };
+                let run = |f: fn(&Array, &Array, &Array, f32, AttnMask) -> rustmlx::Result<Array>| f(&q, &k, &v, 0.1, mask).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let (fast, exact) = (run(Array::try_fast_flash_attention), run(Array::try_attention));
+                check_close(&fast, &exact, tol, tol, &format!("misaligned prefill D={d} window={window} {q_dt:?}/{kv_dt:?} stride_only={stride_only}"));
+            }
+        }
+    }
+}
+
+/// Sharp attention (unit scale, large q / k): the wide prefill kernels keep their agreement with the exact path.
+#[test]
+fn t1_flash_prefill_wide_sharp_scores_match_exact() {
+    for (d, h, hkv, window) in [(256usize, 16usize, 8usize, 0u32), (256, 16, 8, 50), (512, 16, 2, 0)] {
+        let (tq, tk) = (100usize, 100usize);
+        let wave = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * seed).sin() * 3.0).collect() };
+        let q = Array::from_slice(&wave(h * tq * d, 0.0137), &[1, h, tq, d], Device::Gpu).unwrap();
+        let k = Array::from_slice(&wave(hkv * tk * d, 0.0171), &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+        let v = Array::from_slice(&wave(hkv * tk * d, 0.0231), &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
         let mask = AttnMask::Causal { offset: 0, window };
-        let fast = Array::try_fast_flash_attention(&q, &k, &v, 0.1, mask).unwrap().to_vec().unwrap();
-        let exact = Array::try_attention(&q, &k, &v, 0.1, mask).unwrap().to_vec().unwrap();
-        check_close(&fast, &exact, 3e-3, 3e-3, &format!("misaligned prefill D={d} window={window}"));
+        let fast = Array::try_fast_flash_attention(&q, &k, &v, 1.0, mask).unwrap().to_vec().unwrap();
+        let exact = Array::try_attention(&q, &k, &v, 1.0, mask).unwrap().to_vec().unwrap();
+        check_close(&fast, &exact, 1e-2, 1e-2, &format!("sharp wide prefill D={d} window={window}"));
     }
 }
