@@ -565,3 +565,33 @@ llama.cpp's ids for 46 texts in three parse modes; the chat template renders as 
 
 Speed, same conditions: decode 153 tokens/s (6.5 ms per step, three runs within 1.5 %) against 54 +/- 48 (noisy run);
 prefill 512: 568 (best 945) against 1448 +/- 564; prefill 2048: 704 against 743 +/- 8. Indicative only.
+
+### LFM2-8B-A1B (`lfm2moe`, Q4_K_M GGUF, llama.cpp master of 2026-12-20)
+
+`LiquidAI/LFM2-8B-A1B-GGUF` (`LFM2-8B-A1B-Q4_K_M.gguf`, 5 044 779 712 bytes), the same 60 KB corpus, `-c 512 --chunks 12`
+(3 060 scored tokens), base file written by `llama-perplexity` on the GPU.
+
+| llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact | RMS dp Fast / Exact |
+|---|---|---|---|---|---|
+| 23.4366 +/- 1.611 | 23.4578 | 23.3719 | 0.01615 / 0.01566 | 95.29 % / 95.33 % | 3.06 % / 2.96 % |
+
+PPL ratio 1.0009 / 0.9995. The KLD is high for a 4-bit file, and it is the model, not the engine: `llama-perplexity` on
+the CPU backend (`-ngl 0`) against its own GPU base gives mean KLD 0.0464, same top p 91.24 %, RMS dp 4.91 %, three times
+rustmlx's distance. With 4 of 32 sigmoid-routed experts per token, near-ties in the router flip the chosen set between any
+two arithmetics. A tiny random model of the same layout agrees with an independent f64 oracle to 5e-4 in the logits
+(docs/FP_CONTRACT_LFM2.md section 3); GPU == CPU bit for bit.
+
+Speed (`bench-decode 64 128` three times, `bench-prefill 512,2048 1`, `llama-bench -r 3`, other jobs on the machine at load
+4 to 10), tokens per second:
+
+| decode rustmlx / llama.cpp | prefill 512 | prefill 2048 |
+|---|---|---|
+| 196 - 208 / 261 +/- 3 | 3 408 (GPU time 3 800) / 4 344 +/- 5 | 4 290 (GPU time 4 440) / 4 289 +/- 0.4 |
+
+Decode is 0.75 to 0.80 of the reference (441 dispatches and 357 barriers per step, no LFM2-specific fusion yet); the first run
+after a reboot reads the 5 GB file from disk (about 25 s to the first decode, then the figures above). Prefill is on par at 2048.
+Weights resident 4.71 GiB.
+
+`serve` smoke test (greedy, real file): a chat answer, a follow-up turn that reuses the stored conv state at the anchor
+(27 of 42 prompt tokens cached), and a `tools` request, which returns the model's Pythonic call as plain content (no tool
+family yet).

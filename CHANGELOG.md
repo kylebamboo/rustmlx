@@ -3,6 +3,17 @@
 All notable changes to rustmlx. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 project is pre-1.0: a minor version may change flags and the Rust API (the C ABI only grows).
 
+## [Unreleased]
+
+### Added (models)
+
+- Liquid AI LFM2-8B-A1B (`lfm2moe`; the dense `lfm2` layout too): gated short-convolution and q/k-normed RoPE attention
+  layers with dense and sigmoid-routed MoE feed-forwards, the `lfm2` pre-tokenizer, GGUF only
+  ([contract](docs/FP_CONTRACT_LFM2.md)). It runs on the Nemotron-H block machinery (two blocks per layer), so it
+  shares its cache, prefix reuse and refusals (no LoRA, steering, speculative decoding or context shift). The chat
+  template in the repository is a clean-room stand-in (the real one is under the LFM Open License). LFM2's Pythonic
+  tool calls are not parsed yet: they come back as content.
+
 ## [0.4.0] - 2026-12-20
 
 The first release since v0.3.1: new model families, vision input, tool-call parity with llama-server, quant

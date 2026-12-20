@@ -96,7 +96,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
    - **Mistral Small 4 clean run on a 96 GB machine** (high, blocks its benchmark row): needs the 16 GiB view window lifted and a mappable Q6_K layout; only 25.7 of 72.6 GB stays mapped today.
    - **Laguna-S-2.1 (117.6B)** (medium): needs an exclusive machine to validate.
    - **NemoChonk / Mistral NemoChonk** (low): re-check stability before claiming support.
-   - **LFM2-8B-A1B** (low): licence "other", so no template copying; a clean-room template is required.
+   - **LFM2 follow-ups** (low): a Pythonic tool-call family (`<|tool_call_start|>[f(a=1)]<|tool_call_end|>`; calls come back as content today), Fast-tier decode fusions (decode is 0.76 to 0.80 of the reference), a real dense `lfm2` run, LFM3 and the sliding-window and decision-head variants (refused).
 9. **Formats and media not done:** `Q1_0`, `Q2_0`, `PTQ1_0` and `NVFP4` quant formats (low, no demand); audio and video input and animated WebP (low, parked with the vision work in item 6).
 10. **Speculative decoding and memory:** EAGLE / DFlash drafters and locally trained drafters (low); MoE expert streaming from NVMe for models above RAM (low, large design); paged KV in `serve` stays under item 1.
 11. **Test and hygiene backlog (small, do alongside related work):**
