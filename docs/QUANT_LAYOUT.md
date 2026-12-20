@@ -225,3 +225,54 @@ the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time,
 (+13 to +27%; the earlier prototype measured 591 / 520 / 678 / 625 / 777.) Schedules 2x4, 3x2, 4x2 and 4x1 rows x simdgroups were
 within noise or slower. The Exact tier never runs the new kernels (`tests/fast_t1_gguf.rs` checks them against it for odd and even block
 counts, every activation dtype, batches, sliced rows and the fused activation).
+
+## NVFP4, Q1_0, Q2_0 and PTQ1_0 (planar, no interleaving yet)
+
+Four types added after the layouts above, all on the generic planar `qs` / `meta` planes of `reference::gguf::repack`
+(the 16-element-segment policies of `gguf_fp4.metal`, `gguf_iq1.metal`, `fast/gguf_fp4_t1.metal` and
+`fast/gguf_lowbit_t1.metal`; the same kernels serve dense GEMM / matvec and the gathered MoE paths):
+
+| type (ggml id) | file block | planes in memory | per weight (file / memory) |
+|---|---|---|---|
+| NVFP4 (40) | 64 weights, 36 B: `d[4]` UE4M3 per 16 weights, `qs[32]` | `qs`: 8 words of nibbles in element order; `meta`: 4 words = f32 `ue4m3(d) * tensor scale` per 16 weights | 4.5 / 6 bits |
+| Q1_0 (41) | 128 weights, 18 B: f16 `d`, 16 B of sign bits | `qs`: 8 words of 2-bit codes (0 or 2); `meta`: f16 `d` | 1.125 / 2.125 |
+| Q2_0 (42) | 64 weights, 18 B: f16 `d`, 16 B of 2-bit `q` | `qs`: 4 words (the file's bytes); `meta`: f16 `d` | 2.25 / 2.25 |
+| PTQ1_0 (143) | 128 weights, 28 B: `qs[24]`, `qh[2]` base-3 digits, f16 `d` | `qs`: 8 words of 2-bit codes (the digits decoded at repack); `meta`: f16 `d` | 1.75 / 2.125 |
+
+The values are `kvalues_mxfp4[q] * scale` (NVFP4) and `(c - 1) * d` (the others), every product exact; the dequantiser equals
+ggml 1.3.0's `dequantize_row_*` bit for bit (FNV hashes pinned in `reference/src/gguf/tests.rs` and
+`tests/gguf_quant/synthetic.rs`, on the GPU and the CPU stream) and the encoders equal its `quantize_*` byte for byte.
+
+**The NVFP4 tensor scale.** An NVFP4 GGUF tensor needs the F32 tensor `<name>.scale` next to it (a scalar, one value per row or
+one per expert; the reference refuses a tensor without it, and so does the loader). `ue4m3(d) * s` is formed once at load
+(`GgufWeight::from_blocks_scaled`) and stored as the f32 meta words, so the kernels decode nothing and every consumer (dense,
+gathered, LoRA merge, dequantise) sees the scaled weight. This costs 1.5 bits per weight over the file's 4.5 (the
+UE4M3 byte per 16 weights becomes an f32); a 16-bit meta would lose the scale's low bits. `<name>.input_scale` (the W4A4
+activation scale) is not needed: without activation quantisation it cancels, so `y = (w x) s` is the same as the reference's
+`(w (x / i)) i s` up to the activation rounding the reference adds. Loaders that rebuild expert stacks from raw rows (fused
+`gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse a tensor with a scale tensor instead of dropping it.
+
+**Not done: interleaved rows.** These formats do not use the interleaved layout of Q4_0 / Q4_K, so their decode matvec still reads
+two address streams, and Q1_0 stores 2-bit codes (a 1-bit plane needs a half-word segment in the 16-element kernels). Decode matvec,
+`bench_muse_decode 80 qwen3 FMT` (Qwen3-8B shapes, Fast tier, f32 `x`, cold weights, min GPU us over 80 reps, M3 Ultra shared with other
+jobs, 2026-12-20; compare rows of one column, not absolute values):
+
+| format | qkv 6144x4096 | o 4096x4096 | gate/up+act 2x12288x4096 | down 4096x12288 | lm_head 151936x4096 |
+|---|---|---|---|---|---|
+| Q4_0 (interleaved) | 45.8 | 21.5 | 89.1 | 61.1 | 468.4 |
+| MXFP4 | 57.7 | 25.6 | 157.2 | 110.3 | 550.2 |
+| NVFP4 | 59.7 | 43.7 | 156.6 | 109.8 | 647.3 |
+| Q2_0 | 34.4 | 44.5 | 195.4 | 116.0 | 610.6 |
+| Q1_0 | 59.1 | 25.5 | 113.5 | 67.0 | 610.4 |
+| PTQ1_0 | 58.3 | 44.5 | 113.0 | 67.1 | 610.7 |
+
+NVFP4 decodes like MXFP4 (about 1.3x the bytes, the same time), but 1.3 to 1.8x slower than Q4_0, which reads 4.5 bits per
+weight from one stream: an interleaved NVFP4 row (scales then nibbles per 64 weights) is the next step; the 2-bit formats are
+limited by the segment loop, not bandwidth (Q2_0 reads a third of Q4_0's bytes in the same time on `qkv`, and is slower on
+`o` / `down`). Prefill goes through the fused `simdgroup_matrix` GEMM (`t1_gguf_mm*_{nvfp4,q1_0,q2_0,ptq1_0}`), within the
+tolerance of the exact tier (`tests/fast_t1_gguf.rs`); the decode kernels do not regroup `sum(q x) - c sum(x)`, so a
+massive activation does not cancel (`t1_new_formats_decode_does_not_cancel_on_a_massive_activation`).
+
+**Real files** (12 chunks x 512 tokens of `corpus.txt`, KLD against the reference's logits of the same file, Fast / Exact):
+see [QUANT_MATRIX.md](QUANT_MATRIX.md). Files with `prism.hadamard.*` metadata (Hadamard-folded weights: the input is rotated
+before the matmul) are refused at load; they would otherwise run as a different, broken model.

@@ -314,7 +314,7 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    the ~4x higher token-0 KL `~2.0e-3` occurs in HF's own `bf16` run as well, and `KL_rest` for `t >= 1`
    is `4.97e-4` vs `4.88e-4`). Both sit at equal `bf16` rounding radius from `f32`; no code change needed.
 4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one. (Later done: all of
-   them load; `NVFP4` is still refused.)
+   them load; `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0` were added after.)
 5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
    Follow-up (16-bit KV store, **done**): `f16` flash decode slowdown traced to 16-element K/V load
    batches + per-element predicated `half -> float` Phase 3 loads crossing a register-occupancy

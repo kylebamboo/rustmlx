@@ -48,6 +48,9 @@ footprint is not comparable (it maps the weights).
 | gpt-oss-20b MXFP4 (after) | rustmlx | 1690.4 (1533.8-1706.4) | 117.4 (116.2-120.1) | 97.9 (97.5-98.3) | 16.1 |
 | | llama.cpp | 2197.6 (1949.6-2207.9) | 141.1 (139.5-146.4) | 130.3 (98.6-136.2) | 1.0 |
 | | **ratio** (median / best) | 0.77 / 0.77 | 0.83 / 0.82 | 0.75 / 0.72 | |
+| Qwen3-8B NVFP4 (one run, bf16 K/V; `IwakuraRein/Qwen3-8B-NVFP4-GGUF`) | rustmlx | 920.4 | 75.6 | 55.9 | 12.9 |
+| | llama.cpp | 1053.1 | 82.7 | 69.9 | 2.9 |
+| | **ratio** | 0.87 | 0.91 | 0.80 | |
 | Muse 1.5 Q4_0 (planar rows) | rustmlx | 241.1 (232.2-254.3) | 32.5 (31.9-32.6) | 29.7 (28.0-30.1) | 20.2 |
 | | llama.cpp | 339.1 (333.8-339.4) | 36.6 (33.2-37.2) | 36.1 (26.7-36.8) | 1.0 |
 | | **ratio** (median / best) | 0.71 / 0.75 | 0.89 / 0.88 | 0.82 / 0.82 | |
@@ -72,6 +75,11 @@ footprint is not comparable (it maps the weights).
 | Qwen3-8B Q8_0 | 12.1828 | 12.182776 | 0.000001 | 100.000 | 12.182710 | 0.000001 | 99.967 |
 | gpt-oss-20b MXFP4 (before the decode attention kernel) | 11.1066 | 11.124350 | 0.000682 | 99.314 | - | - | - |
 | gpt-oss-20b MXFP4 (after) | 11.1066 | 11.124350 | 0.000682 | 99.314 | - | - | - |
+| Qwen3-8B NVFP4, bf16 activations | 12.3519 | 12.371432 | 0.000838 | 98.203 | 12.365845 | 0.000699 | 98.203 |
+| Qwen3-8B NVFP4, `--f32-residual` | 12.3519 | 12.352072 | 0.000003 | 99.869 | 12.351841 | 0.000002 | 99.967 |
+| Qwen3.5-0.8B Q1_0 (`WariHima/Qwen3.5-0.8B-Q1_0-GGUF`; PPL 1.1e7: a 1-bit 0.8B) | 11246702.5 | 11245361.0 | 0.000002 | 99.837 | 11244026.1 | 0.000001 | 99.902 |
+| Ternary-Bonsai 1.7B Q2_0 g64 (`prism-ml`, rope `yarn` patched to `none` in a copy for both engines) | 22.6093 | 22.608619 | 0.000001 | 100.000 | 22.608828 | 0.000000 | 99.967 |
+| AitherBits 4B v2 PTQ1_0 (Qwen3.5, `Aitherium`; PPL 2.8e4) | 28013.0 | 28014.43 | 0.000009 | 99.902 | 28017.31 | 0.000016 | 99.641 |
 | Muse 1.5 Q4_0 (planar rows) | 6.2400 | 6.240038 | 0.000002 | 99.935 | - | - | - |
 | Muse 1.5 Q4_0 (pair-interleaved rows) | 6.2400 | 6.240038 | 0.000002 | 99.935 | - | - | - |
 | Muse 1.5 Q6_K | 6.0682 | 6.068146 | 0.000006 | 100.000 | - | - | - |
@@ -83,6 +91,16 @@ three Muse files. Two figures are larger and understood: **Q4_K_M** (KLD 3.8e-4,
 between the engines by about 50x more than Q6_K / Q8_0, see EVAL.md) and **gpt-oss MXFP4** (6.8e-4; its own Fast-vs-Exact
 distance over 300 decode steps is 6.7e-4 to 1.0e-3). No type has wrong numerics. Exact was run on the Qwen3 files only (it is slow
 on the 30B ones).
+
+**NVFP4, Q1_0, Q2_0, PTQ1_0** (added 2026-12-20; one 12 x 512-token run per file, `corpus.txt`; llama.cpp build 13368 with ggml 1.3.0): all
+four match. The Qwen3-8B NVFP4 file has a BF16 embedding, so the engine runs bf16 activations as it does for any F16 / BF16 file; that costs
+KLD 7e-4 to 8e-4 against llama.cpp's f32 activations (as gpt-oss MXFP4's 6.8e-4), and with `--f32-residual` the NVFP4 file is at 2e-6 / 3e-6
+(llama.cpp's own CPU backend against its Metal one: 3e-6). The three 2-bit-and-below files are models of 1 to 2 bits, so their PPL is not
+informative; their KLD against the reference is. Not run: Q2_0 / PTQ1_0 files with `prism.hadamard.*` metadata (Ternary-Bonsai-2-4B, tritfold-0.6B:
+the loader refuses them, see QUANT_LAYOUT.md), the 8B Q2_0 g64 file (refused: Qwen3 `yarn` rope scaling) and an NVFP4 file without `.scale` tensors
+(`qikp/Qwen3.5-0.8B-Base-NVFP4-GGUF`; llama.cpp refuses it too). Speed: decode and prefill of the Qwen3-8B NVFP4 file, one run each, f16 K/V for
+llama.cpp and bf16 for rustmlx (the F16 store needs f32 activations); the 2-bit and 1-bit files were not timed on real models, only as matvecs
+(QUANT_LAYOUT.md).
 
 ## What the matrix shows
 

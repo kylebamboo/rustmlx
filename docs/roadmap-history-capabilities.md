@@ -109,7 +109,7 @@ Done:
   | F32, F16, BF16 | supported (dense) | | MLX affine 4-bit 80 us, 8-bit 104 us |
   | IQ1_S, IQ1_M, TQ1_0, TQ2_0 | supported (T2 kernels `gguf_iq1.metal`; `ExecMode::Fast` falls back to them) | 2.0625; IQ1_S 1.5625, IQ1_M 1.75, TQ1_0 1.6875, TQ2_0 2.0625 | — |
   | MXFP4 | supported (T2 `gguf_fp4.metal` + T1 fused GEMM/QMV/MoE) | 4.5; 4.25 | — |
-  | NVFP4 | `Unsupported` | | |
+  | NVFP4, Q1_0, Q2_0, PTQ1_0 | supported (T2 `gguf_fp4.metal`, `gguf_iq1.metal` + T1 fused GEMM/QMV/MoE; NVFP4 tensor scale folded at load) | NVFP4 4.5 (6 in memory: f32 scales); Q1_0 1.125 (2.125 in memory: 2-bit codes), Q2_0 2.25, PTQ1_0 1.75 (2.125 in memory) | — |
   | Q8_1, Q8_K | `Unsupported` (llama.cpp-internal activation types; not found in model files) | | |
   | I8, I16, I32, I64, F64 | `Unsupported` as weights | | |
 

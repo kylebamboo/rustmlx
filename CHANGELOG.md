@@ -14,6 +14,16 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   template in the repository is a clean-room stand-in (the real one is under the LFM Open License). LFM2's Pythonic
   tool calls are not parsed yet: they come back as content.
 
+### Added
+
+- GGUF quant types `NVFP4` (ggml type 40: UE4M3 scale per 16 weights, E2M1 nibbles; the file's F32 `<name>.scale` tensor
+  is folded into the planes at load, `.input_scale` is not needed without activation quantisation), `Q1_0` (41),
+  `Q2_0` (42) and `PTQ1_0` (143, ternary, group 128): CPU reference, exact GPU kernels (0 ULP against it and against
+  ggml 1.3.0's `dequantize_row_*` hashes), `ExecMode::Fast` fused GEMM, decode matvec and MoE kernels, and encoders
+  that match ggml's `quantize_*` byte for byte (`rustmlx quantize --tensor-type` takes `Q1_0`, `Q2_0` and `PTQ1_0`;
+  `NVFP4` is refused there because a written file would lack the `.scale` tensors). `Q1_0` is stored as 2-bit codes in
+  memory. See [QUANT_LAYOUT.md](docs/QUANT_LAYOUT.md).
+
 ## [0.4.0] - 2026-12-20
 
 The first release since v0.3.1: new model families, vision input, tool-call parity with llama-server, quant

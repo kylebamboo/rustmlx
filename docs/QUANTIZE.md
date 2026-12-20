@@ -279,8 +279,9 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
   `general.architecture` (e.g. falcon). The pure types, `q6_k`, `q8_0`, the legacy types and
   `mxfp4_moe` work for any architecture.
 - `--include-weights` / `--exclude-weights`.
-- **Encoders.** Written: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS, MXFP4, F16, BF16,
-  F32. Other types (IQ1/IQ2/IQ3, TQ) can be read, not written; a `--tensor-type` naming one is
+- **Encoders.** Written: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS, MXFP4, Q1_0, Q2_0, PTQ1_0, F16, BF16,
+  F32 (NVFP4 blocks encode too, but `--tensor-type` refuses it: a file needs the `.scale` tensors this tool does not write).
+  Other types (IQ1/IQ2/IQ3, TQ) can be read, not written; a `--tensor-type` naming one is
   refused.
 - **Other llama-quantize options:** `--prune-layers`, `--keep-split`, `--target-bpw`, and
   requantising already-quantised inputs (`--allow-requantize`). A quantised input tensor is an

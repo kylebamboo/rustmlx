@@ -42,7 +42,7 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
 ## Open items within the shipped capabilities
 
 Left (GGUF):
-- `NVFP4` (fails closed with `Error::Unsupported`); T1 fused kernels for `IQ1_S`/`IQ1_M`/`TQ1_0`/`TQ2_0` (these run the exact T2 kernels under `ExecMode::Fast`); `IQ1`/`IQ2`/`IQ3`/`TQ` encoders. Pre-tokenizers (`qwen2`/`qwen35`/`qwen4`, `llama3`/`llama4`, `inkling2`, `deepseek-r1-qwen`, `"llama"` & `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece) and `llama.cpp` PPL/KLD bounds ([EVAL.md](EVAL.md)) are done.
+- T1 fused kernels for `IQ1_S`/`IQ1_M`/`TQ1_0`/`TQ2_0` (these run the exact T2 kernels under `ExecMode::Fast`); `IQ1`/`IQ2`/`IQ3`/`TQ` encoders; a `quantize` target for `NVFP4` (the blocks encode, the file would lack the `.scale` tensors); a 1-bit plane for `Q1_0` (stored as 2-bit codes, 2.125 bits per weight). Pre-tokenizers (`qwen2`/`qwen35`/`qwen4`, `llama3`/`llama4`, `inkling2`, `deepseek-r1-qwen`, `"llama"` & `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece) and `llama.cpp` PPL/KLD bounds ([EVAL.md](EVAL.md)) are done.
 - Quantiser: the per-row encoder is still the scalar reference, 4–20x slower than `llama-quantize` (rows are already split over `--threads N`, byte-identical for any count); speeding it up is optional polish ([quantize-guide.md](quantize-guide.md)).
 
 Long context (item 3) caveats and open issues:
@@ -97,7 +97,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
    - **Laguna-S-2.1 (117.6B)** (medium): needs an exclusive machine to validate.
    - **NemoChonk / Mistral NemoChonk** (low): re-check stability before claiming support.
    - **LFM2 follow-ups** (low): a Pythonic tool-call family (`<|tool_call_start|>[f(a=1)]<|tool_call_end|>`; calls come back as content today), Fast-tier decode fusions (decode is 0.75 to 0.80 of the reference), a real dense `lfm2` run, LFM3 and the sliding-window and decision-head variants (refused).
-9. **Formats and media not done:** `Q1_0`, `Q2_0`, `PTQ1_0` and `NVFP4` quant formats (low, no demand); audio and video input and animated WebP (low, parked with the vision work in item 6).
+9. **Formats and media not done:** audio and video input and animated WebP (low, parked with the vision work in item 6).
 10. **Speculative decoding and memory:** EAGLE / DFlash drafters and locally trained drafters (low); MoE expert streaming from NVMe for models above RAM (low, large design); paged KV in `serve` stays under item 1.
 11. **Test and hygiene backlog (small, do alongside related work):**
    - Huge-activation cancellation tests for the Q4_K / Q5_K / Q6_K decode kernels (they use the regrouped `d * (sum(q x) - c * sum(x))` form that cancelled for Q4_0; 300-step KLs were 1e-5, but the unit test as for Q4_0 has not been run).

@@ -62,7 +62,7 @@ The GPU (Metal) stream reproduces it exactly. So:
 - **Formats are pinned:** every supported quantisation format has an exact `f32` dequantisation
   formula: MLX affine 4/8-bit, and GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`,
   `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `TQ1_0`,
-  `TQ2_0` and `MXFP4` ([fp-contract/quant.md](fp-contract/quant.md)). Sampling, MoE routing, LoRA
+  `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0` ([fp-contract/quant.md](fp-contract/quant.md)). Sampling, MoE routing, LoRA
   and autodiff each have their own pinned definitions.
 - **Every rule is tested:** every kernel has a bit-exact test against its reference twin, and every
   new arithmetic kernel gets a non-equivalent mutation check: a deliberately wrong kernel (an extra
